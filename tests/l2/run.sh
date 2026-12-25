@@ -58,6 +58,25 @@ else
   echo "SKIP jq (not present)"
 fi
 
+BB_EXE="${BB_EXE:-/tmp/busybox64.exe}"
+if [ -f "$BB_EXE" ]; then
+  printf 'alpha\nbeta\ngamma\n' > /tmp/windulator_bb.txt
+  bb1="$("$RT" "$BB_EXE" echo hello 2>/dev/null)"
+  echo "busybox echo: $bb1"
+  [ "$bb1" = "hello" ] || ok=0
+  bb2="$("$RT" "$BB_EXE" wc -l /tmp/windulator_bb.txt 2>/dev/null)"
+  echo "busybox wc: $bb2"
+  echo "$bb2" | grep -q "^3 " || ok=0
+  bb3="$("$RT" "$BB_EXE" grep beta /tmp/windulator_bb.txt 2>/dev/null)"
+  echo "busybox grep: $bb3"
+  [ "$bb3" = "beta" ] || ok=0
+  bb4="$("$RT" "$BB_EXE" cat /tmp/windulator_bb.txt 2>/dev/null | tr '\n' ',')"
+  echo "busybox cat: $bb4"
+  [ "$bb4" = "alpha,beta,gamma," ] || ok=0
+else
+  echo "SKIP busybox (not present)"
+fi
+
 if [ "$ok" -eq 1 ]; then
   echo "L2_APPS_PASS"
 else
