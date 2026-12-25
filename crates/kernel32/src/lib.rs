@@ -1209,6 +1209,12 @@ extern "win64" fn k32_get_system_directory_w(buf: LPWSTR, size: UINT) -> UINT {
     w.len() as UINT
 }
 
+
+#[no_mangle]
+pub extern "win64" fn k32_find_next_file_impl(h: HANDLE, data: *mut u8) -> BOOL { k32_find_next_file_a(h, data) }
+#[no_mangle]
+pub extern "win64" fn k32_find_next_file_w_impl(h: HANDLE, data: *mut u8) -> BOOL { k32_find_next_file_a(h, data) }
+
 pub fn extra_exports() -> Vec<(&'static str, usize)> {
     vec![
         ("GetModuleHandleA", k32_get_module_handle_a as usize),

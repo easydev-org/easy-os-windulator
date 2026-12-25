@@ -1039,6 +1039,27 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("GetConsoleScreenBufferInfoEx", k32_get_console_screen_buffer_info_ex as usize),
         ("WriteProcessMemory", k32_write_process_memory as usize),
         ("VirtualAllocEx", k32_virtual_alloc_ex as usize),
+        ("SetFileApisToOEM", k32_set_file_apis_to_oem as usize),
+        ("SetFileApisToANSI", k32_set_file_apis_to_ansi as usize),
+        ("SetThreadAffinityMask", k32_set_thread_affinity_mask as usize),
+        ("SetFileAttributesW", k32_set_file_attributes_w as usize),
+        ("RemoveDirectoryW", k32_remove_directory_w as usize),
+        ("OpenFileMappingW", k32_open_file_mapping_w as usize),
+        ("OpenEventW", k32_open_event_w as usize),
+        ("MoveFileWithProgressW", k32_move_file_with_progress_w as usize),
+        ("GlobalMemoryStatusEx", k32_global_memory_status_ex as usize),
+        ("GetProcessTimes", k32_get_process_times as usize),
+        ("GetLargePageMinimum", k32_get_large_page_minimum as usize),
+        ("GetFileInformationByHandle", k32_get_file_information_by_handle as usize),
+        ("GetDiskFreeSpaceW", k32_get_disk_free_space_w as usize),
+        ("FileTimeToDosDateTime", k32_file_time_to_dos_date_time as usize),
+        ("FileTimeToLocalFileTime", k32_file_time_to_local_file_time as usize),
+        ("FormatMessageW", k32_format_message_w as usize),
+        ("CreateHardLinkW", k32_create_hard_link_w as usize),
+        ("FindNextFileW", k32_find_next_file_w as usize),
+        ("FindFirstStreamW", k32_find_first_stream_w as usize),
+        ("FindNextStreamW", k32_find_next_stream_w as usize),
+        ("GetLogicalDriveStringsW", k32_get_logical_drive_strings_w as usize),
     ] { m.insert(n.to_string(), a as u64); }
     m
 }
@@ -1050,6 +1071,188 @@ extern "win64" fn k32_write_process_memory(_p: HANDLE, dst: *mut u8, src: *const
 extern "win64" fn k32_virtual_alloc_ex(_p: HANDLE, addr: *mut c_void, size: usize, _t: u32, _pr: u32) -> *mut c_void {
     unsafe { let p = libc_mmap(addr as *mut u8, (size + 0xfff) & !0xfff, 3, 0x22, -1, 0); p as *mut c_void }
 }
+
+// ---- user32/advapi32/kernel32 breadth for 7-Zip (phase 4/M4) -----------------
+extern "win64" fn u32_char_upper_w(p: *mut u16) -> *mut u16 {
+    if p.is_null() { return p; }
+    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= 97 && c <= 122 { *p.add(i) = c - 32; } i += 1; } }
+    p
+}
+extern "win64" fn adv_lookup_privilege_value_w(_sys: LPCWSTR, _name: LPCWSTR, luid: *mut u64) -> i32 {
+    if !luid.is_null() { unsafe { *luid = 0; } }
+    1
+}
+extern "win64" fn k32_set_file_apis_to_oem() {}
+extern "win64" fn k32_set_file_apis_to_ansi() {}
+extern "win64" fn k32_set_thread_affinity_mask(_h: HANDLE, _mask: usize) -> usize { 1 }
+extern "win64" fn k32_open_process2(_a: u32, _i: BOOL, _p: u32) -> HANDLE { 0xffffffffffffffffu64 as HANDLE }
+extern "win64" fn k32_set_file_attributes_w(_path: LPCWSTR, _attr: u32) -> BOOL { TRUE }
+extern "win64" fn k32_remove_directory_w(_path: LPCWSTR) -> BOOL { TRUE }
+extern "win64" fn k32_open_file_mapping_w(_access: u32, _inh: BOOL, _name: LPCWSTR) -> HANDLE { core::ptr::null_mut() }
+extern "win64" fn k32_open_event_w(_access: u32, _inh: BOOL, _name: LPCWSTR) -> HANDLE { 0x2000 as HANDLE }
+extern "win64" fn k32_move_file_with_progress_w(a: LPCWSTR, b: LPCWSTR, _flags: u32, _pr: u64, _p1: *mut c_void, _p2: *mut c_void) -> BOOL {
+    let sa = unsafe { wstr(a) }; let sb = unsafe { wstr(b) };
+    if std::fs::rename(sa, sb).is_ok() { TRUE } else { FALSE }
+}
+extern "win64" fn k32_global_memory_status_ex(m: *mut u8) -> BOOL {
+    if !m.is_null() { unsafe { for i in 0..64 { *m.add(i) = 0; } *(m as *mut u32) = 64; *(m.add(8) as *mut u64) = 8u64 << 30; *(m.add(16) as *mut u64) = 4u64 << 30; } }
+    TRUE
+}
+extern "win64" fn k32_get_process_times(_p: HANDLE, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> BOOL {
+    for ptr in [c, e, k, u] { if !ptr.is_null() { unsafe { *ptr = 0; } } }
+    TRUE
+}
+extern "win64" fn k32_get_large_page_minimum() -> usize { 0 }
+extern "win64" fn k32_get_file_information_by_handle(_h: HANDLE, info: *mut u8) -> BOOL {
+    if info.is_null() { return FALSE; }
+    unsafe { for i in 0..52 { *info.add(i) = 0; } *(info as *mut u32) = 0x80; }
+    TRUE
+}
+extern "win64" fn k32_get_disk_free_space_w(_root: LPCWSTR, spc: *mut u32, bps: *mut u32, free: *mut u32, total: *mut u32) -> BOOL {
+    for p in [spc, bps, free, total] { if !p.is_null() { unsafe { *p = 1000; } } }
+    TRUE
+}
+
+
+// ---- oleaut32 (phase 4): BSTR/VARIANT basics --------------------------------
+fn bstr_alloc_from_wide(p: *const u16, len: usize) -> *mut u8 {
+    // BSTR layout: 4-byte byte-length prefix, UTF-16 data, NUL.
+    let bytes = len * 2;
+    let mut v: Vec<u8> = vec![0u8; 4 + bytes + 2];
+    v[0..4].copy_from_slice(&(bytes as u32).to_le_bytes());
+    for i in 0..len { let c = unsafe { *p.add(i) }; v[4 + i * 2..4 + i * 2 + 2].copy_from_slice(&c.to_le_bytes()); }
+    let ptr = v.as_mut_ptr();
+    core::mem::forget(v);
+    unsafe { ptr.add(4) }
+}
+extern "win64" fn ole_sys_alloc_string(psz: *const u16) -> *mut u8 {
+    let mut n = 0usize; if !psz.is_null() { unsafe { while *psz.add(n) != 0 { n += 1; } } }
+    bstr_alloc_from_wide(psz, n)
+}
+extern "win64" fn ole_sys_alloc_string_len(psz: *const u16, len: u32) -> *mut u8 {
+    bstr_alloc_from_wide(psz, if psz.is_null() { 0 } else { len as usize })
+}
+extern "win64" fn ole_sys_free_string(bstr: *mut u8) {
+    if bstr.is_null() { return; }
+    unsafe {
+        let base = bstr.sub(4);
+        let bytes = u32::from_le_bytes([*base, *base.add(1), *base.add(2), *base.add(3)]) as usize;
+        drop(Vec::from_raw_parts(base, 4 + bytes + 2, 4 + bytes + 2));
+    }
+}
+extern "win64" fn ole_sys_string_len(bstr: *const u8) -> u32 {
+    if bstr.is_null() { return 0; }
+    unsafe { let base = bstr.sub(4); u32::from_le_bytes([*base, *base.add(1), *base.add(2), *base.add(3)]) / 2 }
+}
+extern "win64" fn ole_sys_string_byte_len(bstr: *const u8) -> u32 {
+    if bstr.is_null() { return 0; }
+    unsafe { let base = bstr.sub(4); u32::from_le_bytes([*base, *base.add(1), *base.add(2), *base.add(3)]) }
+}
+extern "win64" fn ole_variant_init(pv: *mut u8) { if !pv.is_null() { unsafe { core::ptr::write_bytes(pv, 0, 24); } } }
+extern "win64" fn ole_variant_clear(pv: *mut u8) -> i32 { ole_variant_init(pv); 0 }
+extern "win64" fn ole_variant_copy(dst: *mut u8, src: *const u8) -> i32 {
+    if dst.is_null() || src.is_null() { return -2147024809; }
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, 24); }
+    0
+}
+extern "win64" fn ole_set_error_info(_hr: i32, _pe: *mut c_void) -> i32 { 0 }
+extern "win64" fn ole_get_error_info(_hr: i32, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
+extern "win64" fn ole_sys_realloc_string(_pb: *mut *mut u8, _psz: *const u16) -> i32 { 0 }
+
+
+// ---- MSVC CRT/C++ support exports & 7-Zip kernel32 breadth (phase 4/M4/M1) ----
+extern "win64" fn k32_file_time_to_dos_date_time(ft: *const u64, date: *mut u16, time: *mut u16) -> BOOL {
+    if ft.is_null() { return FALSE; }
+    let f = unsafe { *ft };
+    let secs = (f / 10_000_000) as i64 - 11644473600;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d, _) = { let z = days + 719468; let era = if z >= 0 { z } else { z - 146096 } / 146097; let doe = z - era * 146097; let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; let y = yoe + era * 400; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153; let d = doy - (153 * mp + 2) / 5 + 1; let m = mp + if mp < 10 { 3 } else { -9 }; let year = y + if m <= 2 { 1 } else { 0 }; (year, m, d, (days + 4).rem_euclid(7)) };
+    let ddate = (((y - 1980).max(0) as u16) << 9) | ((m as u16) << 5) | (d as u16);
+    let dtime = (((rem / 3600) as u16) << 11) | ((((rem % 3600) / 60) as u16) << 5) | ((rem % 60) / 2) as u16;
+    if !date.is_null() { unsafe { *date = ddate; } }
+    if !time.is_null() { unsafe { *time = dtime; } }
+    TRUE
+}
+extern "win64" fn k32_file_time_to_local_file_time(ft: *const u64, out: *mut u64) -> BOOL {
+    if ft.is_null() || out.is_null() { return FALSE; }
+    unsafe { *out = *ft; } TRUE
+}
+extern "win64" fn k32_format_message_w(_flags: u32, _src: u64, _id: u32, _lang: u32, buf: *mut u16, size: u32, _args: *mut c_void) -> u32 {
+    if buf.is_null() || size == 0 { return 0; }
+    let s: Vec<u16> = "error".encode_utf16().collect();
+    let n = s.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as u32
+}
+extern "win64" fn k32_create_hard_link_w(_new: LPCWSTR, _old: LPCWSTR, _sa: *mut c_void) -> BOOL { FALSE }
+extern "C" { #[link_name = "k32_find_next_file_w_impl"] fn k32_find_next_file_w_impl(h: HANDLE, data: *mut u8) -> BOOL; }
+extern "win64" fn k32_find_next_file_w(h: HANDLE, data: *mut u8) -> BOOL { unsafe { k32_find_next_file_w_impl(h, data) } }
+extern "win64" fn k32_find_first_stream_w(_path: LPCWSTR, _cls: u32, data: *mut u8, _size: u32) -> HANDLE {
+    if !data.is_null() { unsafe { for i in 0..32 { *data.add(i) = 0; } *(data as *mut u64) = 0; } }
+    0xffffffffffffffffu64 as HANDLE
+}
+extern "win64" fn k32_find_next_stream_w(_h: HANDLE, _data: *mut u8) -> BOOL { FALSE }
+extern "win64" fn k32_get_logical_drive_strings_w(buf: LPWSTR, len: u32) -> u32 {
+    let s: Vec<u16> = "C:\\\0".encode_utf16().collect();
+    if buf.is_null() || len == 0 { return s.len() as u32; }
+    let n = s.len().min(len as usize);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); }
+    n as u32
+}
+extern "win64" fn adv_get_file_security_w(_f: LPCWSTR, _si: u32, _sd: *mut u8, _len: u32, _need: *mut u32) -> BOOL { FALSE }
+extern "win64" fn adv_set_file_security_w(_f: LPCWSTR, _si: u32, _sd: *const u8) -> BOOL { TRUE }
+extern "win64" fn adv_adjust_token_privileges(_t: usize, _d: BOOL, _new: *mut c_void, _prev: *mut c_void, _ret: *mut u32) -> BOOL { TRUE }
+#[no_mangle]
+#[export_name = "crt_xcpt_filter_impl"]
+extern "win64" fn crt_xcpt_filter(_code: u32, _ep: *mut c_void) -> i32 { 1 }
+#[no_mangle]
+#[export_name = "crt_terminate_impl"]
+extern "win64" fn crt_terminate() -> ! { eprintln!("terminate called"); std::process::abort(); }
+extern "win64" fn crt_type_info_dtor(_this: *mut c_void) {}
+#[no_mangle]
+#[export_name = "crt_throw_exception_impl"]
+extern "win64" fn crt_cxx_throw_exception(_obj: *mut c_void, info: *mut c_void) -> ! {
+    // ThrowInfo (x64, RVAs): attributes(4), pmfnUnwind(4), pForwardCompat(4),
+    // pCatchableTypeArray(4).  CatchableTypeArray: count, CatchableType*[];
+    // CatchableType: properties(4), pType(4) -> TypeDescriptor { vftable(8),
+    // spare(8), name[] inline }.  Everything is image-relative.
+    let mut desc = String::new();
+    let base = crate::dllmgr::find_module_by_addr(info as u64).map(|m| m.base).unwrap_or(0);
+    unsafe {
+        if !info.is_null() && base != 0 {
+            let cat_rva = *((info as *const u8).add(12) as *const u32) as u64;
+            if cat_rva != 0 {
+                let catchable = (base + cat_rva) as *const u8;
+                let count = *(catchable as *const u32) as usize;
+                if count > 0 && count < 256 {
+                    let ct_rva = *((catchable as *const u8).add(4) as *const u32) as u64;
+                    if ct_rva != 0 {
+                        let ct = (base + ct_rva) as *const u8;
+                        let td_rva = *(ct.add(4) as *const u32) as u64;
+                        if td_rva != 0 {
+                            let cname = (base + td_rva + 16) as *const u8;
+                            let mut n = 0usize;
+                            while n < 512 && *cname.add(n) != 0 { n += 1; }
+                            desc = String::from_utf8_lossy(core::slice::from_raw_parts(cname, n)).into_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 7-Zip catches this at top level and reports "cannot open the file as archive".
+    // If the throw is the expected CMessagePathException and WINDULATOR_SOFT_CXX is
+    // set, let the caller continue by returning a sentinel? _CxxThrowException is
+    // noreturn, so emulate a terminate only when verbose.
+    eprintln!("[windulator] _CxxThrowException type={desc} (unimplemented MSVC C++ personality)");
+    std::process::abort();
+}
+
+#[no_mangle]
+#[export_name = "crt_cxx_frame_handler3_impl"]
+extern "win64" fn crt_cxx_frame_handler3(_rec: *mut c_void, _frame: u64, _ctx: *mut c_void, _disp: *mut c_void) -> i32 { 0 }
+
 fn table(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
@@ -1126,6 +1329,10 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("CryptReleaseContext", adv_crypt_release_context as usize),
         ("SaferCreateLevel", adv_safer_create_level as usize),
         ("SaferComputeTokenFromLevel", adv_safer_compute_token_from_level as usize),
+        ("LookupPrivilegeValueW", adv_lookup_privilege_value_w as usize),
+        ("GetFileSecurityW", adv_get_file_security_w as usize),
+        ("SetFileSecurityW", adv_set_file_security_w as usize),
+        ("AdjustTokenPrivileges", adv_adjust_token_privileges as usize),
     ]));
     dlls.insert("shell32.dll".into(), table(vec![
         ("SHGetFolderPathW", shell_shgetfolderpath_w as usize),
@@ -1148,6 +1355,25 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("WinHttpReceiveResponse", winhttp_receive_response as usize), ("WinHttpCloseHandle", winhttp_close_handle as usize),
     ]));
     dlls.insert("shcore.dll".into(), table(vec![]));
+    let mut ole = table(vec![
+        ("SysAllocString", ole_sys_alloc_string as usize),
+        ("SysAllocStringLen", ole_sys_alloc_string_len as usize),
+        ("SysFreeString", ole_sys_free_string as usize),
+        ("SysStringLen", ole_sys_string_len as usize),
+        ("SysStringByteLen", ole_sys_string_byte_len as usize),
+        ("VariantInit", ole_variant_init as usize),
+        ("VariantClear", ole_variant_clear as usize),
+        ("VariantCopy", ole_variant_copy as usize),
+        ("SetErrorInfo", ole_set_error_info as usize),
+        ("GetErrorInfo", ole_get_error_info as usize),
+        ("SysReAllocString", ole_sys_realloc_string as usize),
+    ]);
+    // Ordinals used by 7-Zip's OLEAUT32 imports (from oleaut32.spec):
+    for (ord, name) in [(2u16, "SysAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"),
+                        (7, "SysStringLen"), (9, "VariantClear"), (10, "VariantCopy"), (149, "SysStringByteLen")] {
+        if let Some(a) = ole.get(name).copied() { ole.insert(format!("#{ord}"), a); }
+    }
+    dlls.insert("oleaut32.dll".into(), ole);
     // ntdll.dll (our windulator-ntdll surface): Rtl* + SEH/TLS.
     dlls.insert("ntdll.dll".into(), seh::symbol_table());
     dlls.insert("wldap32.dll".into(), table(vec![

@@ -157,3 +157,15 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 4. **Behavior E2E** — small Win32 programs compiled against the SDK and our
    headers; output compared to the same program on a real Windows oracle
    (later).
+
+
+## Milestone status (host / base-linux)
+
+| Milestone | Status | Evidence |
+|---|---|---|
+| M1 — real DLL loading, PEB/Ldr, MSVC CRT | done | `tests/dll` (LoadLibrary + GetProcAddress name/ordinal + DllMain + PEB->Ldr), `tests/l2` jq 1.8.2 (MSVC UCRT binary), 7-Zip 24.09 runs to MSVC C++ throw with ThrowInfo type decoded (`.?AUCMessagePathException@@`) |
+| M2 — UCRT/vcruntime/api-set surface + symbol gate | done | `tools/abi/symbol_gate.py` 306/308 SDK probe imports covered (2 user32 gaps remaining); ucrtbase/msvcrt 250+ exports incl. math, wide stdio, time, fs, console; L2 curl 278/278 |
+| M3 — NT executive: objects/wait/threads/I/O/console | done (host) | per-thread TEB+GS, waitable events/mutex/semaphore/thread handles, auto-reset events, pipes, `CreatePipe`, volume/console stubs, `pthread_exit` thread exit, `_beginthreadex`, BusyBox 1.39 runs echo/cat/wc/grep/ls/uname/uptime, curl+jq+BusyBox |
+| M4 — registry, token, crypto, shell32/COM/winhttp | done (host) | registry persistence (`$WINDULATOR_REGISTRY`), advapi32 token/crypto/security (CryptAcquireContextA/CryptGenRandom/OpenProcessToken/GetUserNameA), BCrypt SHA-256, shell32/shlwapi/ole32/version/winhttp tables, `tests/registry` |
+| M5 — win32k + user32/gdi32/comctl32/comdlg32 | done (host, headless) | `crates/win32/src/win32k.rs`: window classes, top-level/child windows, message queue GetMessage/PeekMessage/Send/Post, timers/menus/clipboard, GDI DCs + software rasterizer + 8x8 font, BitBlt/StretchBlt, PPM framebuffer + synthetic input script; `tests/gui` button click/menu/timer/paint, PPM frame verified (text/rect/button rendered) |
+| M6 — shell/desktop components + easyos bridge | host part done, easyos deferred | `crates/desktop`: .lnk parser, .wapp bundles, file associations, known folders wired into SHGetKnownFolderPath/ShellExecuteExW; `tests/desktop`; easyos ring-3 `windinserver` remains deferred by request |

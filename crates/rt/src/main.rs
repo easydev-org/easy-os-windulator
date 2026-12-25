@@ -132,7 +132,7 @@ fn resolve_import(
     let mapped = map_api_set(dll);
     let t = tables.get(&mapped).or_else(|| tables.get(&dll.to_ascii_lowercase()))?;
     if by_ordinal {
-        // Phase 0: ordinal imports unsupported until ordinal tables exist.
+        if let Some(a) = t.get(&format!("#{ordinal}")) { return Some(*a); }
         return None;
     }
     let n = name?;

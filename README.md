@@ -44,6 +44,10 @@ crates/win32       ws2_32 (real host sockets), bcrypt (RNG/SHA-256), crypt32,
                    normaliz, iphlpapi, secur32, user32 stubs, wldap32, advapi32
                    registry, shell32/shlwapi/ole32/version/winhttp, plus ntdll
                    SEH/unwind/TLS (`seh.rs`)
+crates/win32/src/seh.rs     Win64 SEH tables/unwind (Rtl*, RaiseException, __C_specific_handler)
+crates/win32/src/dllmgr.rs  real PE64 DLL loader (LoadLibrary, GetProcAddress, forwarded exports, DllMain, PEB->Ldr)
+crates/win32/src/win32k.rs  win32k equivalent: windows/messages, GDI rasterizer, framebuffer, synthetic input
+crates/desktop     Rust shell components: .lnk parser, .wapp bundles, file associations, known folders
 crates/rt          base-linux runner: maps the PE, installs a Win64 TEB via
                    arch_prctl(ARCH_SET_GS), resolves API-set imports, calls the
                    entry with the MS ABI; `--dump-exports`, `--api-set-map`
@@ -57,12 +61,16 @@ tests/             host E2E suites: hello, crt, cpp, seh+threads, l2 (curl)
 
 ```
 $ tests/run_all.sh
-hello/run.sh             PHASE0_PASS          mingw hello.exe (bare Win32)
-crt/run.sh               PHASE1_CRT_PASS      normal mingw CRT program (printf/malloc/qsort/getenv)
-cpp/run.sh               PHASE2_CPP_PASS      C++ std::string/vector/throw/catch/destructors
-seh/run.sh               PHASE2_SEH_THREADS_PASS  __try/__except/__finally + threads/TLS
-l2/run.sh                L2_CURL_PASS         prebuilt curl 8.24.0 (--version, file://, HTTP)
-summary: 5 passed, 0 failed
+hello/run.sh             PHASE0_PASS
+crt/run.sh               PHASE1_CRT_PASS
+cpp/run.sh               PHASE2_CPP_PASS
+seh/run.sh               PHASE2_SEH_THREADS_PASS
+dll/run.sh               PHASE_M1_DLL_PASS
+gui/run.sh               PHASE_M5_GUI_PASS
+registry/run.sh          PHASE_M4_REGISTRY_PASS
+desktop/run.sh           PHASE_M6_DESKTOP_PASS
+l2/run.sh                L2_APPS_PASS         curl 8.24.0, jq 1.8.2 (MSVC), BusyBox 1.39
+summary: 9 passed, 0 failed
 ```
 
 `tools/abi/symbol_gate.py` compiles Win32 probes against the real mingw-w64

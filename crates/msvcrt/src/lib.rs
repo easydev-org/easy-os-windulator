@@ -270,7 +270,7 @@ fn flush_fd(fd: i32) {
 
 // ---- custom FILE* (fopen/fread/fwrite/...) ----------------------------------
 
-struct FileObj { fd: i32, eof: bool, err: bool, closed: bool }
+struct FileObj { fd: i32, eof: bool, err: bool, closed: bool, magic: u32 }
 static mut FILES: Vec<u32> = Vec::new();
 
 fn from_raw_fd_dup(fd: i32) -> std::fs::File {
@@ -293,7 +293,7 @@ extern "win64" fn crt_fopen(path: *const u8, mode: *const u8) -> *mut c_void {
         Ok(f) => {
             use std::os::unix::io::IntoRawFd;
             let fd = f.into_raw_fd();
-            let b = Box::new(FileObj { fd, eof: false, err: false, closed: false });
+            let b = Box::new(FileObj { fd, eof: false, err: false, closed: false, magic: 0x5746_494c });
             let ptr = Box::into_raw(b) as *mut c_void;
             ptr
         }
@@ -333,6 +333,7 @@ extern "win64" fn crt_fread(buf: *mut u8, size: SIZE_T, count: SIZE_T, f: *mut c
     }
     unsafe {
         let fo = f as *mut FileObj;
+        if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
         let mut fh = from_raw_fd_dup((*fo).fd);
         let mut n = 0usize;
         while n < total { match fh.read(&mut core::slice::from_raw_parts_mut(buf.add(n), total - n)) { Ok(0) => { (*fo).eof = true; break; }, Ok(k) => n += k, Err(_) => { (*fo).err = true; break; } } }
@@ -351,6 +352,7 @@ extern "win64" fn crt_fwrite(buf: *const u8, size: SIZE_T, count: SIZE_T, f: *mu
     unsafe {
         use std::io::Write;
         let fo = f as *mut FileObj;
+        if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
         let mut fh = from_raw_fd_dup((*fo).fd);
         match fh.write_all(core::slice::from_raw_parts(buf, total)) { Ok(_) => count, Err(_) => { (*fo).err = true; 0 } }
     }
@@ -402,6 +404,7 @@ extern "win64" fn crt_fseek(f: *mut c_void, off: i32, whence: i32) -> i32 {
     unsafe {
         use std::io::Seek;
         let fo = f as *mut FileObj;
+        if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
         let mut fh = from_raw_fd_dup((*fo).fd);
         let pos = match whence { 1 => std::io::SeekFrom::Current(off as i64), 2 => std::io::SeekFrom::End(off as i64), _ => std::io::SeekFrom::Start(off as u64) };
         if fh.seek(pos).is_ok() { (*fo).eof = false; 0 } else { -1 }
@@ -412,6 +415,7 @@ extern "win64" fn crt_ftell(f: *mut c_void) -> i32 {
     unsafe {
         use std::io::Seek;
         let fo = f as *mut FileObj;
+        if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
         let mut fh = from_raw_fd_dup((*fo).fd);
         fh.stream_position().map(|p| p as i32).unwrap_or(-1)
     }
@@ -887,7 +891,7 @@ extern "win64" fn crt_freopen_s(pf: *mut *mut c_void, path: *const u8, mode: *co
 }
 #[no_mangle]
 extern "win64" fn crt_fdopen(fd: i32, _mode: *const u8) -> *mut c_void {
-    Box::into_raw(Box::new(FileObj { fd, eof: false, err: false, closed: false })) as *mut c_void
+    Box::into_raw(Box::new(FileObj { fd, eof: false, err: false, closed: false, magic: 0x5746_494c })) as *mut c_void
 }
 #[no_mangle]
 extern "win64" fn crt_clearerr(f: *mut c_void) {
@@ -910,6 +914,7 @@ extern "win64" fn crt_fseeki64(f: *mut c_void, off: i64, whence: i32) -> i32 {
     unsafe {
         use std::io::Seek;
         let fo = f as *mut FileObj;
+        if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
         let mut fh = from_raw_fd_dup((*fo).fd);
         let pos = match whence { 1 => std::io::SeekFrom::Current(off), 2 => std::io::SeekFrom::End(off), _ => std::io::SeekFrom::Start(off as u64) };
         if fh.seek(pos).is_ok() { (*fo).eof = false; 0 } else { -1 }
@@ -1822,6 +1827,87 @@ pub extern "win64" fn crt_wcscat(d: *mut u16, s: *const u16) -> *mut u16 {
     unsafe { let dlen = crt_wcslen(d); core::ptr::copy_nonoverlapping(s, d.add(dlen), crt_wcslen(s) + 1); d }
 }
 
+
+// ---- MSVC msvcrt extras needed by 7z / MSVC2015-built apps -----------------
+extern "C" { fn atexit(f: extern "C" fn()) -> i32; }
+#[no_mangle]
+pub extern "win64" fn crt_onexit(f: usize) -> usize {
+    unsafe { ATEXIT.push(f); }
+    f
+}
+#[no_mangle]
+pub extern "win64" fn crt_dllonexit(f: usize, _start: *mut usize, _end: *mut usize) -> usize {
+    unsafe { ATEXIT.push(f); }
+    f
+}
+/// MSVC `_iob` is an array of FILE structs; exported as DATA import by old
+/// MSVC binaries.  Point at our IOB storage.
+#[no_mangle]
+pub static mut _iob: [WinFile; 3] = [WinFile { raw: [0; 48] }, WinFile { raw: [0; 48] }, WinFile { raw: [0; 48] }];
+#[no_mangle]
+pub extern "win64" fn crt_fgetc(f: *mut c_void) -> i32 {
+    let mut b = 0u8;
+    if crt_fread(&mut b, 1, 1, f) == 1 { b as i32 } else { -1 }
+}
+
+
+// ---- MSVC C++ ABI entry points (phase 2/M1) --------------------------------
+extern "C" { #[link_name = "crt_xcpt_filter_impl"] fn crt_xcpt_filter_impl(code: u32, ep: *mut c_void) -> i32;
+             #[link_name = "crt_terminate_impl"] fn crt_terminate_impl() -> !;
+             #[link_name = "crt_throw_exception_impl"] fn crt_throw_exception_impl(obj: *mut c_void, info: *mut c_void) -> !;
+             #[link_name = "crt_cxx_frame_handler3_impl"] fn crt_cxx_frame_handler3_impl(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32; }
+#[no_mangle] pub extern "win64" fn crt_xcpt_filter(code: u32, ep: *mut c_void) -> i32 { unsafe { crt_xcpt_filter_impl(code, ep) } }
+#[no_mangle] pub extern "win64" fn crt_terminate() -> ! { unsafe { crt_terminate_impl() } }
+#[no_mangle] pub extern "win64" fn crt_cxx_throw_exception(obj: *mut c_void, info: *mut c_void) -> ! { unsafe { crt_throw_exception_impl(obj, info) } }
+#[no_mangle] pub extern "win64" fn crt_cxx_frame_handler3(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32 { unsafe { crt_cxx_frame_handler3_impl(a, b, c, d) } }
+#[no_mangle] pub extern "win64" fn crt_type_info_dtor(_this: *mut c_void) {}
+extern "C" { #[link_name = "crt_find_next_file_w_impl"] fn crt_find_next_file_w_impl(h: *mut c_void, data: *mut u8) -> i32; }
+
+
+// ---- _vsnprintf(buf, size, fmt, va) (phase 3) ------------------------------
+#[no_mangle]
+extern "win64" fn rt_vsnprintf_impl(buf: *mut u8, size: usize, fmt: *const u8, va: *const u64) -> i32 {
+    rt_snprintf(buf, size, fmt, va)
+}
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".globl crt_vsnprintf_tramp",
+    "crt_vsnprintf_tramp:",
+    "mov [rsp+8], rcx",
+    "mov [rsp+16], rdx",
+    "mov [rsp+24], r8",
+    "mov [rsp+32], r9",
+    "sub rsp, 0x28",
+    "mov rcx, [rsp+0x30]",
+    "mov rdx, [rsp+0x38]",
+    "mov r8, [rsp+0x40]",
+    "mov r9, [rsp+0x48]",
+    "call rt_vsnprintf_impl",
+    "add rsp, 0x28",
+    "ret",
+    ".globl crt_vscprintf_tramp",
+    "crt_vscprintf_tramp:",
+    "mov [rsp+8], rcx",
+    "mov [rsp+16], rdx",
+    "sub rsp, 0x28",
+    "mov rdx, [rsp+0x38]",
+    "call rt_vscprintf",
+    "add rsp, 0x28",
+    "ret",
+);
+extern "C" { fn crt_vsnprintf_tramp(); fn crt_vscprintf_tramp(); }
+
+
+#[no_mangle] pub extern "win64" fn crt_isupper(c: i32) -> i32 { if c >= 65 && c <= 90 { 1 } else { 0 } }
+static mut RAND_STATE: u32 = 1;
+#[no_mangle] pub extern "win64" fn crt_rand() -> i32 {
+    unsafe { RAND_STATE = RAND_STATE.wrapping_mul(1103515245).wrapping_add(12345); ((RAND_STATE >> 16) & 0x7fff) as i32 }
+}
+#[no_mangle] pub extern "win64" fn crt_rename(a: *const u8, b: *const u8) -> i32 {
+    let (x, y) = unsafe { (win_path(&read_cstr(a)), win_path(&read_cstr(b))) };
+    match std::fs::rename(x, y) { Ok(_) => 0, Err(_) => -1 }
+}
+
 pub fn init() { init_locale(); ensure_args(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -2020,8 +2106,23 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("putwchar", crt_putwc as usize), ("fputws", crt_fputws as usize),
         ("_fputws", crt_fputws as usize), ("putws", crt_putws as usize),
         ("fputwc_s", crt_fputwc_s as usize),
-        ("_vscprintf", win_vscprintf as usize),
+        ("_vscprintf", crt_vscprintf_tramp as usize),
+        ("_vsnprintf", crt_vsnprintf_tramp as usize),
+        ("isupper", crt_isupper as usize),
+        ("putc", crt_fputc as usize),
+        ("rand", crt_rand as usize),
+        ("rename", crt_rename as usize),
         ("_filbuf", crt_filbuf as usize), ("_chdir", crt_chdir as usize), ("_wchdir", crt_wchdir as usize),
+        ("_onexit", crt_onexit as usize), ("__dllonexit", crt_dllonexit as usize),
+        ("_XcptFilter", crt_xcpt_filter as usize),
+        ("?terminate@@YAXXZ", crt_terminate as usize),
+        ("??1type_info@@UEAA@XZ", crt_type_info_dtor as usize),
+        ("_CxxThrowException", crt_cxx_throw_exception as usize),
+        ("__CxxFrameHandler", crt_cxx_frame_handler3 as usize),
+        ("__CxxFrameHandler3", crt_cxx_frame_handler3 as usize),
+        ("__CxxFrameHandler4", crt_cxx_frame_handler3 as usize),
+        ("_iob", core::ptr::addr_of_mut!(_iob) as usize),
+        ("fgetc", crt_fgetc as usize),
         ("_beginthreadex", crt_beginthreadex as usize),
         ("_endthreadex", crt_endthreadex as usize),
         ("_byteswap_ushort", crt_byteswap_ushort as usize),

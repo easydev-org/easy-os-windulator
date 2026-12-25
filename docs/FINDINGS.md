@@ -177,3 +177,43 @@ and checks ~308 imports against our export tables; the current baseline is
 78 unimplemented symbols (mostly user32/gdi32/comctl32/comdlg32, i.e. the
 Phase 4 window-system surface) and 0 in the L2 curl corpus.  A new gap not in
 `tests/abi/gap_baseline.json` fails the gate.
+
+## Phase 3+ results — real apps, GUI, shell
+
+### Real applications (L1 + L2)
+* curl 8.24.0 (mingw): `--version`, `file://`, HTTP over loopback.
+* jq 1.8.2 (MSVC-built `jq-win64.exe`, UCRT api-sets, 214 imports):
+  `--version`, `-n` filters, `--arg`, file input.  Notable requirements: UCRT
+  math exports (libm passthrough), wide argv/environ `__p___wargv`,
+  `_configure_wide_argv`, `_initialize_wide_environment`, `_iob`, `_onexit`.
+* BusyBox 1.39 (real Win64 mingw CLI): `echo`, `cat`, `wc`, `grep`, `ls`,
+  `uname`, `uptime`; needs `_filbuf`, `_chdir`, `GetSystemDirectoryA`,
+  `LoadLibraryExA`, `_environ`/`__p__environ` data symbol, console
+  stubs.  `_environ` is a DATA import: provide it as a static pointer.
+* 7-Zip 24.09 (`7z.exe`, MSVC2010, imports `7z.dll` + `oleaut32` by ordinal):
+  reaches `_CxxThrowException`; ThrowInfo decoding works (x64 MSVC EH
+  structures store image-relative RVAs: ThrowInfo.pCatchableTypeArray at +12,
+  CatchableTypeArray {count, ct*[]}, CatchableType.pType at +4, TypeDescriptor
+  name inline at +16).  Full MSVC C++ EH personality (`__CxxFrameHandler` /
+  `__CxxFrameHandler3/4` with FuncInfo try maps) remains.
+
+### Win32k / GUI
+* `win32k.rs`: window manager + message queue (GetMessage/PeekMessage/Send/
+  Post), DefWindowProc, WM_PAINT background, buttons/static children render
+  into the parent composite, timers, menus, clipboard, GDI DCs over RGBA
+  software surfaces, 8x8 bitmap font (A-Z, 0-9, punctuation), BitBlt/
+  StretchBlt, PPM framebuffer via `WINDULATOR_FRAMEBUFFER`, synthetic input
+  script via `WINDULATOR_INPUT` (`key:`, `char:`, `click:x,y`, `timer`, `quit`).
+* COLORREF is 0x00BBGGRR while the framebuffer is RGB, so GDI stores converted
+  colors.  Child window coordinates are parent-client-relative; the synthetic
+  click script uses screen coordinates.
+* `GetMessageW` blocks only while windows exist / input remains; scripted
+  input is injected one event per pump; timer due threshold is 1 tick for
+  deterministic tests.
+
+### Shell components (Rust)
+* `crates/desktop`: .lnk parser (MS-SHLLINK header + LinkInfo local base path),
+  .wapp bundle (`wapp.conf`: name/exe/args), extension associations, known
+  folders (GUIDs compared as little-endian u32 first dword).
+* Registry persistence: text file `[HKEY\...]` + `name:hex` under
+  `$WINDULATOR_REGISTRY` (default `~/.config/windulator/registry.txt`).

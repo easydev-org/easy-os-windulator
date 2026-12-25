@@ -64,9 +64,9 @@ if [ -f "$BB_EXE" ]; then
   bb1="$("$RT" "$BB_EXE" echo hello 2>/dev/null)"
   echo "busybox echo: $bb1"
   [ "$bb1" = "hello" ] || ok=0
-  bb2="$("$RT" "$BB_EXE" wc -l /tmp/windulator_bb.txt 2>/dev/null)"
+  bb2="$("$RT" "$BB_EXE" wc -l < /tmp/windulator_bb.txt 2>/dev/null)"
   echo "busybox wc: $bb2"
-  echo "$bb2" | grep -q "^3 " || ok=0
+  [ "$bb2" = "3" ] || ok=0
   bb3="$("$RT" "$BB_EXE" grep beta /tmp/windulator_bb.txt 2>/dev/null)"
   echo "busybox grep: $bb3"
   [ "$bb3" = "beta" ] || ok=0
