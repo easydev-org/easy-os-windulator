@@ -838,6 +838,12 @@ extern "win64" fn u32_char_upper_w(p: *mut u16) -> *mut u16 {
     unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= 97 && c <= 122 { *p.add(i) = c - 32; } i += 1; } }
     p
 }
+extern "win64" fn u32_char_lower_w(p: *mut u16) -> *mut u16 {
+    if p.is_null() { return p; }
+    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= 65 && c <= 90 { *p.add(i) = c + 32; } i += 1; } }
+    p
+}
+extern "win64" fn u32_translate_accelerator_w(_hwnd: HWND, _accel: u64, _msg: *mut c_void) -> i32 { 0 }
 extern "win64" fn u32_enum_windows(_proc: u64, _param: i64) -> i32 { 1 }
 extern "win64" fn u32_show_cursor(_show: i32) -> i32 { 1 }
 extern "win64" fn u32_set_cursor(_c: u64) -> u64 { 0 }
@@ -1117,6 +1123,9 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("DrawTextW", u32_draw_text_w as usize),
         ("PostThreadMessageW", u32_post_thread_message as usize),
         ("CharUpperW", u32_char_upper_w as usize),
+        ("CharLowerW", u32_char_lower_w as usize),
+        ("TranslateAcceleratorW", u32_translate_accelerator_w as usize),
+        ("TranslateAcceleratorA", u32_translate_accelerator_w as usize),
         ("SendMessageTimeoutW", u32_send_message_timeout_w as usize),
     ])
 }

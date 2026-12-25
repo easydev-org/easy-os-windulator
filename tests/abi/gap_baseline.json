@@ -1,9 +1,4 @@
 {
   "l2": {},
-  "win32": {
-    "user32.dll": [
-      "CharLowerW",
-      "TranslateAcceleratorW"
-    ]
-  }
+  "win32": {}
 }
