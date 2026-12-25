@@ -251,7 +251,7 @@ fn main() -> ! {
         // scheduler runs the guest when we yield.
         // The root task owns priority 255 (MAX_PRIO); lower ourselves and give
         // the guest a higher priority so the scheduler switches to it on yield.
-        let _ = e::tcb_set_priority(e::SELF_TCB, e::SELF_TCB, 50);
+        let _ = e::tcb_set_priority(e::SELF_TCB, e::SELF_TCB, 200);
         let _ = e::tcb_set_priority(S_TCB, e::SELF_TCB, 200);
         // TCB_WriteRegisters seeds the sched context; the initial trap frame
         // also needs user CS/SS in the saved context (x86_64 TrapFrame words:
