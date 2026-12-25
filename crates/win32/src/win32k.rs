@@ -1020,19 +1020,46 @@ extern "win64" fn gdi_get_sys_color(idx: i32) -> u32 {
 // ---- COMCTL32 / COMDLG32 stubs --------------------------------------------
 
 extern "win64" fn comctl_init_common_controls_ex(_icc: *const c_void) -> i32 { 1 }
-extern "win64" fn comdlg_get_open_file_name_w(ofn: *mut u8) -> i32 {
+/// OPENFILENAMEW (x64): ... lpstrFile@48, nMaxFile@56, lpstrFileTitle@64,
+/// nMaxFileTitle@72.  A real file dialog is replaced by the sandbox's first
+/// regular file under C:\\Users\\user\\Documents (or a .txt in the cwd).
+fn comdlg_fill(ofn: *mut u8, save: bool) -> i32 {
     if ofn.is_null() { return 0; }
-    // Fill File buffer (offset 0x48 on x64 OPENFILENAMEW) with a marker path.
-    let p = unsafe { *(ofn.add(0x48) as *const *mut u16) };
-    if !p.is_null() {
-        let s: Vec<u16> = "C:\\\\data\\\\sample.txt".encode_utf16().collect();
-        let n = unsafe { *(ofn.add(0x40) as *const u32) } as usize;
-        let c = s.len().min(n.saturating_sub(1));
-        unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), p, c); *p.add(c) = 0; }
+    let file_ptr = unsafe { *(ofn.add(48) as *const *mut u16) };
+    let max = unsafe { *(ofn.add(56) as *const u32) } as usize;
+    if file_ptr.is_null() || max == 0 { return 0; }
+    let dir = windulator_desktop::host_path("C:/Users/user/Documents");
+    let mut chosen: Option<String> = None;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut names: Vec<String> = rd.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        chosen = names.into_iter().next();
+    }
+    if chosen.is_none() {
+        if let Ok(rd) = std::fs::read_dir(".") {
+            let mut names: Vec<String> = rd.flatten().filter(|e| e.path().is_file() && e.path().extension().map(|x| x == "txt").unwrap_or(false)).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            chosen = names.into_iter().next();
+        }
+    }
+    let name = chosen.unwrap_or_else(|| if save { "untitled.txt".into() } else { String::new() });
+    if name.is_empty() { return 0; }
+    let path = format!("C:\\Users\\user\\Documents\\{name}");
+    let w: Vec<u16> = path.encode_utf16().collect();
+    let c = w.len().min(max.saturating_sub(1));
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), file_ptr, c); *file_ptr.add(c) = 0; }
+    let title_ptr = unsafe { *(ofn.add(64) as *const *mut u16) };
+    let title_max = unsafe { *(ofn.add(72) as *const u32) } as usize;
+    if !title_ptr.is_null() && title_max > 0 {
+        let tw: Vec<u16> = name.encode_utf16().collect();
+        let tc = tw.len().min(title_max - 1);
+        unsafe { core::ptr::copy_nonoverlapping(tw.as_ptr(), title_ptr, tc); *title_ptr.add(tc) = 0; }
     }
     1
 }
-extern "win64" fn comdlg_get_save_file_name_w(_ofn: *mut u8) -> i32 { 1 }
+extern "win64" fn comdlg_get_open_file_name_w(ofn: *mut u8) -> i32 { comdlg_fill(ofn, false) }
+extern "win64" fn comdlg_get_save_file_name_w(ofn: *mut u8) -> i32 { comdlg_fill(ofn, true) }
+extern "win64" fn comdlg_commdlg_extended_error(_ofn: *mut u8) -> u32 { 0 }
 
 // ---- exposed symbol table --------------------------------------------------
 
@@ -1174,5 +1201,6 @@ pub fn comdlg32_table() -> HashMap<String, u64> {
     t(vec![
         ("GetOpenFileNameW", comdlg_get_open_file_name_w as usize),
         ("GetSaveFileNameW", comdlg_get_save_file_name_w as usize),
+        ("CommDlgExtendedError", comdlg_commdlg_extended_error as usize),
     ])
 }

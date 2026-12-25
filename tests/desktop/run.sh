@@ -93,6 +93,31 @@ runout="$(WINDULATOR_RT="$RT" "$WD" run "$WINDULATOR_ROOT/C:/Apps/Demo/bin/demo.
 echo "run: $runout"
 [ "$runout" = "wapp-run-ok" ] || ok=0
 
+# --- dialogs: Open-file dialog (comdlg32) returns a real sandbox file ---
+mkdir -p "$WINDULATOR_ROOT/C:/Users/user/Documents"
+echo "dialog-content" > "$WINDULATOR_ROOT/C:/Users/user/Documents/hello.txt"
+cat > "$OUT/dlg.c" <<'C'
+#include <stdio.h>
+#include <windows.h>
+#include <commdlg.h>
+int main(void) {
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn = {0};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = L"Text Files\0*.txt\0All\0*.*\0";
+    ofn.Flags = OFN_FILEMUSTEXIST;
+    BOOL ok = GetOpenFileNameW(&ofn);
+    printf("open ok=%d file=%ls\n", ok, file);
+    return ok ? 0 : 1;
+}
+C
+"$CC" -O1 "$OUT/dlg.c" -o "$OUT/dlg.exe" -lcomdlg32
+dlg_out="$("$RT" "$OUT/dlg.exe" 2>/dev/null || true)"
+echo "dialog: $dlg_out"
+echo "$dlg_out" | grep -Fq 'open ok=1 file=C:\Users\user\Documents\hello.txt' || ok=0
+
 # --- cargo unit tests for the desktop crate ---
 ( cd "$ROOT" && /usr/bin/cargo test --release --offline -p windulator-desktop 2>&1 | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed' ) || ok=0
 
