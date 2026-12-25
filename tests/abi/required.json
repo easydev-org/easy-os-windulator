@@ -1,0 +1,48 @@
+{
+  "kernel32.dll": [
+    "GetStdHandle", "WriteFile", "ReadFile", "GetLastError", "SetLastError",
+    "ExitProcess", "GetCurrentProcessId", "GetCurrentThreadId", "GetTickCount",
+    "GetTickCount64", "QueryPerformanceCounter", "QueryPerformanceFrequency",
+    "GetSystemTime", "GetSystemTimeAsFileTime", "FileTimeToSystemTime",
+    "SystemTimeToFileTime", "GetProcessHeap", "HeapAlloc", "HeapFree",
+    "GetCommandLineA", "GetCommandLineW", "GetProcAddress", "LoadLibraryA",
+    "LoadLibraryW", "GetModuleHandleA", "GetModuleHandleW", "GetModuleFileNameA",
+    "CreateFileA", "CreateFileW", "GetFileAttributesA", "FindFirstFileA",
+    "FindNextFileA", "FindClose", "GetFullPathNameW", "MoveFileExA",
+    "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery",
+    "GetSystemInfo", "TlsAlloc", "TlsGetValue", "TlsSetValue", "TlsFree",
+    "EnterCriticalSection", "LeaveCriticalSection", "InitializeCriticalSection",
+    "InitializeCriticalSectionEx", "DeleteCriticalSection", "TryEnterCriticalSection",
+    "Sleep", "SleepEx", "CreateEventA", "SetEvent", "ResetEvent",
+    "CreateMutexA", "ReleaseMutex", "WaitForSingleObject", "WaitForSingleObjectEx",
+    "WaitForMultipleObjects", "CreateThread", "ExitThread", "CloseHandle",
+    "DuplicateHandle", "GetEnvironmentVariableA", "GetCurrentDirectoryA",
+    "MultiByteToWideChar", "WideCharToMultiByte", "GetConsoleMode", "SetConsoleMode",
+    "SetUnhandledExceptionFilter", "RtlLookupFunctionEntry", "RtlVirtualUnwind",
+    "RtlUnwindEx", "RtlCaptureContext", "RaiseException"
+  ],
+  "ucrtbase.dll": [
+    "malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset",
+    "memcmp", "strlen", "strcmp", "strncmp", "strcpy", "strchr", "strstr",
+    "printf", "fprintf", "sprintf", "puts", "fputs", "fwrite", "fread",
+    "fopen", "fclose", "fgets", "fseek", "ftell", "fflush", "getenv",
+    "atoi", "strtol", "strtoul", "qsort", "__stdio_common_vfprintf",
+    "__stdio_common_vsprintf", "__C_specific_handler", "_errno", "_exit",
+    "_initterm", "_initterm_e", "exit", "abort", "atexit", "localeconv",
+    "setlocale", "_time64", "_gmtime64_s", "strftime", "_stat64",
+    "_findfirst64i32", "_findnext64i32", "_findclose"
+  ],
+  "ws2_32.dll": [
+    "WSAStartup", "WSACleanup", "WSAGetLastError", "WSASetLastError",
+    "socket", "closesocket", "bind", "listen", "accept", "connect", "send",
+    "recv", "select", "shutdown", "getsockopt", "setsockopt", "getsockname",
+    "getpeername", "gethostname", "getaddrinfo", "freeaddrinfo", "htonl",
+    "htons", "ntohl", "ntohs", "inet_pton", "ioctlsocket",
+    "WSACreateEvent", "WSACloseEvent", "WSAEventSelect", "WSAEnumNetworkEvents",
+    "WSAWaitForMultipleEvents", "__WSAFDIsSet"
+  ],
+  "bcrypt.dll": [
+    "BCryptGenRandom", "BCryptOpenAlgorithmProvider", "BCryptCloseAlgorithmProvider",
+    "BCryptCreateHash", "BCryptHashData", "BCryptFinishHash", "BCryptDestroyHash"
+  ]
+}

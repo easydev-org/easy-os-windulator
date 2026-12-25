@@ -44,7 +44,12 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
   GetCommandLineA, GetProcAddress.
 - Test: mingw-w64 `hello.exe` prints `hello windulator` (PHASE0_PASS).
 
-### Phase 1 — ntdll + process/loader surface
+### Phase 1 — ntdll + process/loader surface (DONE for host)
+
+> Status: implemented `msvcrt`/ucrtbase surface, API-set map, kernel32
+> file/dir/env/sync/memory/time, WinSock over host sockets, BCrypt, and the
+> first L2 app (curl 8.24.0) runs `--version`, `file://` and HTTP.  See
+> FINDINGS.md.
 - `crates/ntdll`: `NtCreateFile/NtOpenFile/NtReadFile/NtWriteFile/NtClose`,
   `NtQueryInformationProcess/Thread`, `NtAllocateVirtualMemory`/
   `NtProtectVirtualMemory`/`NtFreeVirtualMemory`, `NtQuerySystemTime`,
@@ -61,7 +66,14 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
   `WriteFile`/`CreateProcessW`, `GetModuleFileNameW`, `VirtualAlloc`,
   `TlsAlloc`.
 
-### Phase 2 — UCRT & C++ runtime
+### Phase 2 — UCRT & C++ runtime (DONE for host)
+
+> Status: mingw CRT + C++ (`std::string/vector`, throw/catch, RTTI,
+> destructors across frames), Win64 SEH tables/unwind (`RtlLookupFunctionEntry`,
+> `RtlVirtualUnwind`, `RtlUnwindEx`, `RtlCaptureContext`, `RaiseException`),
+> C `__try/__except/__finally` via `__C_specific_handler`, real `CreateThread`
+> with per-thread TEB and process-wide TLS, `_beginthreadex`, and a
+> symbol gate (`tools/abi/symbol_gate.py`).  See FINDINGS.md.
 - UCRT (ucrtbase) functions modern MSVC binaries import: `malloc/free/realloc`,
   `_CxxThrowException`, `__C_specific_handler`, `_initialize_onexit_table`,
   `__stdio_common_vfprintf`, `_wfopen`, `_set_fmode`, `strtoul`, `qsort`,

@@ -455,7 +455,6 @@ extern "win64" fn crt_initterm_e(start: *mut usize, end: *mut usize) -> i32 {
 }
 extern "win64" fn crt_set_app_type(_t: i32) {}
 extern "win64" fn crt_setusermatherr(_f: *mut c_void) {}
-extern "win64" fn crt_specific_handler(_a: *mut c_void, _b: *mut c_void, _c: *mut c_void, _d: *mut c_void) -> i32 { 0 }
 extern "win64" fn crt_signal(_sig: i32, _h: usize) -> usize { 0 }
 extern "win64" fn crt_raise(_sig: i32) -> i32 { 1 }
 extern "win64" fn crt_lc_codepage() -> i32 { 0 }
@@ -1398,6 +1397,7 @@ extern "win64" fn crt_findclose(handle: isize) -> i32 {
     0
 }
 
+
 pub fn init() { init_locale(); ensure_args(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -1490,7 +1490,6 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("_set_app_type", crt_set_app_type as usize),
         ("__set_app_type", crt_set_app_type as usize),
         ("__setusermatherr", crt_setusermatherr as usize),
-        ("__C_specific_handler", crt_specific_handler as usize),
         ("signal", crt_signal as usize),
         ("raise", crt_raise as usize),
         ("___lc_codepage_func", crt_lc_codepage as usize),

@@ -24,11 +24,14 @@ fn set_last_error(e: DWORD) {
 
 // ---- console ----------------------------------------------------------------
 
+// Standard handles are tagged values: low 3 bits are the fd (0/1/2), high
+// bits are a tag so they never collide with opened file handles (0x10000+fd).
+pub const STD_HANDLE_TAG: u64 = 0x100;
 extern "win64" fn k32_get_std_handle(n_std_handle: DWORD) -> HANDLE {
     match n_std_handle {
-        STD_INPUT_HANDLE => 1 as HANDLE,
-        STD_OUTPUT_HANDLE => 2 as HANDLE,
-        STD_ERROR_HANDLE => 3 as HANDLE,
+        STD_INPUT_HANDLE => (STD_HANDLE_TAG + 0) as HANDLE,
+        STD_OUTPUT_HANDLE => (STD_HANDLE_TAG + 1) as HANDLE,
+        STD_ERROR_HANDLE => (STD_HANDLE_TAG + 2) as HANDLE,
         _ => { set_last_error(ERROR_INVALID_HANDLE); 0 as HANDLE }
     }
 }
@@ -47,12 +50,20 @@ extern "win64" fn k32_write_file(
     let data = unsafe { core::slice::from_raw_parts(lp_buffer as *const u8, n_number_of_bytes_to_write as usize) };
     let hval = h_file as usize;
     use std::io::Write;
-    let ok = if hval == 3 {
-        let mut e = std::io::stderr();
-        e.write_all(data).is_ok()
+    // STD handles are 0x100+fd; opened files are 0x10000+fd. Writing to a
+    // non-std handle goes through the fd table (handle_write_file).
+    let ok = if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&(hval as u64)) {
+        let fd = hval as u64 - STD_HANDLE_TAG;
+        if fd == 2 {
+            std::io::stderr().write_all(data).is_ok()
+        } else {
+            std::io::stdout().write_all(data).is_ok()
+        }
+    } else if let Some(fd) = file_fd(h_file) {
+        let r = unsafe { libc_write(fd, data.as_ptr(), data.len()) };
+        if r == data.len() as isize { true } else { set_last_error(ERROR_INVALID_HANDLE); false }
     } else {
-        let mut o = std::io::stdout();
-        o.write_all(data).is_ok()
+        set_last_error(ERROR_INVALID_HANDLE); false
     };
     if !lp_number_of_bytes_written.is_null() {
         unsafe { *lp_number_of_bytes_written = if ok { n_number_of_bytes_to_write } else { 0 }; }
@@ -70,7 +81,11 @@ extern "win64" fn k32_exit_process(u_exit_code: UINT) {
     std::process::exit((u_exit_code & 0xff) as i32);
 }
 extern "win64" fn k32_get_current_process_id() -> DWORD { std::process::id() }
-extern "win64" fn k32_get_current_thread_id() -> DWORD { 1 }
+extern "win64" fn k32_get_current_thread_id() -> DWORD {
+    // Low 32 bits of the host pthread id are unique enough for Win32 TID use.
+    extern "C" { fn gettid() -> i32; }
+    unsafe { gettid() as u32 }
+}
 
 extern "win64" fn k32_get_tick_count() -> DWORD {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -152,21 +167,14 @@ pub fn lookup_kernel32(name: &str) -> Option<usize> {
 
 fn k32_dummy() {}
 
-// ---- TLS (phase 1) ----------------------------------------------------------
-// We keep a small fixed TLS slot table per thread (single-threaded for now).
-thread_local! {
-    static TLS_VALUES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-}
-extern "win64" fn k32_tls_alloc() -> DWORD {
-    TLS_VALUES.with(|t| { let mut v = t.borrow_mut(); v.push(0); (v.len() - 1) as DWORD })
-}
-extern "win64" fn k32_tls_get_value(index: DWORD) -> LPVOID {
-    TLS_VALUES.with(|t| { let v = t.borrow(); v.get(index as usize).copied().unwrap_or(0) as LPVOID })
-}
-extern "win64" fn k32_tls_set_value(index: DWORD, val: LPVOID) -> BOOL {
-    TLS_VALUES.with(|t| { let mut v = t.borrow_mut(); if (index as usize) < v.len() { v[index as usize] = val as u64; TRUE } else { FALSE } })
-}
-extern "win64" fn k32_tls_free(index: DWORD) -> BOOL { let _ = index; TRUE }
+// ---- TLS ---------------------------------------------------------------------
+// Win32 TLS uses process-global slot indices shared across threads with
+// per-thread values (delegated to the ntdll SEH/TLS table keyed by host
+// thread id).  A TLS slot allocated by one thread is visible to all threads.
+extern "win64" fn k32_tls_alloc() -> DWORD { windulator_win32::seh::crt_tls_alloc() }
+extern "win64" fn k32_tls_get_value(index: DWORD) -> LPVOID { windulator_win32::seh::crt_tls_get_value(index) }
+extern "win64" fn k32_tls_set_value(index: DWORD, val: LPVOID) -> BOOL { windulator_win32::seh::crt_tls_set_value(index, val) }
+extern "win64" fn k32_tls_free(index: DWORD) -> BOOL { windulator_win32::seh::crt_tls_free(index) }
 
 // ---- critical sections (single-threaded: no-op that records value) ---------
 extern "win64" fn k32_enter_cs(cs: *mut c_void) -> () { if !cs.is_null() { unsafe { *(cs as *mut i32) = 1; } } }
@@ -293,8 +301,14 @@ extern "win64" fn k32_get_system_time_as_file_time(lp: *mut u64) {
     let ft = (secs + 11644473600) * 10_000_000;
     if !lp.is_null() { unsafe { *lp = ft; } }
 }
-extern "win64" fn k32_get_console_mode(_h: HANDLE, mode: *mut DWORD) -> BOOL {
-    if !mode.is_null() { unsafe { *mode = 0; } }
+extern "win64" fn k32_get_console_mode(h: HANDLE, mode: *mut DWORD) -> BOOL {
+    if mode.is_null() { return FALSE; }
+    unsafe { *mode = 0; }
+    let v = h as u64;
+    if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) {
+        let fd = (v - STD_HANDLE_TAG) as i32;
+        if unsafe { isatty(fd) } == 0 { set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    }
     TRUE
 }
 extern "win64" fn k32_set_console_mode(_h: HANDLE, _mode: DWORD) -> BOOL { TRUE }
@@ -332,7 +346,16 @@ fn write_console_bytes_err(data: &[u8]) {
     let _ = std::io::stderr().flush();
 }
 extern "win64" fn k32_get_file_type(h: HANDLE) -> DWORD {
-    match h as usize { 1 | 2 | 3 => 2 /* FILE_TYPE_CHAR */, 0 => 0, _ => 1 /* FILE_TYPE_DISK */ }
+    let v = h as u64;
+    if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) {
+        let fd = (v - STD_HANDLE_TAG) as i32;
+        return if unsafe { isatty(fd) } != 0 { 2 /* FILE_TYPE_CHAR */ } else { 3 /* FILE_TYPE_PIPE */ };
+    }
+    if h.is_null() { 0 } else { 1 /* FILE_TYPE_DISK */ }
+}
+extern "C" {
+    #[link_name = "isatty"] fn isatty(fd: i32) -> i32;
+    #[link_name = "write"] fn libc_write(fd: i32, buf: *const u8, n: usize) -> isize;
 }
 extern "win64" fn k32_set_std_handle(which: DWORD, h: HANDLE) -> BOOL {
     let i = match which { STD_INPUT_HANDLE => 0, STD_OUTPUT_HANDLE => 1, STD_ERROR_HANDLE => 2, _ => return FALSE };
@@ -401,8 +424,11 @@ extern "win64" fn k32_create_event_w(_attr: *mut c_void, _manual: BOOL, _initial
     let _ = name;
     new_sync(1)
 }
-extern "win64" fn k32_set_event(_h: HANDLE) -> BOOL { TRUE }
-extern "win64" fn k32_reset_event(_h: HANDLE) -> BOOL { TRUE }
+static mut SYNC_EVENTS: Option<Map2<u64, bool>> = None;
+static mut SYNC_THREADS: Option<Map2<u64, ThreadState>> = None;
+pub struct ThreadState { pub finished: std::sync::atomic::AtomicBool, pub tid: DWORD }
+extern "win64" fn k32_set_event(h: HANDLE) -> BOOL { unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, true); } TRUE }
+extern "win64" fn k32_reset_event(h: HANDLE) -> BOOL { unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, false); } TRUE }
 extern "win64" fn k32_create_mutex_a(_attr: *mut c_void, _initial: BOOL, name: LPCSTR) -> HANDLE {
     let _ = name;
     new_sync(2)
@@ -412,12 +438,37 @@ extern "win64" fn k32_create_mutex_w(_attr: *mut c_void, _initial: BOOL, name: L
     new_sync(2)
 }
 extern "win64" fn k32_release_mutex(_h: HANDLE) -> BOOL { TRUE }
-extern "win64" fn k32_wait_for_single_object(_h: HANDLE, _ms: DWORD) -> DWORD { 0 }
-extern "win64" fn k32_wait_for_single_object_ex(_h: HANDLE, _ms: DWORD, _alert: BOOL) -> DWORD { 0 }
-extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HANDLE, _wait_all: BOOL, _ms: DWORD) -> DWORD {
+extern "win64" fn k32_wait_for_single_object(h: HANDLE, ms: DWORD) -> DWORD {
+    k32_wait_for_multiple_objects(1, &h as *const HANDLE, TRUE, ms)
+}
+extern "win64" fn k32_wait_for_single_object_ex(h: HANDLE, ms: DWORD, _alert: BOOL) -> DWORD {
+    k32_wait_for_single_object(h, ms)
+}
+extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD {
     if count == 0 || handles.is_null() { return 0; }
-    unsafe { for i in 0..count as usize { let _ = *handles.add(i); } }
-    0
+    let hs: Vec<u64> = unsafe { (0..count as usize).map(|i| *handles.add(i) as u64).collect() };
+    let deadline = if ms == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)) };
+    // Events/mutexes have mutable state; thread/process handles are signalled
+    // when the thread has finished.
+    loop {
+        let mut any = false;
+        let mut all = true;
+        for (i, &h) in hs.iter().enumerate() {
+            let kind = unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&h).copied()) }.unwrap_or(0);
+            let sig = match kind {
+                1 => unsafe { SYNC_EVENTS.as_ref().and_then(|m| m.get(&h).copied()).unwrap_or(false) },
+                4 => unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&h)).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true) },
+                2 => true, // mutex: single-threaded approximation always acquire
+                _ => true,
+            };
+            if sig { any = true; } else { all = false; }
+            if wait_all == 0 && sig { return i as DWORD; }
+        }
+        let done = if wait_all != 0 { all } else { any };
+        if done { return 0; } // WAIT_OBJECT_0 (wait_all) or first signalled below
+        if let Some(d) = deadline { if std::time::Instant::now() >= d { return 0x102; } }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDLE, dst: *mut HANDLE, _access: DWORD, _inh: BOOL, _opts: DWORD) -> BOOL {
     if !dst.is_null() { unsafe { *dst = src; } }
@@ -497,7 +548,7 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
 static mut FILES: Option<Map2<u64, i32>> = None;
 fn file_fd(h: HANDLE) -> Option<i32> {
     let v = h as u64;
-    if (1..=3).contains(&v) { return Some((v - 1) as i32); }
+    if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) { return Some((v - STD_HANDLE_TAG) as i32); }
     unsafe { FILES.as_ref().and_then(|m| m.get(&v).copied()) }
 }
 extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWORD, _ov: *mut c_void) -> BOOL {
@@ -720,17 +771,37 @@ extern "win64" fn k32_get_full_path_name_a(path: LPCSTR, buf: LPSTR, size: DWORD
 
 extern "C" {
     #[link_name = "read"] fn libc_read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    #[link_name = "lseek"] fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
 }
 
 
-extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usize, param: *mut c_void, _flags: DWORD, _tid: *mut DWORD) -> HANDLE {
-    let f: extern "win64" fn(*mut c_void) -> DWORD = unsafe { core::mem::transmute(start) };
+// Real Win64 threads: each created thread gets its own GS-based TEB (via
+// windulator_rt::install_teb_thread) before entering the Win64 start routine.
+extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usize, param: *mut c_void, _flags: DWORD, tid: *mut DWORD) -> HANDLE {
+    let f: usize = start;
     let p = param as usize;
-    let h = std::thread::spawn(move || { f(p as *mut c_void); });
+    let id_u = new_sync(4) as u64;
+    let id = id_u;
+    unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id as u64, ThreadState { finished: std::sync::atomic::AtomicBool::new(false), tid: 0 }); }
+    let id_u: u64 = id_u;
+    let h = std::thread::spawn(move || {
+        install_teb_thread();
+        let ff: extern "win64" fn(*mut c_void) -> DWORD = unsafe { core::mem::transmute(f) };
+        extern "C" { fn gettid() -> i32; }
+        let rc = ff(p as *mut c_void);
+        unsafe {
+            if let Some(st) = SYNC_THREADS.as_mut().and_then(|m| m.get_mut(&id_u)) {
+                st.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _ = (gettid, rc);
+    });
+    if !tid.is_null() { unsafe { *tid = (id as u32) & 0xffffff; } }
     std::mem::forget(h);
-    new_sync(4)
+    id as u64 as HANDLE
 }
+extern "win64" fn k32_exit_thread(code: DWORD) { std::process::exit((code & 0xff) as i32); }
 extern "win64" fn k32_create_toolhelp32_snapshot(_flags: DWORD, _pid: DWORD) -> HANDLE { new_sync(5) }
 extern "win64" fn k32_module32_first(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_module32_next(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
@@ -755,6 +826,169 @@ extern "win64" fn k32_set_current_directory_a(path: LPCSTR) -> BOOL {
 extern "win64" fn k32_set_current_directory_w(path: LPCWSTR) -> BOOL {
     match std::env::set_current_dir(unsafe { wstr_to_string(path) }) { Ok(_) => TRUE, Err(_) => FALSE }
 }
+
+
+// ---- per-thread TEB/PEB (GS base) -------------------------------------------
+// Mirrors the runner's install_teb for threads created by CreateThread: map a
+// TEB+PEB pair and point GS at the TEB so gs:[0x30]/gs:[0x60] work on the new
+// thread.  TEB frame fields: +0x30 Self, +0x60 PEB.
+extern "C" {
+    fn syscall(n: i64, ...) -> i64;
+    #[link_name = "mmap"] fn libc_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+}
+const SYS_ARCH_PRCTL: i64 = 158;
+const ARCH_SET_GS: i64 = 0x1001;
+pub fn install_teb_thread() -> u64 {
+    unsafe {
+        let teb = libc_mmap(core::ptr::null_mut(), 0x2000, 3, 0x22, -1, 0);
+        if teb == !0usize as *mut u8 || teb.is_null() { return 0; }
+        let peb = teb.add(0x1000);
+        *(teb.add(0x30) as *mut u64) = teb as u64;
+        *(teb.add(0x60) as *mut u64) = peb as u64;
+        *(peb.add(0x10) as *mut u64) = 0x140000000;
+        syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as usize);
+        teb as u64
+    }
+}
+
+
+// ---- _beginthreadex / _endthreadex (UCRT thread helpers) --------------------
+// Declared by the CRT layer but implemented here where CreateThread/ExitThread
+// live.
+#[repr(C)]
+struct CrtThreadArg { func: usize, arg: *mut c_void }
+extern "win64" fn k32_crt_thread_tramp(p: *mut c_void) -> DWORD {
+    let a = unsafe { Box::from_raw(p as *mut CrtThreadArg) };
+    let f: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(a.func) };
+    let rc = f(a.arg);
+    std::process::exit((rc & 0xff) as i32);
+}
+extern "win64" fn k32_crt_beginthreadex(_sa: *mut c_void, stack: usize, start: usize, arg: *mut c_void, flags: DWORD, tid: *mut DWORD) -> usize {
+    let a = Box::into_raw(Box::new(CrtThreadArg { func: start, arg }));
+    let h = k32_create_thread(core::ptr::null_mut(), stack, k32_crt_thread_tramp as usize, a as *mut c_void, flags, tid);
+    h as usize
+}
+extern "win64" fn k32_crt_endthreadex(code: DWORD) -> ! { std::process::exit((code & 0xff) as i32) }
+
+
+// ---- Phase 2b: kernel32 file/process/console breadth ------------------------
+extern "win64" fn k32_create_directory_a(path: LPCSTR, _sa: *mut c_void) -> BOOL {
+    match std::fs::create_dir(unsafe { cstr_to_string(path) }) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
+}
+extern "win64" fn k32_create_directory_w(path: LPCWSTR, _sa: *mut c_void) -> BOOL {
+    match std::fs::create_dir(unsafe { wstr_to_string(path) }) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
+}
+extern "win64" fn k32_remove_directory_a(path: LPCSTR) -> BOOL {
+    match std::fs::remove_dir(unsafe { cstr_to_string(path) }) { Ok(_) => TRUE, Err(_) => FALSE }
+}
+extern "win64" fn k32_delete_file_a(path: LPCSTR) -> BOOL {
+    match std::fs::remove_file(unsafe { cstr_to_string(path) }) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
+}
+extern "win64" fn k32_delete_file_w(path: LPCWSTR) -> BOOL {
+    match std::fs::remove_file(unsafe { wstr_to_string(path) }) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
+}
+extern "win64" fn k32_move_file_a(a: LPCSTR, b: LPCSTR) -> BOOL {
+    match std::fs::rename(unsafe { cstr_to_string(a) }, unsafe { cstr_to_string(b) }) { Ok(_) => TRUE, Err(_) => FALSE }
+}
+extern "win64" fn k32_move_file_w(a: LPCWSTR, b: LPCWSTR) -> BOOL {
+    match std::fs::rename(unsafe { wstr_to_string(a) }, unsafe { wstr_to_string(b) }) { Ok(_) => TRUE, Err(_) => FALSE }
+}
+extern "win64" fn k32_find_first_file_w(spec: LPCWSTR, data: *mut u8) -> HANDLE {
+    let s = unsafe { wstr_to_string(spec) };
+    let mut b = s.into_bytes(); b.push(0);
+    k32_find_first_file_a(b.as_ptr() as LPCSTR, data)
+}
+extern "win64" fn k32_get_file_attributes_ex_a(path: LPCSTR, info: u32, data: *mut c_void) -> BOOL {
+    let _ = (path, info);
+    if data.is_null() { return FALSE; }
+    unsafe {
+        let p = data as *mut u64;
+        *p = 0x80; // attributes
+        *p.add(1) = 0; *p.add(2) = 0; // creation/access time
+        *p.add(3) = 0; // write time
+        *p.add(4) = 0; // size high/low
+    }
+    TRUE
+}
+extern "win64" fn k32_get_file_attributes_ex_w(path: LPCWSTR, info: u32, data: *mut c_void) -> BOOL {
+    k32_get_file_attributes_ex_a(path as LPCSTR, info, data)
+}
+extern "win64" fn k32_get_file_size(h: HANDLE, hi: *mut u32) -> DWORD {
+    if !hi.is_null() { unsafe { *hi = 0; } }
+    let _ = h;
+    0
+}
+extern "win64" fn k32_get_file_size_ex(h: HANDLE, out: *mut u64) -> BOOL {
+    if out.is_null() { return FALSE; }
+    if let Some(fd) = file_fd(h) {
+        use std::os::unix::io::FromRawFd;
+        let f = unsafe { std::fs::File::from_raw_fd(fd) };
+        let r = f.metadata().map(|m| m.len()).unwrap_or(0);
+        core::mem::forget(f);
+        unsafe { *out = r; }
+        TRUE
+    } else { unsafe { *out = 0; } FALSE }
+}
+extern "win64" fn k32_set_file_pointer(h: HANDLE, dist: i32, hi: *mut i32, method: DWORD) -> DWORD {
+    let _ = (h, dist, hi, method);
+    0
+}
+extern "win64" fn k32_set_file_pointer_ex(h: HANDLE, dist: i64, newpos: *mut i64, method: DWORD) -> BOOL {
+    if let Some(fd) = file_fd(h) {
+        let w = match method { 1 => 1, 2 => 2, _ => 0 };
+        let r = unsafe { lseek(fd, dist, w) };
+        if r < 0 { return FALSE; }
+        if !newpos.is_null() { unsafe { *newpos = r; } }
+        TRUE
+    } else { unsafe { if !newpos.is_null() { *newpos = 0; } } TRUE }
+}
+extern "win64" fn k32_get_local_time(st: *mut SYSTEMTIME) { k32_get_system_time(st); }
+extern "win64" fn k32_get_native_system_info(si: *mut u8) { k32_get_system_info(si); }
+extern "win64" fn k32_get_startup_info_a(si: *mut u8) { if !si.is_null() { unsafe { for i in 0..104 { *si.add(i) = 0; } *(si as *mut u32) = 104; } } }
+extern "win64" fn k32_get_startup_info_w(si: *mut u8) { if !si.is_null() { unsafe { for i in 0..104 { *si.add(i) = 0; } *(si as *mut u32) = 104; } } }
+extern "win64" fn k32_get_temp_path_a(buf: LPSTR, size: DWORD) -> DWORD {
+    let p = std::env::temp_dir().to_string_lossy().into_owned() + "/";
+    let b = p.as_bytes();
+    if buf.is_null() || size as usize <= b.len() { return (b.len() + 1) as DWORD; }
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, b.len()); *buf.add(b.len()) = 0; }
+    b.len() as DWORD
+}
+extern "win64" fn k32_get_temp_path_w(buf: LPWSTR, size: DWORD) -> DWORD {
+    let p = std::env::temp_dir().to_string_lossy().into_owned() + "/";
+    let w: Vec<u16> = p.encode_utf16().collect();
+    if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+    w.len() as DWORD
+}
+extern "win64" fn k32_get_version_ex_w(info: *mut u8) -> BOOL {
+    if info.is_null() { return FALSE; }
+    unsafe {
+        *(info.add(4) as *mut u32) = 10; // major
+        *(info.add(8) as *mut u32) = 0;  // minor
+        *(info.add(12) as *mut u32) = 19045;
+        *(info.add(16) as *mut u32) = 2; // platform
+    }
+    TRUE
+}
+extern "win64" fn k32_heap_realloc(_h: HANDLE, _flags: DWORD, mem: LPVOID, bytes: SIZE_T) -> LPVOID {
+    k32_heap_alloc(core::ptr::null_mut(), bytes); mem
+}
+extern "win64" fn k32_heap_size(_h: HANDLE, _flags: DWORD, _mem: LPVOID) -> SIZE_T { 0 }
+extern "win64" fn k32_lock_file_ex(_h: HANDLE, _f: DWORD, _r: DWORD, _lo: DWORD, _hi: DWORD, _ov: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_unlock_file_ex(_h: HANDLE, _r: DWORD, _lo: DWORD, _hi: DWORD, _ov: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_flush_file_buffers(_h: HANDLE) -> BOOL { TRUE }
+extern "win64" fn k32_set_end_of_file(_h: HANDLE) -> BOOL { TRUE }
+extern "win64" fn k32_get_file_information_by_handle_ex(_h: HANDLE, _cls: i32, _info: *mut c_void, _len: DWORD) -> BOOL { FALSE }
+extern "win64" fn k32_create_semaphore_a(_sa: *mut c_void, _init: i32, _max: i32, _name: LPCSTR) -> HANDLE { new_sync(6) }
+extern "win64" fn k32_release_semaphore(_h: HANDLE, _n: i32, _prev: *mut i32) -> BOOL { TRUE }
+extern "win64" fn k32_write_console_a(_h: HANDLE, buf: *const u8, len: DWORD, written: *mut DWORD, _res: *mut c_void) -> BOOL {
+    if buf.is_null() { return FALSE; }
+    let data = unsafe { core::slice::from_raw_parts(buf, len as usize) };
+    write_console_bytes(data);
+    if !written.is_null() { unsafe { *written = len; } }
+    TRUE
+}
+extern "win64" fn k32_set_environment_variable_w(_n: LPCWSTR, _v: LPCWSTR) -> BOOL { FALSE }
 
 pub fn extra_exports() -> Vec<(&'static str, usize)> {
     vec![
@@ -848,7 +1082,44 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("OutputDebugStringA", k32_output_debug_string_a as usize),
         ("SetEnvironmentVariableA", k32_set_environment_variable_a as usize),
         ("GetCommandLineW", k32_get_command_line_w as usize),
+        ("CreateDirectoryA", k32_create_directory_a as usize),
+        ("CreateDirectoryW", k32_create_directory_w as usize),
+        ("RemoveDirectoryA", k32_remove_directory_a as usize),
+        ("DeleteFileA", k32_delete_file_a as usize),
+        ("DeleteFileW", k32_delete_file_w as usize),
+        ("MoveFileA", k32_move_file_a as usize),
+        ("MoveFileW", k32_move_file_w as usize),
+        ("FindFirstFileW", k32_find_first_file_w as usize),
+        ("GetFileAttributesExA", k32_get_file_attributes_ex_a as usize),
+        ("GetFileAttributesExW", k32_get_file_attributes_ex_w as usize),
+        ("GetFileSize", k32_get_file_size as usize),
+        ("GetFileSizeEx", k32_get_file_size_ex as usize),
+        ("SetFilePointer", k32_set_file_pointer as usize),
+        ("SetFilePointerEx", k32_set_file_pointer_ex as usize),
+        ("GetLocalTime", k32_get_local_time as usize),
+        ("GetNativeSystemInfo", k32_get_native_system_info as usize),
+        ("GetStartupInfoA", k32_get_startup_info_a as usize),
+        ("GetStartupInfoW", k32_get_startup_info_w as usize),
+        ("GetTempPathA", k32_get_temp_path_a as usize),
+        ("GetTempPathW", k32_get_temp_path_w as usize),
+        ("GetVersionExW", k32_get_version_ex_w as usize),
+        ("HeapReAlloc", k32_heap_realloc as usize),
+        ("HeapSize", k32_heap_size as usize),
+        ("LockFileEx", k32_lock_file_ex as usize),
+        ("UnlockFileEx", k32_unlock_file_ex as usize),
+        ("FlushFileBuffers", k32_flush_file_buffers as usize),
+        ("SetEndOfFile", k32_set_end_of_file as usize),
+        ("GetFileInformationByHandleEx", k32_get_file_information_by_handle_ex as usize),
+        ("CreateSemaphoreA", k32_create_semaphore_a as usize),
+        ("ReleaseSemaphore", k32_release_semaphore as usize),
+        ("WriteConsoleA", k32_write_console_a as usize),
+        ("SetEnvironmentVariableW", k32_set_environment_variable_w as usize),
         ("CreateThread", k32_create_thread as usize),
+        ("ExitThread", k32_exit_thread as usize),
+        ("_beginthreadex", k32_crt_beginthreadex as usize),
+        ("_endthreadex", k32_crt_endthreadex as usize),
+        ("TryEnterCriticalSection", k32_try_enter_cs as usize),
+        ("GetThreadId", k32_get_thread_id as usize),
         ("CreateToolhelp32Snapshot", k32_create_toolhelp32_snapshot as usize),
         ("Module32First", k32_module32_first as usize),
         ("Module32Next", k32_module32_next as usize),
@@ -858,6 +1129,13 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("SetCurrentDirectoryA", k32_set_current_directory_a as usize),
         ("SetCurrentDirectoryW", k32_set_current_directory_w as usize),
     ]
+}
+
+extern "win64" fn k32_try_enter_cs(cs: *mut c_void) -> BOOL { k32_enter_cs(cs); TRUE }
+extern "win64" fn k32_get_thread_id(h: HANDLE) -> DWORD {
+    extern "C" { fn gettid() -> i32; }
+    let _ = h;
+    unsafe { gettid() as u32 }
 }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -895,6 +1173,13 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("VirtualProtect", k32_virtual_protect as usize),
     ];
     v.extend(extra_exports());
+    // Win64 exception handling / Rtl* / TLS live in the ntdll surface; on
+    // Windows mingw binaries import some of them from kernel32 too.
+    for (n, a) in windulator_win32::seh::symbol_table() {
+        if !v.iter().any(|(e, _)| *e == n.as_str()) {
+            v.push((Box::leak(n.into_boxed_str()) as &'static str, a as usize));
+        }
+    }
     v
 }
 

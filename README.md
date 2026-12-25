@@ -34,23 +34,40 @@ Win32/UCRT surfaces:
 ## Layout
 
 ```
-crates/loader      PE/COFF parser, section mapping, imports/exports/relocations/naming
+crates/loader      PE/COFF parser, section mapping, imports/exports/relocations
 crates/peapi       shared Win64 ABI types (HANDLE, DWORD, SYSTEMTIME, FILETIME, ...)
-crates/kernel32    kernel32.dll (phase 0: console, last-error, time, heap, GetProcAddress)
+crates/kernel32    kernel32.dll (console, files, dirs, env, sync, threads, memory,
+                   time, console, GetProcAddress, SEH/TLS forwarding)
+crates/msvcrt      msvcrt.dll/ucrtbase.dll CRT: heap, strings, stdio (Win64 variadic
+                   printf ABI), fd layer, time, filesystem find, CRT startup
+crates/win32       ws2_32 (real host sockets), bcrypt (RNG/SHA-256), crypt32,
+                   normaliz, iphlpapi, secur32, user32 stubs, wldap32, advapi32
+                   registry, shell32/shlwapi/ole32/version/winhttp, plus ntdll
+                   SEH/unwind/TLS (`seh.rs`)
 crates/rt          base-linux runner: maps the PE, installs a Win64 TEB via
-                   arch_prctl(ARCH_SET_GS), calls the entry with the MS ABI
+                   arch_prctl(ARCH_SET_GS), resolves API-set imports, calls the
+                   entry with the MS ABI; `--dump-exports`, `--api-set-map`
+tools/abi          symbol gate (SDK probes + L2 corpus vs export tables)
 docs/PLAN.md       phased plan (L1: open-source rebuilds; L2: prebuilt binaries)
 docs/FINDINGS.md   observations, ABI notes, toolchain details
-tests/             host E2E suites (hello.exe, ...)
+tests/             host E2E suites: hello, crt, cpp, seh+threads, l2 (curl)
 ```
 
-## Phase 0 status
+## Status (host / base-linux)
 
-`tests/hello/run.sh` -> `PHASE0_PASS`: a mingw-w64 `x86_64` PE64 `hello.exe`
-(`GetStdHandle`/`WriteFile` only) is parsed by `windulator-loader`, mapped at
-`ImageBase`, its IAT bound to `crates/kernel32` Rust exports (Mi x64 ABI),
-a minimal TEB installed with `arch_prctl(ARCH_SET_GS)` (`gs:[0x30] -> TEB`,
-`gs:[0x60] -> PEB`), and the PE entry called via `extern "win64"`.
+```
+$ tests/run_all.sh
+hello/run.sh             PHASE0_PASS          mingw hello.exe (bare Win32)
+crt/run.sh               PHASE1_CRT_PASS      normal mingw CRT program (printf/malloc/qsort/getenv)
+cpp/run.sh               PHASE2_CPP_PASS      C++ std::string/vector/throw/catch/destructors
+seh/run.sh               PHASE2_SEH_THREADS_PASS  __try/__except/__finally + threads/TLS
+l2/run.sh                L2_CURL_PASS         prebuilt curl 8.24.0 (--version, file://, HTTP)
+summary: 5 passed, 0 failed
+```
+
+`tools/abi/symbol_gate.py` compiles Win32 probes against the real mingw-w64
+import libraries and checks the imports against our DLL export tables (baseline
+tracked in `tests/abi/gap_baseline.json`).
 
 ## Build & run
 

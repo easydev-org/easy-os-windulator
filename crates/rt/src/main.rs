@@ -43,12 +43,15 @@ pub fn install_teb(stack_base: u64, stack_limit: u64) -> WindowsTeb {
         let peb = teb.add(0x1000);
         let teb_addr = teb as u64;
         let peb_addr = peb as u64;
-        // TEB: NT_TIB (self at +0x30, stack base/limit), PEB pointer at +0x60.
+        // TEB: NT_TIB (self at +0x30, stack base/limit), PEB pointer at +0x60,
+        // ClientId at +0x40 (UniqueProcess) / +0x48 (UniqueThread).
         *(teb.add(0x08) as *mut u64) = stack_base;
         *(teb.add(0x10) as *mut u64) = stack_limit;
         *(teb.add(0x30) as *mut u64) = teb_addr;
+        *(teb.add(0x40) as *mut u64) = std::process::id() as u64;
+        *(teb.add(0x48) as *mut u64) = std::process::id() as u64;
         *(teb.add(0x60) as *mut u64) = peb_addr;
-        // PEB minimal: ImageBaseAddress at +0x10, ProcessHeap at +0x30.
+        // PEB minimal: ImageBaseAddress at +0x10, BeingDebugged (+2) = 0.
         *(peb.add(0x10) as *mut u64) = 0x140000000;
         let r = syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb_addr as usize);
         if r != 0 {
@@ -66,9 +69,17 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     // Common Windows aliases.
     dlls.insert("kernelbase.dll".into(), windulator_kernel32::symbol_table());
     dlls.insert("api-ms-win-core-kernel32-legacy-l1-1-0.dll".into(), windulator_kernel32::symbol_table());
-    dlls.insert("msvcrt.dll".into(), windulator_msvcrt::symbol_table());
+    // msvcrt.dll / ucrtbase.dll: the CRT table plus the ntdll SEH/Rtl
+    // surface (mingw binaries import __C_specific_handler from msvcrt.dll,
+    // modern MSVC ones from vcruntime/ucrtbase).
+    let mut crt = windulator_msvcrt::symbol_table();
+    for (n, a) in windulator_win32::seh::symbol_table() { crt.entry(n).or_insert(a); }
+    dlls.insert("msvcrt.dll".into(), crt.clone());
+    dlls.insert("vcruntime140.dll".into(), crt.clone());
+    dlls.insert("vcruntime140_1.dll".into(), crt.clone());
+    dlls.insert("api-ms-win-crt-runtime-l1-1-0.dll".into(), crt.clone());
     // Modern MSVC C runtime aliases (phase 1: same table).
-    dlls.insert("ucrtbase.dll".into(), windulator_msvcrt::symbol_table());
+    dlls.insert("ucrtbase.dll".into(), crt);
     for (k, v) in windulator_win32::symbol_tables() { dlls.insert(k, v); }
     dlls
 }
@@ -78,19 +89,26 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
 /// these are virtual contracts resolved through the API set schema; here we
 /// use the same grouping (all `api-ms-win-crt-*` contracts are served by the
 /// UCRT/msvcrt table, core contracts by kernel32, etc.).
+/// Explicit API-set contract prefixes -> implementing DLL.  These are the
+/// Windows 10/11 API-set schema groups we serve today; unknown contracts fall
+/// back to the contract name itself (and are reported as unresolved).
+pub const API_SET_MAP: &[(&str, &str)] = &[
+    ("api-ms-win-crt-", "ucrtbase.dll"),
+    ("api-set-ms-win-crt-", "ucrtbase.dll"),
+    ("api-ms-win-core-", "kernel32.dll"),
+    ("api-set-ms-win-core-", "kernel32.dll"),
+    ("api-ms-win-security-", "advapi32.dll"),
+    ("api-ms-win-service-", "advapi32.dll"),
+    ("api-ms-win-shcore-", "shcore.dll"),
+    ("api-ms-win-rtcore-", "ntdll.dll"),
+];
+
 fn map_api_set(dll: &str) -> String {
     let lower = dll.to_ascii_lowercase();
-    if lower.starts_with("api-ms-win-crt-") || lower.starts_with("api-set-ms-win-crt-") {
-        return "ucrtbase.dll".into();
-    }
-    if lower.starts_with("api-ms-win-core-") || lower.starts_with("api-set-ms-win-core-") {
-        return "kernel32.dll".into();
-    }
-    if lower.starts_with("api-ms-win-security-") || lower.starts_with("api-ms-win-service-") {
-        return "advapi32.dll".into();
-    }
-    if lower.starts_with("api-ms-win-shcore-") {
-        return "shcore.dll".into();
+    for (prefix, target) in API_SET_MAP {
+        if lower.starts_with(prefix) {
+            return (*target).into();
+        }
     }
     lower
 }
@@ -133,7 +151,9 @@ static mut STUB_NEXT: usize = 0;
 extern "win64" fn missing_dispatch(index: u32) -> u64 {
     unsafe {
         let name = MISSING.get(index as usize).cloned().unwrap_or_else(|| "?".into());
-        eprintln!("[windulator] MISSING import called: {name}");
+        if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
+            eprintln!("[windulator] MISSING import called: {name}");
+        }
     }
     0
 }
@@ -161,10 +181,37 @@ unsafe fn alloc_missing_stub(name: String) -> u64 {
     code as u64
 }
 
+fn dump_exports(filter: Option<&str>) {
+    let tables = build_symbol_tables();
+    let mut dlls: Vec<&String> = tables.keys().collect();
+    dlls.sort();
+    for dll in dlls {
+        if let Some(f) = filter {
+            if !dll.eq_ignore_ascii_case(f) { continue; }
+        }
+        let mut names: Vec<&String> = tables[dll].keys().collect();
+        names.sort();
+        for n in names {
+            println!("{} {}", dll, n);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "--dump-exports" {
+        dump_exports(args.get(2).map(|s| s.as_str()));
+        return;
+    }
+    if args.len() >= 2 && args[1] == "--api-set-map" {
+        // Print the API-set contract -> implementing DLL map used at bind time.
+        for (contract, target) in API_SET_MAP {
+            println!("{contract} {target}");
+        }
+        return;
+    }
     if args.len() < 2 {
-        eprintln!("usage: windulator-rt <app.exe> [args...]");
+        eprintln!("usage: windulator-rt <app.exe> [args...] | --dump-exports [dll] | --api-set-map");
         std::process::exit(2);
     }
     let path = &args[1];
@@ -177,11 +224,14 @@ fn main() {
         Ok(pe) => pe,
         Err(e) => { eprintln!("windulator: parse {path}: {e}"); std::process::exit(1); }
     };
-    eprintln!(
-        "[windulator] image base={:#x} entry_rva={:#x} size={:#x} sections={} imports={} relocs={}",
-        pe.image_base, pe.entry_rva, pe.size_of_image, pe.sections.len(),
-        pe.imports.iter().map(|l| l.functions.len()).sum::<usize>(), pe.relocs.len()
-    );
+    let verbose = std::env::var_os("WINDULATOR_VERBOSE").is_some();
+    if verbose {
+        eprintln!(
+            "[windulator] image base={:#x} entry_rva={:#x} size={:#x} sections={} imports={} relocs={}",
+            pe.image_base, pe.entry_rva, pe.size_of_image, pe.sections.len(),
+            pe.imports.iter().map(|l| l.functions.len()).sum::<usize>(), pe.relocs.len()
+        );
+    }
 
     let tables = build_symbol_tables();
     let mut unresolved: Vec<String> = Vec::new();
@@ -200,21 +250,31 @@ fn main() {
         Ok(img) => img,
         Err(e) => { eprintln!("windulator: map {path}: {e}"); std::process::exit(1); }
     };
-    eprintln!("[windulator] mapped base={:#x} entry={:#x} bound_imports={} unresolved={}",
-        img.base, img.entry, bound, unresolved.len());
-    for u in unresolved.iter().take(40) {
-        eprintln!("[windulator] UNRESOLVED import: {u}");
+    if verbose {
+        eprintln!("[windulator] mapped base={:#x} entry={:#x} bound_imports={} unresolved={}",
+            img.base, img.entry, bound, unresolved.len());
+        for u in unresolved.iter().take(40) {
+            eprintln!("[windulator] UNRESOLVED import: {u}");
+        }
     }
 
     // Install GS/TEB before entering Windows code. Stack limits: use the
     // current process's stack bounds (best-effort; placeholders are sufficient
     // for phase 0).
-    let teb = install_teb(0, 0);
-    eprintln!("[windulator] TEB gs base={:#x} PEB={:#x}", teb.teb_addr, teb.peb_addr);
+    windulator_win32::seh::register_pe_tables(img.base, img.size as u64);
 
-    // Call the PE entry point with the Microsoft x64 ABI.
+    let teb = install_teb(0, 0);
+    if verbose {
+        eprintln!("[windulator] TEB gs base={:#x} PEB={:#x}", teb.teb_addr, teb.peb_addr);
+    }
+
+    // PEB (from the just-installed TEB): ImageBaseAddress at +0x10.
+    unsafe { *(teb.peb_addr as *mut u64).add(0x10 / 8) = img.base; }
+
+    // Call the PE entry point once with the Microsoft x64 ABI (as Windows does
+    // for an EXE image; CRT startup is part of the image's entry code).
     let entry: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(img.entry) };
     let rc = entry();
-    eprintln!("[windulator] entry returned {rc}");
+    if verbose { eprintln!("[windulator] entry returned {rc}"); }
     std::process::exit(rc & 0xff);
 }

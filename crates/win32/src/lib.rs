@@ -1,134 +1,579 @@
-//! windulator-win32 — minimal implementations of additional Win32 DLLs.
+//! windulator-win32 — native implementations of additional Win32 DLLs.
 //!
-//! Phase 1c: enough surface for real modern Win64 CLI programs linked against
-//! mingw-w64/Windows SDK import libraries.  Each DLL has a symbol table keyed
-//! by its file name; unimplemented imports are caught by the runner's
-//! missing-import stubs so we can grow the surface incrementally.
+//! Phase 2: real Winsock over host sockets, BCrypt RNG/hash, plus the minimal
+//! surface of crypt32/normaliz/iphlpapi/secur32/user32/wldap32 and the kernel32
+//! sync/thread helpers used by real CLI programs (curl, ...).  Each DLL has a
+//! symbol table keyed by its file name; unimplemented imports are reported by
+//! the runner's missing-import stubs.
 
 #![allow(non_snake_case)]
 #![allow(static_mut_refs)]
 
+pub mod seh;
+
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use core::ffi::c_void;
 
-type HANDLE = *mut c_void;
-type BOOL = i32;
-type DWORD = u32;
-type INT = i32;
-type UINT = u32;
-type LPCSTR = *const u8;
-type LPSTR = *mut u8;
-type LPCWSTR = *const u16;
+pub type HANDLE = *mut c_void;
+pub type BOOL = i32;
+pub type DWORD = u32;
+pub type INT = i32;
+pub type UINT = u32;
+pub type LPCSTR = *const u8;
+pub type LPSTR = *mut u8;
+pub type LPCWSTR = *const u16;
+pub type LPWSTR = *mut u16;
+pub type SOCKET = usize;
 
-unsafe fn cstr(p: *const u8) -> String {
+pub unsafe fn cstr(p: *const u8) -> String {
     if p.is_null() { return String::new(); }
     let mut n = 0usize;
     while *p.add(n) != 0 { n += 1; }
     String::from_utf8_lossy(core::slice::from_raw_parts(p, n)).into_owned()
 }
-unsafe fn wstr(p: *const u16) -> String {
+pub unsafe fn wstr(p: *const u16) -> String {
     if p.is_null() { return String::new(); }
     let mut n = 0usize;
     while *p.add(n) != 0 { n += 1; }
     String::from_utf16_lossy(core::slice::from_raw_parts(p, n))
 }
+pub fn write_cstr(dst: *mut u8, s: &str) {
+    if dst.is_null() { return; }
+    let b = s.as_bytes();
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), dst, b.len()); *dst.add(b.len()) = 0; }
+}
+pub fn write_wstr(dst: *mut u16, s: &str) {
+    if dst.is_null() { return; }
+    let w: Vec<u16> = s.encode_utf16().collect();
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len()); *dst.add(w.len()) = 0; }
+}
 
-// ---- ws2_32 -----------------------------------------------------------------
+// ============================================================================
+// ws2_32 — real Winsock over host sockets
+// ============================================================================
 
-static mut WSA_LAST_ERROR: i32 = 0;
-static mut WSA_STARTED: bool = false;
+static WSA_LAST: Mutex<i32> = Mutex::new(0);
+fn wsa_set_err(e: i32) { if let Ok(mut g) = WSA_LAST.lock() { *g = e; } }
+fn wsa_err() -> i32 { WSA_LAST.lock().map(|g| *g).unwrap_or(0) }
 
+// Winsock WSAE* codes mapped from std::io::ErrorKind.
+fn wsa_error_from_io(e: &std::io::Error) -> i32 {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        ConnectionRefused => 10061,
+        ConnectionReset => 10054,
+        ConnectionAborted => 10053,
+        WouldBlock => 10035,
+        TimedOut => 10060,
+        AddrInUse => 10048,
+        AddrNotAvailable => 10049,
+        NotConnected => 10057,
+        BrokenPipe => 10054,
+        PermissionDenied => 10013,
+        _ => e.raw_os_error().map(|c| if c > 0 { 10000 + 14 } else { 10022 }).unwrap_or(10022),
+    }
+}
+
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 23;
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+const IPPROTO_TCP: i32 = 6;
+const IPPROTO_UDP: i32 = 17;
+
+const FIONBIO: u32 = 0x8004667e;
+const FIONREAD: u32 = 0x4004667f;
+
+// Existing Winsock socket handles are host fd values with this tag bit set.
+// (A plain host fd is also accepted for robustness.)
+const SOCK_TAG: usize = 0x4000_0000_0000_0000;
+fn sock_fd(s: SOCKET) -> i32 {
+    if s & SOCK_TAG != 0 { (s & !SOCK_TAG) as i32 } else { s as i32 }
+}
+
+// WSADATA x64 layout: wVersion@0, wHighVersion@2, szDescription@4[257],
+// szSystemStatus@261[129], iMaxSockets@390, iMaxUdpDg@392, lpVendorInfo@400.
+// Total size 408 bytes.
 extern "win64" fn wsa_startup(ver: u16, data: *mut u16) -> i32 {
-    let _ = ver;
-    unsafe { WSA_STARTED = true; }
-    if !data.is_null() {
-        unsafe {
-            // WSADATA (x64): 0 wVersion, 2 wHighVersion, 4 szDescription[257],
-            // 261 szSystemStatus[129], 390 iMaxSockets, 392 iMaxUdpDg,
-            // 400 lpVendorInfo (8 bytes).  Total 408 bytes.
-            let p = data as *mut u8;
-            for i in 0..408 { *p.add(i) = 0; }
-            *(p as *mut u16) = 0x0202;
-            *(p.add(2) as *mut u16) = 0x0202;
-            let desc = b"windulator winsock";
-            for (i, b) in desc.iter().enumerate() { *p.add(4 + i) = *b; }
-            let stat = b"Running";
-            for (i, b) in stat.iter().enumerate() { *p.add(261 + i) = *b; }
-            *(p.add(390) as *mut u16) = 8;
-            *(p.add(392) as *mut u16) = 1472;
-            *(p.add(400) as *mut u64) = 0;
-        }
+    if data.is_null() { return 10022; }
+    unsafe {
+        let p = data as *mut u8;
+        for i in 0..408 { *p.add(i) = 0; }
+        let v = if ver == 0 { 0x0202u16 } else { ver };
+        *(p as *mut u16) = v;
+        *(p.add(2) as *mut u16) = 0x0202;
+        let d = b"windulator winsock";
+        for (i, b) in d.iter().enumerate() { *p.add(4 + i) = *b; }
+        let s = b"Running";
+        for (i, b) in s.iter().enumerate() { *p.add(261 + i) = *b; }
+        *(p.add(390) as *mut u16) = 64;
+        *(p.add(392) as *mut u16) = 1472;
+        *(p.add(400) as *mut u64) = 0;
     }
     0
 }
 extern "win64" fn wsa_cleanup() -> i32 { 0 }
-extern "win64" fn wsa_get_last_error() -> i32 { unsafe { WSA_LAST_ERROR } }
-extern "win64" fn wsa_set_last_error(e: i32) { unsafe { WSA_LAST_ERROR = e; } }
-extern "win64" fn wsa_create_event() -> HANDLE { 0x5000 as HANDLE }
-extern "win64" fn wsa_close_event(_h: HANDLE) -> BOOL { 1 }
-extern "win64" fn wsa_reset_event(_h: HANDLE) -> BOOL { 1 }
-extern "win64" fn wsa_event_select(_s: usize, _e: HANDLE, _mask: i32) -> i32 { 0 }
-extern "win64" fn wsa_enum_network_events(_s: usize, _e: HANDLE, _n: *mut c_void) -> i32 { 0 }
-extern "win64" fn wsa_wait_for_multiple_events(_n: u32, _e: *const HANDLE, _wait_all: BOOL, _ms: u32) -> u32 { 0 }
-extern "win64" fn wsa_fd_is_set(_fd: usize, _set: *mut c_void) -> i32 { 0 }
-extern "win64" fn wsa_ioctl(_s: usize, _code: u32, _in: *mut c_void, _inlen: u32, _out: *mut c_void, _outlen: u32, _ret: *mut u32, _ov: *mut c_void, _done: *mut c_void) -> i32 { unsafe { WSA_LAST_ERROR = 10045; } -1 }
-extern "win64" fn wsa_socket(_af: i32, _type: i32, _proto: i32) -> usize { unsafe { WSA_LAST_ERROR = 10047; } usize::MAX }
-extern "win64" fn wsa_closesocket(_s: usize) -> i32 { 0 }
-extern "win64" fn wsa_connect(_s: usize, _a: *const u8, _l: i32) -> i32 { unsafe { WSA_LAST_ERROR = 10061; } -1 }
-extern "win64" fn wsa_bind(_s: usize, _a: *const u8, _l: i32) -> i32 { -1 }
-extern "win64" fn wsa_listen(_s: usize, _b: i32) -> i32 { -1 }
-extern "win64" fn wsa_accept(_s: usize, _a: *mut u8, _l: *mut i32) -> usize { usize::MAX }
-extern "win64" fn wsa_send(_s: usize, _b: *const u8, _l: i32, _f: i32) -> i32 { -1 }
-extern "win64" fn wsa_recv(_s: usize, _b: *mut u8, _l: i32, _f: i32) -> i32 { -1 }
-extern "win64" fn wsa_sendto(_s: usize, _b: *const u8, _l: i32, _f: i32, _a: *const u8, _al: i32) -> i32 { -1 }
-extern "win64" fn wsa_recvfrom(_s: usize, _b: *mut u8, _l: i32, _f: i32, _a: *mut u8, _al: *mut i32) -> i32 { -1 }
-extern "win64" fn wsa_select(_n: i32, _r: *mut c_void, _w: *mut c_void, _e: *mut c_void, _t: *const i64) -> i32 { 0 }
-extern "win64" fn wsa_shutdown(_s: usize, _how: i32) -> i32 { -1 }
-extern "win64" fn wsa_ioctlsocket(_s: usize, _cmd: i32, _argp: *mut u32) -> i32 { 0 }
-extern "win64" fn wsa_getsockopt(_s: usize, _lvl: i32, _opt: i32, _val: *mut c_void, _len: *mut i32) -> i32 { -1 }
-extern "win64" fn wsa_setsockopt(_s: usize, _lvl: i32, _opt: i32, _val: *const c_void, _len: i32) -> i32 { -1 }
-extern "win64" fn wsa_getsockname(_s: usize, _a: *mut u8, _l: *mut i32) -> i32 { -1 }
-extern "win64" fn wsa_getpeername(_s: usize, _a: *mut u8, _l: *mut i32) -> i32 { -1 }
-extern "win64" fn wsa_gethostname(buf: *mut u8, len: i32) -> i32 {
-    let h = std::fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "winds".into());
-    let h = h.trim();
-    let b = h.as_bytes();
-    let n = b.len().min(len as usize - 1);
-    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
+extern "win64" fn wsa_get_last_error() -> i32 { wsa_err() }
+extern "win64" fn wsa_set_last_error(e: i32) { wsa_set_err(e); }
+
+// Host socket helpers.
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, name: i32, val: *const c_void, len: u32) -> i32;
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut c_void, len: *mut u32) -> i32;
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+    fn listen(fd: i32, backlog: i32) -> i32;
+    fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
+    fn connect(fd: i32, addr: *const u8, len: u32) -> i32;
+    fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
+    fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+    fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const u8, alen: u32) -> isize;
+    fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, alen: *mut u32) -> isize;
+    fn shutdown(fd: i32, how: i32) -> i32;
+    fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
+    fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
+    fn ioctl(fd: i32, req: u64, ...) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn dup(fd: i32) -> i32;
+}
+
+// sockaddr_in (16) / sockaddr_in6 (28) are identical on Linux and Windows for
+// the fields we use: family (host u16), port (network u16), addr (4/16 bytes).
+// Linux AF_INET=2, AF_INET6=10; Windows AF_INET6=23, so translate on the way.
+fn win_to_linux_sockaddr(win_family: i32, src: *const u8, len: i32, out: &mut [u8; 128], outlen: &mut u32) -> bool {
+    if src.is_null() || len < 2 { return false; }
+    unsafe {
+        for b in out.iter_mut() { *b = 0; }
+        let l = (len as usize).min(128);
+        core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), l);
+        if l >= 2 {
+            let fam = if win_family == AF_INET6 { 10u16 } else { 2u16 };
+            *(out.as_mut_ptr() as *mut u16) = fam;
+        }
+        *outlen = l as u32;
+    }
+    true
+}
+fn linux_to_win_sockaddr(src: *const u8, srclen: u32, dst: *mut u8, dstlen: *mut i32) {
+    if dst.is_null() || dstlen.is_null() { return; }
+    unsafe {
+        let cap = (*dstlen).max(0) as usize;
+        let n = (srclen as usize).min(cap).min(128);
+        if !src.is_null() && n > 0 {
+            core::ptr::copy_nonoverlapping(src, dst, n);
+            if n >= 2 {
+                let fam = *(dst as *const u16);
+                *(dst as *mut u16) = if fam == 10 { AF_INET6 as u16 } else { AF_INET as u16 };
+            }
+        }
+        *dstlen = n as i32;
+    }
+}
+
+extern "win64" fn wsa_socket(af: i32, ty: i32, proto: i32) -> SOCKET {
+    let (laf, lty, lproto) = match af {
+        AF_INET => (2, if ty == SOCK_DGRAM { 2 } else { 1 }, if proto == 0 { if ty == SOCK_DGRAM { 17 } else { 6 } } else { proto }),
+        AF_INET6 => (10, if ty == SOCK_DGRAM { 2 } else { 1 }, if proto == 0 { if ty == SOCK_DGRAM { 17 } else { 6 } } else { proto }),
+        _ => { wsa_set_err(10047); return usize::MAX; }
+    };
+    let fd = unsafe { socket(laf, lty, lproto) };
+    if fd < 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); usize::MAX }
+    else { SOCK_TAG | fd as usize }
+}
+extern "win64" fn wsa_closesocket(s: SOCKET) -> i32 {
+    let fd = sock_fd(s);
+    if fd < 0 { wsa_set_err(10038); return -1; }
+    unsafe { if close(fd) == 0 { 0 } else { wsa_set_err(10038); -1 } }
+}
+extern "win64" fn wsa_bind(s: SOCKET, addr: *const u8, len: i32) -> i32 {
+    if addr.is_null() || len < 2 { wsa_set_err(10022); return -1; }
+    let fam = unsafe { *(addr as *const u16) as i32 };
+    let mut sa = [0u8; 128]; let mut sl = 0u32;
+    win_to_linux_sockaddr(fam, addr, len, &mut sa, &mut sl);
+    let r = unsafe { bind(sock_fd(s), sa.as_ptr(), sl) };
+    if r == 0 { 0 } else { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 }
+}
+extern "win64" fn wsa_listen(s: SOCKET, backlog: i32) -> i32 {
+    let r = unsafe { listen(sock_fd(s), if backlog <= 0 { 1 } else { backlog }) };
+    if r == 0 { 0 } else { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 }
+}
+extern "win64" fn wsa_accept(s: SOCKET, addr: *mut u8, len: *mut i32) -> SOCKET {
+    let mut sa = [0u8; 128]; let mut sl = 128u32;
+    let fd = unsafe { accept(sock_fd(s), if addr.is_null() { core::ptr::null_mut() } else { sa.as_mut_ptr() }, if addr.is_null() { core::ptr::null_mut() } else { &mut sl }) };
+    if fd < 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); return usize::MAX; }
+    if !addr.is_null() { linux_to_win_sockaddr(sa.as_ptr(), sl, addr, len); }
+    SOCK_TAG | fd as usize
+}
+extern "win64" fn wsa_connect(s: SOCKET, addr: *const u8, len: i32) -> i32 {
+    if addr.is_null() || len < 2 { wsa_set_err(10022); return -1; }
+    let fam = unsafe { *(addr as *const u16) as i32 };
+    let mut sa = [0u8; 128]; let mut sl = 0u32;
+    win_to_linux_sockaddr(fam, addr, len, &mut sa, &mut sl);
+    let r = unsafe { connect(sock_fd(s), sa.as_ptr(), sl) };
+    if r == 0 { 0 } else { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 }
+}
+extern "win64" fn wsa_send(s: SOCKET, buf: *const u8, len: i32, flags: i32) -> i32 {
+    let r = unsafe { send(sock_fd(s), buf, len.max(0) as usize, flags) };
+    if r < 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 } else { r as i32 }
+}
+extern "win64" fn wsa_recv(s: SOCKET, buf: *mut u8, len: i32, flags: i32) -> i32 {
+    let r = unsafe { recv(sock_fd(s), buf, len.max(0) as usize, flags) };
+    if r < 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 } else { r as i32 }
+}
+extern "win64" fn wsa_sendto(s: SOCKET, buf: *const u8, len: i32, flags: i32, addr: *const u8, alen: i32) -> i32 {
+    let mut sa = [0u8; 128]; let mut sl = 0u32;
+    let fam = if addr.is_null() { 2 } else { unsafe { *(addr as *const u16) as i32 } };
+    win_to_linux_sockaddr(fam, addr, alen, &mut sa, &mut sl);
+    let r = unsafe { sendto(sock_fd(s), buf, len.max(0) as usize, flags, if addr.is_null() { core::ptr::null() } else { sa.as_ptr() }, if addr.is_null() { 0 } else { sl }) };
+    if r < 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 } else { r as i32 }
+}
+extern "win64" fn wsa_recvfrom(s: SOCKET, buf: *mut u8, len: i32, flags: i32, addr: *mut u8, alen: *mut i32) -> i32 {
+    let mut sa = [0u8; 128]; let mut sl = 128u32;
+    let r = unsafe { recvfrom(sock_fd(s), buf, len.max(0) as usize, flags, if addr.is_null() { core::ptr::null_mut() } else { sa.as_mut_ptr() }, if addr.is_null() { core::ptr::null_mut() } else { &mut sl }) };
+    if r < 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 }
+    else { if !addr.is_null() { linux_to_win_sockaddr(sa.as_ptr(), sl, addr, alen); } r as i32 }
+}
+extern "win64" fn wsa_shutdown(s: SOCKET, how: i32) -> i32 {
+    let r = unsafe { shutdown(sock_fd(s), how) };
+    if r == 0 { 0 } else { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 }
+}
+extern "win64" fn wsa_ioctlsocket(s: SOCKET, cmd: i32, argp: *mut u32) -> i32 {
+    if argp.is_null() { wsa_set_err(10022); return -1; }
+    let fd = sock_fd(s);
+    match cmd as u32 {
+        FIONBIO => {
+            let on = unsafe { *argp } != 0;
+            extern "C" { fn ioctl(fd: i32, req: u64, ...) -> i32; }
+            unsafe { ioctl(fd, FIONBIO as u64, &on as *const bool) };
+            0
+        }
+        FIONREAD => {
+            let mut avail: i32 = 0;
+            extern "C" { fn ioctl(fd: i32, req: u64, ...) -> i32; }
+            let r = unsafe { ioctl(fd, FIONREAD as u64, &mut avail as *mut i32) };
+            if r == 0 { safe_setbuf(argp, avail.max(0) as u32) } else { wsa_set_err(10045); -1 }
+        }
+        _ => { wsa_set_err(10045); -1 }
+    }
+}
+fn safe_setbuf(p: *mut u32, v: u32) -> i32 { if p.is_null() { -1 } else { unsafe { *p = v; } 0 } }
+// WSAIoctl: only FIONREAD is commonly needed by curl's thread resolver, which
+// we do not run; report unsupported for everything else.
+extern "win64" fn wsa_ioctl(_s: SOCKET, code: u32, _inbuf: *mut c_void, _inlen: u32, outbuf: *mut c_void, _outlen: u32, ret: *mut u32, _ov: *mut c_void, _done: *mut c_void) -> i32 {
+    if code == FIONREAD as u32 {
+        if !outbuf.is_null() { unsafe { *(outbuf as *mut u32) = 0; } }
+        if !ret.is_null() { unsafe { *ret = 4; } }
+        return 0;
+    }
+    wsa_set_err(10045); // WSAEOPNOTSUPP
+    -1
+}
+extern "win64" fn wsa_getsockopt(s: SOCKET, level: i32, opt: i32, val: *mut c_void, len: *mut i32) -> i32 {
+    if len.is_null() { wsa_set_err(10022); return -1; }
+    let (ll, lo) = match (level, opt) {
+        (0xffff, 0x0004) => (1, 2),          // SO_REUSEADDR
+        (0xffff, 0x0008) => (1, 9),          // SO_KEEPALIVE
+        (0xffff, 0x1007) => (1, 4),          // SO_ERROR (Linux 4)
+        (0xffff, 0x1001) => (1, 7),          // SO_SNDBUF
+        (0xffff, 0x1002) => (1, 8),          // SO_RCVBUF
+        (0xffff, 0x1008) => (1, 3),          // SO_TYPE
+        (0xffff, 0x0002) => (1, 30),         // SO_ACCEPTCONN
+        (0xffff, 0x0080) => (1, 13),         // SO_LINGER
+        (0xffff, 0x1005) => (1, 21),         // SO_SNDTIMEO
+        (0xffff, 0x1006) => (1, 20),         // SO_RCVTIMEO
+        (6, 1) => (6, 1),                    // IPPROTO_TCP, TCP_NODELAY
+        (6, 3) => (6, 18),                   // TCP_KEEPIDLE (Windows 3 -> Linux 18)
+        (6, 0x11) => (6, 19),                // TCP_KEEPINTVL (Windows 0x11 -> Linux 19)
+        (6, 0x10) => (6, 20),                // TCP_KEEPCNT (Windows 0x10 -> Linux 20)
+        _ => {
+            if std::env::var_os("WINDULATOR_VERBOSE").is_some() { eprintln!("[windulator] getsockopt UNSUPPORTED level={level:#x} opt={opt:#x}"); }
+            wsa_set_err(10042); return -1;
+        }
+    };
+    let mut v: u32 = 0;
+    let mut l: u32 = core::mem::size_of::<u32>() as u32;
+    let r = unsafe { getsockopt(sock_fd(s), ll, lo, &mut v as *mut u32 as *mut c_void, &mut l) };
+    if r != 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); return -1; }
+    let cap = unsafe { *len }.max(0) as usize;
+    let n = cap.min(core::mem::size_of::<u32>());
+    unsafe { core::ptr::copy_nonoverlapping(&v as *const u32 as *const u8, val as *mut u8, n); *len = n as i32; }
     0
 }
+extern "win64" fn wsa_setsockopt(s: SOCKET, level: i32, opt: i32, val: *const c_void, len: i32) -> i32 {
+    let (ll, lo) = match (level, opt) {
+        (0xffff, 0x0004) => (1, 2),
+        (0xffff, 0x0008) => (1, 9),
+        (0xffff, 0x1001) => (1, 7),
+        (0xffff, 0x1002) => (1, 8),
+        (0xffff, 0x1005) => (1, 21),
+        (0xffff, 0x1006) => (1, 20),
+        (0xffff, 0x0080) => (1, 13),
+        (6, 1) => (6, 1),
+        (6, 3) => (6, 18),
+        (6, 0x11) => (6, 19),
+        (6, 0x10) => (6, 20),
+        _ => {
+            if std::env::var_os("WINDULATOR_VERBOSE").is_some() { eprintln!("[windulator] setsockopt ignored level={level:#x} opt={opt:#x}"); }
+            return 0;
+        }
+    };
+    let r = unsafe { setsockopt(sock_fd(s), ll, lo, val, len.max(0) as u32) };
+    if r == 0 { 0 } else { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 }
+}
+extern "win64" fn wsa_getsockname(s: SOCKET, addr: *mut u8, len: *mut i32) -> i32 {
+    let mut sa = [0u8; 128]; let mut sl = 128u32;
+    let r = unsafe { getsockname(sock_fd(s), sa.as_mut_ptr(), &mut sl) };
+    if r != 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 }
+    else { linux_to_win_sockaddr(sa.as_ptr(), sl, addr, len); 0 }
+}
+extern "win64" fn wsa_getpeername(s: SOCKET, addr: *mut u8, len: *mut i32) -> i32 {
+    let mut sa = [0u8; 128]; let mut sl = 128u32;
+    let r = unsafe { getpeername(sock_fd(s), sa.as_mut_ptr(), &mut sl) };
+    if r != 0 { wsa_set_err(wsa_error_from_io(&std::io::Error::last_os_error())); -1 }
+    else { linux_to_win_sockaddr(sa.as_ptr(), sl, addr, len); 0 }
+}
+extern "win64" fn wsa_gethostname(buf: *mut u8, len: i32) -> i32 {
+    let h = std::fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "winds".into());
+    let h = h.trim().to_string();
+    if buf.is_null() || len <= 0 || h.len() >= len as usize { wsa_set_err(10014); return -1; }
+    write_cstr(buf, &h);
+    0
+}
+
 #[repr(C)]
 pub struct AddrInfo {
     pub ai_flags: i32, pub ai_family: i32, pub ai_socktype: i32, pub ai_protocol: i32,
     pub ai_addrlen: usize, pub ai_canonname: *mut u8, pub ai_addr: *mut u8, pub ai_next: *mut AddrInfo,
 }
-extern "win64" fn wsa_getaddrinfo(node: LPCSTR, service: LPCSTR, _hints: *const AddrInfo, res: *mut *mut AddrInfo) -> i32 {
-    let n = unsafe { cstr(node) };
-    let _ = service;
-    let a = Box::new(AddrInfo { ai_flags: 0, ai_family: 2, ai_socktype: 1, ai_protocol: 6, ai_addrlen: 16, ai_canonname: core::ptr::null_mut(), ai_addr: core::ptr::null_mut(), ai_next: core::ptr::null_mut() });
-    let _ = n;
-    unsafe { *res = Box::into_raw(a); }
+
+extern "win64" fn wsa_getaddrinfo(node: LPCSTR, service: LPCSTR, hints: *const AddrInfo, res: *mut *mut AddrInfo) -> i32 {
+    if res.is_null() { return 10022; }
+    let host = if node.is_null() { None } else { Some(unsafe { cstr(node) }) };
+    let port: u16 = if service.is_null() { 0 } else {
+        let s = unsafe { cstr(service) };
+        s.parse::<u16>().unwrap_or(0)
+    };
+    let want_v6 = if hints.is_null() { false } else { unsafe { (*hints).ai_family == AF_INET6 } };
+    let sockty = if hints.is_null() { SOCK_STREAM } else { unsafe { (*hints).ai_socktype } };
+    let proto = if hints.is_null() { IPPROTO_TCP } else { unsafe { (*hints).ai_protocol } };
+    let mut out: *mut AddrInfo = core::ptr::null_mut();
+    let mut push = |ip: std::net::IpAddr| {
+        let (fam, bytes): (i32, Vec<u8>) = match ip {
+            std::net::IpAddr::V4(a) => (AF_INET, a.octets().to_vec()),
+            std::net::IpAddr::V6(a) => (AF_INET6, a.octets().to_vec()),
+        };
+        let alen = if fam == AF_INET6 { 28 } else { 16 };
+        let mut sa = vec![0u8; alen];
+        sa[0..2].copy_from_slice(&(fam as u16).to_le_bytes());
+        sa[2..4].copy_from_slice(&port.to_be_bytes());
+        if fam == AF_INET { sa[4..8].copy_from_slice(&bytes); } else { sa[8..24].copy_from_slice(&bytes); }
+        let sa_box = Box::into_raw(Box::new(sa)) as *mut u8;
+        let ai = Box::new(AddrInfo { ai_flags: 0, ai_family: fam, ai_socktype: sockty, ai_protocol: proto, ai_addrlen: alen, ai_canonname: core::ptr::null_mut(), ai_addr: sa_box, ai_next: out });
+        out = Box::into_raw(ai);
+    };
+    match host {
+        Some(h) if h.eq_ignore_ascii_case("localhost") => {
+            if want_v6 { push(std::net::Ipv6Addr::LOCALHOST.into()); } else { push(std::net::Ipv4Addr::LOCALHOST.into()); }
+        }
+        Some(h) => {
+            if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+                push(ip);
+            } else {
+                use std::net::ToSocketAddrs;
+                let mut found = false;
+                if let Ok(it) = (h.as_str(), port).to_socket_addrs() {
+                    for a in it {
+                        let ip = a.ip();
+                        if !want_v6 && ip.is_ipv6() { continue; }
+                        if want_v6 && ip.is_ipv4() { continue; }
+                        push(ip); found = true;
+                    }
+                }
+                if !found {
+                    // Try host resolution without a port.
+                    if let Ok(it) = (h.as_str(), 0u16).to_socket_addrs() {
+                        for a in it {
+                            let ip = a.ip();
+                            if !want_v6 && ip.is_ipv6() { continue; }
+                            push(ip); found = true;
+                        }
+                    }
+                    if !found { return 11001; } // WSAHOST_NOT_FOUND
+                }
+            }
+        }
+        None => { if want_v6 { push(std::net::Ipv6Addr::UNSPECIFIED.into()); } else { push(std::net::Ipv4Addr::UNSPECIFIED.into()); } }
+    }
+    unsafe { *res = out; }
     0
 }
-extern "win64" fn wsa_freeaddrinfo(_p: *mut AddrInfo) {}
+extern "win64" fn wsa_freeaddrinfo(p: *mut AddrInfo) {
+    unsafe {
+        let mut cur = p;
+        while !cur.is_null() {
+            let next = (*cur).ai_next;
+            if !(*cur).ai_addr.is_null() {
+                let alen = (*cur).ai_addrlen;
+                drop(Vec::from_raw_parts((*cur).ai_addr, alen, alen));
+            }
+            drop(Box::from_raw(cur));
+            cur = next;
+        }
+    }
+}
 extern "win64" fn wsa_htonl(v: u32) -> u32 { v.to_be() }
 extern "win64" fn wsa_htons(v: u16) -> u16 { v.to_be() }
 extern "win64" fn wsa_ntohl(v: u32) -> u32 { u32::from_be(v) }
 extern "win64" fn wsa_ntohs(v: u16) -> u16 { u16::from_be(v) }
 extern "win64" fn wsa_inet_pton(_af: i32, src: *const u8, dst: *mut c_void) -> i32 {
     let s = unsafe { cstr(src) };
+    if dst.is_null() { return 0; }
     if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
         unsafe { core::ptr::copy_nonoverlapping(ip.octets().as_ptr(), dst as *mut u8, 4); }
+        1
+    } else if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
+        unsafe { core::ptr::copy_nonoverlapping(ip.octets().as_ptr(), dst as *mut u8, 16); }
         1
     } else { 0 }
 }
 
-// ---- bcrypt -----------------------------------------------------------------
+// WSAEvent: a manual-reset event usable with a host poll loop.  Our runner is
+// single-threaded for most CLI clients, so events just carry a signalled flag.
+#[derive(Clone, Copy)]
+struct WsaEvent { signalled: bool, network: i32 }
+static WSA_EVENTS: Mutex<Vec<WsaEvent>> = Mutex::new(Vec::new());
+fn wsa_event_new() -> HANDLE {
+    let mut g = WSA_EVENTS.lock().unwrap();
+    g.push(WsaEvent { signalled: false, network: 0 });
+    (0x6000 + g.len() - 1) as HANDLE
+}
+fn wsa_event_idx(h: HANDLE) -> Option<usize> {
+    let id = h as usize;
+    if (0x6000..0x7000).contains(&id) { Some(id - 0x6000) } else { None }
+}
+extern "win64" fn wsa_create_event() -> HANDLE { wsa_event_new() }
+extern "win64" fn wsa_close_event(h: HANDLE) -> i32 { if wsa_event_idx(h).is_some() { 1 } else { 0 } }
+extern "win64" fn wsa_reset_event(h: HANDLE) -> i32 {
+    if let Some(i) = wsa_event_idx(h) { if let Ok(mut g) = WSA_EVENTS.lock() { if i < g.len() { g[i].signalled = false; } } }
+    1
+}
+extern "win64" fn wsa_set_event(h: HANDLE) -> i32 {
+    if let Some(i) = wsa_event_idx(h) { if let Ok(mut g) = WSA_EVENTS.lock() { if i < g.len() { g[i].signalled = true; } } }
+    1
+}
+extern "win64" fn wsa_event_select(_s: SOCKET, _e: HANDLE, _mask: i32) -> i32 { 0 }
+extern "win64" fn wsa_enum_network_events(_s: SOCKET, _e: HANDLE, _n: *mut c_void) -> i32 { 0 }
+extern "win64" fn wsa_get_event(h: HANDLE) -> i32 { if wsa_event_idx(h).is_some() { 1 } else { 0 } }
+extern "win64" fn wsa_wait_for_multiple_events(count: u32, events: *const HANDLE, wait_all: i32, ms: u32) -> u32 {
+    if events.is_null() || count == 0 || count > 64 { return 0xffffffff; }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(if ms == 0xffffffff { 60_000 } else { ms as u64 });
+    loop {
+        let mut all = true; let mut any = false;
+        for i in 0..count as usize {
+            let h = unsafe { *events.add(i) };
+            let sig = match wsa_event_idx(h) {
+                Some(idx) => WSA_EVENTS.lock().ok().and_then(|g| g.get(idx).map(|e| e.signalled)).unwrap_or(false),
+                None => false,
+            };
+            if sig { any = true; } else { all = false; }
+        }
+        let done = if wait_all != 0 { all } else { any };
+        if done { return 0; } // WAIT_OBJECT_0
+        if std::time::Instant::now() >= deadline { return 0x102; } // WAIT_TIMEOUT
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+extern "win64" fn wsa_wait_for_single_event(h: HANDLE, ms: u32) -> u32 {
+    wsa_wait_for_multiple_events(1, &h as *const HANDLE, 1, ms)
+}
+// Win64 fd_set: { u32 fd_count; SOCKET fd_array[64]; } (8-byte aligned).
+#[repr(C)]
+pub struct WinFdSet { pub fd_count: u32, pub fd_array: [usize; 64] }
 
-extern "win64" fn bcrypt_gen_random(_alg: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32 {
-    let _ = flags;
+extern "win64" fn wsa_fd_is_set(fd: SOCKET, set: *mut WinFdSet) -> i32 {
+    if set.is_null() { return 0; }
+    let n = unsafe { (*set).fd_count } as usize;
+    for i in 0..n.min(64) {
+        if unsafe { (*set).fd_array[i] } == fd { return 1; }
+    }
+    0
+}
+
+#[repr(C)]
+pub struct TimeVal { pub tv_sec: i32, pub tv_usec: i32 }
+
+#[repr(C)]
+struct PollFd { fd: i32, events: i16, revents: i16 }
+extern "C" { fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32; }
+
+fn collect_fds(set: *const WinFdSet, kind: i16, map: &mut Vec<(i32, i16, usize)>) {
+    if set.is_null() { return; }
+    let n = unsafe { (*set).fd_count } as usize;
+    for i in 0..n.min(64) {
+        let s = unsafe { (*set).fd_array[i] };
+        let fd = sock_fd(s);
+        map.push((fd, kind, s));
+    }
+}
+
+extern "win64" fn wsa_select(_nfds: i32, readfds: *mut WinFdSet, writefds: *mut WinFdSet, exceptfds: *mut WinFdSet, timeout: *const TimeVal) -> i32 {
+    let mut map: Vec<(i32, i16, usize)> = Vec::new();
+    collect_fds(readfds, 1 /* POLLIN */, &mut map);
+    collect_fds(writefds, 4 /* POLLOUT */, &mut map);
+    collect_fds(exceptfds, 8 /* POLLPRI */, &mut map);
+    if map.is_empty() {
+        if !timeout.is_null() {
+            let t = unsafe { &*timeout };
+            let us = (t.tv_sec as u64) * 1_000_000 + t.tv_usec.max(0) as u64;
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
+        return 0;
+    }
+    // poll() one fd at a time is not possible for combined readiness; use a
+    // PollFd array.  Duplicate entries for the same fd get merged by mapping
+    // back by socket value.
+    let mut pfds: Vec<PollFd> = Vec::with_capacity(map.len());
+    for (fd, ev, _s) in &map { pfds.push(PollFd { fd: *fd, events: *ev, revents: 0 }); }
+    let ms: i32 = if timeout.is_null() { -1 } else {
+        let t = unsafe { &*timeout };
+        (t.tv_sec.saturating_mul(1000)).saturating_add(t.tv_usec / 1000).max(0)
+    };
+    let r = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as u64, ms) };
+    if r < 0 {
+        wsa_set_err(10022);
+        return -1;
+    }
+    // Rebuild result sets.
+    let mut rset = [0usize; 64]; let mut rn = 0u32;
+    let mut wset = [0usize; 64]; let mut wn = 0u32;
+    let mut eset = [0usize; 64]; let mut en = 0u32;
+    for (i, (fd, ev, s)) in map.iter().enumerate() {
+        let rev = pfds[i].revents;
+        if rev == 0 { continue; }
+        // A listening socket becomes readable on POLLIN; errors/hangups count
+        // as readable (Winsock semantics) and for write sets as writable when
+        // connected or errored.
+        if *ev & 1 != 0 && (rev & (1 | 16 | 8)) != 0 { if rn < 64 { rset[rn as usize] = *s; rn += 1; } }
+        if *ev & 4 != 0 && (rev & (4 | 8 | 16)) != 0 { if wn < 64 { wset[wn as usize] = *s; wn += 1; } }
+        if *ev & 8 != 0 && (rev & 8) != 0 { if en < 64 { eset[en as usize] = *s; en += 1; } }
+    }
+    let total = rn + wn + en;
+    if !readfds.is_null() { unsafe { (*readfds).fd_count = rn; for i in 0..rn as usize { (*readfds).fd_array[i] = rset[i]; } } }
+    if !writefds.is_null() { unsafe { (*writefds).fd_count = wn; for i in 0..wn as usize { (*writefds).fd_array[i] = wset[i]; } } }
+    if !exceptfds.is_null() { unsafe { (*exceptfds).fd_count = en; for i in 0..en as usize { (*exceptfds).fd_array[i] = eset[i]; } } }
+    if total == 0 { wsa_set_err(10035); }
+    total as i32
+}
+
+// ============================================================================
+// bcrypt — RNG and SHA-256
+// ============================================================================
+
+extern "win64" fn bcrypt_gen_random(_alg: *mut c_void, buf: *mut u8, len: u32, _flags: u32) -> i32 {
     if buf.is_null() { return -1; }
-    // xorshift fallback if /dev/urandom is unavailable
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 0; }
@@ -138,8 +583,115 @@ extern "win64" fn bcrypt_gen_random(_alg: *mut c_void, buf: *mut u8, len: u32, f
     0
 }
 
-// ---- crypt32 ----------------------------------------------------------------
-extern "win64" fn crypt_open_store(_prov: *const u8, _flags: u32) -> HANDLE { core::ptr::null_mut() }
+// Minimal SHA-256 implementation for BCryptHashData/BCryptFinishHash.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 { w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]); }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0]=h[0].wrapping_add(a); h[1]=h[1].wrapping_add(b); h[2]=h[2].wrapping_add(c); h[3]=h[3].wrapping_add(d);
+        h[4]=h[4].wrapping_add(e); h[5]=h[5].wrapping_add(f); h[6]=h[6].wrapping_add(g); h[7]=h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+
+struct BcryptHash { data: Vec<u8> }
+static BCRYPT_HASHES: OnceLock<Mutex<HashMap<usize, BcryptHash>>> = OnceLock::new();
+fn bcrypt_hashes() -> &'static Mutex<HashMap<usize, BcryptHash>> { BCRYPT_HASHES.get_or_init(|| Mutex::new(HashMap::new())) }
+static mut BCRYPT_NEXT: usize = 0x7000;
+
+// BCRYPT_ALG_HANDLE / BCRYPT_HASH_HANDLE are opaque ids; also accept pointers
+// to the algorithm name strings that callers obtain from BCryptOpenAlgorithmProvider.
+const BCRYPT_SHA256_ALGORITHM: &str = "SHA256";
+extern "win64" fn bcrypt_open_algorithm_provider(ph: *mut usize, alg: LPCWSTR, _impl: LPCWSTR, _flags: u32) -> i32 {
+    let name = unsafe { wstr(alg) };
+    if ph.is_null() { return -1; }
+    unsafe {
+        // Encode the algorithm name in a small leaked tag so BCryptHashData can
+        // recognise SHA-256; all supported algorithms are SHA-256 today.
+        let _ = name;
+        BCRYPT_NEXT += 1;
+        *ph = BCRYPT_NEXT;
+    }
+    0
+}
+extern "win64" fn bcrypt_close_algorithm_provider(_h: usize, _flags: u32) -> i32 { 0 }
+extern "win64" fn bcrypt_get_property(_h: usize, _prop: LPCWSTR, _out: *mut u8, _len: u32, outlen: *mut u32, _flags: u32) -> i32 {
+    if !outlen.is_null() { unsafe { *outlen = 4; } }
+    0
+}
+extern "win64" fn bcrypt_create_hash(h: *mut usize, _alg: usize, _secret: *mut u8, _secretlen: u32, _flags: u32) -> i32 {
+    if h.is_null() { return -1; }
+    let mut g = bcrypt_hashes().lock().unwrap();
+    unsafe { BCRYPT_NEXT += 1; *h = BCRYPT_NEXT; }
+    g.insert(unsafe { *h }, BcryptHash { data: Vec::new() });
+    0
+}
+extern "win64" fn bcrypt_hash_data(h: usize, data: *mut u8, len: u32, _flags: u32) -> i32 {
+    let mut g = bcrypt_hashes().lock().unwrap();
+    if let Some(ent) = g.get_mut(&h) {
+        if !data.is_null() && len > 0 {
+            ent.data.extend_from_slice(unsafe { core::slice::from_raw_parts(data, len as usize) });
+        }
+        0
+    } else { -1 }
+}
+extern "win64" fn bcrypt_finish_hash(h: usize, out: *mut u8, len: u32) -> i32 {
+    let mut g = bcrypt_hashes().lock().unwrap();
+    if let Some(ent) = g.get_mut(&h) {
+        if out.is_null() { return -1; }
+        let d = sha256(&ent.data);
+        let n = (len as usize).min(32);
+        unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), out, n); }
+        ent.data.clear();
+        0
+    } else { -1 }
+}
+extern "win64" fn bcrypt_destroy_hash(h: usize) -> i32 { bcrypt_hashes().lock().unwrap().remove(&h); 0 }
+extern "win64" fn bcrypt_hash(_alg: usize, _secret: *mut u8, _secretlen: u32, data: *mut u8, datalen: u32, out: *mut u8, outlen: u32, _flags: u32) -> i32 {
+    if out.is_null() || outlen < 32 { return -1; }
+    let input = if data.is_null() || datalen == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, datalen as usize).to_vec() } };
+    let d = sha256(&input);
+    unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), out, 32); }
+    0
+}
+
+// ============================================================================
+// crypt32 — minimal certificate store stubs
+// ============================================================================
+extern "win64" fn crypt_open_store(_prov: *const c_void, _flags: u32) -> HANDLE { 0x8000 as HANDLE }
 extern "win64" fn crypt_close_store(_h: HANDLE) -> BOOL { 1 }
 extern "win64" fn crypt_enum_certs(_h: HANDLE, _prev: *const c_void) -> *mut c_void { core::ptr::null_mut() }
 extern "win64" fn crypt_free_cert(_p: *const c_void) -> BOOL { 1 }
@@ -147,13 +699,18 @@ extern "win64" fn crypt_get_eku(_p: *const c_void, _flags: u32, _usage: *mut c_v
 extern "win64" fn crypt_get_intended_key_usage(_p: *const c_void, _i: u32, _usage: *mut u32) -> BOOL { 0 }
 extern "win64" fn crypt_get_name_string_a(_p: *const c_void, _type: u32, _flags: u32, _para: *mut c_void, buf: *mut u8, size: u32) -> u32 { if !buf.is_null() && size > 0 { unsafe { *buf = 0; } } 1 }
 
-// ---- normaliz / iphlpapi / secur32 / user32 / wldap32 ------------------------
-extern "win64" fn normaliz_idn_to_ascii(_ver: u32, _flags: u32, src: LPCWSTR, dst: LPSTR, len: *mut i32) -> BOOL { let _ = (src, dst, len); 0 }
-extern "win64" fn normaliz_idn_to_unicode(_ver: u32, _flags: u32, src: LPCWSTR, dst: LPSTR, len: *mut i32) -> BOOL { let _ = (src, dst, len); 0 }
-extern "win64" fn iphlp_if_nametoindex(_name: LPCSTR) -> u32 { 0 }
+// ============================================================================
+// normaliz / iphlpapi / secur32 / user32 / wldap32
+// ============================================================================
+extern "win64" fn normaliz_idn_to_ascii(_ver: u32, _flags: u32, _src: LPCWSTR, _dst: LPSTR, _len: *mut i32) -> BOOL { 0 }
+extern "win64" fn normaliz_idn_to_unicode(_ver: u32, _flags: u32, _src: LPCWSTR, _dst: LPSTR, _len: *mut i32) -> BOOL { 0 }
+extern "win64" fn iphlp_if_nametoindex(name: LPCSTR) -> u32 {
+    let n = unsafe { cstr(name) };
+    if n == "lo" { 1 } else { 0 }
+}
+extern "win64" fn secur_sspi_stub() -> i32 { 0x80090302u32 as i32 }
 extern "win64" fn secur_init_security_interface_a() -> *mut c_void {
     // curl probes for the SSPI function table and treats NULL as "unavailable".
-    // Return a non-null table whose function slots are all safe stubs.
     static mut TABLE: [usize; 32] = [0; 32];
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| unsafe {
@@ -161,18 +718,128 @@ extern "win64" fn secur_init_security_interface_a() -> *mut c_void {
     });
     unsafe { TABLE.as_mut_ptr() as *mut c_void }
 }
-extern "win64" fn secur_sspi_stub() -> i32 { 0x80090302u32 as i32 /* SEC_E_UNSUPPORTED_FUNCTION */ }
 extern "win64" fn user32_find_window_a(_cls: LPCSTR, _title: LPCSTR) -> HANDLE { core::ptr::null_mut() }
 extern "win64" fn user32_send_message_a(_h: HANDLE, _msg: u32, _w: usize, _l: isize) -> isize { 0 }
 extern "win64" fn user32_message_box_a(_h: HANDLE, text: LPCSTR, cap: LPCSTR, _t: u32) -> i32 {
     eprintln!("{}: {}", unsafe { cstr(cap) }, unsafe { cstr(text) });
     1
 }
-
 extern "win64" fn wldap_noop() -> i32 { 0 }
-extern "win64" fn wldap_fail() -> i32 { 0x51 /* LDAP_SERVER_DOWN */ }
+extern "win64" fn wldap_fail() -> i32 { 0x51 }
 extern "win64" fn wldap_init(_host: LPCSTR, _port: u32) -> *mut c_void { core::ptr::null_mut() }
 extern "win64" fn wldap_err2string(_err: i32) -> LPCSTR { b"windulator ldap stub\0".as_ptr() }
+
+
+// ============================================================================
+// advapi32 — in-memory registry (phase 2)
+// ============================================================================
+
+#[derive(Clone)]
+struct RegKey { path: String, values: HashMap<String, Vec<u8>> }
+static REG_KEYS: OnceLock<Mutex<HashMap<usize, RegKey>>> = OnceLock::new();
+static REG_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000);
+fn reg_keys() -> &'static Mutex<HashMap<usize, RegKey>> { REG_KEYS.get_or_init(|| Mutex::new(HashMap::new())) }
+
+extern "win64" fn adv_reg_open_key_ex_w(_root: usize, sub: LPCWSTR, _opts: u32, _sam: u32, out: *mut usize) -> i32 {
+    if out.is_null() { return 2; }
+    let path = unsafe { wstr(sub) };
+    let id = REG_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    reg_keys().lock().unwrap().insert(id, RegKey { path, values: HashMap::new() });
+    unsafe { *out = id; }
+    0
+}
+extern "win64" fn adv_reg_create_key_ex_w(_root: usize, sub: LPCWSTR, _opts: u32, _sam: u32, _sa: *mut c_void, out: *mut usize, disp: *mut u32) -> i32 {
+    if !disp.is_null() { unsafe { *disp = 1; } }
+    adv_reg_open_key_ex_w(_root, sub, 0, 0, out)
+}
+extern "win64" fn adv_reg_query_value_ex_w(key: usize, name: LPCWSTR, _res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
+    let nm = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
+    let g = reg_keys().lock().unwrap();
+    if let Some(k) = g.get(&key) {
+        if let Some(v) = k.values.get(&nm) {
+            let need = v.len() as u32;
+            if !typ.is_null() { unsafe { *typ = 1; } } // REG_SZ
+            if data.is_null() { if !len.is_null() { unsafe { *len = need; } } return 0; }
+            let cap = if len.is_null() { 0 } else { unsafe { *len } } as usize;
+            if cap < v.len() { if !len.is_null() { unsafe { *len = need; } } return 122; }
+            unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), data, v.len()); if !len.is_null() { *len = need; } }
+            return 0;
+        }
+        return 2;
+    }
+    6
+}
+extern "win64" fn adv_reg_set_value_ex_w(key: usize, name: LPCWSTR, _res: u32, typ: u32, data: *const u8, len: u32) -> i32 {
+    let nm = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
+    let mut g = reg_keys().lock().unwrap();
+    if let Some(k) = g.get_mut(&key) {
+        let v = if data.is_null() || len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, len as usize).to_vec() } };
+        let _ = typ;
+        k.values.insert(nm, v);
+        0
+    } else { 6 }
+}
+extern "win64" fn adv_reg_close_key(key: usize) -> i32 { reg_keys().lock().unwrap().remove(&key); 0 }
+extern "win64" fn adv_reg_query_value_w(key: usize, name: LPCWSTR, _res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
+    adv_reg_query_value_ex_w(key, name, core::ptr::null_mut(), typ, data, len)
+}
+extern "win64" fn adv_reg_open_key_ex_a(_root: usize, sub: LPCSTR, opts: u32, sam: u32, out: *mut usize) -> i32 {
+    let s = unsafe { cstr(sub) };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    adv_reg_open_key_ex_w(_root, w.as_ptr(), opts, sam, out)
+}
+extern "win64" fn adv_reg_query_value_ex_a(key: usize, name: LPCSTR, res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
+    let s = if name.is_null() { String::new() } else { unsafe { cstr(name) } };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    adv_reg_query_value_ex_w(key, if name.is_null() { core::ptr::null() } else { w.as_ptr() }, res, typ, data, len)
+}
+extern "win64" fn adv_reg_set_value_ex_a(key: usize, name: LPCSTR, res: u32, typ: u32, data: *const u8, len: u32) -> i32 {
+    let s = if name.is_null() { String::new() } else { unsafe { cstr(name) } };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    adv_reg_set_value_ex_w(key, if name.is_null() { core::ptr::null() } else { w.as_ptr() }, res, typ, data, len)
+}
+
+// ============================================================================
+// shell32 / shlwapi / ole32 / version / winhttp (minimal stubs)
+// ============================================================================
+extern "win64" fn shell_shgetfolderpath_w(_h: usize, _csidl: i32, _tok: usize, _flags: u32, _path: LPWSTR) -> i32 { -2147467259 }
+extern "win64" fn shell_shgetknownfolderpath(_id: *const u8, _flags: u32, _tok: usize, path: *mut LPWSTR) -> i32 {
+    if path.is_null() { return -2147024809 }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "C:/Users/user".into());
+    let mut w: Vec<u16> = home.encode_utf16().chain(Some(0)).collect();
+    let p = w.as_mut_ptr();
+    core::mem::forget(w);
+    unsafe { *path = p; }
+    0
+}
+extern "win64" fn shell_execute_ex(_info: *mut u8) -> i32 { 0 }
+extern "win64" fn shlw_path_combine_w(_out: LPWSTR, _a: LPCWSTR, _b: LPCWSTR) -> LPWSTR { core::ptr::null_mut() }
+extern "win64" fn shlw_path_file_exists_w(p: LPCWSTR) -> i32 { let s = unsafe { wstr(p) }; if std::path::Path::new(&s).exists() { 1 } else { 0 } }
+extern "win64" fn shlw_path_remove_file_spec_w(_p: LPWSTR) -> i32 { 0 }
+extern "win64" fn shlw_char_lower_w(_p: LPWSTR) -> LPWSTR { core::ptr::null_mut() }
+extern "win64" fn ole_co_initialize_ex(_r: *mut c_void, _flags: u32) -> i32 { 0 }
+extern "win64" fn ole_co_uninitialize() {}
+extern "win64" fn ole_co_create_instance(_clsid: *const u8, _outer: usize, _ctx: u32, _iid: *const u8, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    -2147221164 // REGDB_E_CLASSNOTREG
+}
+extern "win64" fn version_get_file_version_info_size_w(_file: LPCWSTR, handle: *mut u32) -> u32 {
+    if !handle.is_null() { unsafe { *handle = 0x1000; } }
+    0x1000
+}
+extern "win64" fn winhttp_open(agent: LPCWSTR, _access: u32, _proxy: LPCWSTR, _bypass: LPCWSTR, _flags: u32) -> usize {
+    let _ = agent;
+    0x9000
+}
+extern "win64" fn winhttp_connect(ses: usize, _host: LPCWSTR, _port: u16, _reserved: u32) -> usize { ses + 1 }
+extern "win64" fn winhttp_open_request(_c: usize, _verb: LPCWSTR, _path: LPCWSTR, _ver: LPCWSTR, _ref: LPCWSTR, _accept: *const LPCWSTR, _flags: u32) -> usize { 0x9100 }
+extern "win64" fn winhttp_send_request(_r: usize, _hdrs: LPCWSTR, _hlen: u32, _opt: *mut c_void, _olen: u32, _total: u32, _ctx: usize) -> i32 { 0 }
+extern "win64" fn winhttp_receive_response(_r: usize, _ctx: *mut c_void) -> i32 { 0 }
+extern "win64" fn winhttp_close_handle(_h: usize) -> i32 { 1 }
+
+fn table2(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
+    entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
+}
 
 fn table(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
@@ -184,15 +851,18 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("WSAStartup", wsa_startup as usize), ("WSACleanup", wsa_cleanup as usize),
         ("WSAGetLastError", wsa_get_last_error as usize), ("WSASetLastError", wsa_set_last_error as usize),
         ("WSACreateEvent", wsa_create_event as usize), ("WSACloseEvent", wsa_close_event as usize),
-        ("WSAResetEvent", wsa_reset_event as usize), ("WSAEventSelect", wsa_event_select as usize),
+        ("WSAResetEvent", wsa_reset_event as usize), ("WSASetEvent", wsa_set_event as usize),
+        ("WSAGetEvent", wsa_get_event as usize), ("WSAEventSelect", wsa_event_select as usize),
         ("WSAEnumNetworkEvents", wsa_enum_network_events as usize),
         ("WSAWaitForMultipleEvents", wsa_wait_for_multiple_events as usize),
+        ("WSAWaitForSingleEvent", wsa_wait_for_single_event as usize),
         ("__WSAFDIsSet", wsa_fd_is_set as usize), ("WSAIoctl", wsa_ioctl as usize),
         ("socket", wsa_socket as usize), ("closesocket", wsa_closesocket as usize),
         ("connect", wsa_connect as usize), ("bind", wsa_bind as usize), ("listen", wsa_listen as usize),
         ("accept", wsa_accept as usize), ("send", wsa_send as usize), ("recv", wsa_recv as usize),
         ("sendto", wsa_sendto as usize), ("recvfrom", wsa_recvfrom as usize),
-        ("select", wsa_select as usize), ("shutdown", wsa_shutdown as usize), ("ioctlsocket", wsa_ioctlsocket as usize),
+        ("select", wsa_select as usize), ("shutdown", wsa_shutdown as usize),
+        ("ioctlsocket", wsa_ioctlsocket as usize),
         ("getsockopt", wsa_getsockopt as usize), ("setsockopt", wsa_setsockopt as usize),
         ("getsockname", wsa_getsockname as usize), ("getpeername", wsa_getpeername as usize),
         ("gethostname", wsa_gethostname as usize), ("getaddrinfo", wsa_getaddrinfo as usize),
@@ -200,17 +870,16 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("htons", wsa_htons as usize), ("ntohl", wsa_ntohl as usize), ("ntohs", wsa_ntohs as usize),
         ("inet_pton", wsa_inet_pton as usize),
     ]));
-    dlls.insert("bcrypt.dll".into(), table(vec![("BCryptGenRandom", bcrypt_gen_random as usize)]));
-    dlls.insert("wldap32.dll".into(), table(vec![
-        ("ber_free", wldap_noop as usize), ("ldap_bind_s", wldap_noop as usize),
-        ("ldap_err2string", wldap_err2string as usize), ("ldap_first_attribute", wldap_noop as usize),
-        ("ldap_first_entry", wldap_noop as usize), ("ldap_get_dn", wldap_noop as usize),
-        ("ldap_get_values_len", wldap_noop as usize), ("ldap_init", wldap_init as usize),
-        ("ldap_memfree", wldap_noop as usize), ("ldap_msgfree", wldap_noop as usize),
-        ("ldap_next_attribute", wldap_noop as usize), ("ldap_next_entry", wldap_noop as usize),
-        ("ldap_search_s", wldap_fail as usize), ("ldap_set_option", wldap_noop as usize),
-        ("ldap_simple_bind_s", wldap_fail as usize), ("ldap_sslinit", wldap_init as usize),
-        ("ldap_unbind_s", wldap_noop as usize), ("ldap_value_free_len", wldap_noop as usize),
+    dlls.insert("bcrypt.dll".into(), table(vec![
+        ("BCryptGenRandom", bcrypt_gen_random as usize),
+        ("BCryptOpenAlgorithmProvider", bcrypt_open_algorithm_provider as usize),
+        ("BCryptCloseAlgorithmProvider", bcrypt_close_algorithm_provider as usize),
+        ("BCryptGetProperty", bcrypt_get_property as usize),
+        ("BCryptCreateHash", bcrypt_create_hash as usize),
+        ("BCryptHashData", bcrypt_hash_data as usize),
+        ("BCryptFinishHash", bcrypt_finish_hash as usize),
+        ("BCryptDestroyHash", bcrypt_destroy_hash as usize),
+        ("BCryptHash", bcrypt_hash as usize),
     ]));
     dlls.insert("crypt32.dll".into(), table(vec![
         ("CertOpenStore", crypt_open_store as usize), ("CertCloseStore", crypt_close_store as usize),
@@ -226,6 +895,46 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("user32.dll".into(), table(vec![
         ("FindWindowA", user32_find_window_a as usize), ("SendMessageA", user32_send_message_a as usize),
         ("MessageBoxA", user32_message_box_a as usize),
+    ]));
+    dlls.insert("advapi32.dll".into(), table(vec![
+        ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),
+        ("RegCreateKeyExW", adv_reg_create_key_ex_w as usize),
+        ("RegQueryValueExW", adv_reg_query_value_w as usize), ("RegQueryValueExA", adv_reg_query_value_ex_a as usize),
+        ("RegSetValueExW", adv_reg_set_value_ex_w as usize), ("RegSetValueExA", adv_reg_set_value_ex_a as usize),
+        ("RegCloseKey", adv_reg_close_key as usize),
+    ]));
+    dlls.insert("shell32.dll".into(), table(vec![
+        ("SHGetFolderPathW", shell_shgetfolderpath_w as usize),
+        ("SHGetKnownFolderPath", shell_shgetknownfolderpath as usize),
+        ("ShellExecuteExW", shell_execute_ex as usize),
+    ]));
+    dlls.insert("shlwapi.dll".into(), table(vec![
+        ("PathCombineW", shlw_path_combine_w as usize), ("PathFileExistsW", shlw_path_file_exists_w as usize),
+        ("PathRemoveFileSpecW", shlw_path_remove_file_spec_w as usize), ("CharLowerW", shlw_char_lower_w as usize),
+    ]));
+    dlls.insert("ole32.dll".into(), table(vec![
+        ("CoInitializeEx", ole_co_initialize_ex as usize), ("CoUninitialize", ole_co_uninitialize as usize),
+        ("CoCreateInstance", ole_co_create_instance as usize),
+    ]));
+    dlls.insert("version.dll".into(), table(vec![("GetFileVersionInfoSizeW", version_get_file_version_info_size_w as usize)]));
+    dlls.insert("winhttp.dll".into(), table(vec![
+        ("WinHttpOpen", winhttp_open as usize), ("WinHttpConnect", winhttp_connect as usize),
+        ("WinHttpOpenRequest", winhttp_open_request as usize), ("WinHttpSendRequest", winhttp_send_request as usize),
+        ("WinHttpReceiveResponse", winhttp_receive_response as usize), ("WinHttpCloseHandle", winhttp_close_handle as usize),
+    ]));
+    dlls.insert("shcore.dll".into(), table(vec![]));
+    // ntdll.dll (our windulator-ntdll surface): Rtl* + SEH/TLS.
+    dlls.insert("ntdll.dll".into(), seh::symbol_table());
+    dlls.insert("wldap32.dll".into(), table(vec![
+        ("ber_free", wldap_noop as usize), ("ldap_bind_s", wldap_noop as usize),
+        ("ldap_err2string", wldap_err2string as usize), ("ldap_first_attribute", wldap_noop as usize),
+        ("ldap_first_entry", wldap_noop as usize), ("ldap_get_dn", wldap_noop as usize),
+        ("ldap_get_values_len", wldap_noop as usize), ("ldap_init", wldap_init as usize),
+        ("ldap_memfree", wldap_noop as usize), ("ldap_msgfree", wldap_noop as usize),
+        ("ldap_next_attribute", wldap_noop as usize), ("ldap_next_entry", wldap_noop as usize),
+        ("ldap_search_s", wldap_fail as usize), ("ldap_set_option", wldap_noop as usize),
+        ("ldap_simple_bind_s", wldap_fail as usize), ("ldap_sslinit", wldap_init as usize),
+        ("ldap_unbind_s", wldap_noop as usize), ("ldap_value_free_len", wldap_noop as usize),
     ]));
     dlls
 }

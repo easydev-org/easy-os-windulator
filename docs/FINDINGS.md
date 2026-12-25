@@ -34,11 +34,10 @@
 
 ### Linux-host TEB / GS base
 * Windows x64 uses `gs:[0x30]` -> TEB, `gs:[0x60]` -> PEB. On Linux x86_64 the
-  GS base is unused by user space except TLS/stack-protector, so the base-linux
-  backend sets it with `arch_prctl(0x1001 /*ARCH_SET_GS*/, teb)` (syscall 158).
-  Verified: writing `teb+0x30 = teb` then `mov rax, gs:[0x30]` reads it back.
-  This is the same technique Wine uses on Linux (Wine uses `set_thread_area` for
-  32-bit and `arch_prctl` for 64-bit TEB).
+  GS base is unused by user space except TLS/stack-protector (Rust std uses
+  **FS**, not GS), so the base-linux backend sets it with
+  `arch_prctl(0x1001 /*ARCH_SET_GS*/, teb)` (syscall 158).  Verified: writing
+  `teb+0x30 = teb` then `mov rax, gs:[0x30]` reads it back.
 * Rust supports the MS x64 calling convention natively: `extern "win64" fn`.
   Verified: argument/return passing matches; calling a PE entry through
   `extern "win64"` works.
@@ -49,20 +48,132 @@
   in Rust, our Rust function receives the shadow space already in place and
   may use its own stack normally.
 * TEB layout (minimal): +0x08 StackBase, +0x10 StackLimit, +0x30 Self,
-  +0x60 PEB pointer, +0x68 LastErrorValue, +0x100 ... (see winnt.h
-  `NT_TIB`/`TEB`). PEB: +0x10 ImageBaseAddress, +0x30 ProcessHeap,
-  +0x18 Ldr (module list; populated in phase 1).
+  +0x40 UniqueProcess, +0x48 UniqueThread, +0x60 PEB pointer; PEB:
+  +0x10 ImageBaseAddress. `CreateThread` creates a fresh TEB+PEB per thread in
+  the Windows path (see below) and sets GS for that host thread.
 
-### Design observations for modern apps
-* Modern MSVC binaries import `api-ms-win-core-*.dll`, `kernel32.dll`,
-  `vcruntime140.dll`, `ucrtbase.dll`, `user32.dll`, `gdi32.dll`, `shell32.dll`,
-  `ntdll.dll` directly (`NtCreateFile`, `Rtl*`). The loader must map API-set
-  names to implementing DLLs and provide a real `ntdll.dll` import surface.
-* Win64 exception handling is table-driven (`.pdata` RUNTIME_FUNCTION +
-  `.xdata` UNWIND_INFO). C++ `try/catch` on MSVC requires
-  `RtlLookupFunctionEntry`/`RtlVirtualUnwind` and `__C_specific_handler`.
-* Win32 metadata (microsoft/win32metadata NuGet, `Windows.Win32.winmd`) is the
-  Windows counterpart of Apple's `.swiftinterface`: it lists every API with
-  DLL, signature, and character-set variants. A generator can produce Rust
-  stubs and headers grouped per DLL, which is how darwulator achieves large
-  API surfaces with small hand-written cores.
+## Phase 1 results — CRT and real modern app (curl)
+
+### Win64 variadic ABI (`printf` family)
+* The MS x64 ABI passes the first four integer/pointer args in
+  rcx/rdx/r8/r9 (float args in xmm0-3) and reserves 32 bytes of home space at
+  `[rsp+8..rsp+0x28]` above the return address; further args follow at
+  `[rsp+0x28]`.  A `va_list` is a pointer to that contiguous slot array.
+* mingw/ucrt `printf(const char *fmt, ...)` needs the varargs in contiguous
+  slots.  We use a small `global_asm!` trampoline that spills rcx/rdx/r8/r9
+  into the caller-provided home space and passes a pointer to the first
+  variadic slot plus `fmt` to a Rust formatter.  UCRT's
+  `__stdio_common_vfprintf(options, stream, fmt, locale, va)` is implemented
+  the same way (stream/fmt/va are at fixed stack slots).
+* UCRT `FILE*` on x64 is an opaque 48-byte struct; `__acrt_iob_func(i)` returns
+  `&IOB[i]`.  Our stdio identifies the three standard streams by pointer
+  identity and routes them to host stdout/stderr.
+* **Pitfall found**: naming an ELF symbol `malloc` (`#[export_name = "malloc"]`)
+  interposes on the host libc's `malloc` for the whole runner — Rust std itself
+  then calls our CRT `malloc` and dies.  Never export ELF symbols from the
+  Windows DLL crates; bind PE imports through `export_table()` symbol tables
+  only.
+
+### API sets
+* `api-ms-win-crt-*` contracts map to `ucrtbase.dll`; `api-ms-win-core-*` to
+  `kernel32.dll`; `api-ms-win-security-*`/`-service-*` to `advapi32.dll`;
+  `api-ms-win-shcore-*` to `shcore.dll`; `api-ms-win-rtcore-*` to `ntdll.dll`.
+  The table lives in `windulator-rt` (`API_SET_MAP`, printable with
+  `--api-set-map`).
+* Modern mingw `curl.exe` (8.24.0 from curl.se/windows) imports 278 symbols
+  across 30 DLLs: 14 `api-ms-win-crt-*` contracts, `KERNEL32`, `WS2_32`,
+  `bcrypt`, `CRYPT32`, `Normaliz`, `IPHLPAPI`, `Secur32`, `WLDAP32`, `USER32`.
+  All 278 bind; `curl --version`, `file://` and HTTP over loopback work.
+
+### Winsock
+* `WSADATA` is 408 bytes on x64: wVersion@0, wHighVersion@2, szDescription@4
+  (257), szSystemStatus@261 (129), iMaxSockets@390, iMaxUdpDg@392,
+  lpVendorInfo@400.  Writing past 408 corrupts the caller's stack.
+* `fd_set` on Win64 is `{ u32 fd_count; SOCKET fd_array[64]; }` (8-byte
+  aligned) — NOT the 32-bit `u_long` bitmap.  `select` must read/write that
+  layout and translate `sockaddr_in`/`sockaddr_in6` (AF_INET6 is 23 on Windows,
+  10 on Linux).
+* Windows `SOL_SOCKET` option numbers differ from Linux and `IPPROTO_TCP`
+  options (`TCP_KEEPIDLE=3`, `TCP_KEEPINTVL=0x11`, `TCP_KEEPCNT=0x10`) also
+  differ; translate in `setsockopt`/`getsockopt`.  curl's init queries
+  `SO_ERROR` (0x1007) and sets TCP keepalive options on every connect.
+* SECUR32 `InitSecurityInterfaceA` must return a non-null (stub) table; curl
+  treats NULL as "no SSPI".
+
+## Phase 2 results — C++/SEH/threads
+
+### Win64 SEH table unwinding
+* The x64 exception model is table-driven: `.pdata` holds sorted
+  `RUNTIME_FUNCTION { BeginAddress, EndAddress, UnwindInfoAddress }`;
+  `.xdata` holds `UNWIND_INFO` followed by unwind codes and (if
+  `UNW_FLAG_EHANDLER`/`UHANDLER`) the handler RVA and handler data.
+* **UNWIND_CODE array size and handler RVA alignment**: the handler RVA
+  follows the code array *aligned to an even number of 2-byte slots* (i.e.
+  `4 + ((count + 1) & !1) * 2` bytes from the start of UNWIND_INFO when using
+  the raw `count`, not the running offset — because multi-slot codes count as
+  extra slots in `count`).  Getting this wrong yields a garbage handler address.
+* Unwind ops: `ALLOC_LARGE` info=0 -> u16 size/8, info=1 -> u32 bytes;
+  `SAVE_NONVOL`/`SAVE_XMM128` use u16 scaled by 8/16; `SAVE_NONVOL_FAR`/
+  `SAVE_XMM128_FAR` use u32 bytes.  SAVE offsets are relative to the
+  *establisher frame* (RSP at function entry after prolog for leaf frames, or
+  `FrameReg - FrameOffset*16` when a frame register is used), not the current
+  RSP.
+* `CONTEXT` on x64 is 1232 bytes: Rax=0x78 ... R15=0xF0, Rip=0xF8.
+  `RtlCaptureContext` must be a naked assembly function (anything compiled
+  captures its own prolog-modified RSP and a stale RSP for the return).
+* `RtlUnwindEx` is the phase-2 unwinder: it unwinds from the context passed by
+  the personality routine (the throw-site CONTEXT), calls each frame's handler
+  with `EXCEPTION_UNWINDING` (2) and `EXCEPTION_TARGET_UNWIND` (0x20) for the
+  target frame; the target handler sets `ContextRecord->Rdx` from
+  `ExceptionInformation[3]`; resume at `TargetIp` with `RSP = EndFrame`,
+  `RAX = ReturnValue`.  The whole set of Win64 exception dispatch must stay in
+  naked/trampoline asm at the boundary — Rust frames have no WinSEH metadata,
+  so any Rust frame between `RaiseException` and the Windows frame chain
+  breaks unwinding.
+* `RaiseException` itself is a naked trampoline that captures the caller's
+  RIP/RSP/callee-saved registers and calls a Rust dispatcher.
+* `__C_specific_handler`: `SCOPE_TABLE` is `{ u32 Count; ScopeRecord[] }` with
+  `{ Begin, End, Handler, JumpTarget }` RVAs.  In the search phase run the
+  filter (`Handler == EXCEPTION_EXECUTE_HANDLER (1)` means execute directly)
+  and call `RtlUnwindEx` to `JumpTarget`; in unwind phase call the `__finally`
+  funclet (`JumpTarget == 0`) with RSP switched to the establisher frame.
+* GCC's mingw C++ personality (`_GCC_specific_handler` → `__gxx_personality_seh0`)
+  implements two-phase via a *colliding* exception: phase 1 finds a handler,
+  calls `RtlUnwindEx`, phase 2 stops at the target frame with
+  `EXCEPTION_TARGET_UNWIND`, where GCC's handler returns 1 after setting
+  `Rdx`; a `__finally` that runs during unwinding can `RaiseException`
+  (`STATUS_GCC_UNWIND` = 0x21474343) to re-enter the dispatcher.  Once the
+  target-frame context and flags are right, `throw`/`catch` by base class,
+  cross-frame unwinding and destructors all work.
+* C++ probes: `x86_64-w64-mingw32-g++ -O1 -static-libgcc -static-libstdc++`
+  produces a self-contained exe importing only kernel32/msvcrt (72 imports,
+  mostly SEH + CRT); it runs with all 72 bound.
+
+### Threads and TLS
+* `CreateThread` starts a real host thread with its own TEB/PEB and GS base;
+  thread handles are waitable (`WaitForSingleObject(s)` polls the per-thread
+  done flag).
+* Win32 TLS slot indices are **process-global**, while values are per-thread.
+  An early implementation allocated a fresh slot list per thread (slot 0 on
+  every thread) so `TlsSetValue` in a worker wasn't visible; fixed by a global
+  slot counter with per-thread value vectors keyed by host thread id.
+* `_beginthreadex`/`_endthreadex` and `GetCurrentThreadId`/`WaitForSingleObject`
+  are also re-exported from the CRT tables because mingw UCRT-style binaries
+  import them from `ucrtbase`.
+
+## Verification status (host)
+
+```
+hello/run.sh   PHASE0_PASS
+crt/run.sh     PHASE1_CRT_PASS
+cpp/run.sh     PHASE2_CPP_PASS
+seh/run.sh     PHASE2_SEH_THREADS_PASS
+l2/run.sh      L2_CURL_PASS
+```
+
+`tools/abi/symbol_gate.py` compiles 4 SDK probes (console/files/env/sync,
+Win32 UI, Winsock/crypto, C++ runtime) against the real mingw import libraries
+and checks ~308 imports against our export tables; the current baseline is
+78 unimplemented symbols (mostly user32/gdi32/comctl32/comdlg32, i.e. the
+Phase 4 window-system surface) and 0 in the L2 curl corpus.  A new gap not in
+`tests/abi/gap_baseline.json` fails the gate.
