@@ -1789,6 +1789,39 @@ pub extern "win64" fn crt_wchdir(path: *const u16) -> i32 {
     crt_chdir(b.as_ptr())
 }
 
+
+// ---- wcsstr / wcschr / wcsrchr (phase 4) -----------------------------------
+#[no_mangle]
+pub extern "win64" fn crt_wcsstr(hay: *const u16, needle: *const u16) -> *const u16 {
+    if hay.is_null() || needle.is_null() { return core::ptr::null(); }
+    unsafe {
+        let nlen = crt_wcslen(needle);
+        if nlen == 0 { return hay; }
+        let mut i = 0usize;
+        while *hay.add(i) != 0 {
+            let mut j = 0usize;
+            while j < nlen && *hay.add(i + j) == *needle.add(j) { j += 1; }
+            if j == nlen { return hay.add(i); }
+            i += 1;
+        }
+    }
+    core::ptr::null()
+}
+#[no_mangle]
+pub extern "win64" fn crt_wcschr(s: *const u16, c: u16) -> *const u16 {
+    if s.is_null() { return core::ptr::null(); }
+    unsafe { let mut i = 0usize; loop { let ch = *s.add(i); if ch == c { return s.add(i); } if ch == 0 { return core::ptr::null(); } i += 1; } }
+}
+#[no_mangle]
+pub extern "win64" fn crt_wcsrchr(s: *const u16, c: u16) -> *const u16 {
+    if s.is_null() { return core::ptr::null(); }
+    unsafe { let mut i = 0usize; let mut last = core::ptr::null(); loop { let ch = *s.add(i); if ch == c { last = s.add(i); } if ch == 0 { return last; } i += 1; } }
+}
+#[no_mangle]
+pub extern "win64" fn crt_wcscat(d: *mut u16, s: *const u16) -> *mut u16 {
+    unsafe { let dlen = crt_wcslen(d); core::ptr::copy_nonoverlapping(s, d.add(dlen), crt_wcslen(s) + 1); d }
+}
+
 pub fn init() { init_locale(); ensure_args(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -1949,6 +1982,8 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("wcscmp", crt_wcscmp as usize),
         ("wcsncmp", crt_wcsncmp as usize),
         ("wcsnlen", crt_wcsnlen as usize),
+        ("wcsstr", crt_wcsstr as usize), ("wcschr", crt_wcschr as usize), ("wcsrchr", crt_wcsrchr as usize),
+        ("wcscat", crt_wcscat as usize),
         ("bsearch", crt_bsearch as usize),
         ("_byteswap_ulong", crt_byteswap_ulong as usize),
         ("acos", crt_acos as usize), ("acosh", crt_acosh as usize), ("asin", crt_asin as usize),

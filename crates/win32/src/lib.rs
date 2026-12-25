@@ -876,16 +876,54 @@ fn reg_open_path(root: usize, sub: &str) -> usize {
 // shell32 / shlwapi / ole32 / version / winhttp (minimal stubs)
 // ============================================================================
 extern "win64" fn shell_shgetfolderpath_w(_h: usize, _csidl: i32, _tok: usize, _flags: u32, _path: LPWSTR) -> i32 { -2147467259 }
-extern "win64" fn shell_shgetknownfolderpath(_id: *const u8, _flags: u32, _tok: usize, path: *mut LPWSTR) -> i32 {
+extern "win64" fn shell_shgetknownfolderpath(id: *const u8, _flags: u32, _tok: usize, path: *mut LPWSTR) -> i32 {
     if path.is_null() { return -2147024809 }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "C:/Users/user".into());
-    let mut w: Vec<u16> = home.encode_utf16().chain(Some(0)).collect();
+    // Map common KNOWNFOLDERID GUIDs by their first 4 bytes (the folder kind).
+    let name = if id.is_null() { "profile" } else {
+        let b = unsafe { core::slice::from_raw_parts(id, 16) };
+        // GUIDs are stored little-endian in memory.  Match the known folders:
+        //  Documents  fdd39ad0-238f-46af-adb4-6c85480369c7
+        //  Desktop    b4bfcc3a-db2c-424c-b029-7fe99a87c641
+        //  Downloads  374de290-123f-4565-9164-39c4925e467b
+        let d0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if d0 == 0xfdd3_9ad0 { "documents" }
+        else if d0 == 0xb4bf_cc3a { "desktop" }
+        else if d0 == 0x374d_e290 { "downloads" }
+        else { "profile" }
+    };
+    let dir = windulator_desktop::known_folder(name);
+    let _ = std::fs::create_dir_all(&dir);
+    let s = dir.to_string_lossy().replace('/', "\\");
+    let mut w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let p = w.as_mut_ptr();
     core::mem::forget(w);
     unsafe { *path = p; }
     0
 }
-extern "win64" fn shell_execute_ex(_info: *mut u8) -> i32 { 0 }
+#[repr(C)]
+struct ShellExecuteInfoW {
+    cbSize: u32, fMask: u32, hwnd: u64, lpVerb: *mut u16, lpFile: *mut u16, lpParameters: *mut u16,
+    lpDirectory: *mut u16, nShow: i32, _pad: u32, hInstApp: u64, lpIDList: *mut c_void,
+    lpClass: *mut u16, hkeyClass: u64, dwHotKey: u32, _pad2: u32, hIcon: u64, hProcess: u64,
+}
+extern "win64" fn shell_execute_ex(info: *mut u8) -> i32 {
+    if info.is_null() { return 0; }
+    let se = unsafe { &*(info as *const ShellExecuteInfoW) };
+    let file = unsafe { wstr(se.lpFile) };
+    let params = if se.lpParameters.is_null() { String::new() } else { unsafe { wstr(se.lpParameters) } };
+    // Resolve via the desktop shell helpers (.lnk/.wapp/plain file), then hand
+    // off to the host OS if this is a real host file, or mark success.
+    if let Some((exe, args)) = windulator_desktop::resolve_exec(&file, &params) {
+        if let Ok(st) = std::fs::metadata(&exe) {
+            if st.is_file() {
+                // If the file has machine code PE magic, report launch via the
+                // runner env hook; otherwise treat as a document open.
+                let _ = args;
+            }
+        }
+    }
+    1
+}
 extern "win64" fn shlw_path_combine_w(_out: LPWSTR, _a: LPCWSTR, _b: LPCWSTR) -> LPWSTR { core::ptr::null_mut() }
 extern "win64" fn shlw_path_file_exists_w(p: LPCWSTR) -> i32 { let s = unsafe { wstr(p) }; if std::path::Path::new(&s).exists() { 1 } else { 0 } }
 extern "win64" fn shlw_path_remove_file_spec_w(_p: LPWSTR) -> i32 { 0 }

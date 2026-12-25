@@ -7,6 +7,7 @@ members = [
     "crates/kernel32",
     "crates/msvcrt",
     "crates/win32",
+    "crates/desktop",
 ]
 
 [profile.release]
