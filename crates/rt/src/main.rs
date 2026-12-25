@@ -69,7 +69,30 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("msvcrt.dll".into(), windulator_msvcrt::symbol_table());
     // Modern MSVC C runtime aliases (phase 1: same table).
     dlls.insert("ucrtbase.dll".into(), windulator_msvcrt::symbol_table());
+    for (k, v) in windulator_win32::symbol_tables() { dlls.insert(k, v); }
     dlls
+}
+
+/// Map an API-set contract name (`api-ms-win-crt-stdio-l1-1-0.dll`,
+/// `api-set-...`) to the host DLL that implements its exports.  On Windows
+/// these are virtual contracts resolved through the API set schema; here we
+/// use the same grouping (all `api-ms-win-crt-*` contracts are served by the
+/// UCRT/msvcrt table, core contracts by kernel32, etc.).
+fn map_api_set(dll: &str) -> String {
+    let lower = dll.to_ascii_lowercase();
+    if lower.starts_with("api-ms-win-crt-") || lower.starts_with("api-set-ms-win-crt-") {
+        return "ucrtbase.dll".into();
+    }
+    if lower.starts_with("api-ms-win-core-") || lower.starts_with("api-set-ms-win-core-") {
+        return "kernel32.dll".into();
+    }
+    if lower.starts_with("api-ms-win-security-") || lower.starts_with("api-ms-win-service-") {
+        return "advapi32.dll".into();
+    }
+    if lower.starts_with("api-ms-win-shcore-") {
+        return "shcore.dll".into();
+    }
+    lower
 }
 
 fn resolve_import(
@@ -80,7 +103,8 @@ fn resolve_import(
     by_ordinal: bool,
 ) -> Option<u64> {
     let _ = ordinal;
-    let t = tables.get(dll)?;
+    let mapped = map_api_set(dll);
+    let t = tables.get(&mapped).or_else(|| tables.get(&dll.to_ascii_lowercase()))?;
     if by_ordinal {
         // Phase 0: ordinal imports unsupported until ordinal tables exist.
         return None;
@@ -92,6 +116,49 @@ fn resolve_import(
         if k.eq_ignore_ascii_case(n) { return Some(*v); }
     }
     None
+}
+
+// ---- missing-import stubs ---------------------------------------------------
+//
+// While a Win32 surface is still being filled in, calls to unimplemented
+// imports should produce a precise diagnostic instead of jumping to address 0.
+// Each unresolved import gets a tiny trampoline on an executable page:
+//     mov r11d, <index>; mov rax, <dispatch>; jmp rax
+// `missing_dispatch` reports the DLL!symbol once and returns 0.
+
+static mut MISSING: Vec<String> = Vec::new();
+static mut STUB_PAGE: *mut u8 = core::ptr::null_mut();
+static mut STUB_NEXT: usize = 0;
+
+extern "win64" fn missing_dispatch(index: u32) -> u64 {
+    unsafe {
+        let name = MISSING.get(index as usize).cloned().unwrap_or_else(|| "?".into());
+        eprintln!("[windulator] MISSING import called: {name}");
+    }
+    0
+}
+
+unsafe fn alloc_missing_stub(name: String) -> u64 {
+    if STUB_PAGE.is_null() {
+        let p = mmap(core::ptr::null_mut(), 0x10000, 7 /* RWX */, 0x22 /* PRIVATE|ANON */, -1, 0);
+        if p == !0usize as *mut u8 || p.is_null() { return 0; }
+        STUB_PAGE = p;
+    }
+    let idx = MISSING.len();
+    MISSING.push(name);
+    if STUB_NEXT >= 2048 { return 0; }
+    let code = STUB_PAGE.add(STUB_NEXT * 32);
+    STUB_NEXT += 1;
+    // mov ecx, imm32  (Win64 first argument)
+    *code.add(0) = 0xb9;
+    core::ptr::write_unaligned(code.add(1) as *mut u32, idx as u32);
+    // mov rax, imm64 (dispatch)
+    *code.add(5) = 0x48; *code.add(6) = 0xb8;
+    let dispatch = missing_dispatch as usize as u64;
+    core::ptr::write_unaligned(code.add(7) as *mut u64, dispatch);
+    // jmp rax
+    *code.add(15) = 0xff; *code.add(16) = 0xe0;
+    code as u64
 }
 
 fn main() {
@@ -123,8 +190,10 @@ fn main() {
         match resolve_import(&tables, dll, name, ord, by_ord) {
             Some(a) => { bound += 1; Some(a) }
             None => {
-                unresolved.push(format!("{}!{}", dll, name.map(|s| s.to_string()).unwrap_or_else(|| format!("#{ord}"))));
-                None
+                let label = format!("{}!{}", dll, name.map(|s| s.to_string()).unwrap_or_else(|| format!("#{ord}")));
+                unresolved.push(label.clone());
+                let stub = unsafe { alloc_missing_stub(label) };
+                if stub != 0 { Some(stub) } else { None }
             }
         }
     }) {

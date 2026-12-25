@@ -12,3 +12,4 @@ windulator-loader = { path = "../loader" }
 windulator-peapi = { path = "../peapi" }
 windulator-kernel32 = { path = "../kernel32" }
 windulator-msvcrt = { path = "../msvcrt" }
+windulator-win32 = { path = "../win32" }
