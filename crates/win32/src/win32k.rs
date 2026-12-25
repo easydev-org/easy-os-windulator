@@ -147,11 +147,25 @@ impl K {
         }
     }
     fn composite_window(&mut self, hwnd: u64, ox: i32, oy: i32) {
-        let (visible, rect, dc_h, children, is_child) = match self.windows.get(&hwnd) {
-            Some(w) => (w.visible, w.rect, w.dc, w.children.clone(), w.parent != 0),
+        let (visible, rect, dc_h, children, is_child, cls, title) = match self.windows.get(&hwnd) {
+            Some(w) => (w.visible, w.rect, w.dc, w.children.clone(), w.parent != 0, w.class.clone(), w.title.clone()),
             None => return,
         };
         if !visible && !is_child { return; }
+        if let Some(dc_h) = dc_h {
+            if is_child {
+                if let Some(dc) = self.dcs.get_mut(&dc_h) {
+                    let bg = match cls.as_str() { "button" => 0x00d4d0c8, "edit" => 0x00ffffff, "static" => 0x00d4d0c8, _ => 0x00ffffff };
+                    for p in dc.px.iter_mut() { *p = bg; }
+                    if (cls == "button" || cls == "static") && !title.is_empty() {
+                        let (w, h) = (dc.w, dc.h);
+                        let tx = (w - (title.chars().count() as i32 * 8)) / 2;
+                        draw_text(dc, tx.max(4), (h - 8) / 2, &title, 0x000000, None, 1);
+                        if cls == "button" { rect_outline(dc, 0, 0, w, h, 0x000000, 1); }
+                    }
+                }
+            }
+        }
         if let Some(dc_h) = dc_h {
             let (cx, cy) = (rect.0 + ox, rect.1 + oy);
             let (w, h, px) = match self.dcs.get(&dc_h) { Some(d) => (d.w, d.h, d.px.clone()), None => (0, 0, vec![]) };
@@ -187,6 +201,7 @@ impl K {
 
 // ---- drawing primitives ----------------------------------------------------
 
+fn colref(c: u32) -> u32 { ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff) }
 fn plot(dc: &mut Dc, x: i32, y: i32, color: u32) {
     if x < 0 || y < 0 || x >= dc.w || y >= dc.h { return; }
     dc.px[(y * dc.w + x) as usize] = color & 0x00ff_ffff;
@@ -842,11 +857,11 @@ extern "win64" fn gdi_create_compatible_bitmap(dc: HDC, w: i32, h: i32) -> u64 {
 }
 extern "win64" fn gdi_create_solid_brush(color: u32) -> u64 {
     let mut g = k().lock().unwrap();
-    g.new_obj(GdiObj { kind: 1, color, width: 0, face: String::new() })
+    g.new_obj(GdiObj { kind: 1, color: colref(color), width: 0, face: String::new() })
 }
 extern "win64" fn gdi_create_pen(_style: i32, width: i32, color: u32) -> u64 {
     let mut g = k().lock().unwrap();
-    g.new_obj(GdiObj { kind: 2, color, width: width.max(1), face: String::new() })
+    g.new_obj(GdiObj { kind: 2, color: colref(color), width: width.max(1), face: String::new() })
 }
 extern "win64" fn gdi_create_font_w(_h: i32, _w: i32, _e: i32, _o: i32, _weight: i32, _i: u32, _u: u32, _s: u32, _cs: u32, _op: u32, _cp: u32, _q: u32, _p: u32, face: *const u16) -> u64 {
     let f = win64_wstr(face);
@@ -894,11 +909,11 @@ extern "win64" fn gdi_text_out_w(dc: HDC, x: i32, y: i32, text: *const u16, len:
 }
 extern "win64" fn gdi_set_text_color(dc: HDC, color: u32) -> u32 {
     let mut g = k().lock().unwrap();
-    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_color; d.text_color = color & 0xffffff; o } else { 0 }
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_color; d.text_color = colref(color); o } else { 0 }
 }
 extern "win64" fn gdi_set_bk_color(dc: HDC, color: u32) -> u32 {
     let mut g = k().lock().unwrap();
-    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.bk_color; d.bk_color = color & 0xffffff; o } else { 0 }
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.bk_color; d.bk_color = colref(color); o } else { 0 }
 }
 extern "win64" fn gdi_set_bk_mode(dc: HDC, mode: i32) -> i32 {
     let mut g = k().lock().unwrap();
