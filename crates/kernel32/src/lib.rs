@@ -1108,6 +1108,107 @@ extern "win64" fn k32_open_process(_access: DWORD, _inherit: BOOL, _pid: DWORD) 
 extern "win64" fn k32_get_thread_context(_h: HANDLE, _ctx: *mut c_void) -> BOOL { FALSE }
 extern "win64" fn k32_set_thread_context(_h: HANDLE, _ctx: *const c_void) -> BOOL { FALSE }
 
+
+// ---- console / process / volume / console-info breadth (phase 3) -------------
+extern "win64" fn k32_are_file_apis_ansi() -> BOOL { TRUE }
+extern "win64" fn k32_get_acp() -> UINT { 0 }
+extern "win64" fn k32_get_console_cp() -> UINT { 0 }
+extern "win64" fn k32_get_console_output_cp() -> UINT { 0 }
+extern "win64" fn k32_get_console_window() -> HWND { 0 as HWND }
+extern "win64" fn k32_get_console_title_a(buf: LPSTR, size: DWORD) -> DWORD {
+    if buf.is_null() || size == 0 { return 0; }
+    let s = b"windulator";
+    let n = s.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as DWORD
+}
+extern "win64" fn k32_create_console_screen_buffer(_access: DWORD, _share: DWORD, _sa: *mut c_void) -> HANDLE { 0x101 as HANDLE }
+extern "win64" fn k32_set_error_mode(_mode: UINT) -> UINT { 0 }
+extern "win64" fn k32_generate_console_ctrl_event(_ev: DWORD, _group: DWORD) -> BOOL { TRUE }
+extern "win64" fn k32_fill_console_output_character(_h: HANDLE, _ch: u16, _len: DWORD, _cell: *mut u32, _written: *mut DWORD) -> BOOL { TRUE }
+extern "win64" fn k32_fill_console_output_attribute(_h: HANDLE, _attr: u16, _len: DWORD, _cell: *mut u32, _written: *mut DWORD) -> BOOL { TRUE }
+extern "win64" fn k32_create_pipe(read: *mut HANDLE, write: *mut HANDLE, _sa: *mut c_void, _size: DWORD) -> BOOL {
+    // Host pipe via libc pipe(2).
+    extern "C" { fn pipe(fds: *mut i32) -> i32; }
+    let mut fds = [0i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 { set_last_error(8); return FALSE; }
+    unsafe {
+        if FILES.is_none() { FILES = Some(Map2::new()); }
+        let f = FILES.as_mut().unwrap();
+        let rh = fds[0] as u64 + 0x10000; let wh = fds[1] as u64 + 0x10000;
+        f.insert(rh, fds[0]); f.insert(wh, fds[1]);
+        if !read.is_null() { *read = rh as HANDLE; }
+        if !write.is_null() { *write = wh as HANDLE; }
+    }
+    TRUE
+}
+extern "win64" fn k32_create_named_pipe_a(_name: LPCSTR, _mode: DWORD, _pmode: DWORD, _max: DWORD, _out: DWORD, _in: DWORD, _timeout: DWORD, _sa: *mut c_void) -> HANDLE { new_sync(7) }
+extern "win64" fn k32_get_disk_free_space_ex_a(_path: LPCSTR, _avail: *mut u64, _total: *mut u64, _free: *mut u64) -> BOOL {
+    if !_total.is_null() { unsafe { *_total = 100u64 << 30; } }
+    if !_free.is_null() { unsafe { *_free = 50u64 << 30; } }
+    if !_avail.is_null() { unsafe { *_avail = 50u64 << 30; } }
+    TRUE
+}
+extern "win64" fn k32_get_disk_free_space_ex_w(_path: LPCWSTR, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL {
+    k32_get_disk_free_space_ex_a(core::ptr::null(), avail, total, free)
+}
+extern "win64" fn k32_get_drive_type_a(_root: LPCSTR) -> UINT { 3 /* DRIVE_FIXED */ }
+extern "win64" fn k32_get_compressed_file_size_a(_path: LPCSTR, hi: *mut DWORD) -> DWORD { if !hi.is_null() { unsafe { *hi = 0; } } 0 }
+extern "win64" fn k32_find_first_volume_a(_buf: LPSTR, size: DWORD) -> HANDLE {
+    if _buf.is_null() || size < 8 { return 0xffffffffu64 as HANDLE; }
+    let s = b"C:\\\0";
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), _buf, 5); }
+    0x4444 as HANDLE
+}
+extern "win64" fn k32_find_first_volume_w(_buf: LPWSTR, size: DWORD) -> HANDLE {
+    if _buf.is_null() || size < 8 { return 0xffffffffu64 as HANDLE; }
+    let s: [u16; 4] = [b'C' as u16, b':' as u16, 92, 0];
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), _buf, 4); }
+    0x4444 as HANDLE
+}
+extern "win64" fn k32_find_next_volume_a(_h: HANDLE, _buf: LPSTR, _size: DWORD) -> BOOL { set_last_error(18); FALSE }
+extern "win64" fn k32_find_next_volume_w(_h: HANDLE, _buf: LPWSTR, _size: DWORD) -> BOOL { set_last_error(18); FALSE }
+extern "win64" fn k32_find_volume_close(_h: HANDLE) -> BOOL { TRUE }
+extern "win64" fn k32_create_process_a(_app: LPCSTR, _cmd: LPSTR, _pa: *mut c_void, _ta: *mut c_void, _inherit: BOOL, _flags: DWORD, _env: *mut c_void, _cwd: LPCSTR, _si: *mut c_void, _pi: *mut u8) -> BOOL {
+    if !_pi.is_null() { unsafe { for i in 0..16 { *_pi.add(i) = 0; } } }
+    FALSE
+}
+extern "win64" fn k32_create_process_w(_app: LPCWSTR, _cmd: LPWSTR, _pa: *mut c_void, _ta: *mut c_void, _inherit: BOOL, _flags: DWORD, _env: *mut c_void, _cwd: LPCWSTR, _si: *mut c_void, _pi: *mut u8) -> BOOL {
+    if !_pi.is_null() { unsafe { for i in 0..16 { *_pi.add(i) = 0; } } }
+    FALSE
+}
+extern "win64" fn k32_create_remote_thread(_p: HANDLE, _sa: *mut c_void, _stack: usize, _start: usize, _param: *mut c_void, _flags: DWORD, _tid: *mut DWORD) -> HANDLE { core::ptr::null_mut() }
+extern "win64" fn k32_device_io_control(_h: HANDLE, _code: DWORD, _in: *mut c_void, _inlen: DWORD, _out: *mut c_void, _outlen: DWORD, _ret: *mut DWORD, _ov: *mut c_void) -> BOOL { FALSE }
+extern "win64" fn k32_get_environ_w(name: LPCWSTR, buf: LPWSTR, size: DWORD) -> DWORD {
+    let n = unsafe { wstr_to_string(name) };
+    match std::env::var(&n) {
+        Ok(v) => { let w: Vec<u16> = v.encode_utf16().collect(); if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; } unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; } w.len() as DWORD }
+        Err(_) => { set_last_error(203); 0 }
+    }
+}
+
+
+extern "win64" fn k32_load_library_ex_a(name: LPCSTR, _h: HANDLE, _flags: DWORD) -> HMODULE { k32_load_library_a(name) }
+extern "win64" fn k32_load_library_ex_w(name: LPCWSTR, _h: HANDLE, _flags: DWORD) -> HMODULE { k32_load_library_w(name) }
+extern "win64" fn k32_get_system_directory_a(buf: LPSTR, size: UINT) -> UINT {
+    let s = b"C:\\Windows\\System32";
+    if buf.is_null() || size as usize <= s.len() { return (s.len() + 1) as UINT; }
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len()); *buf.add(s.len()) = 0; }
+    s.len() as UINT
+}
+extern "win64" fn k32_get_windows_directory_a(buf: LPSTR, size: UINT) -> UINT {
+    let s = b"C:\\Windows";
+    if buf.is_null() || size as usize <= s.len() { return (s.len() + 1) as UINT; }
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len()); *buf.add(s.len()) = 0; }
+    s.len() as UINT
+}
+extern "win64" fn k32_get_system_directory_w(buf: LPWSTR, size: UINT) -> UINT {
+    let w: Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
+    if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as UINT; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+    w.len() as UINT
+}
+
 pub fn extra_exports() -> Vec<(&'static str, usize)> {
     vec![
         ("GetModuleHandleA", k32_get_module_handle_a as usize),
@@ -1233,6 +1334,37 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("WriteConsoleA", k32_write_console_a as usize),
         ("SetEnvironmentVariableW", k32_set_environment_variable_w as usize),
         ("GetCPInfo", k32_get_cp_info as usize),
+        ("AreFileApisANSI", k32_are_file_apis_ansi as usize),
+        ("GetACP", k32_get_acp as usize), ("GetConsoleCP", k32_get_console_cp as usize),
+        ("GetConsoleOutputCP", k32_get_console_output_cp as usize),
+        ("GetConsoleWindow", k32_get_console_window as usize),
+        ("GetConsoleTitleA", k32_get_console_title_a as usize),
+        ("CreateConsoleScreenBuffer", k32_create_console_screen_buffer as usize),
+        ("SetErrorMode", k32_set_error_mode as usize),
+        ("GenerateConsoleCtrlEvent", k32_generate_console_ctrl_event as usize),
+        ("FillConsoleOutputCharacterA", k32_fill_console_output_character as usize),
+        ("FillConsoleOutputAttribute", k32_fill_console_output_attribute as usize),
+        ("CreatePipe", k32_create_pipe as usize),
+        ("CreateNamedPipeA", k32_create_named_pipe_a as usize),
+        ("GetDiskFreeSpaceExA", k32_get_disk_free_space_ex_a as usize),
+        ("GetDiskFreeSpaceExW", k32_get_disk_free_space_ex_w as usize),
+        ("GetDriveTypeA", k32_get_drive_type_a as usize),
+        ("GetCompressedFileSizeA", k32_get_compressed_file_size_a as usize),
+        ("FindFirstVolumeA", k32_find_first_volume_a as usize),
+        ("FindFirstVolumeW", k32_find_first_volume_w as usize),
+        ("FindNextVolumeA", k32_find_next_volume_a as usize),
+        ("FindNextVolumeW", k32_find_next_volume_w as usize),
+        ("FindVolumeClose", k32_find_volume_close as usize),
+        ("CreateProcessA", k32_create_process_a as usize),
+        ("CreateProcessW", k32_create_process_w as usize),
+        ("CreateRemoteThread", k32_create_remote_thread as usize),
+        ("DeviceIoControl", k32_device_io_control as usize),
+        ("GetEnvironmentVariableW", k32_get_environ_w as usize),
+        ("LoadLibraryExA", k32_load_library_ex_a as usize),
+        ("LoadLibraryExW", k32_load_library_ex_w as usize),
+        ("GetSystemDirectoryA", k32_get_system_directory_a as usize),
+        ("GetWindowsDirectoryA", k32_get_windows_directory_a as usize),
+        ("GetSystemDirectoryW", k32_get_system_directory_w as usize),
         ("GetProcessAffinityMask", k32_get_process_affinity_mask as usize),
         ("SetProcessAffinityMask", k32_set_process_affinity_mask as usize),
         ("GetThreadPriority", k32_get_thread_priority as usize),

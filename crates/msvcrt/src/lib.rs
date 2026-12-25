@@ -45,6 +45,10 @@ pub static mut _fmode: i32 = 0;
 pub static mut _commode: i32 = 0;
 #[no_mangle]
 pub static mut __initenv: *mut *mut i8 = core::ptr::null_mut();
+#[no_mangle]
+pub static mut _environ: *mut *mut i8 = core::ptr::null_mut();
+#[no_mangle]
+pub static mut _wenviron: *mut *mut u16 = core::ptr::null_mut();
 
 static mut ERRNO: i32 = 0;
 static mut DOSERRNO: u32 = 0;
@@ -91,6 +95,7 @@ fn ensure_args() {
         ENVP_STORE = envp;
         ENVP_PTR = ENVP_STORE.as_mut_ptr();
         __initenv = ENVP_PTR;
+        _environ = ENVP_PTR;
         // wide argv/environ
         let mut wargv: Vec<*mut u16> = args.iter().map(|a| { let mut w: Vec<u16> = a.encode_utf16().chain(Some(0)).collect(); let p = w.as_mut_ptr(); core::mem::forget(w); p }).collect();
         wargv.push(core::ptr::null_mut());
@@ -100,6 +105,7 @@ fn ensure_args() {
         wenvp.push(core::ptr::null_mut());
         WENVP_STORE = wenvp;
         WENVP_PTR = WENVP_STORE.as_mut_ptr();
+        _wenviron = WENVP_PTR;
     }
 }
 
@@ -1739,6 +1745,50 @@ core::arch::global_asm!(
 );
 extern "C" { fn win_wprintf(); fn win_fwprintf(); }
 
+
+// ---- _vscprintf / _vsnprintf (va_list forms) ------------------------------
+#[no_mangle]
+extern "win64" fn rt_vscprintf(fmt: *const u8, va: *const u64) -> i32 {
+    let f = unsafe { read_cstr(fmt) };
+    let mut r = VaReader { p: va };
+    let mut out = OutBuf { bytes: Vec::new(), limit: usize::MAX };
+    format_printf(&f, &mut r, &mut out);
+    out.bytes.len() as i32
+}
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".globl win_vscprintf",
+    "win_vscprintf:",
+    "mov [rsp+8], rcx",
+    "mov [rsp+16], rdx",
+    "sub rsp, 0x28",
+    "mov rcx, [rsp+0x30]",
+    "mov rdx, [rsp+0x38]",
+    "call rt_vscprintf",
+    "add rsp, 0x28",
+    "ret",
+);
+extern "C" { fn win_vscprintf(); }
+
+
+// ---- _filbuf / _chdir / _vsnprintf (phase 3, busybox) -----------------------
+#[no_mangle]
+pub extern "win64" fn crt_filbuf(f: *mut c_void) -> i32 {
+    let mut b = 0u8;
+    if crt_fread(&mut b, 1, 1, f) == 1 { b as i32 } else { -1 }
+}
+#[no_mangle]
+pub extern "win64" fn crt_chdir(path: *const u8) -> i32 {
+    let p = win_path(&unsafe { read_cstr(path) });
+    match std::env::set_current_dir(p) { Ok(_) => 0, Err(_) => { unsafe { ERRNO = 2; } -1 } }
+}
+#[no_mangle]
+pub extern "win64" fn crt_wchdir(path: *const u16) -> i32 {
+    let s = wstr_to_string(path);
+    let mut b = s.into_bytes(); b.push(0);
+    crt_chdir(b.as_ptr())
+}
+
 pub fn init() { init_locale(); ensure_args(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -1935,6 +1985,8 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("putwchar", crt_putwc as usize), ("fputws", crt_fputws as usize),
         ("_fputws", crt_fputws as usize), ("putws", crt_putws as usize),
         ("fputwc_s", crt_fputwc_s as usize),
+        ("_vscprintf", win_vscprintf as usize),
+        ("_filbuf", crt_filbuf as usize), ("_chdir", crt_chdir as usize), ("_wchdir", crt_wchdir as usize),
         ("_beginthreadex", crt_beginthreadex as usize),
         ("_endthreadex", crt_endthreadex as usize),
         ("_byteswap_ushort", crt_byteswap_ushort as usize),
@@ -1962,6 +2014,8 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("_fmode", core::ptr::addr_of_mut!(_fmode) as usize),
         ("_commode", core::ptr::addr_of_mut!(_commode) as usize),
         ("__initenv", core::ptr::addr_of_mut!(__initenv) as usize),
+        ("_environ", core::ptr::addr_of_mut!(_environ) as usize),
+        ("_wenviron", core::ptr::addr_of_mut!(_wenviron) as usize),
     ]
 }
 
