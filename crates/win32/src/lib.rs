@@ -13,6 +13,9 @@ pub mod seh;
 pub mod dllmgr;
 pub mod win32k;
 pub mod scm;
+pub mod seh_bridge {
+    extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
+}
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -1117,33 +1120,50 @@ extern "win64" fn k32_get_disk_free_space_w(_root: LPCWSTR, spc: *mut u32, bps: 
 
 // ---- oleaut32 (phase 4): BSTR/VARIANT basics --------------------------------
 fn bstr_alloc_from_wide(p: *const u16, len: usize) -> *mut u8 {
-    // BSTR layout: 4-byte byte-length prefix, UTF-16 data, NUL.
     let bytes = len * 2;
-    let mut v: Vec<u8> = vec![0u8; 4 + bytes + 2];
-    v[0..4].copy_from_slice(&(bytes as u32).to_le_bytes());
-    for i in 0..len { let c = unsafe { *p.add(i) }; v[4 + i * 2..4 + i * 2 + 2].copy_from_slice(&c.to_le_bytes()); }
-    let ptr = v.as_mut_ptr();
-    core::mem::forget(v);
-    unsafe { ptr.add(4) }
+    unsafe {
+        let base = crate::seh_bridge::crt_malloc(bytes + 8) as *mut u8;
+        if base.is_null() { return core::ptr::null_mut(); }
+        core::ptr::write_bytes(base, 0, bytes + 8);
+        *(base as *mut u32) = bytes as u32;
+        if !p.is_null() {
+            for i in 0..len {
+                let c = *p.add(i);
+                core::ptr::copy_nonoverlapping(c.to_le_bytes().as_ptr(), base.add(4 + i * 2), 2);
+            }
+        }
+        base.add(4)
+    }
 }
 extern "win64" fn ole_sys_alloc_string(psz: *const u16) -> *mut u8 {
     let mut n = 0usize; if !psz.is_null() { unsafe { while *psz.add(n) != 0 { n += 1; } } }
     bstr_alloc_from_wide(psz, n)
 }
 extern "win64" fn ole_sys_alloc_string_len(psz: *const u16, len: u32) -> *mut u8 {
-    bstr_alloc_from_wide(psz, if psz.is_null() { 0 } else { len as usize })
+    // SysAllocStringLen(NULL, len) allocates an uninitialised (zeroed here)
+    // BSTR of `len` wide chars + terminating NUL.
+    bstr_alloc_from_wide(psz, len as usize)
 }
 extern "win64" fn ole_sys_free_string(bstr: *mut u8) {
     if bstr.is_null() { return; }
-    unsafe {
-        let base = bstr.sub(4);
-        let bytes = u32::from_le_bytes([*base, *base.add(1), *base.add(2), *base.add(3)]) as usize;
-        drop(Vec::from_raw_parts(base, 4 + bytes + 2, 4 + bytes + 2));
-    }
+    unsafe { crate::seh_bridge::crt_free(bstr.sub(4)); }
 }
 extern "win64" fn ole_sys_string_len(bstr: *const u8) -> u32 {
     if bstr.is_null() { return 0; }
     unsafe { let base = bstr.sub(4); u32::from_le_bytes([*base, *base.add(1), *base.add(2), *base.add(3)]) / 2 }
+}
+extern "win64" fn ole_sys_alloc_string_byte_len(psz: *const u8, len: u32) -> *mut u8 {
+    let bytes = len as usize;
+    unsafe {
+        let base = crate::seh_bridge::crt_malloc(bytes + 8) as *mut u8;
+        if base.is_null() { return core::ptr::null_mut(); }
+        core::ptr::write_bytes(base, 0, bytes + 8);
+        *(base as *mut u32) = bytes as u32;
+        if !psz.is_null() && bytes > 0 {
+            core::ptr::copy_nonoverlapping(psz, base.add(4), bytes);
+        }
+        base.add(4)
+    }
 }
 extern "win64" fn ole_sys_string_byte_len(bstr: *const u8) -> u32 {
     if bstr.is_null() { return 0; }
@@ -1211,49 +1231,6 @@ extern "win64" fn crt_xcpt_filter(_code: u32, _ep: *mut c_void) -> i32 { 1 }
 #[export_name = "crt_terminate_impl"]
 extern "win64" fn crt_terminate() -> ! { eprintln!("terminate called"); std::process::abort(); }
 extern "win64" fn crt_type_info_dtor(_this: *mut c_void) {}
-#[no_mangle]
-#[export_name = "crt_throw_exception_impl"]
-extern "win64" fn crt_cxx_throw_exception(_obj: *mut c_void, info: *mut c_void) -> ! {
-    // ThrowInfo (x64, RVAs): attributes(4), pmfnUnwind(4), pForwardCompat(4),
-    // pCatchableTypeArray(4).  CatchableTypeArray: count, CatchableType*[];
-    // CatchableType: properties(4), pType(4) -> TypeDescriptor { vftable(8),
-    // spare(8), name[] inline }.  Everything is image-relative.
-    let mut desc = String::new();
-    let base = crate::dllmgr::find_module_by_addr(info as u64).map(|m| m.base).unwrap_or(0);
-    unsafe {
-        if !info.is_null() && base != 0 {
-            let cat_rva = *((info as *const u8).add(12) as *const u32) as u64;
-            if cat_rva != 0 {
-                let catchable = (base + cat_rva) as *const u8;
-                let count = *(catchable as *const u32) as usize;
-                if count > 0 && count < 256 {
-                    let ct_rva = *((catchable as *const u8).add(4) as *const u32) as u64;
-                    if ct_rva != 0 {
-                        let ct = (base + ct_rva) as *const u8;
-                        let td_rva = *(ct.add(4) as *const u32) as u64;
-                        if td_rva != 0 {
-                            let cname = (base + td_rva + 16) as *const u8;
-                            let mut n = 0usize;
-                            while n < 512 && *cname.add(n) != 0 { n += 1; }
-                            desc = String::from_utf8_lossy(core::slice::from_raw_parts(cname, n)).into_owned();
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // 7-Zip catches this at top level and reports "cannot open the file as archive".
-    // If the throw is the expected CMessagePathException and WINDULATOR_SOFT_CXX is
-    // set, let the caller continue by returning a sentinel? _CxxThrowException is
-    // noreturn, so emulate a terminate only when verbose.
-    eprintln!("[windulator] _CxxThrowException type={desc} (unimplemented MSVC C++ personality)");
-    std::process::abort();
-}
-
-#[no_mangle]
-#[export_name = "crt_cxx_frame_handler3_impl"]
-extern "win64" fn crt_cxx_frame_handler3(_rec: *mut c_void, _frame: u64, _ctx: *mut c_void, _disp: *mut c_void) -> i32 { 0 }
-
 fn table(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
@@ -1364,6 +1341,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("SysFreeString", ole_sys_free_string as usize),
         ("SysStringLen", ole_sys_string_len as usize),
         ("SysStringByteLen", ole_sys_string_byte_len as usize),
+        ("SysAllocStringByteLen", ole_sys_alloc_string_byte_len as usize),
         ("VariantInit", ole_variant_init as usize),
         ("VariantClear", ole_variant_clear as usize),
         ("VariantCopy", ole_variant_copy as usize),
@@ -1373,7 +1351,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     ]);
     // Ordinals used by 7-Zip's OLEAUT32 imports (from oleaut32.spec):
     for (ord, name) in [(2u16, "SysAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"),
-                        (7, "SysStringLen"), (9, "VariantClear"), (10, "VariantCopy"), (149, "SysStringByteLen")] {
+                        (7, "SysStringLen"), (9, "VariantClear"), (10, "VariantCopy"), (149, "SysStringByteLen"), (150, "SysAllocStringByteLen")] {
         if let Some(a) = ole.get(name).copied() { ole.insert(format!("#{ord}"), a); }
     }
     dlls.insert("oleaut32.dll".into(), ole);

@@ -28,6 +28,7 @@ struct Manager {
     resolver: Option<SymbolResolver>,
     search_dirs: Vec<String>,
     stubs: HashMap<String, u64>,
+    stub_labels: Vec<String>,
     stub_page: usize,
     stub_next: usize,
     exe_path: String,
@@ -38,7 +39,7 @@ static MANAGER: OnceLock<Mutex<Manager>> = OnceLock::new();
 fn manager() -> &'static Mutex<Manager> {
     MANAGER.get_or_init(|| Mutex::new(Manager {
         modules: Vec::new(), resolver: None, search_dirs: Vec::new(),
-        stubs: HashMap::new(), stub_page: 0, stub_next: 0, exe_path: String::new(),
+        stubs: HashMap::new(), stub_labels: Vec::new(), stub_page: 0, stub_next: 0, exe_path: String::new(),
     }))
 }
 
@@ -362,14 +363,17 @@ fn alloc_stub(label: &str) -> u64 {
         core::ptr::write_unaligned(code.add(7) as *mut u64, handler as usize as u64);
         *code.add(15) = 0xff; *code.add(16) = 0xe0;
         let addr = code as u64;
+        m.stub_labels.push(label.to_string());
         m.stubs.insert(label.to_string(), addr);
         addr
     }
 }
 
-extern "win64" fn missing_stub_handler(_idx: u32) -> u64 {
+extern "win64" fn missing_stub_handler(idx: u32) -> u64 {
     if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
-        eprintln!("[windulator] missing DLL import called (via dllmgr)");
+        let n = idx.wrapping_sub(0x7fff_0000) as usize;
+        let label = { let m = manager().lock().unwrap(); m.stub_labels.get(n).cloned().unwrap_or_default() };
+        eprintln!("[windulator] missing DLL import called (via dllmgr): {label}");
     }
     0
 }

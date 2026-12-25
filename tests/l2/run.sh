@@ -77,6 +77,37 @@ else
   echo "SKIP busybox (not present)"
 fi
 
+# 7-Zip 24.09 (MSVC build, loads 7z.dll): MSVC C++ exception personality
+# (__CxxFrameHandler FuncInfo/try-map/RTTI + RtlUnwindEx consolidate),
+# oleaut32 BSTR/VARIANT, real file APIs.
+SZ7_EXE="${SZ7_EXE:-/tmp/x64ex/7z.exe}"
+SZ7_LIB="${SZ7_LIB:-/tmp/x64ex}"
+if [ -f "$SZ7_EXE" ] && [ -f "$SZ7_LIB/7z.dll" ]; then
+  work="$(mktemp -d /tmp/windulator_7z.XXXXXX)"
+  printf 'hello 7zip\n' > "$work/a.txt"
+  printf 'second line\n' > "$work/b.txt"
+  ( cd "$work" && 7z a test.7z a.txt b.txt >/dev/null 2>&1 )
+  zinfo="$(WINDULATOR_LIBPATH="$SZ7_LIB" "$RT" "$SZ7_EXE" i 2>/dev/null | grep -m1 '^7-Zip ')"
+  echo "7z version: $zinfo"
+  echo "$zinfo" | grep -q '^7-Zip 24\.' || ok=0
+  zt="$(cd "$work" && WINDULATOR_LIBPATH="$SZ7_LIB" "$RT" "$SZ7_EXE" t test.7z 2>/dev/null || true)"
+  echo "$zt" | grep -q 'Everything is Ok' || ok=0
+  zl="$(cd "$work" && WINDULATOR_LIBPATH="$SZ7_LIB" "$RT" "$SZ7_EXE" l test.7z 2>/dev/null || true)"
+  echo "$zl" | grep -q 'a.txt' || ok=0
+  echo "$zl" | grep -q 'b.txt' || ok=0
+  mkdir -p "$work/out"
+  ( cd "$work" && WINDULATOR_LIBPATH="$SZ7_LIB" "$RT" "$SZ7_EXE" x test.7z -oout -y >/dev/null 2>&1 || true )
+  if [ -f "$work/out/a.txt" ] && [ -f "$work/out/b.txt" ] \
+     && [ "$(cat "$work/out/a.txt")" = "hello 7zip" ] && [ "$(cat "$work/out/b.txt")" = "second line" ]; then
+    echo "7z extract: a.txt/b.txt contents match"
+  else
+    echo "7z extract FAILED"; ok=0
+  fi
+  rm -rf "$work"
+else
+  echo "SKIP 7z (not present)"
+fi
+
 if [ "$ok" -eq 1 ]; then
   echo "L2_APPS_PASS"
 else

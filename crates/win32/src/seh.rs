@@ -217,7 +217,9 @@ pub fn parse_unwind_info(base: u64, rva: u32) -> Option<UnwindInfo> {
             };
             let mut arg: u32 = 0;
             if slots == 1 {
-                arg = *p.add(off + 2) as u32;
+                // UWOP_ALLOC_LARGE(info=0): u16 scaled by 8; SAVE_NONVOL/SIMD:
+                // u16 scaled by 8/16.
+                arg = *(p.add(off + 2) as *const u16) as u32;
             } else if slots == 2 {
                 arg = *(p.add(off + 2) as *const u32);
             }
@@ -305,10 +307,10 @@ fn apply_unwind_codes(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset: Opti
         };
         frame = fp.wrapping_sub((ui.frame_offset as u64) * 16);
     }
+    // UNWIND_CODE entries are sorted by descending prolog offset; replay them
+    // in array order (from the last prolog operation backwards).
     let n = ui.codes.len();
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
+    for i in 0..n {
         let c = ui.codes[i];
         if let Some(off) = in_prolog_offset {
             if c.code_offset > off { continue; }
@@ -434,12 +436,23 @@ pub extern "win64" fn crt_rtl_delete_function_table(_table: *const RuntimeFuncti
 // so a non-returning handler path is expected there.
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ExceptionRecord {
     pub code: u32, pub flags: u32, pub record: *mut ExceptionRecord, pub address: *mut c_void,
     pub num_params: u32, pub _pad: u32, pub info: [u64; 15],
 }
 
 static VECTORED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+thread_local! {
+    /// Context captured at the throw site (after ReleaseException return addr)
+    /// used by RtlUnwindEx when called from the MSVC C++ personality.
+    static ORIG_EXC: std::cell::RefCell<Option<(Context, ExceptionRecord)>> = const { std::cell::RefCell::new(None) };
+    static RETHROW_REC: std::cell::RefCell<Option<ExceptionRecord>> = const { std::cell::RefCell::new(None) };
+    /// Throw-site register state captured by the naked `_CxxThrowException`
+    /// thunk (guest RIP/RSP/callee-saved registers).
+    static PENDING_RAISE: std::cell::RefCell<Option<SavedRegs>> = const { std::cell::RefCell::new(None) };
+}
+
 
 #[no_mangle]
 pub extern "win64" fn crt_rtl_add_vectored_exception_handler(first: u32, handler: usize) -> *mut c_void {
@@ -477,7 +490,24 @@ unsafe fn call_win64_handler(h: usize, a0: u64, a1: u64, a2: u64, a3: u64) -> i3
 
 #[no_mangle]
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SavedRegs { pub rip: u64, pub rsp: u64, pub rbx: u64, pub rbp: u64, pub rsi: u64, pub rdi: u64, pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64 }
+
+/// Called by the naked `_CxxThrowException` thunk with the guest throw-site
+/// registers; raises CXX_EXCEPTION from that context.
+#[no_mangle]
+#[export_name = "crt_throw_from_site"]
+pub unsafe extern "win64" fn crt_throw_from_site(object: *mut c_void, throw_info: *mut c_void, site: *const SavedRegs) -> ! {
+    PENDING_RAISE.with(|p| *p.borrow_mut() = Some(*site));
+    let base = crate::dllmgr::find_module_by_addr(throw_info as u64).map(|m| m.base).unwrap_or(0);
+    let args: [u64; 4] = [0x1993_0520, object as u64, throw_info as u64, base];
+    if std::env::var_os("WINDULATOR_SEH_DEBUG").is_some() {
+        let st = &*site;
+        eprintln!("[cxx] _CxxThrowException obj={object:p} info={throw_info:p} site_rip={:#x} site_rsp={:#x}", st.rip, st.rsp);
+    }
+    crt_raise_exception(CXX_EXCEPTION_CODE, 1, 4, args.as_ptr());
+    loop {}
+}
 
 #[no_mangle]
 #[unsafe(naked)]
@@ -510,7 +540,15 @@ pub unsafe extern "win64" fn crt_raise_exception(code: u32, flags: u32, nargs: u
 }
 
 unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32, args: *const u64, saved: *const SavedRegs) -> ! {
-    let sr = &*saved;
+    // If the exception was raised from the naked `_CxxThrowException` thunk,
+    // use the captured guest throw-site context instead of our own stack.
+    let pending = PENDING_RAISE.with(|p| p.borrow_mut().take());
+    let saved_copy: SavedRegs;
+    let saved = match pending {
+        Some(pr) => { saved_copy = pr; &saved_copy }
+        None => &*saved,
+    };
+    let sr = saved;
     let rip_v = sr.rip;
     let rsp_v = sr.rsp;
     let mut er = ExceptionRecord {
@@ -527,6 +565,7 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
     ctx.rbx = sr.rbx; ctx.rbp = sr.rbp; ctx.rsi = sr.rsi; ctx.rdi = sr.rdi;
     ctx.r12 = sr.r12; ctx.r13 = sr.r13; ctx.r14 = sr.r14; ctx.r15 = sr.r15;
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    ORIG_EXC.with(|c| *c.borrow_mut() = Some((ctx, er)));
 
     // Phase 1: walk frames from the raising PC outward, calling each frame's
     // language-specific handler.  A handler that finds a catcher normally
@@ -685,7 +724,18 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
     // must unwind that program chain, not the dispatcher's own Rust stack
     // (which has no Windows unwind metadata).  When Context is supplied, start
     // from it; its Rip/Rsp may already have been updated by a prior phase.
-    if args.context != 0 {
+    let consolidate = (*er).code == 0xC000_0027; // STATUS_UNWIND_CONSOLIDATE
+    if consolidate {
+        // C++ personality found a catch and is unwinding from the original
+        // throw site to the catcher frame so intermediate frames run their
+        // local unwind handlers (destructors).
+        ORIG_EXC.with(|c| {
+            if let Some((oc, _)) = *c.borrow() {
+                cur = oc;
+                cur.context_flags = CONTEXT_FULL;
+            }
+        });
+    } else if args.context != 0 {
         let c = &*(args.context as *const Context);
         if c.rip != 0 && c.rsp != 0 {
             cur = *c;
@@ -729,7 +779,14 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
         cur = next;
     }
     cur.rax = retval;
-    if target_ip != 0 { cur.rip = target_ip; }
+    if consolidate && (*er).num_params >= 1 && (*er).info[0] != 0 {
+        // STATUS_UNWIND_CONSOLIDATE: call the callback (MSVC's call_catch_block)
+        // on the target frame; its return value is the continuation address.
+        let cb: extern "win64" fn(*mut ExceptionRecord) -> u64 = core::mem::transmute((*er).info[0] as usize);
+        let cont = cb(er);
+        if debug { eprintln!("[seh] consolidate callback -> continuation {cont:#x} rsp={:#x}", cur.rsp); }
+        cur.rip = cont;
+    } else if target_ip != 0 { cur.rip = target_ip; }
     if debug { eprintln!("[seh] RtlUnwindEx resume rip={:#x} rsp={:#x} rax={:#x} rdx={:#x}", cur.rip, cur.rsp, cur.rax, cur.rdx); }
     restore_context(&cur)
 }
@@ -889,6 +946,366 @@ pub unsafe extern "win64" fn crt_c_specific_handler(
     0
 }
 
+// ---- MSVC C++ exception personality (__CxxFrameHandler3/4) -----------------
+//
+// On x64 MSVC uses an RVA-based FuncInfo:
+//   { magic, unwind_count, unwind_table, try_count, try_map,
+//     ipmap_count, ipmap, unwind_help, [expect_list, flags] }
+// with TryBlockMapEntry { start_level, end_level, catch_level, catch_count,
+// catch_map_rva } (20 bytes), CatchBlock { flags, type_desc_rva, offset,
+// handler_rva, frame_offset } (20 bytes), UnwindMapEntry { prev, handler_rva },
+// IPMapEntry { ip, state }.  ThrowInfo { flags, destructor, custom_handler,
+// type_info_table } is the CXX_EXCEPTION params[2]; its fields are RVAs
+// relative to params[3] (the throwing module's image base).
+
+const CXX_EXCEPTION_CODE: u32 = 0xE06D_7363;
+const STATUS_UNWIND_CONSOLIDATE: u32 = 0xC000_0027;
+
+#[derive(Clone, Copy)]
+struct FuncInfo {
+    magic: u32, unwind_count: u32, unwind_table: u64, try_count: u32, try_map: u64,
+    ipmap_count: u32, ipmap: u64, unwind_help: i32,
+}
+
+unsafe fn read_func_info(p: *const u8) -> FuncInfo {
+    let g = |off: usize| *(p.add(off) as *const u32);
+    FuncInfo {
+        magic: g(0), unwind_count: g(4), unwind_table: g(8) as u64, try_count: g(12),
+        try_map: g(16) as u64, ipmap_count: g(20), ipmap: g(24) as u64,
+        unwind_help: g(28) as i32,
+    }
+}
+unsafe fn u32_at(base: u64, rva: u64) -> u32 { *((base + rva) as *const u32) }
+unsafe fn i32_at(base: u64, rva: u64) -> i32 { *((base + rva) as *const i32) }
+unsafe fn u64_at(base: u64, rva: u64) -> u64 { *((base + rva) as *const u64) }
+
+/// TypeDescriptor name (the mangled name lives inline at +16 after vftable and
+/// spare pointer).
+unsafe fn type_desc_name(td: u64) -> Option<String> {
+    if td == 0 { return None; }
+    let p = (td + 16) as *const u8;
+    let mut n = 0usize;
+    while n < 512 && *p.add(n) != 0 { n += 1; }
+    if n == 0 { return None; }
+    Some(String::from_utf8_lossy(core::slice::from_raw_parts(p, n)).into_owned())
+}
+
+unsafe fn ip_to_state(fi: &FuncInfo, base: u64, ip: u64) -> i32 {
+    let mut i = 0u32;
+    while i < fi.ipmap_count {
+        let ent = fi.ipmap + i as u64 * 8;
+        let eip = u32_at(base, ent) as u64;
+        if base + eip > ip { break; }
+        i += 1;
+    }
+    if i == 0 { -1 } else { i32_at(base, fi.ipmap + (i as u64 - 1) * 8 + 4) }
+}
+
+/// Compute the this-pointer adjustment for a base-class subobject.
+unsafe fn get_this_pointer(off_this: i32, off_vbase_descr: i32, off_vbase_offset: i32, obj: u64) -> u64 {
+    if obj == 0 { return 0; }
+    let mut o = obj;
+    if off_vbase_descr >= 0 {
+        let p = (o as i64 + off_vbase_descr as i64) as *const u64;
+        let vbt = *p;
+        if vbt != 0 {
+            let delta = *((vbt as i64 + off_vbase_offset as i64) as *const i32);
+            o = (o as i64 + delta as i64) as u64;
+        }
+    }
+    (o as i64 + off_this as i64) as u64
+}
+
+struct MatchedType { flags: u32, size: u32, copy_ctor: u64,
+                     this_offset: i32, vbase_descr: i32, vbase_offset: i32 }
+
+/// Find a cxx_type_info in the ThrowInfo's type table that matches the catch
+/// type descriptor (catch_td == 0 means catch(...)).
+unsafe fn u32p(p: u64) -> u32 { *(p as *const u32) }
+unsafe fn i32p(p: u64) -> i32 { *(p as *const i32) }
+unsafe fn u64p(p: u64) -> u64 { *(p as *const u64) }
+
+unsafe fn find_caught_type(exc_type: u64, exc_base: u64, catch_td: u64, catch_flags: u32) -> Option<MatchedType> {
+    // `exc_type` is an absolute ThrowInfo pointer; the fields *inside* it are
+    // RVAs relative to `exc_base` (the throwing module's image base).  The
+    // CatchableType and TypeDescriptor structures it points to are absolute.
+    if exc_type == 0 || exc_base == 0 { return None; }
+    let tflags = u32p(exc_type);
+    let table_rva = u32p(exc_type + 12) as u64;
+    if table_rva == 0 { return None; }
+    let table = exc_base + table_rva;
+    let count = u32p(table);
+    if std::env::var_os("WINDULATOR_SEH_DEBUG").is_some() {
+        eprintln!("[cxx] caught_type exc_type={exc_type:#x} base={exc_base:#x} tflags={tflags:#x} table={table:#x} count={count} catch_td={catch_td:#x}");
+    }
+    for i in 0..count.min(16) {
+        let info_rva = u32p(table + 4 + i as u64 * 4) as u64;
+        if info_rva == 0 { continue; }
+        let info = exc_base + info_rva;
+        let td_rva = u32p(info + 4) as u64;
+        let td = if td_rva != 0 { exc_base + td_rva } else { 0 };
+        if std::env::var_os("WINDULATOR_SEH_DEBUG").is_some() {
+            eprintln!("[cxx]   [{}] info={info:#x} td_rva={td_rva:#x} td={td:#x} name={:?}", i, type_desc_name(td));
+        }
+        if catch_td != 0 {
+            if catch_td != td {
+                let a = type_desc_name(catch_td);
+                let b = type_desc_name(td);
+                if a.is_none() || b.is_none() || a != b { continue; }
+            }
+        }
+        // cv-qualifier compatibility for reference catches
+        if (tflags & 1) != 0 && (catch_flags & 1) == 0 { continue; }
+        if (tflags & 2) != 0 && (catch_flags & 2) == 0 { continue; }
+        return Some(MatchedType {
+            flags: u32p(info),
+            size: u32p(info + 20),
+            copy_ctor: u32p(info + 24) as u64,
+            this_offset: i32p(info + 8),
+            vbase_descr: i32p(info + 12),
+            vbase_offset: i32p(info + 16),
+        });
+    }
+    None
+}
+
+/// Copy the thrown exception object into the catch block's variable slot.
+unsafe fn copy_exception(object: u64, dest: u64, catch_flags: u32, mt: &MatchedType, base: u64) {
+    if (catch_flags & 8) != 0 { // TYPE_FLAG_REFERENCE
+        let p = get_this_pointer(mt.this_offset, mt.vbase_descr, mt.vbase_offset, object);
+        *(dest as *mut u64) = p;
+    } else if (mt.flags & 1) != 0 { // CLASS_IS_SIMPLE_TYPE
+        let n = mt.size;
+        core::ptr::copy_nonoverlapping(object as *const u8, dest as *mut u8, n as usize);
+        if n == 8 {
+            let v = *(dest as *const u64);
+            *(dest as *mut u64) = get_this_pointer(mt.this_offset, mt.vbase_descr, mt.vbase_offset, v);
+        }
+    } else if mt.copy_ctor != 0 {
+        let src = get_this_pointer(mt.this_offset, mt.vbase_descr, mt.vbase_offset, object);
+        let f: extern "win64" fn(u64, u64, u64) = core::mem::transmute((base + mt.copy_ctor) as usize);
+        f(dest, src, if (mt.flags & 4) != 0 { 1 } else { 0 });
+    } else {
+        core::ptr::copy_nonoverlapping(object as *const u8, dest as *mut u8, mt.size as usize);
+    }
+}
+
+/// Invoke an unwind/catch funclet with RDX = establisher frame (MSVC x64
+/// funclet convention: RCX unused, R8 = 0x100).
+unsafe fn call_funclet(handler: u64, frame: u64) -> u64 {
+    let f: extern "win64" fn(u64, u64, u64) -> u64 = core::mem::transmute(handler as usize);
+    f(0, frame, 0x100)
+}
+
+unsafe fn cxx_local_unwind(frame: u64, base: u64, control_pc: u64, fi: &FuncInfo, last_level: i32) {
+    let uh = (frame as i64 + fi.unwind_help as i64) as *mut i32;
+    let mut trylevel = *uh;
+    if trylevel == -2 { trylevel = ip_to_state(fi, base, control_pc); }
+    let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    if debug { eprintln!("[cxx] local unwind frame={frame:#x} trylevel={trylevel} last={last_level}"); }
+    while trylevel > last_level {
+        if trylevel < 0 || trylevel as u32 >= fi.unwind_count {
+            eprintln!("[cxx] invalid trylevel {trylevel} (count {})", fi.unwind_count);
+            std::process::abort();
+        }
+        let ent = fi.unwind_table + trylevel as u64 * 8;
+        let handler = u32_at(base, ent + 4) as u64;
+        if handler != 0 {
+            if debug { eprintln!("[cxx] unwind handler {:#x}", base + handler); }
+            call_funclet(base + handler, frame);
+        }
+        trylevel = i32_at(base, ent);
+    }
+    *uh = trylevel;
+}
+
+/// Find the catch funclet matching the current exception (search phase).
+/// Returns (handler address, tryblock start_level).
+unsafe fn find_catch_block(rec: &ExceptionRecord, frame: u64, base: u64, control_pc: u64,
+                           fi: &FuncInfo) -> Option<(u64, i32)> {
+    let exc_base = if rec.num_params == 4 { rec.info[3] } else { base };
+    let exc_type = rec.info[2];
+    let object = rec.info[1];
+    let trylevel = ip_to_state(fi, base, control_pc);
+    // nested exception inside a catch handler: use the enclosing try block
+    let mut in_catch_idx: Option<usize> = None;
+    for i in (0..fi.try_count as usize).rev() {
+        let tb = fi.try_map + i as u64 * 20;
+        let end_level = i32_at(base, tb + 4);
+        let catch_level = i32_at(base, tb + 8);
+        if trylevel > end_level && trylevel <= catch_level { in_catch_idx = Some(i); break; }
+    }
+    let uh = (frame as i64 + fi.unwind_help as i64) as *mut i32;
+    let mut level = trylevel;
+    if level > *uh.add(1) { *uh = level; *uh.add(1) = level; }
+    else { level = *uh.add(1); }
+    for i in 0..fi.try_count as usize {
+        let tb = fi.try_map + i as u64 * 20;
+        let start_level = i32_at(base, tb);
+        let end_level = i32_at(base, tb + 4);
+        let catch_count = u32_at(base, tb + 12);
+        let catch_map = u32_at(base, tb + 16) as u64;
+        if level < start_level || level > end_level { continue; }
+        if let Some(ic) = in_catch_idx {
+            let itb = fi.try_map + ic as u64 * 20;
+            if start_level <= i32_at(base, itb + 4) { continue; }
+            if end_level > i32_at(base, itb + 8) { continue; }
+        }
+        for j in 0..catch_count.min(64) {
+            let cb = catch_map + j as u64 * 20;
+            let cflags = u32_at(base, cb);
+            let td_rva = u32_at(base, cb + 4) as u64;
+            let offset = u32_at(base, cb + 8) as u64;
+            let handler_rva = u32_at(base, cb + 12) as u64;
+            let catch_td = if td_rva != 0 { base + td_rva } else { 0 };
+            let Some(mt) = find_caught_type(exc_type, exc_base, catch_td, cflags) else { continue; };
+            if catch_td != 0 && offset != 0 {
+                copy_exception(object, frame + offset, cflags, &mt, exc_base);
+            }
+            return Some((base + handler_rva, start_level));
+        }
+    }
+    None
+}
+
+/// MSVC's call_catch_block: invoked by RtlUnwindEx after the stack has been
+/// unwound to the catcher frame.  Calls the catch funclet (RDX = frame) and
+/// returns the continuation address it yields in RAX.
+unsafe extern "win64" fn cxx_call_catch_block(rec: *mut ExceptionRecord) -> u64 {
+    let er = &*rec;
+    let frame = er.info[1];
+    let descr = er.info[2];
+    let handler = er.info[5];
+    let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    if debug { eprintln!("[cxx] calling catch funclet {handler:#x} frame={frame:#x}"); }
+    let cont = call_funclet(handler, frame);
+    let fi = read_func_info(descr as *const u8);
+    let uh = (frame as i64 + fi.unwind_help as i64) as *mut i32;
+    *uh = -2; *uh.add(1) = -1;
+    if debug { eprintln!("[cxx] catch funclet returned continuation {cont:#x}"); }
+    cont
+}
+
+/// __CxxFrameHandler3 / __CxxFrameHandler for x64 MSVC binaries.  HandlerData
+/// points to a 4-byte RVA of the function's FuncInfo.
+pub unsafe extern "win64" fn crt_cxx_frame_handler3(
+    exception_record: *mut ExceptionRecord,
+    establisher_frame: u64,
+    context_record: *mut Context,
+    dispatcher_context: *mut u64,
+) -> i32 {
+    if exception_record.is_null() || dispatcher_context.is_null() { return 0; }
+    let rec = &mut *exception_record;
+    let dc = dispatcher_context as *const u64;
+    let control_pc = *dc.add(0);
+    let image_base = *dc.add(1);
+    let history_table = *dc.add(8);
+    let handler_data = *dc.add(7) as *const u8;
+    if handler_data.is_null() { return 0; }
+    // __CxxFrameHandler3 (VC8+) stores a 4-byte RVA to FuncInfo in the handler
+    // data; the old __CxxFrameHandler (VC6, used by msvcrt.dll) stores the
+    // FuncInfo itself as the handler data.  Detect by the magic word.
+    let first = *(handler_data as *const u32);
+    let fi_ptr = if first >= 0x1993_0520 && first <= 0x1993_0522 {
+        handler_data
+    } else {
+        (image_base + first as u64) as *const u8
+    };
+    let fi = read_func_info(fi_ptr);
+    let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    if debug { eprintln!("[cxx] handler entry pc={control_pc:#x} fi_ptr={fi_ptr:p} magic={:#x} try_count={} ipcount={} flags={:#x} code={:#x} np={}", fi.magic, fi.try_count, fi.ipmap_count, rec.flags, rec.code, rec.num_params); }
+    if fi.magic < 0x1993_0520 || fi.magic > 0x1993_0522 {
+        if debug { eprintln!("[cxx] unknown FuncInfo magic {:#x}", fi.magic); }
+        return 0;
+    }
+    let trylevel = ip_to_state(&fi, image_base, control_pc);
+    let mut orig_frame = establisher_frame;
+    let mut unwindlevel: i32 = -1;
+
+    // Nested exception thrown inside a catch handler: recover the original
+    // frame from the catch block's saved frame slot.
+    for i in (0..fi.try_count as usize).rev() {
+        let tb = fi.try_map + i as u64 * 20;
+        let end_level = i32_at(image_base, tb + 4);
+        let catch_level = i32_at(image_base, tb + 8);
+        let catch_count = u32_at(image_base, tb + 12);
+        let catch_map = u32_at(image_base, tb + 16) as u64;
+        if trylevel > end_level && trylevel <= catch_level {
+            let throw_func = find_function_entry(control_pc).map(|(b, e)| b + e.begin as u64).unwrap_or(0);
+            for j in 0..catch_count.min(32) {
+                let cb = catch_map + j as u64 * 20;
+                let handler = image_base + u32_at(image_base, cb + 12) as u64;
+                if handler == throw_func {
+                    unwindlevel = end_level;
+                    let frame_off = u32_at(image_base, cb + 16) as u64;
+                    orig_frame = u64_at(establisher_frame, frame_off);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (rec.flags & (2 | 4)) != 0 {
+        // Unwind phase: run local unwinds (destructors) for handlers that are
+        // leaving scope.
+        let target = if (rec.flags & 0x20) != 0 && rec.code == STATUS_UNWIND_CONSOLIDATE {
+            rec.info[3] as i32
+        } else if (rec.flags & 0x20) != 0 {
+            trylevel
+        } else {
+            unwindlevel
+        };
+        cxx_local_unwind(orig_frame, image_base, control_pc, &fi, target);
+        return 0;
+    }
+    if fi.try_count == 0 { return 0; }
+
+    // Rethrow: 'throw;' raises with null object and throw info.
+    if rec.code == CXX_EXCEPTION_CODE && rec.info[1] == 0 && rec.info[2] == 0 {
+        RETHROW_REC.with(|r| {
+            if let Some(prev) = *r.borrow() { *rec = prev; }
+        });
+    }
+    if rec.code != CXX_EXCEPTION_CODE { return 0; }
+    if debug {
+        eprintln!("[cxx] search pc={control_pc:#x} frame={establisher_frame:#x} magic={:#x} trylevel={} try_count={}", fi.magic, trylevel, fi.try_count);
+    }
+    if let Some((handler, start_level)) = find_catch_block(rec, orig_frame, image_base, control_pc, &fi) {
+        if debug { eprintln!("[cxx] matched catch handler={handler:#x} start_level={start_level}"); }
+        let mut catch_rec = ExceptionRecord {
+            code: STATUS_UNWIND_CONSOLIDATE,
+            flags: 1,
+            record: core::ptr::null_mut(),
+            address: rec.address,
+            num_params: 11,
+            _pad: 0,
+            info: [0; 15],
+        };
+        catch_rec.info[0] = cxx_call_catch_block as usize as u64;
+        catch_rec.info[1] = orig_frame;
+        catch_rec.info[2] = fi_ptr as u64;
+        catch_rec.info[3] = start_level as u64;
+        catch_rec.info[4] = 0;
+        catch_rec.info[5] = handler;
+        catch_rec.info[6] = exception_record as u64;
+        catch_rec.info[7] = context_record as u64;
+        catch_rec.info[10] = u64::MAX;
+        RETHROW_REC.with(|r| *r.borrow_mut() = Some(*rec));
+        crt_rtl_unwind_ex(establisher_frame as *mut c_void, control_pc as *mut c_void,
+            &mut catch_rec as *mut ExceptionRecord as *mut c_void, 0,
+            context_record, history_table as *mut c_void);
+    }
+    0
+}
+
+/// _CxxThrowException(object, throw_info): raises CXX_EXCEPTION with
+/// {magic, object, throw_info, image_base}.
+#[no_mangle]
+#[export_name = "crt_cxx_frame_handler3_impl"]
+pub extern "win64" fn crt_cxx_frame_handler3_impl_wrapper(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32 {
+    unsafe { crt_cxx_frame_handler3(a as *mut ExceptionRecord, b, c as *mut Context, d as *mut u64) }
+}
+
 pub fn symbol_table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
         ("__C_specific_handler", crt_c_specific_handler as usize),
@@ -909,6 +1326,9 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("FlsGetValue", crt_tls_get_value as usize),
         ("FlsSetValue", crt_tls_set_value as usize),
         ("FlsFree", crt_tls_free as usize),
+        ("__CxxFrameHandler", crt_cxx_frame_handler3_impl_wrapper as usize),
+        ("__CxxFrameHandler3", crt_cxx_frame_handler3_impl_wrapper as usize),
+        ("__CxxFrameHandler4", crt_cxx_frame_handler3_impl_wrapper as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }

@@ -191,11 +191,33 @@ Phase 4 window-system surface) and 0 in the L2 curl corpus.  A new gap not in
   `LoadLibraryExA`, `_environ`/`__p__environ` data symbol, console
   stubs.  `_environ` is a DATA import: provide it as a static pointer.
 * 7-Zip 24.09 (`7z.exe`, MSVC2010, imports `7z.dll` + `oleaut32` by ordinal):
-  reaches `_CxxThrowException`; ThrowInfo decoding works (x64 MSVC EH
-  structures store image-relative RVAs: ThrowInfo.pCatchableTypeArray at +12,
-  CatchableTypeArray {count, ct*[]}, CatchableType.pType at +4, TypeDescriptor
-  name inline at +16).  Full MSVC C++ EH personality (`__CxxFrameHandler` /
-  `__CxxFrameHandler3/4` with FuncInfo try maps) remains.
+  **works fully** — `i` (formats), `t` (test archive: Everything is Ok), `l`
+  (list), `x` (extract; file contents verified).  Required the full MSVC C++
+  exception personality (`__CxxFrameHandler`/`__CxxFrameHandler3`):
+  - x64 FuncInfo (RVA layout): `{magic, unwind_count, unwind_table, try_count,
+    try_map, ipmap_count, ipmap, unwind_help[, expect_list, flags]}`; VC6-style
+    HandlerData points directly at FuncInfo, VC8 `__CxxFrameHandler3` stores a
+    4-byte RVA to it.
+  - ThrowInfo fields use RVAs relative to exception params[3] (image base) but
+    the ThrowInfo/CatchableType/TypeDescriptor *addresses* are absolute.
+  - `_CxxThrowException` must capture the *guest throw-site* registers in a
+    naked thunk (otherwise the walk starts in the Rust wrapper and cannot find
+    guest frames).
+  - RtlVirtualUnwind: UNWIND_CODEs are replayed in array order (descending
+    prolog offset); UWOP_ALLOC_LARGE(info=0) has a u16 (×8) argument, not u8 —
+    the earlier u8 read made large-frame unwinds pop a bogus return address.
+  - STATUS_UNWIND_CONSOLIDATE: RtlUnwindEx starts from the captured throw-site
+    context, runs local unwind handlers up to the catcher, then calls the
+    consolidate callback (MSVC's call_catch_block -> catch funclet with
+    RDX = establisher frame) and resumes at the funclet's returned
+    continuation; the catch funclet returns the address after the catch.
+  - Other fixes this required: `_iob` 48-byte x64 FILE entries (guest writes
+    overflowed and corrupted the host heap when we used a different layout),
+    `SysAllocStringLen(NULL, n)` zero-allocates n wide chars,
+    `GetCurrentDirectoryW(n, buf)` parameter order, Windows path normalization
+    for CreateDirectory/DeleteFile/MoveFile/FindFirstFileW, GetFileSize/
+    SetFilePointer/GetFileInformationByHandle/GetFileTime/SetEndOfFile real
+    implementations (fd-based), GetFileAttributesExW size/times.
 
 ### Win32k / GUI
 * `win32k.rs`: window manager + message queue (GetMessage/PeekMessage/Send/

@@ -130,10 +130,63 @@ extern "win64" fn crt_p_argv() -> *mut *mut *mut i8 { ensure_args(); core::ptr::
 
 // ---- heap -------------------------------------------------------------------
 
-extern "win64" fn crt_malloc(n: SIZE_T) -> *mut u8 { unsafe { malloc(if n == 0 { 1 } else { n }) } }
-extern "win64" fn crt_calloc(n: SIZE_T, sz: SIZE_T) -> *mut u8 { unsafe { calloc(if n == 0 { 1 } else { n }, if sz == 0 { 1 } else { sz }) } }
-extern "win64" fn crt_realloc(p: *mut u8, n: SIZE_T) -> *mut u8 { unsafe { realloc(p, if n == 0 { 1 } else { n }) } }
-extern "win64" fn crt_free(p: *mut u8) { unsafe { if !p.is_null() { free(p) } } }
+static MTRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn mtrace_on() -> bool {
+    if !MTRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        if std::env::var_os("WINDULATOR_MTRACE").is_some() { MTRACE.store(true, std::sync::atomic::Ordering::Relaxed); }
+    }
+    MTRACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+const MALL_MAGIC: u64 = 0x4d41_4c4c_4f43_3136;
+static MALL_CHK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn mall_chk() -> bool {
+    if !MALL_CHK.load(std::sync::atomic::Ordering::Relaxed) && std::env::var_os("WINDULATOR_MCHECK").is_some() {
+        MALL_CHK.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    MALL_CHK.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[inline]
+unsafe fn mall_hdr(p: *mut u8) -> (*mut u64, usize) { (p.sub(16) as *mut u64, 0) }
+#[no_mangle]
+#[export_name = "crt_malloc_impl"]
+extern "win64" fn crt_malloc(n: SIZE_T) -> *mut u8 {
+    let sz = if n == 0 { 1 } else { n };
+    let p = unsafe { malloc(sz + 32) };
+    if p.is_null() { return p; }
+    unsafe {
+        *(p as *mut u64) = MALL_MAGIC;
+        *(p.add(8) as *mut u64) = sz as u64;
+        *(p.add(16 + sz) as *mut u64) = MALL_MAGIC;
+        if mtrace_on() { eprintln!("[mall] malloc({n}) = {:p}", p.add(16)); }
+        p.add(16)
+    }
+}
+extern "win64" fn crt_calloc(n: SIZE_T, sz: SIZE_T) -> *mut u8 { let total = n.saturating_mul(if sz == 0 { 1 } else { sz }); let p = crt_malloc(total); if !p.is_null() { unsafe { core::ptr::write_bytes(p, 0, total); } } p }
+extern "win64" fn crt_realloc(p: *mut u8, n: SIZE_T) -> *mut u8 {
+    if p.is_null() { return crt_malloc(n); }
+    let old = unsafe { *((p.sub(8)) as *const u64) as usize };
+    let q = crt_malloc(n);
+    if !q.is_null() { unsafe { core::ptr::copy_nonoverlapping(p, q, old.min(n as usize)); } crt_free(p); }
+    if mtrace_on() { eprintln!("[mall] realloc({p:p},{n}) = {q:p}"); }
+    q
+}
+#[no_mangle]
+#[export_name = "crt_free_impl"]
+extern "win64" fn crt_free(p: *mut u8) {
+    if p.is_null() { return; }
+    unsafe {
+        let h = p.sub(16);
+        if mall_chk() {
+            let magic = *(h as *const u64); let sz = *(h.add(1) as *const u64) as usize;
+            let tail = *(p.add(sz) as *const u64);
+            if magic != MALL_MAGIC || tail != MALL_MAGIC {
+                eprintln!("[mcheck] HEAP CORRUPTION at free({p:p}): magic={magic:#x} sz={sz} tail={tail:#x}");
+                std::process::abort();
+            }
+        }
+        free(h as *mut u8);
+    }
+}
 extern "win64" fn crt_aligned_malloc(n: SIZE_T, _align: SIZE_T) -> *mut u8 { crt_malloc(n) }
 extern "win64" fn crt_aligned_free(p: *mut u8) { crt_free(p) }
 
@@ -174,7 +227,8 @@ extern "win64" fn crt_strncat(d: *mut u8, s: *const u8, n: SIZE_T) -> *mut u8 {
     }
 }
 extern "win64" fn crt_strdup(s: *const u8) -> *mut u8 {
-    unsafe { let n = strlen(s) + 1; let p = malloc(n); memcpy(p, s, n); p }
+    if s.is_null() { return core::ptr::null_mut(); }
+    unsafe { let n = strlen(s) + 1; let p = crt_malloc(n); memcpy(p, s, n); p }
 }
 extern "win64" fn crt_strdup2(s: *const u8) -> *mut u8 { crt_strdup(s) }
 extern "win64" fn crt_wcslen(s: *const u16) -> SIZE_T {
@@ -254,6 +308,11 @@ fn stdio_fd(f: *mut c_void) -> Option<i32> {
         if p == base { return Some(0); }
         if p == base.add(48) { return Some(1); }
         if p == base.add(96) { return Some(2); }
+        // MSVC msvcrt `_iob` (48-byte FILE entries on x64).
+        let ib = core::ptr::addr_of_mut!(_iob) as *mut u8;
+        for i in 0..3 {
+            if p == ib.add(i * 48) { return Some(i as i32); }
+        }
     }
     None
 }
@@ -1843,7 +1902,7 @@ pub extern "win64" fn crt_dllonexit(f: usize, _start: *mut usize, _end: *mut usi
 /// MSVC `_iob` is an array of FILE structs; exported as DATA import by old
 /// MSVC binaries.  Point at our IOB storage.
 #[no_mangle]
-pub static mut _iob: [WinFile; 3] = [WinFile { raw: [0; 48] }, WinFile { raw: [0; 48] }, WinFile { raw: [0; 48] }];
+pub static mut _iob: [[u8; 48]; 3] = [[0; 48]; 3];
 #[no_mangle]
 pub extern "win64" fn crt_fgetc(f: *mut c_void) -> i32 {
     let mut b = 0u8;
@@ -1852,13 +1911,37 @@ pub extern "win64" fn crt_fgetc(f: *mut c_void) -> i32 {
 
 
 // ---- MSVC C++ ABI entry points (phase 2/M1) --------------------------------
-extern "C" { #[link_name = "crt_xcpt_filter_impl"] fn crt_xcpt_filter_impl(code: u32, ep: *mut c_void) -> i32;
+extern "win64" { #[link_name = "crt_xcpt_filter_impl"] fn crt_xcpt_filter_impl(code: u32, ep: *mut c_void) -> i32;
              #[link_name = "crt_terminate_impl"] fn crt_terminate_impl() -> !;
-             #[link_name = "crt_throw_exception_impl"] fn crt_throw_exception_impl(obj: *mut c_void, info: *mut c_void) -> !;
              #[link_name = "crt_cxx_frame_handler3_impl"] fn crt_cxx_frame_handler3_impl(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32; }
 #[no_mangle] pub extern "win64" fn crt_xcpt_filter(code: u32, ep: *mut c_void) -> i32 { unsafe { crt_xcpt_filter_impl(code, ep) } }
 #[no_mangle] pub extern "win64" fn crt_terminate() -> ! { unsafe { crt_terminate_impl() } }
-#[no_mangle] pub extern "win64" fn crt_cxx_throw_exception(obj: *mut c_void, info: *mut c_void) -> ! { unsafe { crt_throw_exception_impl(obj, info) } }
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".globl crt_cxx_throw_exception",
+    "crt_cxx_throw_exception:",
+    // rcx = object, rdx = throw_info. Capture the guest throw-site context
+    // (return address, post-return RSP, callee-saved registers) and forward
+    // to the Rust raiser.
+    "sub rsp, 0xa8",
+    "mov rax, [rsp + 0xa8]",
+    "mov [rsp + 0x20], rax",
+    "lea rax, [rsp + 0xb0]",
+    "mov [rsp + 0x28], rax",
+    "mov [rsp + 0x30], rbx",
+    "mov [rsp + 0x38], rbp",
+    "mov [rsp + 0x40], rsi",
+    "mov [rsp + 0x48], rdi",
+    "mov [rsp + 0x50], r12",
+    "mov [rsp + 0x58], r13",
+    "mov [rsp + 0x60], r14",
+    "mov [rsp + 0x68], r15",
+    "lea r8, [rsp + 0x20]",
+    "call crt_throw_from_site",
+    "ud2",
+);
+extern "win64" { #[link_name = "crt_throw_from_site"] fn crt_throw_from_site(obj: *mut c_void, info: *mut c_void, site: *const c_void) -> !; }
+extern "C" { fn crt_cxx_throw_exception(obj: *mut c_void, info: *mut c_void) -> !; }
 #[no_mangle] pub extern "win64" fn crt_cxx_frame_handler3(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32 { unsafe { crt_cxx_frame_handler3_impl(a, b, c, d) } }
 #[no_mangle] pub extern "win64" fn crt_type_info_dtor(_this: *mut c_void) {}
 extern "C" { #[link_name = "crt_find_next_file_w_impl"] fn crt_find_next_file_w_impl(h: *mut c_void, data: *mut u8) -> i32; }

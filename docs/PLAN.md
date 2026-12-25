@@ -163,7 +163,7 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 
 | Milestone | Status | Evidence |
 |---|---|---|
-| M1 — real DLL loading, PEB/Ldr, MSVC CRT | done | `tests/dll` (LoadLibrary + GetProcAddress name/ordinal + DllMain + PEB->Ldr), `tests/l2` jq 1.8.2 (MSVC UCRT binary), 7-Zip 24.09 runs to MSVC C++ throw with ThrowInfo type decoded (`.?AUCMessagePathException@@`) |
+| M1 — real DLL loading, PEB/Ldr, MSVC CRT | done | `tests/dll` (LoadLibrary + GetProcAddress name/ordinal + DllMain + PEB->Ldr), `tests/l2` jq 1.8.2 (MSVC UCRT binary), **7-Zip 24.09 runs fully**: `i`/`t`/`l`/`x` commands, extracts real .7z archives (MSVC C++ EH personality `__CxxFrameHandler`/`__CxxFrameHandler3` implemented) |
 | M2 — UCRT/vcruntime/api-set surface + symbol gate | done | `tools/abi/symbol_gate.py` 306/308 SDK probe imports covered (2 user32 gaps remaining); ucrtbase/msvcrt 250+ exports incl. math, wide stdio, time, fs, console; L2 curl 278/278 |
 | M3 — NT executive: objects/wait/threads/I/O/console | done (host) | per-thread TEB+GS, waitable events/mutex/semaphore/thread handles, auto-reset events, pipes, `CreatePipe`, volume/console stubs, `pthread_exit` thread exit, `_beginthreadex`, BusyBox 1.39 runs echo/cat/wc/grep/ls/uname/uptime, curl+jq+BusyBox |
 | M4 — registry, token, crypto, shell32/COM/winhttp | done (host) | registry persistence (`$WINDULATOR_REGISTRY`), advapi32 token/crypto/security (CryptAcquireContextA/CryptGenRandom/OpenProcessToken/GetUserNameA), BCrypt SHA-256, shell32/shlwapi/ole32/version/winhttp tables, `tests/registry` |
