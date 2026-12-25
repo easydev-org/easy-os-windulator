@@ -816,6 +816,14 @@ extern "win64" fn shell_execute_ex(_info: *mut u8) -> i32 { 0 }
 extern "win64" fn shlw_path_combine_w(_out: LPWSTR, _a: LPCWSTR, _b: LPCWSTR) -> LPWSTR { core::ptr::null_mut() }
 extern "win64" fn shlw_path_file_exists_w(p: LPCWSTR) -> i32 { let s = unsafe { wstr(p) }; if std::path::Path::new(&s).exists() { 1 } else { 0 } }
 extern "win64" fn shlw_path_remove_file_spec_w(_p: LPWSTR) -> i32 { 0 }
+extern "win64" fn shlw_path_is_relative_a(p: LPCSTR) -> i32 {
+    let s = unsafe { cstr(p) };
+    if s.is_empty() { return 1; }
+    let b = s.as_bytes();
+    if b[0] == b'\\' || b[0] == b'/' { return 0; }
+    if b.len() >= 2 && b[1] == b':' { return 0; }
+    1
+}
 extern "win64" fn shlw_char_lower_w(_p: LPWSTR) -> LPWSTR { core::ptr::null_mut() }
 extern "win64" fn ole_co_initialize_ex(_r: *mut c_void, _flags: u32) -> i32 { 0 }
 extern "win64" fn ole_co_uninitialize() {}
@@ -911,6 +919,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("shlwapi.dll".into(), table(vec![
         ("PathCombineW", shlw_path_combine_w as usize), ("PathFileExistsW", shlw_path_file_exists_w as usize),
         ("PathRemoveFileSpecW", shlw_path_remove_file_spec_w as usize), ("CharLowerW", shlw_char_lower_w as usize),
+        ("PathIsRelativeA", shlw_path_is_relative_a as usize),
     ]));
     dlls.insert("ole32.dll".into(), table(vec![
         ("CoInitializeEx", ole_co_initialize_ex as usize), ("CoUninitialize", ole_co_uninitialize as usize),

@@ -416,13 +416,28 @@ fn new_sync(kind: u32) -> HANDLE {
         id as HANDLE
     }
 }
-extern "win64" fn k32_create_event_a(_attr: *mut c_void, _manual: BOOL, _initial: BOOL, name: LPCSTR) -> HANDLE {
-    let _ = name;
-    new_sync(1)
+extern "win64" fn k32_create_event_a(attr: *mut c_void, manual: BOOL, initial: BOOL, name: LPCSTR) -> HANDLE {
+    let _ = (attr, name);
+    let h = new_sync(if manual != 0 { 11 } else { 1 });
+    unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, initial != 0); }
+    h
 }
-extern "win64" fn k32_create_event_w(_attr: *mut c_void, _manual: BOOL, _initial: BOOL, name: LPCWSTR) -> HANDLE {
-    let _ = name;
-    new_sync(1)
+extern "win64" fn k32_create_event_w(attr: *mut c_void, manual: BOOL, initial: BOOL, name: LPCWSTR) -> HANDLE {
+    let _ = (attr, name);
+    let h = new_sync(if manual != 0 { 11 } else { 1 });
+    unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, initial != 0); }
+    h
+}
+// Auto-reset events (kind 1) clear their signalled state when a wait succeeds.
+fn event_take(h: u64) -> bool {
+    unsafe {
+        let kind = SYNC_TYPES.as_ref().and_then(|m| m.get(&h).copied()).unwrap_or(0);
+        let sig = SYNC_EVENTS.as_ref().and_then(|m| m.get(&h).copied()).unwrap_or(false);
+        if sig && kind == 1 {
+            if let Some(m) = SYNC_EVENTS.as_mut() { m.insert(h, false); }
+        }
+        sig
+    }
 }
 static mut SYNC_EVENTS: Option<Map2<u64, bool>> = None;
 static mut SYNC_THREADS: Option<Map2<u64, ThreadState>> = None;
@@ -455,8 +470,17 @@ extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HA
         let mut all = true;
         for (i, &h) in hs.iter().enumerate() {
             let kind = unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&h).copied()) }.unwrap_or(0);
+            if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
+                let sigv = match kind {
+                    1 | 11 => event_take(h),
+                    4 => unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&h)).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true) },
+                    _ => true,
+                };
+                static mut LOGGED: u32 = 0;
+                unsafe { if LOGGED < 20 { LOGGED += 1; eprintln!("[windulator] wait h={h:#x} kind={kind} sig={sigv} all={wait_all} ms={ms}"); } }
+            }
             let sig = match kind {
-                1 => unsafe { SYNC_EVENTS.as_ref().and_then(|m| m.get(&h).copied()).unwrap_or(false) },
+                1 | 11 => event_take(h),
                 4 => unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&h)).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true) },
                 2 => true, // mutex: single-threaded approximation always acquire
                 _ => true,
@@ -779,6 +803,7 @@ extern "C" {
 // Real Win64 threads: each created thread gets its own GS-based TEB (via
 // windulator_rt::install_teb_thread) before entering the Win64 start routine.
 extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usize, param: *mut c_void, _flags: DWORD, tid: *mut DWORD) -> HANDLE {
+    if std::env::var_os("WINDULATOR_VERBOSE").is_some() { eprintln!("[windulator] CreateThread start={start:#x}"); }
     let f: usize = start;
     let p = param as usize;
     let id_u = new_sync(4) as u64;
@@ -787,21 +812,20 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
     let id_u: u64 = id_u;
     let h = std::thread::spawn(move || {
         install_teb_thread();
+        CURRENT_THREAD_HANDLE.with(|c| *c.borrow_mut() = id_u);
         let ff: extern "win64" fn(*mut c_void) -> DWORD = unsafe { core::mem::transmute(f) };
-        extern "C" { fn gettid() -> i32; }
         let rc = ff(p as *mut c_void);
-        unsafe {
-            if let Some(st) = SYNC_THREADS.as_mut().and_then(|m| m.get_mut(&id_u)) {
-                st.finished.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
+        finish_current_thread();
         let _ = (gettid, rc);
     });
     if !tid.is_null() { unsafe { *tid = (id as u32) & 0xffffff; } }
     std::mem::forget(h);
     id as u64 as HANDLE
 }
-extern "win64" fn k32_exit_thread(code: DWORD) { std::process::exit((code & 0xff) as i32); }
+extern "win64" fn k32_exit_thread(code: DWORD) -> ! {
+    finish_current_thread();
+    unsafe { pthread_exit(code as usize as *mut c_void) }
+}
 extern "win64" fn k32_create_toolhelp32_snapshot(_flags: DWORD, _pid: DWORD) -> HANDLE { new_sync(5) }
 extern "win64" fn k32_module32_first(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_module32_next(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
@@ -857,18 +881,41 @@ pub fn install_teb_thread() -> u64 {
 // live.
 #[repr(C)]
 struct CrtThreadArg { func: usize, arg: *mut c_void }
+extern "C" { fn pthread_exit(ret: *mut c_void) -> !; fn gettid() -> i32; }
+// Per-host-thread state: the Win32 thread handle we are running as.
+thread_local! {
+    static CURRENT_THREAD_HANDLE: RefCell<u64> = const { RefCell::new(0) };
+}
+fn finish_current_thread() {
+    let h = CURRENT_THREAD_HANDLE.with(|c| *c.borrow());
+    if h != 0 {
+        unsafe {
+            if let Some(st) = SYNC_THREADS.as_mut().and_then(|m| m.get_mut(&h)) {
+                st.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+}
 extern "win64" fn k32_crt_thread_tramp(p: *mut c_void) -> DWORD {
     let a = unsafe { Box::from_raw(p as *mut CrtThreadArg) };
     let f: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(a.func) };
     let rc = f(a.arg);
-    std::process::exit((rc & 0xff) as i32);
+    finish_current_thread();
+    rc
 }
-extern "win64" fn k32_crt_beginthreadex(_sa: *mut c_void, stack: usize, start: usize, arg: *mut c_void, flags: DWORD, tid: *mut DWORD) -> usize {
+#[no_mangle]
+#[export_name = "beginthreadex_impl"]
+pub extern "win64" fn k32_crt_beginthreadex(_sa: *mut c_void, stack: usize, start: usize, arg: *mut c_void, flags: DWORD, tid: *mut DWORD) -> usize {
     let a = Box::into_raw(Box::new(CrtThreadArg { func: start, arg }));
     let h = k32_create_thread(core::ptr::null_mut(), stack, k32_crt_thread_tramp as usize, a as *mut c_void, flags, tid);
     h as usize
 }
-extern "win64" fn k32_crt_endthreadex(code: DWORD) -> ! { std::process::exit((code & 0xff) as i32) }
+#[no_mangle]
+#[export_name = "endthreadex_impl"]
+pub extern "win64" fn k32_crt_endthreadex(code: DWORD) -> ! {
+    finish_current_thread();
+    unsafe { pthread_exit(code as usize as *mut c_void) }
+}
 
 
 // ---- Phase 2b: kernel32 file/process/console breadth ------------------------
@@ -989,6 +1036,29 @@ extern "win64" fn k32_write_console_a(_h: HANDLE, buf: *const u8, len: DWORD, wr
     TRUE
 }
 extern "win64" fn k32_set_environment_variable_w(_n: LPCWSTR, _v: LPCWSTR) -> BOOL { FALSE }
+
+
+extern "win64" fn k32_get_cp_info(cp: UINT, info: *mut u8) -> BOOL {
+    if info.is_null() { return FALSE; }
+    unsafe {
+        for i in 0..20 { *info.add(i) = 0; }
+        *(info as *mut u32) = if cp == 65001 { 4 } else { 1 };
+    }
+    TRUE
+}
+extern "win64" fn k32_get_process_affinity_mask(_h: HANDLE, proc: *mut usize, sys: *mut usize) -> BOOL {
+    if !proc.is_null() { unsafe { *proc = 1; } }
+    if !sys.is_null() { unsafe { *sys = 1; } }
+    TRUE
+}
+extern "win64" fn k32_set_process_affinity_mask(_h: HANDLE, _mask: usize) -> BOOL { TRUE }
+extern "win64" fn k32_get_thread_priority(_h: HANDLE) -> i32 { 0 }
+extern "win64" fn k32_set_thread_priority(_h: HANDLE, _p: i32) -> BOOL { TRUE }
+extern "win64" fn k32_suspend_thread(_h: HANDLE) -> DWORD { 0 }
+extern "win64" fn k32_resume_thread(_h: HANDLE) -> DWORD { 0 }
+extern "win64" fn k32_open_process(_access: DWORD, _inherit: BOOL, _pid: DWORD) -> HANDLE { 0xffffffffu64 as HANDLE }
+extern "win64" fn k32_get_thread_context(_h: HANDLE, _ctx: *mut c_void) -> BOOL { FALSE }
+extern "win64" fn k32_set_thread_context(_h: HANDLE, _ctx: *const c_void) -> BOOL { FALSE }
 
 pub fn extra_exports() -> Vec<(&'static str, usize)> {
     vec![
@@ -1114,6 +1184,16 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("ReleaseSemaphore", k32_release_semaphore as usize),
         ("WriteConsoleA", k32_write_console_a as usize),
         ("SetEnvironmentVariableW", k32_set_environment_variable_w as usize),
+        ("GetCPInfo", k32_get_cp_info as usize),
+        ("GetProcessAffinityMask", k32_get_process_affinity_mask as usize),
+        ("SetProcessAffinityMask", k32_set_process_affinity_mask as usize),
+        ("GetThreadPriority", k32_get_thread_priority as usize),
+        ("SetThreadPriority", k32_set_thread_priority as usize),
+        ("SuspendThread", k32_suspend_thread as usize),
+        ("ResumeThread", k32_resume_thread as usize),
+        ("OpenProcess", k32_open_process as usize),
+        ("GetThreadContext", k32_get_thread_context as usize),
+        ("SetThreadContext", k32_set_thread_context as usize),
         ("CreateThread", k32_create_thread as usize),
         ("ExitThread", k32_exit_thread as usize),
         ("_beginthreadex", k32_crt_beginthreadex as usize),

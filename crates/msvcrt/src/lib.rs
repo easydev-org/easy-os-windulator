@@ -63,6 +63,10 @@ static mut ARGC: i32 = 0;
 static mut ARGV_STORE: Vec<*mut i8> = Vec::new();
 static mut ENVP_STORE: Vec<*mut i8> = Vec::new();
 static mut ARGV_PTR: *mut *mut i8 = core::ptr::null_mut();
+static mut WARGV_STORE: Vec<*mut u16> = Vec::new();
+static mut WARGV_PTR: *mut *mut u16 = core::ptr::null_mut();
+static mut WENVP_STORE: Vec<*mut u16> = Vec::new();
+static mut WENVP_PTR: *mut *mut u16 = core::ptr::null_mut();
 static mut ENVP_PTR: *mut *mut i8 = core::ptr::null_mut();
 
 fn leak_cstr(s: &str) -> *mut i8 {
@@ -87,6 +91,15 @@ fn ensure_args() {
         ENVP_STORE = envp;
         ENVP_PTR = ENVP_STORE.as_mut_ptr();
         __initenv = ENVP_PTR;
+        // wide argv/environ
+        let mut wargv: Vec<*mut u16> = args.iter().map(|a| { let mut w: Vec<u16> = a.encode_utf16().chain(Some(0)).collect(); let p = w.as_mut_ptr(); core::mem::forget(w); p }).collect();
+        wargv.push(core::ptr::null_mut());
+        WARGV_STORE = wargv;
+        WARGV_PTR = WARGV_STORE.as_mut_ptr();
+        let mut wenvp: Vec<*mut u16> = std::env::vars().map(|(k, v)| { let s = format!("{k}={v}"); let mut w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect(); let p = w.as_mut_ptr(); core::mem::forget(w); p }).collect();
+        wenvp.push(core::ptr::null_mut());
+        WENVP_STORE = wenvp;
+        WENVP_PTR = WENVP_STORE.as_mut_ptr();
     }
 }
 
@@ -986,6 +999,8 @@ extern "win64" fn crt_strnicmp(a: *const u8, b: *const u8, n: usize) -> i32 {
         0
     }
 }
+#[no_mangle]
+pub extern "win64" fn crt_isalpha(c: i32) -> i32 { if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { 1 } else { 0 } }
 fn cclass(c: i32, which: u8) -> i32 {
     let u = c as u32;
     let r = match which {
@@ -1398,6 +1413,241 @@ extern "win64" fn crt_findclose(handle: isize) -> i32 {
 }
 
 
+
+// ---- UCRT math / wide-char / misc (phase 2c, needed by MSVC-built apps) ---
+//
+// Modern MSVC apps import these from api-ms-win-crt-math/convert/environment/
+// runtime/time; all map to the ucrtbase table.
+
+// Export wrappers with distinct Rust names; the exported ELF symbol name is
+// irrelevant (the symbol table maps DWARF-free Rust names), so keep the
+// functions reachable and list them in export_table().
+extern "C" {
+    fn acos(x: f64) -> f64; fn acosh(x: f64) -> f64; fn asin(x: f64) -> f64;
+    fn asinh(x: f64) -> f64; fn atan(x: f64) -> f64; fn atanh(x: f64) -> f64;
+    fn cbrt(x: f64) -> f64; fn ceil(x: f64) -> f64; fn cos(x: f64) -> f64;
+    fn cosh(x: f64) -> f64; fn erf(x: f64) -> f64; fn erfc(x: f64) -> f64;
+    fn exp(x: f64) -> f64; fn exp2(x: f64) -> f64; fn expm1(x: f64) -> f64;
+    fn floor(x: f64) -> f64; fn log(x: f64) -> f64; fn log10(x: f64) -> f64;
+    fn log1p(x: f64) -> f64; fn log2(x: f64) -> f64; fn logb(x: f64) -> f64;
+    fn nearbyint(x: f64) -> f64; fn round(x: f64) -> f64; fn sin(x: f64) -> f64;
+    fn sinh(x: f64) -> f64; fn sqrt(x: f64) -> f64; fn tan(x: f64) -> f64;
+    fn tanh(x: f64) -> f64; fn tgamma(x: f64) -> f64; fn trunc(x: f64) -> f64;
+    fn atan2(y: f64, x: f64) -> f64; fn fmod(x: f64, y: f64) -> f64;
+    fn pow(x: f64, y: f64) -> f64; fn fmax(x: f64, y: f64) -> f64;
+    fn fmin(x: f64, y: f64) -> f64; fn fdim(x: f64, y: f64) -> f64;
+    fn hypot(x: f64, y: f64) -> f64; fn fma(x: f64, y: f64, z: f64) -> f64;
+    fn remainder(x: f64, y: f64) -> f64; fn nextafter(x: f64, y: f64) -> f64;
+    fn frexp(x: f64, e: *mut i32) -> f64; fn ldexp(x: f64, e: i32) -> f64;
+    fn modf(x: f64, i: *mut f64) -> f64; fn copysign(x: f64, y: f64) -> f64;
+}
+
+macro_rules! m1 {
+    ($($export:ident = $sys:ident),* $(,)?) => {
+        $(
+            #[no_mangle]
+            pub extern "win64" fn $export(x: f64) -> f64 { unsafe { $sys(x) } }
+        )*
+    };
+}
+macro_rules! m2 {
+    ($($export:ident = $sys:ident),* $(,)?) => {
+        $(
+            #[no_mangle]
+            pub extern "win64" fn $export(x: f64, y: f64) -> f64 { unsafe { $sys(x, y) } }
+        )*
+    };
+}
+m1!(
+    crt_acos = acos, crt_acosh = acosh, crt_asin = asin, crt_asinh = asinh,
+    crt_atan = atan, crt_atanh = atanh, crt_cbrt = cbrt, crt_ceil = ceil,
+    crt_cos = cos, crt_cosh = cosh, crt_erf = erf, crt_erfc = erfc, crt_exp = exp,
+    crt_exp2 = exp2, crt_expm1 = expm1, crt_floor = floor, crt_log = log,
+    crt_log10 = log10, crt_log1p = log1p, crt_log2 = log2, crt_logb = logb,
+    crt_nearbyint = nearbyint, crt_round = round, crt_sin = sin, crt_sinh = sinh,
+    crt_sqrt = sqrt, crt_tan = tan, crt_tanh = tanh, crt_tgamma = tgamma, crt_trunc = trunc,
+);
+m2!(
+    crt_atan2 = atan2, crt_fmod = fmod, crt_pow = pow, crt_fmax = fmax,
+    crt_fmin = fmin, crt_fdim = fdim, crt_hypot = hypot, crt_remainder = remainder,
+    crt_nextafter = nextafter, crt_copysign = copysign,
+);
+#[no_mangle]
+pub extern "win64" fn crt_fma(x: f64, y: f64, z: f64) -> f64 { unsafe { fma(x, y, z) } }
+#[no_mangle]
+pub extern "win64" fn crt_frexp(x: f64, e: *mut i32) -> f64 { unsafe { frexp(x, e) } }
+#[no_mangle]
+pub extern "win64" fn crt_ldexp(x: f64, e: i32) -> f64 { unsafe { ldexp(x, e) } }
+#[no_mangle]
+pub extern "win64" fn crt_modf(x: f64, i: *mut f64) -> f64 { unsafe { modf(x, i) } }
+// Bessel functions are rarely used; simple series/0 stubs.
+#[no_mangle] pub extern "win64" fn crt_j0(_x: f64) -> f64 { 0.0 }
+#[no_mangle] pub extern "win64" fn crt_j1(_x: f64) -> f64 { 0.0 }
+#[no_mangle] pub extern "win64" fn crt_jn(_n: i32, _x: f64) -> f64 { 0.0 }
+#[no_mangle] pub extern "win64" fn crt_y0(_x: f64) -> f64 { 0.0 }
+#[no_mangle] pub extern "win64" fn crt_y1(_x: f64) -> f64 { 0.0 }
+#[no_mangle] pub extern "win64" fn crt_yn(_n: i32, _x: f64) -> f64 { 0.0 }
+#[no_mangle] pub extern "win64" fn crt_rand_s(out: *mut u32) -> i32 {
+    if out.is_null() { return 22; }
+    let mut b = [0u8; 4];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    unsafe { *out = u32::from_le_bytes(b); }
+    0
+}
+
+// Wide-char / convert / runtime bits used by MSVC-built jq.
+extern "C" { fn mbsrtowcs(dst: *mut u16, src: *mut *const u8, len: usize, ps: *mut c_void) -> usize; }
+#[no_mangle]
+pub extern "win64" fn crt_mbsrtowcs(dst: *mut u16, src: *mut *const u8, len: usize, _ps: *mut c_void) -> usize {
+    if src.is_null() || unsafe { (*src).is_null() } { return 0; }
+    let p = unsafe { *src };
+    let s = unsafe { read_cstr(p) };
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let n = w.len();
+    if dst.is_null() || len == 0 { return n + 1; }
+    let c = n.min(len - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, c); *dst.add(c) = 0; *src = core::ptr::null(); }
+    c
+}
+#[no_mangle]
+pub extern "win64" fn crt_assert(expr: *const u8, file: *const u8, line: u32) -> () {
+    let e = unsafe { read_cstr(expr) }; let f = unsafe { read_cstr(file) };
+    eprintln!("Assertion failed: {e}, file {f}, line {line}");
+    std::process::abort();
+}
+#[no_mangle]
+pub extern "win64" fn crt_wassert(expr: *const u16, file: *const u16, line: u32) -> () {
+    eprintln!("Assertion failed, line {line}");
+    let _ = (expr, file);
+    std::process::abort();
+}
+#[no_mangle]
+pub extern "win64" fn crt_perror(s: *const u8) -> () {
+    eprintln!("{}: {}", unsafe { read_cstr(s) }, "error");
+}
+#[no_mangle]
+pub extern "win64" fn crt_configure_wide_argv(_mode: i32) -> i32 { ensure_args(); 0 }
+#[no_mangle]
+pub extern "win64" fn crt_initialize_wide_environment() -> i32 { ensure_args(); 0 }
+#[no_mangle]
+pub extern "win64" fn crt_getpid() -> i32 { std::process::id() as i32 }
+#[no_mangle]
+pub extern "win64" fn crt_intrinsic_setjmp(_buf: *mut c_void) -> i32 { 0 }
+#[no_mangle]
+pub extern "win64" fn crt_longjmp(_buf: *mut c_void, _val: i32) -> ! { std::process::abort() }
+#[no_mangle]
+pub extern "win64" fn crt_lc_codepage2() -> i32 { 65001 }
+#[no_mangle]
+pub extern "win64" fn crt_wenviron() -> *mut *mut *mut u16 { core::ptr::addr_of_mut!(WENVP_PTR) }
+#[no_mangle]
+pub extern "win64" fn crt_p_wargv() -> *mut *mut *mut u16 { ensure_args(); core::ptr::addr_of_mut!(WARGV_PTR) }
+#[no_mangle]
+pub extern "win64" fn crt_daylight() -> *mut i32 { core::ptr::addr_of_mut!(DAYLIGHT) }
+#[no_mangle]
+pub extern "win64" fn crt_timezone() -> *mut i32 { core::ptr::addr_of_mut!(TIMEZONE) }
+#[no_mangle]
+pub extern "win64" fn crt_tzname() -> *mut *const u8 { unsafe { TZNAME.as_mut_ptr() } }
+static mut DAYLIGHT: i32 = 0;
+static mut TIMEZONE: i32 = 0;
+static mut TZNAME: [*const u8; 2] = [b"UTC\0".as_ptr(), b"UTC\0".as_ptr()];
+#[no_mangle]
+pub extern "win64" fn crt_tzset() {}
+#[no_mangle]
+pub extern "win64" fn crt_gmtime64(t: *const i64) -> *mut Tm {
+    static mut TM: Tm = Tm { tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 1, tm_mon: 0, tm_year: 70, tm_wday: 0, tm_yday: 0, tm_isdst: 0 };
+    if !t.is_null() { fill_tm(unsafe { *t }, core::ptr::addr_of_mut!(TM), 0); }
+    core::ptr::addr_of_mut!(TM)
+}
+#[no_mangle]
+pub extern "win64" fn crt_localtime64(t: *const i64) -> *mut Tm { crt_gmtime64(t) }
+#[no_mangle]
+pub extern "win64" fn crt_mktime64(tm: *const Tm) -> i64 {
+    if tm.is_null() { return -1; }
+    let t = unsafe { &*tm };
+    let (y, m, d) = (t.tm_year as i64 + 1900, t.tm_mon as i64 + 1, t.tm_mday as i64);
+    let yadj = if m <= 2 { y - 1 } else { y };
+    let era = if yadj >= 0 { yadj } else { yadj - 399 } / 400;
+    let yoe = yadj - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + t.tm_hour as i64 * 3600 + t.tm_min as i64 * 60 + t.tm_sec as i64
+}
+#[no_mangle]
+pub extern "win64" fn crt_mkgmtime64(tm: *const Tm) -> i64 { crt_mktime64(tm) }
+#[no_mangle]
+pub extern "win64" fn crt_open(path: *const u8, flags: i32, _mode: i32) -> i32 {
+    // _open: O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x100, O_TRUNC=0x200, O_APPEND=0x400, O_BINARY=0x8000
+    let p = win_path(&unsafe { read_cstr(path) });
+    let mut o = std::fs::OpenOptions::new();
+    let acc = flags & 3;
+    o.read(acc == 0 || acc == 2).write(acc == 1 || acc == 2);
+    if flags & 0x100 != 0 { o.create(true); }
+    if flags & 0x200 != 0 { o.truncate(true); }
+    if flags & 0x400 != 0 { o.append(true); }
+    match o.open(&p) {
+        Ok(f) => { use std::os::unix::io::IntoRawFd; f.into_raw_fd() }
+        Err(_) => { unsafe { ERRNO = 2; } -1 }
+    }
+}
+#[no_mangle]
+pub extern "win64" fn crt_path_is_relative_a(p: *const u8) -> i32 {
+    let s = unsafe { read_cstr(p) };
+    if s.is_empty() { return 1; }
+    let b = s.as_bytes();
+    if b[0] == b'\\' || b[0] == b'/' { return 0; }
+    if b.len() >= 2 && b[1] == b':' { return 0; }
+    1
+}
+#[no_mangle]
+pub extern "win64" fn crt_adv_get_cp_info(cp: u32, info: *mut u8) -> i32 {
+    // CPINFO: MaxCharSize(4), DefaultChar[2], LeadByte[12]
+    if info.is_null() { return 1; }
+    unsafe {
+        for i in 0..20 { *info.add(i) = 0; }
+        if cp == 65001 { *(info as *mut u32) = 4; } else { *(info as *mut u32) = 1; }
+    }
+    1
+}
+#[no_mangle]
+pub extern "win64" fn crt_get_process_affinity_mask(h: *mut c_void, proc: *mut usize, sys: *mut usize) -> i32 {
+    let _ = h;
+    if !proc.is_null() { unsafe { *proc = 1; } }
+    if !sys.is_null() { unsafe { *sys = 1; } }
+    1
+}
+#[no_mangle]
+pub extern "win64" fn crt_set_process_affinity_mask(_h: *mut c_void, _mask: usize) -> i32 { 1 }
+#[no_mangle]
+pub extern "win64" fn crt_get_thread_priority(_h: *mut c_void) -> i32 { 0 }
+#[no_mangle]
+pub extern "win64" fn crt_set_thread_priority(_h: *mut c_void, _p: i32) -> i32 { 1 }
+#[no_mangle]
+pub extern "win64" fn crt_suspend_thread(_h: *mut c_void) -> i32 { 0 }
+#[no_mangle]
+pub extern "win64" fn crt_resume_thread(_h: *mut c_void) -> i32 { 0 }
+#[no_mangle]
+pub extern "win64" fn crt_open_process(_access: u32, _inherit: i32, _pid: u32) -> *mut c_void { 0xffffffffu64 as *mut c_void }
+#[no_mangle]
+pub extern "win64" fn crt_get_thread_context(_h: *mut c_void, _ctx: *mut c_void) -> i32 { 0 }
+#[no_mangle]
+pub extern "win64" fn crt_set_thread_context(_h: *mut c_void, _ctx: *const c_void) -> i32 { 0 }
+
+
+extern "C" {
+    #[link_name = "beginthreadex_impl"] fn _beginthreadex_impl(_sa: *mut c_void, _stack: usize, _start: usize, _arg: *mut c_void, _flags: u32, _tid: *mut u32) -> usize;
+    #[link_name = "endthreadex_impl"] fn _endthreadex_impl(_code: u32) -> !;
+}
+#[no_mangle]
+pub extern "win64" fn crt_beginthreadex(sa: *mut c_void, stack: usize, start: usize, arg: *mut c_void, flags: u32, tid: *mut u32) -> usize {
+    unsafe { _beginthreadex_impl(sa, stack, start, arg, flags, tid) }
+}
+#[no_mangle]
+pub extern "win64" fn crt_endthreadex(code: u32) -> ! { unsafe { _endthreadex_impl(code) } }
+
 pub fn init() { init_locale(); ensure_args(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -1542,6 +1792,7 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("_stricmp", crt_stricmp as usize),
         ("_strnicmp", crt_strnicmp as usize),
         ("isalnum", crt_isalnum as usize),
+        ("isalpha", crt_isalpha as usize),
         ("isdigit", crt_isdigit as usize),
         ("isspace", crt_isspace as usize),
         ("isxdigit", crt_isxdigit as usize),
@@ -1559,6 +1810,37 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("wcsnlen", crt_wcsnlen as usize),
         ("bsearch", crt_bsearch as usize),
         ("_byteswap_ulong", crt_byteswap_ulong as usize),
+        ("acos", crt_acos as usize), ("acosh", crt_acosh as usize), ("asin", crt_asin as usize),
+        ("asinh", crt_asinh as usize), ("atan", crt_atan as usize), ("atanh", crt_atanh as usize),
+        ("atan2", crt_atan2 as usize), ("cbrt", crt_cbrt as usize), ("ceil", crt_ceil as usize),
+        ("cos", crt_cos as usize), ("cosh", crt_cosh as usize), ("erf", crt_erf as usize),
+        ("erfc", crt_erfc as usize), ("exp", crt_exp as usize), ("exp2", crt_exp2 as usize),
+        ("expm1", crt_expm1 as usize), ("floor", crt_floor as usize), ("fmod", crt_fmod as usize),
+        ("log", crt_log as usize), ("log10", crt_log10 as usize), ("log1p", crt_log1p as usize),
+        ("log2", crt_log2 as usize), ("logb", crt_logb as usize), ("nearbyint", crt_nearbyint as usize),
+        ("round", crt_round as usize), ("sin", crt_sin as usize), ("sinh", crt_sinh as usize),
+        ("sqrt", crt_sqrt as usize), ("tan", crt_tan as usize), ("tanh", crt_tanh as usize),
+        ("tgamma", crt_tgamma as usize), ("trunc", crt_trunc as usize), ("pow", crt_pow as usize),
+        ("fmax", crt_fmax as usize), ("fmin", crt_fmin as usize), ("fdim", crt_fdim as usize),
+        ("hypot", crt_hypot as usize), ("fma", crt_fma as usize), ("remainder", crt_remainder as usize),
+        ("nextafter", crt_nextafter as usize), ("frexp", crt_frexp as usize), ("ldexp", crt_ldexp as usize),
+        ("modf", crt_modf as usize), ("copysign", crt_copysign as usize),
+        ("_j0", crt_j0 as usize), ("_j1", crt_j1 as usize), ("_jn", crt_jn as usize),
+        ("_y0", crt_y0 as usize), ("_y1", crt_y1 as usize), ("_yn", crt_yn as usize),
+        ("rand_s", crt_rand_s as usize), ("mbsrtowcs", crt_mbsrtowcs as usize),
+        ("_assert", crt_assert as usize), ("_wassert", crt_wassert as usize),
+        ("perror", crt_perror as usize), ("_configure_wide_argv", crt_configure_wide_argv as usize),
+        ("_initialize_wide_environment", crt_initialize_wide_environment as usize),
+        ("_getpid", crt_getpid as usize), ("__intrinsic_setjmp", crt_intrinsic_setjmp as usize),
+        ("longjmp", crt_longjmp as usize), ("__p__wenviron", crt_wenviron as usize),
+        ("__p___wargv", crt_p_wargv as usize),
+        ("__daylight", crt_daylight as usize), ("__timezone", crt_timezone as usize),
+        ("__tzname", crt_tzname as usize), ("_tzset", crt_tzset as usize),
+        ("_gmtime64", crt_gmtime64 as usize), ("_localtime64", crt_localtime64 as usize),
+        ("_mktime64", crt_mktime64 as usize), ("_mkgmtime64", crt_mkgmtime64 as usize),
+        ("_open", crt_open as usize), ("_fdopen", crt_fdopen as usize),
+        ("_beginthreadex", crt_beginthreadex as usize),
+        ("_endthreadex", crt_endthreadex as usize),
         ("_byteswap_ushort", crt_byteswap_ushort as usize),
         ("_getch", crt_getch as usize),
         ("strtoll", crt_strtoll as usize),
