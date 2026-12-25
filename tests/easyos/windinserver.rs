@@ -280,11 +280,12 @@ fn main() -> ! {
         let mut got_fault = false;
         let mut fw = [0u64; 8];
         while done(out) != 2 && spins < 5_000_000 && !got_fault {
-            let n = e::recvv_nb(ep, &mut fw);
-            if n != 0 && n != usize::MAX {
+            let tag = e::nb_recv(ep, 0);
+            let len = e::mi_length(tag);
+            if len != 0 {
                 got_fault = true;
-                put("[windins] child fault n="); put_hex(n as u64);
-                for i in 0..n.min(8) { put(" "); put_hex(fw[i]); }
+                put("[windins] child msg tag="); put_hex(tag);
+                for i in 0..4 { let v = unsafe { e::ipc_buf_get(e::IPC_W_MSG + i) }; put(" "); put_hex(v); }
                 put("\n");
                 break;
             }
