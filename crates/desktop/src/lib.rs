@@ -168,6 +168,27 @@ mod tests {
         assert_eq!(association_for("a.exe").as_deref(), Some("exec"));
     }
     #[test]
+    fn windir_layout_and_start_menu() {
+        let root = std::env::temp_dir().join(format!("windir_test_{}", std::process::id()));
+        std::env::set_var("WINDULATOR_ROOT", &root);
+        let r = ensure_windows_layout();
+        assert_eq!(r, root);
+        assert!(root.join("C:/Windows/System32").is_dir());
+        assert!(root.join("C:/Users/user/Documents").is_dir());
+        assert!(root.join("C:/Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs").is_dir());
+        let n = populate_start_menu(&[("Demo", "C:\\Apps\\demo.exe")]);
+        assert_eq!(n, 1);
+        let list = list_start_menu();
+        assert!(list.iter().any(|(name, t)| name == "Demo.lnk" && t == "C:\\Apps\\demo.exe"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn lnk_writer_and_parser() {
+        let data = write_lnk("C:\\Program Files\\App\\app.exe", "");
+        let (base, _) = parse_lnk(&data).unwrap();
+        assert_eq!(base, "C:\\Program Files\\App\\app.exe");
+    }
+    #[test]
     fn lnk_roundtrip() {
         // Minimal shell-link header + LinkInfo with a local base path.
         let mut d = vec![0u8; 0x4c];
@@ -184,4 +205,125 @@ mod tests {
         let (base, _args) = parse_lnk(&d).unwrap();
         assert_eq!(base, "C:\\Apps\\demo.exe");
     }
+}
+
+// ---- Windows drive layout (windir) -----------------------------------------
+
+/// Root under which the synthetic Windows filesystem lives.  `$WINDULATOR_ROOT`
+/// overrides; default is `~/.windulator`.
+pub fn win_root() -> PathBuf {
+    if let Ok(r) = std::env::var("WINDULATOR_ROOT") { return PathBuf::from(r); }
+    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
+    home.join(".windulator")
+}
+
+/// Translate a Windows path (`C:\Windows\System32\x.exe`, `C:/Users/u/...`)
+/// into the host path under `win_root()`.  Relative/unix paths are returned
+/// unchanged apart from backslash normalization.
+pub fn host_path(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        let drive = (b[0] as char).to_ascii_uppercase();
+        let rest = s[2..].trim_start_matches('/');
+        let root = win_root();
+        if rest.is_empty() { return root.join(format!("{drive}:")).to_string_lossy().into_owned(); }
+        return root.join(format!("{drive}:")).join(rest).to_string_lossy().into_owned();
+    }
+    s
+}
+
+/// The canonical Windows directory names for the synthetic system drive.
+pub const SYSTEM_DIRS: &[&str] = &[
+    "C:/Windows",
+    "C:/Windows/System32",
+    "C:/Windows/System32/drivers",
+    "C:/Windows/Temp",
+    "C:/Windows/Fonts",
+    "C:/Program Files",
+    "C:/Program Files (x86)",
+    "C:/ProgramData",
+    "C:/Users/user",
+    "C:/Users/user/AppData/Roaming",
+    "C:/Users/user/AppData/Local",
+    "C:/Users/user/Desktop",
+    "C:/Users/user/Documents",
+    "C:/Users/user/Downloads",
+    "C:/Users/user/Pictures",
+    "C:/Users/user/Music",
+    "C:/Users/user/Videos",
+    "C:/Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs",
+    "C:/ProgramData/Microsoft/Windows/Start Menu/Programs",
+];
+
+/// Create the `C:\...` directory tree under `win_root()` (idempotent) and
+/// return the host root path.  Also drops a `windir.txt` manifest.
+pub fn ensure_windows_layout() -> PathBuf {
+    let root = win_root();
+    for d in SYSTEM_DIRS {
+        let _ = std::fs::create_dir_all(host_path(d));
+    }
+    let _ = std::fs::write(root.join("windir.txt"), SYSTEM_DIRS.join("\n") + "\n");
+    root
+}
+
+/// Minimal MS-SHLLINK writer: emits a header with `HasLinkInfo` and a local
+/// base path so other Windows tools (and our parser) can resolve it.
+pub fn write_lnk(target: &str, args: &str) -> Vec<u8> {
+    let mut d = vec![0u8; 0x4c];
+    d[0..4].copy_from_slice(&0x4cu32.to_le_bytes());
+    let mut flags = 0x2u32; // HasLinkInfo
+    if !args.is_empty() { flags |= 0x20; } // HasExpString-bit not used; keep args in header-compatible form
+    d[20..24].copy_from_slice(&flags.to_le_bytes());
+    let tbytes = target.as_bytes();
+    let mut li = vec![0u8; 0x1c];
+    let total = 0x1c + tbytes.len() + 1;
+    li[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+    li[4..8].copy_from_slice(&0x1cu32.to_le_bytes()); // VolumeIDOffset
+    li[8..12].copy_from_slice(&1u32.to_le_bytes());   // LocalBasePath present
+    li[12..16].copy_from_slice(&0x1cu32.to_le_bytes()); // CommonNetworkRelativeLinkOffset
+    li[16..20].copy_from_slice(&0x1cu32.to_le_bytes()); // LocalBasePathOffset
+    li[20..24].copy_from_slice(&0u32.to_le_bytes());
+    d.extend_from_slice(&li);
+    d.extend_from_slice(tbytes);
+    d.push(0);
+    // CommandLineArguments as a StringData section (unicode) when present.
+    if !args.is_empty() {
+        let aw: Vec<u16> = args.encode_utf16().collect();
+        d.extend_from_slice(&(aw.len() as u16).to_le_bytes());
+        for c in &aw { d.extend_from_slice(&c.to_le_bytes()); }
+    }
+    d
+}
+
+/// Build the Start Menu: one `.lnk` per entry under the user's Programs dir.
+pub fn populate_start_menu(entries: &[(&str, &str)]) -> usize {
+    let _ = ensure_windows_layout();
+    let dir = host_path("C:/Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut n = 0;
+    for (name, target) in entries {
+        let p = Path::new(&dir).join(format!("{name}.lnk"));
+        if std::fs::write(&p, write_lnk(target, "")).is_ok() { n += 1; }
+    }
+    n
+}
+
+pub fn list_start_menu() -> Vec<(String, String)> {
+    let dir = host_path("C:/Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs");
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+                if let Ok(data) = std::fs::read(&p) {
+                    if let Some((base, _)) = parse_lnk(&data) {
+                        out.push((e.file_name().to_string_lossy().into_owned(), base));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }

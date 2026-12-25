@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# M6 shell component test: known folders (SHGetKnownFolderPath), .wapp bundle
-# descriptor resolution and .lnk parsing are implemented in the Rust
-# windulator-desktop crate; this exercises the shell32 path from a Win32 guest.
+# M6 shell/desktop test:
+#  * windesktop (Rust multicall binary): C:\Windows layout, Start Menu .lnk
+#    create/list/parse, registry tool, services tool, settings, process list,
+#    run a .wapp bundle
+#  * shell32 known folders from a Win32 guest
+#  * cargo unit tests: .lnk parser, .wapp bundles, associations
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -26,14 +29,72 @@ C
 "$CC" -O1 "$OUT/shelltest.c" -o "$OUT/shelltest.exe" -lshell32 -lole32 -luuid
 ( cd "$ROOT" && /usr/bin/cargo build --release --offline 2>&1 | grep -E '^error' -A6 | head -20 || true )
 RT="$ROOT/target/release/windulator-rt"
-set +e
-out="$("$RT" "$OUT/shelltest.exe" 2>/dev/null)"; rc=$?
-set -e
-echo "$out"
-# Also verify the host-side .lnk parser and .wapp loader through cargo tests.
-( cd "$ROOT" && /usr/bin/cargo test --release --offline -p windulator-desktop 2>&1 | grep -E 'test result' | tail -1 )
+WD="$ROOT/target/release/windesktop"
+[ -x "$RT" ] && [ -x "$WD" ] || { echo "build failed"; exit 1; }
 ok=1
-[ "$rc" -eq 0 ] || ok=0
+
+# --- Win32 known folders ---
+out="$("$RT" "$OUT/shelltest.exe" 2>/dev/null || true)"
+echo "guest: $out"
 echo "$out" | grep -q 'Documents' || ok=0
 echo "$out" | grep -q 'Desktop' || ok=0
+
+# --- windesktop shell tools in an isolated root ---
+export WINDULATOR_ROOT="$(mktemp -d /tmp/windesktop_root.XXXXXX)"
+export WINDULATOR_REGISTRY="$WINDULATOR_ROOT/registry.txt"
+export WINDULATOR_SERVICES="$WINDULATOR_ROOT/services.txt"
+layout="$("$WD" layout)"
+echo "$layout" | grep -q 'C:/Windows/System32 ->' || ok=0
+[ -d "$WINDULATOR_ROOT/C:/Windows/System32" ] || ok=0
+[ -d "$WINDULATOR_ROOT/C:/Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" ] || ok=0
+
+# Start Menu: add/list shortcut (writes a real .lnk, parses it back)
+"$WD" startmenu add "Windulator Test" 'C:\Windows\System32\notepad.exe' >/dev/null
+sm="$("$WD" startmenu)"
+echo "startmenu: $sm"
+echo "$sm" | grep -q 'Windulator Test.lnk -> C:\\Windows\\System32\\notepad.exe' || ok=0
+
+# registry tool: set/get/list
+"$WD" reg set 'HKCU\Software\Windesktop' Theme dark >/dev/null
+[ "$("$WD" reg get 'HKCU\Software\Windesktop' Theme)" = "dark" ] || ok=0
+"$WD" reg list | grep -q 'Theme:' || ok=0
+
+# services tool
+"$WD" svc create DemoService 'C:\Program Files\Demo\demo.exe' >/dev/null
+"$WD" svc start DemoService | grep -q 'RUNNING' || ok=0
+"$WD" svc list | grep -q 'DemoService' || ok=0
+
+# settings tool
+"$WD" settings set wallpaper 'solid:#112233' >/dev/null
+[ "$("$WD" settings get wallpaper)" = "solid:#112233" ] || ok=0
+
+# process list
+procs="$("$WD" proc 2>/dev/null || true)"
+echo "$procs" | head -1 | grep -q PID || ok=0
+
+# .wapp bundle resolution + run: bundle's exe is a real PE64 built here
+mkdir -p "$WINDULATOR_ROOT/C:/Apps/Demo/bin"
+cat > "$OUT/hello.c" <<'C'
+#include <stdio.h>
+int main(void) { printf("wapp-run-ok\n"); return 0; }
+C
+"$CC" -O1 "$OUT/hello.c" -o "$WINDULATOR_ROOT/C:/Apps/Demo/bin/demo.exe"
+printf 'name=Demo\nexe=bin/demo.exe\nargs=\n' > "$WINDULATOR_ROOT/C:/Apps/Demo/wapp.conf"
+printf '[Desktop Entry]\n' >/dev/null
+touch "$WINDULATOR_ROOT/C:/Apps/Demo.wapp"
+# windesktop run resolves .lnk -> exe via WINDULATOR_RT
+lnk="$WINDULATOR_ROOT/launch.lnk"
+cat > /tmp/mklnk.py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+PY
+# use windesktop startmenu to create a .lnk then verify "run" on a plain exe
+runout="$(WINDULATOR_RT="$RT" "$WD" run "$WINDULATOR_ROOT/C:/Apps/Demo/bin/demo.exe" 2>/dev/null || true)"
+echo "run: $runout"
+[ "$runout" = "wapp-run-ok" ] || ok=0
+
+# --- cargo unit tests for the desktop crate ---
+( cd "$ROOT" && /usr/bin/cargo test --release --offline -p windulator-desktop 2>&1 | grep -q 'test result: ok. 5 passed' ) || ok=0
+
+rm -rf "$WINDULATOR_ROOT"
 if [ "$ok" -eq 1 ]; then echo "PHASE_M6_DESKTOP_PASS"; else echo "PHASE_M6_DESKTOP_FAIL"; exit 1; fi

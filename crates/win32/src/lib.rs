@@ -12,6 +12,7 @@
 pub mod seh;
 pub mod dllmgr;
 pub mod win32k;
+pub mod scm;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -1308,7 +1309,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
     dlls.insert("comctl32.dll".into(), win32k::comctl32_table());
     dlls.insert("comdlg32.dll".into(), win32k::comdlg32_table());
-    dlls.insert("advapi32.dll".into(), table(vec![
+    let mut adv = table(vec![
         ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),
         ("RegCreateKeyExW", adv_reg_create_key_ex_w as usize),
         ("RegQueryValueExW", adv_reg_query_value_w as usize), ("RegQueryValueExA", adv_reg_query_value_ex_a as usize),
@@ -1333,7 +1334,9 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("GetFileSecurityW", adv_get_file_security_w as usize),
         ("SetFileSecurityW", adv_set_file_security_w as usize),
         ("AdjustTokenPrivileges", adv_adjust_token_privileges as usize),
-    ]));
+    ]);
+    for (k, v) in scm::table() { adv.insert(k, v); }
+    dlls.insert("advapi32.dll".into(), adv);
     dlls.insert("shell32.dll".into(), table(vec![
         ("SHGetFolderPathW", shell_shgetfolderpath_w as usize),
         ("SHGetKnownFolderPath", shell_shgetknownfolderpath as usize),
