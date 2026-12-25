@@ -65,10 +65,12 @@ pub fn install_teb(stack_base: u64, stack_limit: u64) -> WindowsTeb {
 
 fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     let mut dlls: HashMap<String, HashMap<String, u64>> = HashMap::new();
-    dlls.insert("kernel32.dll".into(), windulator_kernel32::symbol_table());
+    let mut k32 = windulator_kernel32::symbol_table();
+    for (n, a) in windulator_win32::kernel32_extra_table() { k32.entry(n).or_insert(a); }
+    dlls.insert("kernel32.dll".into(), k32.clone());
     // Common Windows aliases.
-    dlls.insert("kernelbase.dll".into(), windulator_kernel32::symbol_table());
-    dlls.insert("api-ms-win-core-kernel32-legacy-l1-1-0.dll".into(), windulator_kernel32::symbol_table());
+    dlls.insert("kernelbase.dll".into(), k32.clone());
+    dlls.insert("api-ms-win-core-kernel32-legacy-l1-1-0.dll".into(), k32);
     // msvcrt.dll / ucrtbase.dll: the CRT table plus the ntdll SEH/Rtl
     // surface (mingw binaries import __C_specific_handler from msvcrt.dll,
     // modern MSVC ones from vcruntime/ucrtbase).

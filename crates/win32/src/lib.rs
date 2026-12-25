@@ -15,11 +15,14 @@ pub mod win32k;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+extern "C" { #[link_name = "mmap"] fn libc_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
 use std::sync::OnceLock;
 use core::ffi::c_void;
 
 pub type HANDLE = *mut c_void;
 pub type BOOL = i32;
+pub const TRUE: BOOL = 1;
+pub const FALSE: BOOL = 0;
 pub type DWORD = u32;
 pub type INT = i32;
 pub type UINT = u32;
@@ -742,11 +745,10 @@ static REG_KEYS: OnceLock<Mutex<HashMap<usize, RegKey>>> = OnceLock::new();
 static REG_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000);
 fn reg_keys() -> &'static Mutex<HashMap<usize, RegKey>> { REG_KEYS.get_or_init(|| Mutex::new(HashMap::new())) }
 
-extern "win64" fn adv_reg_open_key_ex_w(_root: usize, sub: LPCWSTR, _opts: u32, _sam: u32, out: *mut usize) -> i32 {
+extern "win64" fn adv_reg_open_key_ex_w(root: usize, sub: LPCWSTR, _opts: u32, _sam: u32, out: *mut usize) -> i32 {
     if out.is_null() { return 2; }
     let path = unsafe { wstr(sub) };
-    let id = REG_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    reg_keys().lock().unwrap().insert(id, RegKey { path, values: HashMap::new() });
+    let id = reg_open_path(root, &path);
     unsafe { *out = id; }
     0
 }
@@ -773,13 +775,16 @@ extern "win64" fn adv_reg_query_value_ex_w(key: usize, name: LPCWSTR, _res: *mut
 }
 extern "win64" fn adv_reg_set_value_ex_w(key: usize, name: LPCWSTR, _res: u32, typ: u32, data: *const u8, len: u32) -> i32 {
     let nm = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
-    let mut g = reg_keys().lock().unwrap();
-    if let Some(k) = g.get_mut(&key) {
-        let v = if data.is_null() || len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, len as usize).to_vec() } };
-        let _ = typ;
-        k.values.insert(nm, v);
-        0
-    } else { 6 }
+    {
+        let mut g = reg_keys().lock().unwrap();
+        if let Some(k) = g.get_mut(&key) {
+            let v = if data.is_null() || len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, len as usize).to_vec() } };
+            let _ = typ;
+            k.values.insert(nm, v);
+        } else { return 6; }
+    }
+    reg_save();
+    0
 }
 extern "win64" fn adv_reg_close_key(key: usize) -> i32 { reg_keys().lock().unwrap().remove(&key); 0 }
 extern "win64" fn adv_reg_query_value_w(key: usize, name: LPCWSTR, _res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
@@ -799,6 +804,72 @@ extern "win64" fn adv_reg_set_value_ex_a(key: usize, name: LPCSTR, res: u32, typ
     let s = if name.is_null() { String::new() } else { unsafe { cstr(name) } };
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     adv_reg_set_value_ex_w(key, if name.is_null() { core::ptr::null() } else { w.as_ptr() }, res, typ, data, len)
+}
+
+
+// ---- registry persistence (phase 4/M4) --------------------------------------
+// Registry keys/values are persisted to a simple text file
+// ($WINDULATOR_REGISTRY or ~/.config/windulator/registry.txt):
+//   [path]
+//   name=type:hexbytes
+// Reloaded on first use so values survive across processes.
+static REG_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn reg_file_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("WINDULATOR_REGISTRY") { return std::path::PathBuf::from(p); }
+    let base = std::env::var("XDG_CONFIG_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config")
+    });
+    base.join("windulator").join("registry.txt")
+}
+fn reg_load() {
+    if REG_LOADED.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    let path = reg_file_path();
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let mut cur_path: Option<String> = None;
+    let mut g = reg_keys().lock().unwrap();
+    for line in text.lines() {
+        if line.starts_with('[') && line.ends_with(']') {
+            let p = line[1..line.len()-1].to_string();
+            let id = REG_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            g.insert(id, RegKey { path: p.clone(), values: HashMap::new() });
+            cur_path = Some(p);
+        } else if let Some((name, rest)) = line.split_once('=') {
+            if let (Some(_), Some((typ, hex))) = (&cur_path, rest.split_once(':')) {
+                let bytes: Vec<u8> = (0..hex.len()/2).filter_map(|i| u8::from_str_radix(&hex[i*2..i*2+2], 16).ok()).collect();
+                if let Some(k) = g.values_mut().find(|k| k.path == cur_path.clone().unwrap()) {
+                    k.values.insert(name.to_string(), bytes);
+                    let _ = typ;
+                }
+            }
+        }
+    }
+}
+fn reg_save() {
+    let path = reg_file_path();
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let g = reg_keys().lock().unwrap();
+    let mut out = String::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for k in g.values() {
+        if seen.contains(&k.path.as_str()) { continue; }
+        seen.push(&k.path);
+        out.push_str(&format!("[{}]\n", k.path));
+        for (n, v) in &k.values {
+            out.push_str(&format!("{}:{}", n, v.iter().map(|b| format!("{:02x}", b)).collect::<String>()));
+            out.push('\n');
+        }
+    }
+    let _ = std::fs::write(path, out);
+}
+fn reg_open_path(root: usize, sub: &str) -> usize {
+    reg_load();
+    let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
+    let full = if sub.is_empty() { prefix.to_string() } else { format!("{prefix}\\{sub}") };
+    let mut g = reg_keys().lock().unwrap();
+    if let Some((id, _)) = g.iter().find(|(_, k)| k.path == full) { return *id; }
+    let id = REG_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    g.insert(id, RegKey { path: full, values: HashMap::new() });
+    id
 }
 
 // ============================================================================
@@ -847,10 +918,100 @@ extern "win64" fn winhttp_send_request(_r: usize, _hdrs: LPCWSTR, _hlen: u32, _o
 extern "win64" fn winhttp_receive_response(_r: usize, _ctx: *mut c_void) -> i32 { 0 }
 extern "win64" fn winhttp_close_handle(_h: usize) -> i32 { 1 }
 
+
+// ---- advapi32: token / crypto / security stubs (phase 4/M4) -----------------
+extern "win64" fn adv_open_process_token(_proc: usize, _access: u32, out: *mut usize) -> i32 {
+    if !out.is_null() { unsafe { *out = 0x7001; } }
+    1
+}
+extern "win64" fn adv_get_token_information(_tok: usize, _class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> i32 {
+    if !ret.is_null() { unsafe { *ret = len; } }
+    if !buf.is_null() && len > 0 { unsafe { for i in 0..len as usize { *buf.add(i) = 0; } } }
+    1
+}
+extern "win64" fn adv_set_token_information(_tok: usize, _class: u32, _buf: *mut u8, _len: u32) -> i32 { 1 }
+extern "win64" fn adv_get_user_name_a(buf: *mut u8, len: *mut u32) -> i32 {
+    let s = b"user";
+    if !len.is_null() { unsafe { *len = s.len() as u32; } }
+    if !buf.is_null() { unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len()); } }
+    1
+}
+extern "win64" fn adv_check_token_membership(_tok: usize, _sid: *mut c_void, out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 1 }
+extern "win64" fn adv_equal_sid(a: *const c_void, b: *const c_void) -> i32 { if a == b { 1 } else { 0 } }
+extern "win64" fn adv_duplicate_token(_tok: usize, _level: u32, out: *mut usize) -> i32 { if !out.is_null() { unsafe { *out = 0x7002; } } 1 }
+extern "win64" fn adv_access_check(_sa: *mut c_void, _tok: usize, _desired: u32, _gen: *mut c_void, _privs: *mut c_void, _granted: *mut u32, _status: *mut i32) -> i32 { 1 }
+extern "win64" fn adv_get_security_info(_h: usize, _cls: u32, _info: u32, _owner: *mut *mut c_void, _group: *mut *mut c_void, _dacl: *mut *mut c_void, _sacl: *mut *mut c_void, _sd: *mut *mut c_void) -> u32 { 0 }
+extern "win64" fn adv_system_function_036(buf: *mut u8, len: u32) -> i32 {
+    if buf.is_null() { return 0; }
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 1; }
+    }
+    0
+}
+extern "win64" fn adv_crypt_acquire_context_a(prov: *mut usize, _cont: *const u8, _name: *const u8, _type: u32, _flags: u32) -> i32 {
+    if !prov.is_null() { unsafe { *prov = 0x7100; } }
+    1
+}
+extern "win64" fn adv_crypt_gen_random(h: usize, _flags: u32, buf: *mut u8, len: u32) -> i32 {
+    let _ = h;
+    if buf.is_null() { return 0; }
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 1; }
+    }
+    0
+}
+extern "win64" fn adv_crypt_release_context(_h: usize, _flags: u32) -> i32 { 1 }
+extern "win64" fn adv_safer_create_level(_level: *mut usize, _scope: u32, _flags: u32) -> i32 { 1 }
+extern "win64" fn adv_safer_compute_token_from_level(_token: *mut usize, _level: usize, _flags: u32) -> i32 { 1 }
+extern "win64" fn adv_noop() -> i32 { 1 }
+
+// ---- kernel32: console input / process memory (phase 4/M4) -------------------
+extern "win64" fn k32_read_console_input_a(_h: HANDLE, _rec: *mut u8, _len: DWORD, read: *mut DWORD) -> BOOL { if !read.is_null() { unsafe { *read = 0; } } TRUE }
+extern "win64" fn k32_read_console_input_w(_h: HANDLE, _rec: *mut u8, _len: DWORD, read: *mut DWORD) -> BOOL { if !read.is_null() { unsafe { *read = 0; } } TRUE }
+extern "win64" fn k32_read_process_memory(_p: HANDLE, base: *const u8, buf: *mut u8, size: usize, read: *mut usize) -> BOOL {
+    if buf.is_null() || base.is_null() { return FALSE; }
+    unsafe { core::ptr::copy_nonoverlapping(base, buf, size); if !read.is_null() { *read = size; } }
+    TRUE
+}
+extern "win64" fn k32_read_directory_changes_w(_h: HANDLE, _buf: *mut u8, _len: DWORD, _watch: BOOL, _filter: DWORD, _ret: *mut DWORD, _ov: *mut c_void, _routine: usize) -> BOOL { FALSE }
+extern "win64" fn k32_set_console_active_screen_buffer(_h: HANDLE) -> BOOL { TRUE }
+extern "win64" fn k32_set_console_cp(_cp: UINT) -> BOOL { TRUE }
+extern "win64" fn k32_set_console_cursor_position(_h: HANDLE, _pos: *const c_void) -> BOOL { TRUE }
+extern "win64" fn k32_get_console_screen_buffer_info_ex(_h: HANDLE, _cls: u32, info: *mut u8, _len: DWORD, _ret: *mut DWORD) -> BOOL {
+    if !info.is_null() { unsafe { for i in 0..22 { *info.add(i) = 0; } *(info as *mut u16) = 120; *(info.add(2) as *mut u16) = 30; } }
+    TRUE
+}
+
 fn table2(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
 
+pub fn kernel32_extra_table() -> HashMap<String, u64> {
+    let mut m = HashMap::new();
+    for (n, a) in vec![
+        ("ReadConsoleInputA", k32_read_console_input_a as usize),
+        ("ReadConsoleInputW", k32_read_console_input_w as usize),
+        ("ReadProcessMemory", k32_read_process_memory as usize),
+        ("ReadDirectoryChangesW", k32_read_directory_changes_w as usize),
+        ("SetConsoleActiveScreenBuffer", k32_set_console_active_screen_buffer as usize),
+        ("SetConsoleCP", k32_set_console_cp as usize),
+        ("SetConsoleCursorPosition", k32_set_console_cursor_position as usize),
+        ("GetConsoleScreenBufferInfoEx", k32_get_console_screen_buffer_info_ex as usize),
+        ("WriteProcessMemory", k32_write_process_memory as usize),
+        ("VirtualAllocEx", k32_virtual_alloc_ex as usize),
+    ] { m.insert(n.to_string(), a as u64); }
+    m
+}
+extern "win64" fn k32_write_process_memory(_p: HANDLE, dst: *mut u8, src: *const u8, size: usize, written: *mut usize) -> BOOL {
+    if dst.is_null() || src.is_null() { return FALSE; }
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, size); if !written.is_null() { *written = size; } }
+    TRUE
+}
+extern "win64" fn k32_virtual_alloc_ex(_p: HANDLE, addr: *mut c_void, size: usize, _t: u32, _pr: u32) -> *mut c_void {
+    unsafe { let p = libc_mmap(addr as *mut u8, (size + 0xfff) & !0xfff, 3, 0x22, -1, 0); p as *mut c_void }
+}
 fn table(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
@@ -912,6 +1073,21 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("RegQueryValueExW", adv_reg_query_value_w as usize), ("RegQueryValueExA", adv_reg_query_value_ex_a as usize),
         ("RegSetValueExW", adv_reg_set_value_ex_w as usize), ("RegSetValueExA", adv_reg_set_value_ex_a as usize),
         ("RegCloseKey", adv_reg_close_key as usize),
+        ("OpenProcessToken", adv_open_process_token as usize),
+        ("GetTokenInformation", adv_get_token_information as usize),
+        ("SetTokenInformation", adv_set_token_information as usize),
+        ("GetUserNameA", adv_get_user_name_a as usize),
+        ("CheckTokenMembership", adv_check_token_membership as usize),
+        ("EqualSid", adv_equal_sid as usize),
+        ("DuplicateToken", adv_duplicate_token as usize),
+        ("AccessCheck", adv_access_check as usize),
+        ("GetSecurityInfo", adv_get_security_info as usize),
+        ("SystemFunction036", adv_system_function_036 as usize),
+        ("CryptAcquireContextA", adv_crypt_acquire_context_a as usize),
+        ("CryptGenRandom", adv_crypt_gen_random as usize),
+        ("CryptReleaseContext", adv_crypt_release_context as usize),
+        ("SaferCreateLevel", adv_safer_create_level as usize),
+        ("SaferComputeTokenFromLevel", adv_safer_compute_token_from_level as usize),
     ]));
     dlls.insert("shell32.dll".into(), table(vec![
         ("SHGetFolderPathW", shell_shgetfolderpath_w as usize),
