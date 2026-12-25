@@ -11,6 +11,7 @@
 
 pub mod seh;
 pub mod dllmgr;
+pub mod win32k;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -901,10 +902,10 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     ]));
     dlls.insert("iphlpapi.dll".into(), table(vec![("if_nametoindex", iphlp_if_nametoindex as usize)]));
     dlls.insert("secur32.dll".into(), table(vec![("InitSecurityInterfaceA", secur_init_security_interface_a as usize)]));
-    dlls.insert("user32.dll".into(), table(vec![
-        ("FindWindowA", user32_find_window_a as usize), ("SendMessageA", user32_send_message_a as usize),
-        ("MessageBoxA", user32_message_box_a as usize),
-    ]));
+    dlls.insert("user32.dll".into(), win32k::user32_table());
+    dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
+    dlls.insert("comctl32.dll".into(), win32k::comctl32_table());
+    dlls.insert("comdlg32.dll".into(), win32k::comdlg32_table());
     dlls.insert("advapi32.dll".into(), table(vec![
         ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),
         ("RegCreateKeyExW", adv_reg_create_key_ex_w as usize),
