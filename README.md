@@ -70,7 +70,7 @@ gui/run.sh               PHASE_M5_GUI_PASS
 registry/run.sh          PHASE_M4_REGISTRY_PASS
 desktop/run.sh           PHASE_M6_DESKTOP_PASS
 l2/run.sh                L2_APPS_PASS         curl 8.24.0, jq 1.8.2 (MSVC), BusyBox 1.39, 7-Zip 24.09 (MSVC, i/t/l/x)
-summary: 10 passed, 0 failed (easyos matrix in pod)
+summary: 11 passed, 0 failed (pod: includes easyos windesktop matrix, 7-Zip extraction, SCM)
 ```
 
 `tools/abi/symbol_gate.py` compiles Win32 probes against the real mingw-w64
