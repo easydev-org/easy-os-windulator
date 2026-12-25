@@ -260,7 +260,7 @@ fn cmd_settings(args: &[String]) {
     }
 }
 fn help() {
-    eprintln!("usage: windesktop <layout|ls [DIR]|cat FILE|run TARGET [ARGS...]|reg list|reg get KEY NAME|reg set KEY NAME VAL|svc list|svc start|stop NAME|proc|startmenu [add NAME TARGET]|settings [get K|set K V]>");
+    eprintln!("usage: windesktop <manifest|layout|ls [DIR]|cat FILE|run TARGET [ARGS...]|reg list|reg get KEY NAME|reg set KEY NAME VAL|svc list|svc start|stop NAME|proc|startmenu [add NAME TARGET]|settings [get K|set K V]>");
 }
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -276,6 +276,27 @@ fn main() {
         "proc" => cmd_proc(),
         "startmenu" => cmd_startmenu(rest),
         "settings" => cmd_settings(rest),
+        "summary" => {
+            println!("WINDESKTOP_SUMMARY_BEGIN");
+            println!("dirs={}", desk::manifest::SYSTEM_DIRS.len());
+            println!("assocs={}", desk::manifest::ASSOCIATIONS.len());
+            println!("shell=windesktop");
+            println!("taskbar=windesktop-taskbar");
+            println!("startmenu=windesktop-startmenu");
+            println!("explorer=windesktop-explorer");
+            println!("regedit=windesktop-regedit");
+            println!("taskmgr=windesktop-taskmgr");
+            println!("services=windesktop-services");
+            println!("settings=windesktop-settings");
+            println!("dialogs=windesktop-dialogs");
+            println!("WINDESKTOP_SUMMARY_END");
+        }
+        "manifest" => {
+            let mut buf = vec![0u8; 4096];
+            let n = desk::manifest::write_manifest(&mut buf);
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(&buf[..n]);
+        }
         "-h" | "--help" | "help" => help(),
         _ => { help(); std::process::exit(2); }
     }

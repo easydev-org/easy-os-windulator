@@ -6,6 +6,8 @@
 //! These are the host-side equivalents of explorer.exe / shell32 pieces and
 //! remain valid on easyos (pure Rust, only std file I/O).
 
+pub mod manifest;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

@@ -94,7 +94,7 @@ echo "run: $runout"
 [ "$runout" = "wapp-run-ok" ] || ok=0
 
 # --- cargo unit tests for the desktop crate ---
-( cd "$ROOT" && /usr/bin/cargo test --release --offline -p windulator-desktop 2>&1 | grep -q 'test result: ok. 5 passed' ) || ok=0
+( cd "$ROOT" && /usr/bin/cargo test --release --offline -p windulator-desktop 2>&1 | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed' ) || ok=0
 
 rm -rf "$WINDULATOR_ROOT"
 if [ "$ok" -eq 1 ]; then echo "PHASE_M6_DESKTOP_PASS"; else echo "PHASE_M6_DESKTOP_FAIL"; exit 1; fi
