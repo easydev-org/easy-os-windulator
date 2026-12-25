@@ -34,7 +34,7 @@ const SCRATCH_BASE: u64 = 0x6000_0000_0000;
 const STUB_VA: u64 = 0x140010000;
 const OUT_VA: u64 = 0x8040_0000_00;
 const OUT_SCRATCH: u64 = 0x6000_0001_0000;
-const STACK_BASE: u64 = 0x8000_0010_0000;
+const STACK_BASE: u64 = 0x80_0010_0000;
 const STACK_PAGES: u64 = 4;
 const STACK_TOP: u64 = STACK_BASE + STACK_PAGES * 4096;
 
@@ -241,12 +241,9 @@ fn main() -> ! {
         // Fault endpoint so user faults/timeouts are reported to the server.
         alloc(ut, 150, e::OT_ENDPOINT, 4);
         let ep = 150u64;
-        put("[windins] tcb configured start\n");
         let r = e::tcb_configure(S_TCB, e::SELF_CNODE, 0, vs, 0, 0, e::SELF_CNODE);
         if let Err(err) = r { put("[windins] tcb_configure failed err="); put_hex(err as u64); put("\n"); e::exit(6); }
         let _ = e::invoke(S_TCB, e::INV_TCBSETSPACE, &[0, 0], &[ep, e::SELF_CNODE, vs]);
-        let rr = e::tcb_read_registers(S_TCB, false, 2);
-        if let Ok(v) = rr { put("[windins] tcb created tid="); put_hex(v[0]); put("\n"); }
         // Child TCBs default to priority 0; raise it above the server's so the
         // scheduler runs the guest when we yield.
         // The root task owns priority 255 (MAX_PRIO); lower ourselves and give
@@ -266,41 +263,30 @@ fn main() -> ! {
         if e::tcb_resume(S_TCB).is_err() {
             put("[windins] tcb_resume failed\n"); e::exit(8);
         }
-        // Wait for the guest to finish (sentinel sets done=2).
+        // Wait for the guest to finish: the stub sentinel sets done=2 in the
+        // shared output page once the guest entry returns.  The guest runs at
+        // higher priority, so spin/yield until it completes or a fault arrives
+        // on the endpoint.
         let out = OUT_SCRATCH as *const u8;
-        for _ in 0..50 { e::yield_now(); }
-        let mut cregs = [0u64; 4];
-        if let Ok(v) = e::tcb_read_registers(S_TCB, false, 4) { cregs[0] = v[0]; cregs[1] = v[1]; cregs[2] = v[2]; cregs[3] = v[3]; }
-        put("[windins] child rip="); put_hex(cregs[0]); put(" rsp="); put_hex(cregs[1]); put(" flags="); put_hex(cregs[2]); put("\n");
-        let mut tc = [0u64; 4];
-        if let Ok(v) = e::tcb_read_registers(e::SELF_TCB, false, 4) { tc[0]=v[0]; }
-        put("[windins] own rip="); put_hex(tc[0]); put("\n");
         let done = |o: *const u8| -> u64 { core::ptr::read_volatile(o as *const u64) };
         let mut spins = 0u64;
         let mut got_fault = false;
-        let mut fw = [0u64; 8];
-        while done(out) != 2 && spins < 5_000_000 && !got_fault {
-            let tag = e::nb_recv(ep, 0);
-            let len = e::mi_length(tag);
-            if len != 0 {
-                got_fault = true;
-                put("[windins] child msg tag="); put_hex(tag);
-                for i in 0..4 { let v = unsafe { e::ipc_buf_get(e::IPC_W_MSG + i) }; put(" "); put_hex(v); }
-                put("\n");
-                break;
-            }
+        while done(out) != 2 && spins < 5_000_000 {
             e::yield_now();
+            if done(out) == 2 { break; }
+            let tag = e::nb_recv(ep, 0);
+            if e::mi_length(tag) != 0 { got_fault = true; break; }
             spins += 1;
-            if spins <= 3 || spins % 100000 == 0 { put("[windins] spin "); put_hex(spins); put(" done="); put_hex(done(out)); put("\n"); }
         }
         if got_fault {
+            put("[windins] child fault/msg on endpoint\n");
             put("WINDINS_OUT_BEGIN\nWINDINS_OUT_END\n");
             e::exit(9);
         }
         let code = core::ptr::read_volatile((OUT_SCRATCH + 8) as *const u64);
         let len = core::ptr::read_volatile((OUT_SCRATCH + 4088) as *const u64) as usize;
-        put("[windins] done="); put_hex(done(out)); put(" code="); put_hex(code);
-        put(" len="); put_hex(len as u64); put(" spins="); put_hex(spins); put("\n");
+        put("[windins] guest finished: done="); put_hex(done(out)); put(" code="); put_hex(code);
+        put(" len="); put_hex(len as u64); put("\n");
         put("WINDINS_OUT_BEGIN\n");
         let buf = (OUT_SCRATCH + 16) as *const u8;
         let n = len.min(4000);

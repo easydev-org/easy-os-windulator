@@ -23,7 +23,18 @@ CFLAGS="-C panic=abort -C relocation-model=pic -C opt-level=2 -C debuginfo=0 -C 
 "$RUSTC" --edition 2021 --target "$TGT" $CFLAGS --extern easyrt="$OUT/libeasyrt.rlib" -L dependency="$OUT" -o "$OUT/windinserver" "$HERE/windinserver.rs" 2>&1 | grep -E '^error' -A8 | head -40 || true
 [ -x "$OUT/windinserver" ] || { echo "windinserver build failed"; exit 1; }
 LOG="$OUT/windinserver_serial.log"
-timeout "${TIMEOUT:-40}" qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 512M -nographic -no-reboot -global virtio-mmio.force-legacy=false -kernel "$KERNEL" -initrd "$OUT/windinserver" > "$LOG" 2>&1 || true
+: > "$LOG"
+qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 512M -nographic -no-reboot -global virtio-mmio.force-legacy=false -kernel "$KERNEL" -initrd "$OUT/windinserver" > "$LOG" 2>&1 &
+qp=$!
+limit="${TIMEOUT:-20}"
+t0=$(date +%s)
+while kill -0 "$qp" 2>/dev/null; do
+  if grep -aqE "EASYOS_WINDINSERVER_|WINDINS_OUT_END|DebugHalt|#GP" "$LOG" 2>/dev/null; then break; fi
+  if [ $(( $(date +%s) - t0 )) -ge "$limit" ]; then break; fi
+  sleep 0.1
+done
+kill -9 "$qp" 2>/dev/null || true
+wait "$qp" 2>/dev/null || true
 guest_out="$(tr -d '\000\r' < "$LOG" | sed -n '/^WINDINS_OUT_BEGIN$/,/^WINDINS_OUT_END$/p' | sed '1d;$d')"
 host_out="$("$RT" "$HERE/out/hello.exe" 2>/dev/null || true)"
 [ -n "$host_out" ] || host_out="$("$RT" "$ROOT/tests/hello/out/hello.exe" 2>/dev/null || true)"

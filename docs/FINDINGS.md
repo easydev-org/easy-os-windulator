@@ -239,3 +239,32 @@ Phase 4 window-system surface) and 0 in the L2 curl corpus.  A new gap not in
   folders (GUIDs compared as little-endian u32 first dword).
 * Registry persistence: text file `[HKEY\...]` + `name:hex` under
   `$WINDULATOR_REGISTRY` (default `~/.config/windulator/registry.txt`).
+
+## easyos ring-3 windinserver (Win64 PE guest on easyos)
+
+* `tests/easyos/windinserver.rs` runs as an easyos root task (no_std, easyrt
+  seL4 ABI).  It retypes `OT_X64_PML4` (VSpace), `OT_X86_4K` (Frames) and
+  `OT_TCB` from the boot Untyped, copies the PE headers/sections into frames
+  (mapped twice: at `SCRATCH_BASE` in its own VSpace for writing, and at the
+  PE ImageBase `0x140000000` in the guest VSpace), maps stub/stack/output
+  pages, patches the IAT to the Win64 stub page (GetStdHandle @0x000,
+  WriteFile @0x100, return sentinel @0x200) and runs the TCB.
+* Trap-frame gotchas for a fresh VSpace task (x86_64 easyos):
+  - The initial RSP must be a **canonical user address**; easyos user VAs
+    start at `0x80_0000_0000` (PML4[1]).  Using `0x8000_0010_0000` (bit 47 set
+    with high bits zero) makes the first `iretq` raise `#SS` (vector 12) in
+    ring 0, which the catch-all `isr_spurious` gate turned into a misleading
+    `#GP` at the `iretq` instruction.
+  - `TCB_WriteRegisters` writes the logical register context (FaultIP, SP,
+    FLAGS, RAX..R15); `enter_user_frame` builds CS=0x23/SS=0x1b itself.
+  - Child TCBs start at priority 0; the root task is MAX_PRIO (255).  Lower
+    the server and/or raise the guest, then yield for the scheduler to run
+    the guest.  The guest returns to the sentinel (curl-style `ret` into
+    `STUB_VA+0x200`), which sets `done=2` and idles; the server polls the
+    shared output page.
+  - Verified: easyos guest output equals host `windulator-rt` output
+    byte-for-byte: `hello windulator` (`EASYOS_WINDINSERVER_PASS`).
+* Kernel #GP `err=0x1000` on the catch-all `isr_spurious` gate is what a
+  non-canonical or otherwise invalid iretq frame looks like; register the
+  CPU-error-code vectors (10/11/12/17/21) with stubs that do NOT push a
+  second error code when debugging such faults.
