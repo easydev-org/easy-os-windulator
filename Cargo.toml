@@ -5,6 +5,7 @@ members = [
     "crates/rt",
     "crates/peapi",
     "crates/kernel32",
+    "crates/msvcrt",
 ]
 
 [profile.release]

@@ -146,7 +146,85 @@ pub fn lookup_kernel32(name: &str) -> Option<usize> {
     None
 }
 
+fn k32_dummy() {}
+
+// ---- TLS (phase 1) ----------------------------------------------------------
+// We keep a small fixed TLS slot table per thread (single-threaded for now).
+thread_local! {
+    static TLS_VALUES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+extern "win64" fn k32_tls_alloc() -> DWORD {
+    TLS_VALUES.with(|t| { let mut v = t.borrow_mut(); v.push(0); (v.len() - 1) as DWORD })
+}
+extern "win64" fn k32_tls_get_value(index: DWORD) -> LPVOID {
+    TLS_VALUES.with(|t| { let v = t.borrow(); v.get(index as usize).copied().unwrap_or(0) as LPVOID })
+}
+extern "win64" fn k32_tls_set_value(index: DWORD, val: LPVOID) -> BOOL {
+    TLS_VALUES.with(|t| { let mut v = t.borrow_mut(); if (index as usize) < v.len() { v[index as usize] = val as u64; TRUE } else { FALSE } })
+}
+extern "win64" fn k32_tls_free(index: DWORD) -> BOOL { let _ = index; TRUE }
+
+// ---- critical sections (single-threaded: no-op that records value) ---------
+extern "win64" fn k32_enter_cs(cs: *mut c_void) -> () { if !cs.is_null() { unsafe { *(cs as *mut i32) = 1; } } }
+extern "win64" fn k32_leave_cs(cs: *mut c_void) -> () { if !cs.is_null() { unsafe { *(cs as *mut i32) = 0; } } }
+extern "win64" fn k32_init_cs(cs: *mut c_void) -> () { if !cs.is_null() { unsafe { *(cs as *mut i32) = 0; } } }
+extern "win64" fn k32_delete_cs(cs: *mut c_void) -> () { let _ = cs; }
+extern "win64" fn k32_sleep(ms: DWORD) -> () { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
+extern "win64" fn k32_set_uef(f: *mut c_void) -> *mut c_void { let _ = f; core::ptr::null_mut() }
+extern "win64" fn k32_is_dbcs_lead_byte_ex(_cp: UINT, _b: DWORD) -> BOOL { FALSE }
+
+// MultiByteToWideChar / WideCharToMultiByte (CP_ACP=0, CP_UTF8=65001).
+extern "win64" fn k32_multibyte_to_widechar(cp: UINT, _flags: DWORD, src: LPCSTR, srclen: INT, dst: LPWSTR, dstlen: INT) -> INT {
+    let bytes: Vec<u8> = if srclen < 0 {
+        let n = if src.is_null() { 0 } else { unsafe { let mut n = 0usize; while *src.add(n) != 0 { n += 1; } n } };
+        if n == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(src, n).to_vec() } }
+    } else { unsafe { core::slice::from_raw_parts(src, srclen as usize).to_vec() } };
+    let text = if cp == 65001 { String::from_utf8_lossy(&bytes).into_owned() } else { bytes.iter().map(|&b| b as char).collect::<String>() };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if dst.is_null() || dstlen == 0 { return (wide.len() + if srclen < 0 { 1 } else { 0 }) as INT; }
+    let n = wide.len().min(dstlen as usize);
+    unsafe { core::ptr::copy_nonoverlapping(wide.as_ptr(), dst, n); }
+    if srclen < 0 && (n as INT) < dstlen { unsafe { *dst.add(n) = 0; } }
+    n as INT
+}
+extern "win64" fn k32_widechar_to_multibyte(cp: UINT, _flags: DWORD, src: LPCWSTR, srclen: INT, dst: LPSTR, dstlen: INT, _defchar: LPCSTR, _useddef: *mut BOOL) -> INT {
+    let w: Vec<u16> = if srclen < 0 {
+        let n = if src.is_null() { 0 } else { unsafe { let mut n = 0usize; while *src.add(n) != 0 { n += 1; } n } };
+        if n == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(src, n).to_vec() } }
+    } else { unsafe { core::slice::from_raw_parts(src, srclen as usize).to_vec() } };
+    let text = String::from_utf16_lossy(&w);
+    let bytes: Vec<u8> = if cp == 65001 { text.into_bytes() } else { text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect() };
+    if dst.is_null() || dstlen == 0 { return (bytes.len() + if srclen < 0 { 1 } else { 0 }) as INT; }
+    let n = bytes.len().min(dstlen as usize);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n); }
+    if srclen < 0 && (n as INT) < dstlen { unsafe { *dst.add(n) = 0; } }
+    n as INT
+}
+
+// Virtual memory stubs.
+extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T) -> SIZE_T {
+    if !buf.is_null() && len >= 48 {
+        unsafe {
+            let p = buf as *mut u8;
+            *(p as *mut u64) = addr as u64;            // BaseAddress
+            *(p.add(8) as *mut u64) = addr as u64;     // AllocationBase
+            *(p.add(16) as *mut u32) = 0;              // AllocationProtect
+            *(p.add(24) as *mut u64) = 0x10000;        // RegionSize
+            *(p.add(32) as *mut u32) = 0x1000;         // State = MEM_COMMIT
+            *(p.add(36) as *mut u32) = 0x04;           // Protect = PAGE_READWRITE
+            *(p.add(40) as *mut u32) = 0x20000;        // Type = MEM_PRIVATE
+        }
+        48
+    } else { 0 }
+}
+extern "win64" fn k32_virtual_protect(addr: LPVOID, size: SIZE_T, newprot: DWORD, old: *mut DWORD) -> BOOL {
+    let _ = (addr, size, newprot);
+    if !old.is_null() { unsafe { *old = 0x04; } }
+    TRUE
+}
+
 pub fn export_table() -> Vec<(&'static str, usize)> {
+    let _ = k32_dummy;
     vec![
         ("GetStdHandle", k32_get_std_handle as usize),
         ("WriteFile", k32_write_file as usize),
@@ -163,6 +241,21 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("HeapFree", k32_heap_free as usize),
         ("GetCommandLineA", k32_get_command_line_a as usize),
         ("GetProcAddress", k32_get_proc_address as usize),
+        ("TlsAlloc", k32_tls_alloc as usize),
+        ("TlsGetValue", k32_tls_get_value as usize),
+        ("TlsSetValue", k32_tls_set_value as usize),
+        ("TlsFree", k32_tls_free as usize),
+        ("EnterCriticalSection", k32_enter_cs as usize),
+        ("LeaveCriticalSection", k32_leave_cs as usize),
+        ("InitializeCriticalSection", k32_init_cs as usize),
+        ("DeleteCriticalSection", k32_delete_cs as usize),
+        ("Sleep", k32_sleep as usize),
+        ("SetUnhandledExceptionFilter", k32_set_uef as usize),
+        ("IsDBCSLeadByteEx", k32_is_dbcs_lead_byte_ex as usize),
+        ("MultiByteToWideChar", k32_multibyte_to_widechar as usize),
+        ("WideCharToMultiByte", k32_widechar_to_multibyte as usize),
+        ("VirtualQuery", k32_virtual_query as usize),
+        ("VirtualProtect", k32_virtual_protect as usize),
     ]
 }
 

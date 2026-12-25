@@ -66,6 +66,9 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     // Common Windows aliases.
     dlls.insert("kernelbase.dll".into(), windulator_kernel32::symbol_table());
     dlls.insert("api-ms-win-core-kernel32-legacy-l1-1-0.dll".into(), windulator_kernel32::symbol_table());
+    dlls.insert("msvcrt.dll".into(), windulator_msvcrt::symbol_table());
+    // Modern MSVC C runtime aliases (phase 1: same table).
+    dlls.insert("ucrtbase.dll".into(), windulator_msvcrt::symbol_table());
     dlls
 }
 

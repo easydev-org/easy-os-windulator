@@ -15,6 +15,10 @@ name = "windulator-loader"
 version = "0.1.0"
 
 [[package]]
+name = "windulator-msvcrt"
+version = "0.1.0"
+
+[[package]]
 name = "windulator-peapi"
 version = "0.1.0"
 
@@ -24,5 +28,6 @@ version = "0.1.0"
 dependencies = [
  "windulator-kernel32",
  "windulator-loader",
+ "windulator-msvcrt",
  "windulator-peapi",
 ]

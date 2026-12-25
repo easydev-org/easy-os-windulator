@@ -11,3 +11,4 @@ path = "src/main.rs"
 windulator-loader = { path = "../loader" }
 windulator-peapi = { path = "../peapi" }
 windulator-kernel32 = { path = "../kernel32" }
+windulator-msvcrt = { path = "../msvcrt" }
