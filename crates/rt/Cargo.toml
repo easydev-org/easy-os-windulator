@@ -1,0 +1,13 @@
+[package]
+name = "windulator-rt"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "windulator-rt"
+path = "src/main.rs"
+
+[dependencies]
+windulator-loader = { path = "../loader" }
+windulator-peapi = { path = "../peapi" }
+windulator-kernel32 = { path = "../kernel32" }

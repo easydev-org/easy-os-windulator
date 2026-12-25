@@ -1,0 +1,147 @@
+# windulator PLAN
+
+## Approach (inspired by darwulator; smaller than Wine)
+
+darwulator aligns against the Apple SDK `.swiftinterface` + symbol graph and
+generates large API surfaces from machine-readable contracts. Windows has an
+equivalent machine-readable contract:
+
+* **Win32 metadata** (`microsoft/win32metadata`, shipped as the
+  `Microsoft.Windows.SDK.cpp`/`Win32Metadata` NuGet packages) describes every
+  public Win32 type, struct, constant, and function (with DLL name, calling
+  convention, parameter/return types, and `#if` feature guards). A generator
+  can emit Rust `extern "win64"` stubs/tables from it, grouped by DLL.
+* **Windows API sets** (`api-ms-win-core-*.dll`, `api-ms-win-*`) form the
+  stable import contract. The loader maps API-set names to the implementing
+  DLL (e.g. `api-ms-win-core-file-l1-1-0.dll` -> `kernelbase.dll`/`kernel32.dll`).
+* **MSVC/UCRT ABI** is documented and stable (x64 calling convention, stack
+  layout, `.pdata/.xdata` unwind, `x64` exception handling).
+
+Target: **modern Win64 apps** (built with Visual Studio 2019+/2022+, UCRT,
+Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
+
+### Two compatibility levels (same as darwulator)
+* **L1** — rebuildable open-source apps (win32 ports of FOSS: MinGW/MSVC
+  builds). Easiest; used for incremental bring-up.
+* **L2** — prebuilt binaries built against the real Windows SDK (imports the
+  real `kernel32.dll`, `user32.dll`, `api-ms-win-*`, `vcruntime140.dll`,
+  `ucrtbase.dll`). Verified with a symbol gate: compile small Win32 clients
+  against the real Windows SDK headers/import libs, extract their undefined
+  imports with `llvm-nm`/`llvm-readobj`, and require our DLL exports to cover
+  them (the Windows analogue of darwulator's `apple_symbol_gate.py`).
+
+## Phases
+
+### Phase 0 — minimal vertical slice (DONE)
+- `windulator-loader`: PE64 parse (DOS/NT/optional header, sections, imports,
+  exports, base relocations), map at ImageBase, bind IAT, apply relocations.
+- `windulator-rt` (base-linux): map image, install TEB via
+  `arch_prctl(ARCH_SET_GS)` (`gs:[0x30]` TEB, `gs:[0x60]` PEB), call entry
+  with Microsoft x64 ABI.
+- `windulator-kernel32`: GetStdHandle, WriteFile, GetLastError, SetLastError,
+  ExitProcess, GetCurrentProcessId/ThreadId, GetTickCount,
+  QueryPerformanceCounter, GetSystemTime, GetProcessHeap, HeapAlloc/Free,
+  GetCommandLineA, GetProcAddress.
+- Test: mingw-w64 `hello.exe` prints `hello windulator` (PHASE0_PASS).
+
+### Phase 1 — ntdll + process/loader surface
+- `crates/ntdll`: `NtCreateFile/NtOpenFile/NtReadFile/NtWriteFile/NtClose`,
+  `NtQueryInformationProcess/Thread`, `NtAllocateVirtualMemory`/
+  `NtProtectVirtualMemory`/`NtFreeVirtualMemory`, `NtQuerySystemTime`,
+  `RtlInitUnicodeString`, `RtlAnsiStringToUnicodeString`,
+  `RtlLookupFunctionEntry`/`RtlVirtualUnwind`/`RtlUnwindEx` (Win64 SEH),
+  `RtlAddVectoredExceptionHandler`.
+- PE loader: `LoadLibraryExW`/`GetProcAddress`/`FreeLibrary` for DLLs
+  (SxS-free: search order app dir, System32 dir from `windulator` libs).
+- TEB/PEB population: `PeB.Ldr` (InMemoryOrder module list), `ProcessParameters`
+  (command line, environment), `TlsAlloc/TlsGetValue`.
+- API-set mapping table in the loader (`api-ms-win-*.dll` -> real DLL).
+- Unwind: parse `.pdata`/`.xdata`, RUNTIME_FUNCTION lookup, virtual unwind.
+- Test: a C/C++ Win32 console program using `CreateFileW`/`ReadFile`/
+  `WriteFile`/`CreateProcessW`, `GetModuleFileNameW`, `VirtualAlloc`,
+  `TlsAlloc`.
+
+### Phase 2 — UCRT & C++ runtime
+- UCRT (ucrtbase) functions modern MSVC binaries import: `malloc/free/realloc`,
+  `_CxxThrowException`, `__C_specific_handler`, `_initialize_onexit_table`,
+  `__stdio_common_vfprintf`, `_wfopen`, `_set_fmode`, `strtoul`, `qsort`,
+  `localeconv`, `_beginthreadex`, `_endthreadex`, `_errno`.
+- MSVC C++ ABI: `operator new/delete`, `std::exception`, RTTI `type_info`
+  vtable, `_CxxThrowException` + SEH catch dispatch.
+- `vcruntime140.dll` / `msvcp140.dll` minimal exports (or redirect to our
+  Rust implementations via API-set/forwarder mapping).
+- Test: MSVC-built "hello world" C++ console exe (prebuilt, L2) runs.
+
+### Phase 3 — kernel32/kernelbase breadth + synchronization
+- Files: `CreateFileA/W`, `ReadFile/WriteFile`, `SetFilePointerEx`,
+  `GetFileSizeEx`, `DeleteFile`, `MoveFile`, `CreateDirectory`, `FindFirstFile*`,
+  `GetFileAttributesEx`, `GetTempPath`, `GetCurrentDirectory`.
+- Threads/sync: `CreateThread`, `ExitThread`, `WaitForSingleObject`,
+  `WaitForMultipleObjects`, `CreateEvent`, `SetEvent`, `CreateMutex`,
+  `InitializeCriticalSection`, `Sleep`, `Interlocked*`, `CreateSemaphore`.
+- Memory: `VirtualAlloc/Free/Protect/Query`, `GetSystemInfo`, `GlobalAlloc`.
+- Process/env: `GetEnvironmentVariable`, `GetCommandLineW`, `GetStartupInfoW`,
+  `GetModuleHandle`, `GetModuleFileName`, `InitializeCriticalSectionAndSpinCount`.
+- Time: `GetSystemTimeAsFileTime`, `FileTimeToSystemTime`, `SYSTEMTIME`.
+- Console: `ReadConsoleW`, `GetConsoleMode`, `SetConsoleMode`, `WriteConsoleW`.
+- Registry: in-memory `RegOpenKeyEx/QueryValueEx/EnumKey/CloseKey` backed by a
+  `windulator.reg` file in the app data dir.
+- Scope: real thread creation on Linux (pthread) with Win64 ABI trampolines
+  and per-thread TEBs (GS base). On easyos, TCB/thread-create syscalls.
+
+### Phase 4 — user32 / gdi32 / comctl32 (windows, drawing, text)
+- `user32`: window classes (`RegisterClassExW`, `CreateWindowExW`,
+  `DefWindowProcW`), message loop (`GetMessageW`, `DispatchMessageW`,
+  `TranslateMessage`, `PostMessageW`, `SendMessageW`, `PeekMessageW`),
+  window show/update/size/move, child controls (Edit, Button, Static, ListBox,
+  ComboBox, ScrollBar), menus (`CreateMenu`, `AppendMenuW`,
+  `TrackPopupMenu`), dialogs (`DialogBoxParamW`, `EndDialog`,
+  `GetDlgItemTextW`, `SetDlgItemTextW`), timers (`SetTimer`), carets,
+  clipboard (`OpenClipboard`, `SetClipboardData`), cursor, keyboard/mouse
+  input (`WM_KEYDOWN`, `WM_CHAR`, `WM_MOUSEMOVE`, ...).
+- `gdi32`: `CreateCompatibleDC`, `SelectObject`, `CreateSolidBrush`,
+  `CreatePen`, `Rectangle`, `TextOutW`, `DrawTextW`, `BitBlt`, `StretchBlt`,
+  `CreateBitmap`, `LoadImageW`, `GetTextExtentPoint32W`, fonts via CoreText
+  style shim (parse TTF: reuse andrulator's ttf.rs / darwulator's CoreText).
+- `comctl32`/`comdlg32`: common dialogs (`GetOpenFileNameW`), `InitCommonControlsEx`,
+  status bar, list-view stub.
+- Backend: our software framebuffer (`windulator-rt` writes a PPM / shows in a
+  window when X11/Wayland absent; no toolkit dependency in core).
+- Test (L1 + L2): a Win32 "hello window" with a button, a menu, and text
+  renders to framebuffer and responds to synthetic input.
+
+### Phase 5 — modern app runtime dependencies
+- `shell32`/`shlwapi`/`ole32`/`oleaut32`: path functions, `CoInitializeEx`,
+  `CoCreateInstance` (our own COM class registry), `SHGetKnownFolderPath`.
+- `bcrypt`/`crypt32`: SHA-256/HMAC for apps that verify bundles.
+- `ws2_32` (Winsock) -> host sockets on Linux / easyos net syscalls.
+- `dwrite` (DirectWrite) -> our text layout (HarfBuzz + FreeType, see
+  andrulator's text stack); `d2d1` backend excluded.
+- `winhttp`/`wininet` minimal HTTP client.
+- Windows API-set forwarders mapped.
+- Test: 5 real modern Win32 apps (no GPU) from a corpus (e.g. Notepad-like
+  FOSS apps, 7-Zip CLI, curl, PuTTY, etc.).
+
+### Phase 6 — easyos ring-3 integration
+- `windinserver`: loads PE in a fresh VSpace from Frame caps, answers
+  delegated Win32 syscalls over the easyos message channel, maps TEB/PEB in
+  the guest VSpace, uses the kernel's GS-base facility.
+- Same tests run under QEMU/easyos and host; byte-for-byte output comparison.
+
+## Non-goals
+- 32-bit/WOW64, ARM64, Win9x/Win16, .NET Framework CLR, MSI installer,
+  DirectX/D3D, UWP/WinRT, kernel drivers, undocumented kernel internals.
+- GPU acceleration (software rasterizer only in the near term).
+
+## Gates (darwulator-style)
+1. **API symbol gate** — compile Win32 clients against real Windows SDK import
+   libs (x86_64) and require our DLL export tables to cover every undefined
+   import. Tracked in `tests/abi/symbol_gate.json`.
+2. **Gap baseline** — record every unresolved import from the corpus and
+   fail on new gaps.
+3. **Layout/ABI gate** — `sizeof`/`offsetof` of Win32 structs and constants
+   verified against the real SDK headers (compile a probe with mingw + MSVC
+   layouts as a golden).
+4. **Behavior E2E** — small Win32 programs compiled against the SDK and our
+   headers; output compared to the same program on a real Windows oracle
+   (later).

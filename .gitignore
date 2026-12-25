@@ -1,0 +1,6 @@
+/target
+*.o
+*.exe
+*.dll
+core.*
+tests/*/out

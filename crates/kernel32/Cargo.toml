@@ -1,0 +1,8 @@
+[package]
+name = "windulator-kernel32"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+windulator-loader = { path = "../loader" }
+windulator-peapi = { path = "../peapi" }

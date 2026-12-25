@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/loader",
+    "crates/rt",
+    "crates/peapi",
+    "crates/kernel32",
+]
+
+[profile.release]
+opt-level = 2
