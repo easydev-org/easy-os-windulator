@@ -1,0 +1,375 @@
+//! win32 DLL manager: loads real PE64 DLLs from the application directory and
+//! `C:\Windows\System32`-style search paths, binds their imports against the
+//! registered symbol tables (and previously loaded DLLs), resolves exports
+//! (including forwarded exports), runs `DllMain(DLL_PROCESS_ATTACH)` and keeps
+//! the module list for `GetModuleHandle`/`GetProcAddress`/PEB `Ldr`.
+
+use core::ffi::c_void;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+pub type SymbolResolver = fn(&str, Option<&str>, u16, bool) -> Option<u64>;
+
+#[derive(Clone)]
+pub struct ModuleInfo {
+    pub name: String,       // lower-case file name, e.g. "libcurl-x64.dll"
+    pub path: String,       // host path
+    pub base: u64,
+    pub size: u64,
+    pub entry: u64,
+    pub exports: HashMap<String, u64>,
+    pub ordinal_exports: HashMap<u16, u64>,
+    pub is_dll: bool,
+}
+
+struct Manager {
+    modules: Vec<ModuleInfo>,
+    resolver: Option<SymbolResolver>,
+    search_dirs: Vec<String>,
+    stubs: HashMap<String, u64>,
+    stub_page: usize,
+    stub_next: usize,
+    exe_path: String,
+}
+
+static MANAGER: OnceLock<Mutex<Manager>> = OnceLock::new();
+
+fn manager() -> &'static Mutex<Manager> {
+    MANAGER.get_or_init(|| Mutex::new(Manager {
+        modules: Vec::new(), resolver: None, search_dirs: Vec::new(),
+        stubs: HashMap::new(), stub_page: 0, stub_next: 0, exe_path: String::new(),
+    }))
+}
+
+pub fn set_resolver(r: SymbolResolver) {
+    manager().lock().unwrap().resolver = Some(r);
+}
+
+/// Register the main executable image (already mapped by the runner).
+pub fn register_main_image(path: &str, base: u64, size: u64, entry: u64, is_dll: bool) {
+    let mut m = manager().lock().unwrap();
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    m.exe_path = path.to_string();
+    if let Some(dir) = path.rsplit_once(['/', '\\']).map(|x| x.0.to_string()) {
+        m.search_dirs.push(dir);
+    }
+    // Search next to the exe, and a System32-like directory if present.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() { m.search_dirs.push(d.to_string_lossy().into_owned()); }
+    }
+    m.modules.push(ModuleInfo {
+        name: name.clone(), path: path.to_string(), base, size, entry,
+        exports: HashMap::new(), ordinal_exports: HashMap::new(), is_dll,
+    });
+    // Also register common expected DLL names -> main image for GetModuleHandle.
+    let _ = name;
+}
+
+pub fn add_search_dir(dir: &str) {
+    manager().lock().unwrap().search_dirs.push(dir.to_string());
+}
+
+pub fn set_main_exports(exports: &[(String, u64)]) {
+    let mut m = manager().lock().unwrap();
+    if let Some(main) = m.modules.first_mut() {
+        for (n, a) in exports { main.exports.insert(n.clone(), *a); }
+    }
+}
+
+/// Build a minimal PEB->Ldr InMemoryOrderModuleList (LDR_DATA_TABLE_ENTRY
+/// chain) in host-allocated memory.  Returns (ldr_ptr, module_list_head).
+/// Each entry: { InMemoryOrderLinks(16), DllBase(8), EntryPoint(8), SizeOfImage(4),
+/// FullDllName UNICODE_STRING(16), BaseDllName UNICODE_STRING(16) } — offsets
+/// match winternl.h on x64 (Flink@0, Blink@8, DllBase@0x30, EntryPoint@0x38,
+/// SizeOfImage@0x40, FullDllName@0x48, BaseDllName@0x58).
+pub fn build_peb_ldr() -> (u64, u64) {
+    // Use host mmap for the Ldr structures so the mid-range pointers are
+    // consistent with the mapped PE image checks (below 2GB or shared pages).
+    use std::alloc::{alloc_zeroed, Layout};
+    let mods = list_modules();
+    let n = mods.len();
+    let ldr_size = 0x80usize;
+    let ent_size = 0x120usize;
+    let unicode_pool = 0x4000usize;
+    unsafe {
+        let layout = Layout::from_size_align(ldr_size + ent_size * n + unicode_pool, 16).unwrap();
+        let base = alloc_zeroed(layout) as *mut u8;
+        let ldr = base;
+        // PEB_LDR_DATA: InLoadOrderModuleList @0x10, InMemoryOrderModuleList @0x20,
+        // InInitializationOrderModuleList @0x30.
+        let inload = ldr.add(0x10);
+        let inmem = ldr.add(0x20);
+        let ininit = ldr.add(0x30);
+        for h in [inload, inmem, ininit] {
+            *(h as *mut u64) = h as u64;
+            *(h.add(8) as *mut u64) = h as u64;
+        }
+        let mut upool = base.add(ldr_size + ent_size * n);
+        let mut prev_mem: *mut u8 = inmem;
+        let mut prev_load: *mut u8 = inload;
+        let mut prev_init: *mut u8 = ininit;
+        for (i, m) in mods.iter().enumerate() {
+            let e = base.add(ldr_size + i * ent_size);
+            // LDR_DATA_TABLE_ENTRY x64: InLoadOrderLinks@0x00,
+            // InMemoryOrderLinks@0x10, InInitializationOrderLinks@0x20,
+            // DllBase@0x30, EntryPoint@0x38, SizeOfImage@0x40,
+            // FullDllName@0x48, BaseDllName@0x58.
+            let link_at = |p: *mut u8| -> *mut u8 { p };
+            // helper to append node into a list (link field at e+off)
+            let mut append = |head: *mut u8, prev: &mut *mut u8, off: usize| {
+                let node = e.add(off);
+                *(*prev as *mut u64) = node as u64;
+                *(node.add(8) as *mut u64) = *prev as u64;
+                *(node as *mut u64) = head as u64;
+                *(head.add(8) as *mut u64) = node as u64;
+                *prev = node;
+            };
+            append(inload, &mut prev_load, 0x00);
+            append(inmem, &mut prev_mem, 0x10);
+            append(ininit, &mut prev_init, 0x20);
+            let _ = link_at;
+            *(e.add(0x30) as *mut u64) = m.base;
+            *(e.add(0x38) as *mut u64) = m.entry;
+            *(e.add(0x40) as *mut u32) = m.size as u32;
+            let full: Vec<u16> = m.path.encode_utf16().collect();
+            let b = upool as *mut u16;
+            for (j, ch) in full.iter().enumerate() { *b.add(j) = *ch; }
+            *b.add(full.len()) = 0;
+            *(e.add(0x48) as *mut u16) = (full.len() * 2) as u16;
+            *(e.add(0x4a) as *mut u16) = ((full.len() + 1) * 2) as u16;
+            *(e.add(0x50) as *mut u64) = b as u64;
+            upool = upool.add(((full.len() + 1) * 2 + 7) & !7);
+            let base_n: Vec<u16> = m.name.encode_utf16().collect();
+            let bb = upool as *mut u16;
+            for (j, ch) in base_n.iter().enumerate() { *bb.add(j) = *ch; }
+            *bb.add(base_n.len()) = 0;
+            *(e.add(0x58) as *mut u16) = (base_n.len() * 2) as u16;
+            *(e.add(0x5a) as *mut u16) = ((base_n.len() + 1) * 2) as u16;
+            *(e.add(0x60) as *mut u64) = bb as u64;
+            upool = upool.add(((base_n.len() + 1) * 2 + 7) & !7);
+        }
+        if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
+            eprintln!("[windulator] Ldr built at {:#x}: head={:#x} flink={:#x} n={}", ldr as u64, inmem as u64, *(inmem as *const u64), n);
+        }
+        (ldr as u64, inmem as u64)
+    }
+}
+
+pub fn main_base() -> u64 {
+    manager().lock().unwrap().modules.first().map(|m| m.base).unwrap_or(0)
+}
+
+pub fn list_modules() -> Vec<ModuleInfo> {
+    manager().lock().unwrap().modules.clone()
+}
+
+fn find_module_locked(m: &Manager, name: &str) -> Option<ModuleInfo> {
+    let n = name.to_ascii_lowercase();
+    let n = if n.contains('.') { n } else { format!("{n}.dll") };
+    m.modules.iter().find(|mi| mi.name == n).cloned()
+}
+
+pub fn find_module(name: &str) -> Option<ModuleInfo> { find_module_locked(&manager().lock().unwrap(), name) }
+
+pub fn find_module_by_addr(addr: u64) -> Option<ModuleInfo> {
+    manager().lock().unwrap().modules.iter().find(|m| addr >= m.base && addr < m.base + m.size).cloned()
+}
+
+pub fn find_module_by_base(base: u64) -> Option<ModuleInfo> {
+    manager().lock().unwrap().modules.iter().find(|m| m.base == base).cloned()
+}
+
+pub fn export_of(hmodule: u64, name: Option<&str>, ordinal: u16) -> Option<u64> {
+    let m = manager().lock().unwrap();
+    let mi = m.modules.iter().find(|x| x.base == hmodule)?;
+    match name {
+        Some(n) => mi.exports.get(n).copied().or_else(|| mi.exports.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| *v)),
+        None => mi.ordinal_exports.get(&ordinal).copied(),
+    }
+}
+
+/// The PEB address captured at startup (set by the runner) so newly loaded
+/// modules can be appended to PEB->Ldr.
+static mut PEB_ADDR: u64 = 0;
+pub fn set_peb(addr: u64) { unsafe { PEB_ADDR = addr; } }
+fn refresh_peb_ldr() {
+    unsafe {
+        if PEB_ADDR == 0 { return; }
+        let (ldr, _) = build_peb_ldr();
+        *((PEB_ADDR + 0x18) as *mut u64) = ldr;
+    }
+}
+
+/// Resolve an export address in a mapped PE image, handling forwarded exports
+/// ("OTHERDLL.Symbol" string RVAs inside the export directory).
+fn parse_export_table(file: &[u8], pe: &windulator_loader::Pe, base: u64, path: &str, resolver: SymbolResolver) -> (HashMap<String, u64>, HashMap<u16, u64>) {
+    use windulator_loader as loader;
+    let mut names = HashMap::new();
+    let mut ords = HashMap::new();
+    // Re-parse the export directory from the raw file to detect forwarders.
+    // The loader gives us named exports; forwarded ones have rva pointing into
+    // the export directory range.  Simpler: check whether base+rva lands in the
+    // .edata section by testing rva against export dir RVA range from headers.
+    let exp_dir = export_dir_range(file);
+    for e in &pe.exports {
+        let addr = if let Some((lo, hi)) = exp_dir {
+            if e.rva >= lo && e.rva < hi {
+                // Forwarded export: string at file offset.
+                let s = rva_string(file, &pe, e.rva).unwrap_or_default();
+                if let Some((dll, sym)) = s.split_once('.') {
+                    resolve_from_dll(&dll, &sym, 0, false, resolver).unwrap_or(0)
+                } else { 0 }
+            } else { base + e.rva as u64 }
+        } else { base + e.rva as u64 };
+        names.insert(e.name.clone(), addr);
+        ords.insert(e.ordinal as u16, addr);
+    }
+    let _ = path;
+    (names, ords)
+}
+
+fn export_dir_range(file: &[u8]) -> Option<(u32, u32)> {
+    if file.len() < 0x40 { return None; }
+    let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().ok()?) as usize;
+    let opt = e_lfanew + 24;
+    if opt + 112 + 16 > file.len() { return None; }
+    let exp_rva = u32::from_le_bytes(file[opt + 112..opt + 116].try_into().ok()?);
+    let exp_size = u32::from_le_bytes(file[opt + 116..opt + 120].try_into().ok()?);
+    if exp_rva == 0 { None } else { Some((exp_rva, exp_rva + exp_size)) }
+}
+
+fn rva_string(file: &[u8], pe: &windulator_loader::Pe, rva: u32) -> Option<String> {
+    if rva < pe.size_of_headers { return None; }
+    for s in &pe.sections {
+        let end = s.virtual_address + s.virtual_size.max(s.size_of_raw_data);
+        if rva >= s.virtual_address && rva < end {
+            let delta = rva - s.virtual_address;
+            if delta < s.size_of_raw_data {
+                let off = (s.pointer_to_raw_data + delta) as usize;
+                if off >= file.len() { return None; }
+                let rest = &file[off..];
+                let n = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
+                return Some(String::from_utf8_lossy(&rest[..n]).into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve (dll, symbol) from loaded modules first, then the built-in tables.
+fn resolve_from_dll(dll: &str, name: &str, ordinal: u16, by_ord: bool, resolver: SymbolResolver) -> Option<u64> {
+    let lower = dll.to_ascii_lowercase();
+    // First: a real DLL already loaded with this name.
+    {
+        let m = manager().lock().unwrap();
+        if let Some(mi) = m.modules.iter().find(|x| x.name == lower || x.name == format!("{lower}.dll")) {
+            let r = if by_ord { mi.ordinal_exports.get(&ordinal).copied() }
+                    else { mi.exports.get(name).copied().or_else(|| mi.exports.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v)) };
+            if let Some(a) = r { return Some(a); }
+        }
+    }
+    // Built-in Rust DLL table (includes API-set mapping).
+    if let Some(a) = resolver(&lower, if by_ord { None } else { Some(name) }, ordinal, by_ord) {
+        return Some(a);
+    }
+    // Otherwise: load the real PE DLL from the search path.
+    if let Some(mi) = load_library(&lower) {
+        let r = if by_ord { mi.ordinal_exports.get(&ordinal).copied() }
+                else { mi.exports.get(name).copied().or_else(|| mi.exports.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v)) };
+        if let Some(a) = r { return Some(a); }
+    }
+    None
+}
+
+fn locate_dll(name: &str) -> Option<String> {
+    let n = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    let candidates = [n.clone(), if n.ends_with(".dll") { n.clone() } else { format!("{n}.dll") }];
+    let dirs = manager().lock().unwrap().search_dirs.clone();
+    for c in &candidates {
+        for d in &dirs {
+            let p = format!("{d}/{c}");
+            if std::path::Path::new(&p).is_file() { return Some(p); }
+        }
+        // Also try the current directory.
+        if std::path::Path::new(c).is_file() { return Some(c.clone()); }
+    }
+    None
+}
+
+/// Load a real PE64 DLL (or find one already loaded). Returns its ModuleInfo.
+pub fn load_library(name: &str) -> Option<ModuleInfo> {
+    let lower = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    let lower = if lower.ends_with(".dll") { lower } else { format!("{lower}.dll") };
+    if let Some(m) = find_module(&lower) { return Some(m); }
+    let resolver = manager().lock().unwrap().resolver?;
+    let path = locate_dll(&lower)?;
+    let file = std::fs::read(&path).ok()?;
+    let pe = windulator_loader::parse(&file).ok()?;
+    // Map the DLL with a resolver that can recursively load other real DLLs.
+    let img = windulator_loader::map_image(&file, &pe, |dll, sym, ord, by_ord| {
+        let base_addr = {
+            let m = manager().lock().unwrap();
+            m.modules.iter().find(|x| x.base == 0).map(|_| 0u64).unwrap_or(0)
+        };
+        let _ = base_addr;
+        if let Some(a) = resolve_from_dll(dll, sym.unwrap_or(""), ord, by_ord, resolver) {
+            return Some(a);
+        }
+        // Unresolved: get a diagnostic stub from the runner's allocator.
+        Some(alloc_stub(&format!("{}!{}", dll, sym.unwrap_or("?"))))
+    }).ok()?;
+    let (exports, ordinal_exports) = parse_export_table(&file, &pe, img.base, &path, resolver);
+    let entry = if pe.entry_rva != 0 { img.base + pe.entry_rva as u64 } else { 0 };
+    let info = ModuleInfo {
+        name: lower.clone(), path: path.clone(), base: img.base, size: img.size as u64, entry,
+        exports, ordinal_exports, is_dll: true,
+    };
+    manager().lock().unwrap().modules.push(info.clone());
+    refresh_peb_ldr();
+    // Register unwind tables so SEH works inside the DLL.
+    crate::seh::register_pe_tables(img.base, img.size as u64);
+    // DllMain(hinstDLL, DLL_PROCESS_ATTACH, NULL).
+    if entry != 0 {
+        let f: extern "win64" fn(u64, u32, *mut c_void) -> i32 = unsafe { core::mem::transmute(entry) };
+        let _ = f(img.base, 1, core::ptr::null_mut());
+    }
+    Some(info)
+}
+
+/// Free a loaded module (we keep the mapping until process exit, like
+/// Windows refcounted modules; FreeLibrary just drops the reference).
+pub fn free_library(_base: u64) -> bool { true }
+
+fn alloc_stub(label: &str) -> u64 {
+    let mut m = manager().lock().unwrap();
+    if let Some(a) = m.stubs.get(label) { return *a; }
+    unsafe {
+        if m.stub_page == 0 {
+            extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+            let p = mmap(core::ptr::null_mut(), 0x10000, 7, 0x22, -1, 0);
+            if p == !0usize as *mut u8 || p.is_null() { return 0; }
+            m.stub_page = p as usize;
+        }
+        let code = (m.stub_page as *mut u8).add(m.stub_next * 32);
+        m.stub_next += 1;
+        let idx = 0x7fff_0000u32 + m.stubs.len() as u32;
+        // mov ecx, idx; mov rax, <missing_handler>; jmp rax
+        *code.add(0) = 0xb9;
+        core::ptr::write_unaligned(code.add(1) as *mut u32, idx);
+        *code.add(5) = 0x48; *code.add(6) = 0xb8;
+        let handler: extern "win64" fn(u32) -> u64 = missing_stub_handler;
+        core::ptr::write_unaligned(code.add(7) as *mut u64, handler as usize as u64);
+        *code.add(15) = 0xff; *code.add(16) = 0xe0;
+        let addr = code as u64;
+        m.stubs.insert(label.to_string(), addr);
+        addr
+    }
+}
+
+extern "win64" fn missing_stub_handler(_idx: u32) -> u64 {
+    if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
+        eprintln!("[windulator] missing DLL import called (via dllmgr)");
+    }
+    0
+}

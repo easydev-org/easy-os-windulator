@@ -10,6 +10,7 @@
 #![allow(static_mut_refs)]
 
 pub mod seh;
+pub mod dllmgr;
 
 use std::collections::HashMap;
 use std::sync::Mutex;

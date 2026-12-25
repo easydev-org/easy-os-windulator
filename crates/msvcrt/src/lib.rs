@@ -579,7 +579,8 @@ impl OutBuf {
     fn push_char(&mut self, c: char) { let mut b = [0u8; 4]; self.push_str(c.encode_utf8(&mut b)); }
 }
 
-fn format_printf(fmt: &str, va: &mut VaReader, out: &mut OutBuf) {
+fn format_printf(fmt: &str, va: &mut VaReader, out: &mut OutBuf) { format_printf_ex(fmt, va, out, false) }
+fn format_printf_ex(fmt: &str, va: &mut VaReader, out: &mut OutBuf, wide_fmt: bool) {
     let chars: Vec<char> = fmt.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -635,15 +636,18 @@ fn format_printf(fmt: &str, va: &mut VaReader, out: &mut OutBuf) {
             }
             'p' => { let v = va.u64(); if v == 0 { body = "(nil)".into(); } else { body = format!("0x{:x}", v); } }
             'c' => { let v = if len_l { char::from_u32(va.u32()).unwrap_or('?') } else { (va.i32() as u8) as char }; body.push(v); }
-            's' => {
-                if len_l {
+            's' | 'S' => {
+                // MSVC printf: %s is narrow unless l; %S is the opposite.
+                // wprintf is the mirror image: %s is wide, %S is narrow.
+                let is_wide = if conv == 's' { len_l || wide_fmt } else { !wide_fmt };
+                if is_wide {
                     let p = va.u64() as usize as *const u16;
                     if p.is_null() { body = "(null)".into(); } else { body = wstr_to_string(p); }
                 } else {
                     let p = va.ptr();
                     if p.is_null() { body = "(null)".into(); } else { body = unsafe { read_cstr(p) }; }
                 }
-                if let Some(pr) = prec { if (pr as usize) < body.len() { body.truncate(pr as usize); } }
+                if let Some(pr) = prec { if (pr as usize) < body.chars().count() { body = body.chars().take(pr as usize).collect(); } }
             }
             'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
                 let v = va.f64();
@@ -1648,6 +1652,93 @@ pub extern "win64" fn crt_beginthreadex(sa: *mut c_void, stack: usize, start: us
 #[no_mangle]
 pub extern "win64" fn crt_endthreadex(code: u32) -> ! { unsafe { _endthreadex_impl(code) } }
 
+
+// ---- wide stdio (phase 2d) -------------------------------------------------
+fn write_wide_fd(fd: i32, w: *const u16, n: usize) -> usize {
+    if w.is_null() { return 0; }
+    let sl = unsafe { core::slice::from_raw_parts(w, n) };
+    let s = String::from_utf16_lossy(sl);
+    write_all(fd, s.as_bytes())
+}
+#[no_mangle]
+pub extern "win64" fn crt_fputwc(c: u32, f: *mut c_void) -> u32 {
+    let ch = c as u16;
+    if let Some(fd) = stdio_fd(f) { write_wide_fd(fd, &ch, 1); } else { crt_fwrite(&ch as *const u16 as *const u8, 1, 2, f); }
+    ch as u32
+}
+#[no_mangle]
+pub extern "win64" fn crt_putwc(c: u32) -> u32 { write_wide_fd(1, &(c as u16), 1); c }
+#[no_mangle]
+pub extern "win64" fn crt_fputws(s: *const u16) -> i32 {
+    if s.is_null() { return -1; }
+    let mut n = 0usize; unsafe { while *s.add(n) != 0 { n += 1; } }
+    write_wide_fd(1, s, n); 0
+}
+#[no_mangle]
+pub extern "win64" fn crt_putws(s: *const u16) -> i32 {
+    let r = crt_fputws(s);
+    write_wide_fd(1, &(b'\n' as u16), 1);
+    r
+}
+
+#[no_mangle]
+extern "win64" fn rt_wprintf(fmt: *const u16, va: *const u64) -> i32 {
+    let fmt = wstr_to_string(fmt);
+    let mut r = VaReader { p: va };
+    let mut out = OutBuf { bytes: Vec::new(), limit: usize::MAX };
+    format_printf_ex(&fmt, &mut r, &mut out, true);
+    let s = String::from_utf8_lossy(&out.bytes).into_owned();
+    // Widen ASCII output to UTF-16 for the host stdout.
+    let w: Vec<u16> = s.encode_utf16().collect();
+    write_wide_fd(1, w.as_ptr(), w.len());
+    w.len() as i32
+}
+#[no_mangle]
+extern "win64" fn rt_fwprintf(stream: *mut c_void, fmt: *const u16, va: *const u64) -> i32 {
+    let fmt = wstr_to_string(fmt);
+    let mut r = VaReader { p: va };
+    let mut out = OutBuf { bytes: Vec::new(), limit: usize::MAX };
+    format_printf_ex(&fmt, &mut r, &mut out, true);
+    let s = String::from_utf8_lossy(&out.bytes).into_owned();
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if let Some(fd) = stdio_fd(stream) { write_wide_fd(fd, w.as_ptr(), w.len()); }
+    w.len() as i32
+}
+#[no_mangle]
+pub extern "win64" fn crt_fputwc_s(c: u32, f: *mut c_void) -> i32 { crt_fputwc(c, f) as i32 }
+#[no_mangle]
+pub extern "win64" fn crt_fputws_s(s: *const u16) -> i32 { crt_fputws(s) }
+
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".globl win_wprintf",
+    "win_wprintf:",
+    "mov [rsp+8], rcx",
+    "mov [rsp+16], rdx",
+    "mov [rsp+24], r8",
+    "mov [rsp+32], r9",
+    "sub rsp, 0x28",
+    "lea rdx, [rsp+0x38]",
+    "mov rcx, [rsp+0x30]",
+    "call rt_wprintf",
+    "add rsp, 0x28",
+    "ret",
+    ".globl win_fwprintf",
+    "win_fwprintf:",
+    "mov [rsp+8], rcx",
+    "mov [rsp+16], rdx",
+    "mov [rsp+24], r8",
+    "mov [rsp+32], r9",
+    "sub rsp, 0x28",
+    "mov rcx, [rsp+0x30]",
+    "mov rdx, [rsp+0x38]",
+    "lea r8, [rsp+0x40]",
+    "call rt_fwprintf",
+    "add rsp, 0x28",
+    "ret",
+);
+extern "C" { fn win_wprintf(); fn win_fwprintf(); }
+
 pub fn init() { init_locale(); ensure_args(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -1839,6 +1930,11 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("_gmtime64", crt_gmtime64 as usize), ("_localtime64", crt_localtime64 as usize),
         ("_mktime64", crt_mktime64 as usize), ("_mkgmtime64", crt_mkgmtime64 as usize),
         ("_open", crt_open as usize), ("_fdopen", crt_fdopen as usize),
+        ("wprintf", win_wprintf as usize), ("fwprintf", win_fwprintf as usize),
+        ("fputwc", crt_fputwc as usize), ("putwc", crt_putwc as usize),
+        ("putwchar", crt_putwc as usize), ("fputws", crt_fputws as usize),
+        ("_fputws", crt_fputws as usize), ("putws", crt_putws as usize),
+        ("fputwc_s", crt_fputwc_s as usize),
         ("_beginthreadex", crt_beginthreadex as usize),
         ("_endthreadex", crt_endthreadex as usize),
         ("_byteswap_ushort", crt_byteswap_ushort as usize),

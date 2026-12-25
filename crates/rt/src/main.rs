@@ -113,6 +113,12 @@ fn map_api_set(dll: &str) -> String {
     lower
 }
 
+/// Resolver callable from the DLL manager (builds the tables fresh, cheap).
+fn resolve_import_static(dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> Option<u64> {
+    let tables = build_symbol_tables();
+    resolve_import(&tables, dll, name, ordinal, by_ordinal)
+}
+
 fn resolve_import(
     tables: &HashMap<String, HashMap<String, u64>>,
     dll: &str,
@@ -197,6 +203,48 @@ fn dump_exports(filter: Option<&str>) {
     }
 }
 
+
+/// Minimal RTL_USER_PROCESS_PARAMETERS for PEB->ProcessParameters (+0x20).
+/// x64 offsets: MaximumLength@0, Length@4, Flags@8, ... ConsoleHandle@0x10,
+/// StandardInput@0x20, StandardOutput@0x28, StandardError@0x30,
+/// CurrentDirectory.DosPath@0x38 (UNICODE_STRING: 0x38 len/max, 0x40 buffer),
+/// DllPath@0x50, ImagePathName@0x60, CommandLine@0x70, Environment@0x80.
+fn build_process_parameters(_image_base: u64, args: &[String]) -> u64 {
+    unsafe {
+        let total = 0x4000usize;
+        let base = std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(total, 16).unwrap());
+        let p = base as *mut u8;
+        *(p as *mut u32) = total as u32;       // MaximumLength
+        *(p.add(4) as *mut u32) = 0x3000;      // Length
+        *(p.add(0x08) as *mut u32) = 0x1;      // Flags (normalized)
+        let mut w = p.add(0x100) as *mut u16;
+        let mut write_unicode = |w: &mut *mut u16, s: &str| -> (u16, u16, u64) {
+            let enc: Vec<u16> = s.encode_utf16().collect();
+            for ch in &enc { **w = *ch; *w = w.add(1); }
+            **w = 0; *w = w.add(1);
+            (enc.len() as u16 * 2, (enc.len() + 1) as u16 * 2, *w as u64 - ((enc.len() + 1) * 2) as u64)
+        };
+        // ImagePathName @0x60
+        let img = args.first().cloned().unwrap_or_else(|| "app.exe".into());
+        let mut wp = w;
+        let bufstart = wp as u64;
+        let (len, max, _) = write_unicode(&mut wp, &img);
+        *(p.add(0x60) as *mut u16) = len; *(p.add(0x62) as *mut u16) = max;
+        *(p.add(0x68) as *mut u64) = bufstart;
+        // CommandLine @0x70: quote args with spaces
+        let cmd = args.iter().map(|a| {
+            if a.contains(' ') || a.contains('\t') { format!("\"{a}\"") } else { a.clone() }
+        }).collect::<Vec<_>>().join(" ");
+        let mut wp2 = wp;
+        let cmdstart = wp2 as u64;
+        let (clen, cmax, _) = write_unicode(&mut wp2, &cmd);
+        *(p.add(0x70) as *mut u16) = clen; *(p.add(0x72) as *mut u16) = cmax;
+        *(p.add(0x78) as *mut u64) = cmdstart;
+        let _ = write_unicode;
+        p as u64
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "--dump-exports" {
@@ -233,6 +281,16 @@ fn main() {
         );
     }
 
+    // Register the main image and install the import resolver so real PE DLLs
+    // can be loaded on demand by LoadLibrary / the loader.
+    windulator_win32::dllmgr::register_main_image(path, pe.image_base, pe.size_of_image as u64, pe.image_base + pe.entry_rva as u64, pe.subsystem != 2);
+    windulator_win32::dllmgr::set_resolver(resolve_import_static);
+    if let Ok(libpath) = std::env::var("WINDULATOR_LIBPATH") {
+        for d in libpath.split(':').filter(|s| !s.is_empty()) {
+            windulator_win32::dllmgr::add_search_dir(d);
+        }
+    }
+
     let tables = build_symbol_tables();
     let mut unresolved: Vec<String> = Vec::new();
     let mut bound = 0usize;
@@ -264,12 +322,20 @@ fn main() {
     windulator_win32::seh::register_pe_tables(img.base, img.size as u64);
 
     let teb = install_teb(0, 0);
+    windulator_win32::dllmgr::set_peb(teb.peb_addr);
     if verbose {
         eprintln!("[windulator] TEB gs base={:#x} PEB={:#x}", teb.teb_addr, teb.peb_addr);
     }
 
-    // PEB (from the just-installed TEB): ImageBaseAddress at +0x10.
+    // PEB (from the just-installed TEB): ImageBaseAddress at +0x10, Ldr at
+    // +0x18 (InMemoryOrderModuleList with the main image).
     unsafe { *(teb.peb_addr as *mut u64).add(0x10 / 8) = img.base; }
+    let (ldr_ptr, _list) = windulator_win32::dllmgr::build_peb_ldr();
+    unsafe { *(teb.peb_addr as *mut u64).add(0x18 / 8) = ldr_ptr; }
+    // PEB->ProcessParameters at +0x20: minimal RTL_USER_PROCESS_PARAMETERS with
+    // ImagePathName (0x60) and CommandLine (0x70) UNICODE_STRINGs.
+    let pp = build_process_parameters(img.base, &args[1..]);
+    unsafe { *(teb.peb_addr as *mut u64).add(0x20 / 8) = pp; }
 
     // Call the PE entry point once with the Microsoft x64 ABI (as Windows does
     // for an EXE image; CRT startup is part of the image's entry code).

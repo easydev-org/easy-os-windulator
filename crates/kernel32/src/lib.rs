@@ -147,13 +147,31 @@ extern "win64" fn k32_get_command_line_a() -> LPSTR {
 // ---- module / proc lookup ---------------------------------------------------
 
 extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -> LPVOID {
+    // GetProcAddress takes either a string pointer or an ordinal in the low
+    // 16 bits of the pointer value (HIWORD == 0).
+    let raw = lp_proc_name as usize;
+    if raw != 0 && (raw >> 16) == 0 {
+        let ord = raw as u16;
+        let h = if hmodule.is_null() { windulator_win32::dllmgr::main_base() } else { hmodule as u64 };
+        if let Some(a) = windulator_win32::dllmgr::export_of(h, None, ord) { return a as LPVOID; }
+        set_last_error(ERROR_PROC_NOT_FOUND);
+        return core::ptr::null_mut();
+    }
+    let h = hmodule as usize as u64;
     let name = unsafe { cstr_to_string(lp_proc_name) };
+    // Real DLL export, then built-in tables.
+    if hmodule.is_null() {
+        // NULL means the main executable module.
+        let main = windulator_win32::dllmgr::main_base();
+        if let Some(a) = windulator_win32::dllmgr::export_of(main, Some(&name), 0) { return a as LPVOID; }
+    } else if let Some(a) = windulator_win32::dllmgr::export_of(h, Some(&name), 0) {
+        return a as LPVOID;
+    }
     if let Some(a) = lookup_kernel32(&name) { return a as LPVOID; }
     if let Some(a) = windulator_msvcrt::symbol_table().get(&name) { return *a as LPVOID; }
     for (_dll, tbl) in windulator_win32::symbol_tables() {
         if let Some(a) = tbl.get(&name) { return *a as LPVOID; }
     }
-    let _ = hmodule;
     set_last_error(ERROR_PROC_NOT_FOUND);
     core::ptr::null_mut()
 }
@@ -252,13 +270,11 @@ const KNOWN_DLLS: &[&str] = &[
 extern "win64" fn k32_get_module_handle_a(name: LPCSTR) -> HMODULE {
     if name.is_null() { return 0x140000000 as HMODULE; }
     let n = unsafe { cstr_to_string(name) }.to_ascii_lowercase();
-    if !n.contains('.') { if KNOWN_DLLS.contains(&format!("{n}.dll").as_str()) { return 0x7ff800040000 as HMODULE; } }
-    if KNOWN_DLLS.contains(&n.as_str()) {
-        return match n.as_str() {
-            "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" => 0x7ff800000000 as HMODULE,
-            "msvcrt.dll" | "ucrtbase.dll" => 0x7ff800010000 as HMODULE,
-            _ => 0x7ff800020000 as HMODULE,
-        };
+    if let Some(m) = windulator_win32::dllmgr::find_module(&n) { return m.base as HMODULE; }
+    if let Some(m) = windulator_win32::dllmgr::find_module(&format!("{n}.dll")) { return m.base as HMODULE; }
+    if !n.contains('.') || KNOWN_DLLS.contains(&n.as_str()) {
+        let full = if n.ends_with(".dll") { n.clone() } else { format!("{n}.dll") };
+        return synthetic_base(&full) as HMODULE;
     }
     set_last_error(126);
     core::ptr::null_mut()
@@ -269,17 +285,24 @@ extern "win64" fn k32_get_module_handle_w(name: LPCWSTR) -> HMODULE {
     let mut b = s.into_bytes(); b.push(0);
     k32_get_module_handle_a(b.as_ptr() as LPCSTR)
 }
-extern "win64" fn k32_get_module_file_name_a(_h: HMODULE, buf: LPSTR, size: DWORD) -> DWORD {
+fn module_path_for(h: HMODULE) -> String {
+    if h.is_null() {
+        return windulator_win32::dllmgr::find_module_by_base(windulator_win32::dllmgr::main_base())
+            .map(|m| m.path).unwrap_or_else(|| "app.exe".into());
+    }
+    windulator_win32::dllmgr::find_module_by_base(h as u64).map(|m| m.path).unwrap_or_else(|| "app.exe".into())
+}
+extern "win64" fn k32_get_module_file_name_a(h: HMODULE, buf: LPSTR, size: DWORD) -> DWORD {
     if buf.is_null() || size == 0 { return 0; }
-    let path = std::env::args().nth(1).unwrap_or_else(|| "app.exe".into());
+    let path = module_path_for(h);
     let b = path.as_bytes();
     let n = b.len().min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as DWORD
 }
-extern "win64" fn k32_get_module_file_name_w(_h: HMODULE, buf: LPWSTR, size: DWORD) -> DWORD {
+extern "win64" fn k32_get_module_file_name_w(h: HMODULE, buf: LPWSTR, size: DWORD) -> DWORD {
     if buf.is_null() || size == 0 { return 0; }
-    let path = std::env::args().nth(1).unwrap_or_else(|| "app.exe".into());
+    let path = module_path_for(h);
     let w: Vec<u16> = path.encode_utf16().collect();
     let n = w.len().min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
@@ -760,14 +783,39 @@ extern "win64" fn k32_set_console_ctrl_handler(_h: usize) -> BOOL { TRUE }
 extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL { let _ = (h, code); std::process::exit((code & 0xff) as i32) }
 extern "win64" fn k32_load_library_a(name: LPCSTR) -> HMODULE {
     if name.is_null() { return 0x140000000 as HMODULE; }
-    let _ = unsafe { cstr_to_string(name) };
-    0x7ff800020000 as HMODULE
+    let n = unsafe { cstr_to_string(name) };
+    k32_load_library_w_str(&n)
 }
 extern "win64" fn k32_load_library_w(name: LPCWSTR) -> HMODULE {
     if name.is_null() { return 0x140000000 as HMODULE; }
-    0x7ff800020000 as HMODULE
+    let n = unsafe { wstr_to_string(name) };
+    k32_load_library_w_str(&n)
 }
-extern "win64" fn k32_free_library(_h: HMODULE) -> BOOL { TRUE }
+fn k32_load_library_w_str(n: &str) -> HMODULE {
+    // Built-in (Rust) DLLs may already be "loaded": return a synthetic base.
+    match windulator_win32::dllmgr::load_library(n) {
+        Some(m) => m.base as HMODULE,
+        None => {
+            // Built-in table only (kernel32, user32 stub, ...)
+            let lower = n.to_ascii_lowercase();
+            if lower.ends_with(".dll") || lower.contains("api-ms-win") || lower == "ntdll" {
+                synthetic_base(&lower) as HMODULE
+            } else {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                core::ptr::null_mut()
+            }
+        }
+    }
+}
+static mut WINDULATOR_MODULE_CACHE: Option<Map2<String, u64>> = None;
+fn synthetic_base(name: &str) -> u64 {
+    match name {
+        "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" => 0x7ff800000000,
+        "msvcrt.dll" | "ucrtbase.dll" => 0x7ff800010000,
+        _ => 0x7ff800020000,
+    }
+}
+extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmgr::free_library(h as u64); TRUE }
 extern "win64" fn k32_global_alloc(_flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), bytes) }
 extern "win64" fn k32_global_free(_mem: LPVOID) -> LPVOID { core::ptr::null_mut() }
 extern "win64" fn k32_local_alloc(_flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), bytes) }
