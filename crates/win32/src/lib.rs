@@ -750,9 +750,9 @@ extern "win64" fn adv_reg_open_key_ex_w(_root: usize, sub: LPCWSTR, _opts: u32, 
     unsafe { *out = id; }
     0
 }
-extern "win64" fn adv_reg_create_key_ex_w(_root: usize, sub: LPCWSTR, _opts: u32, _sam: u32, _sa: *mut c_void, out: *mut usize, disp: *mut u32) -> i32 {
+extern "win64" fn adv_reg_create_key_ex_w(root: usize, sub: LPCWSTR, _reserved: u32, _class: *mut u16, _opts: u32, sam: u32, _sa: *mut c_void, out: *mut usize, disp: *mut u32) -> i32 {
     if !disp.is_null() { unsafe { *disp = 1; } }
-    adv_reg_open_key_ex_w(_root, sub, 0, 0, out)
+    adv_reg_open_key_ex_w(root, sub, _opts, sam, out)
 }
 extern "win64" fn adv_reg_query_value_ex_w(key: usize, name: LPCWSTR, _res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
     let nm = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
