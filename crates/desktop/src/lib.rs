@@ -7,6 +7,7 @@
 //! remain valid on easyos (pure Rust, only std file I/O).
 
 pub mod manifest;
+pub mod desktop;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

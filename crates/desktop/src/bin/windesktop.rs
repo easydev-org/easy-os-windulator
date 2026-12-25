@@ -260,7 +260,7 @@ fn cmd_settings(args: &[String]) {
     }
 }
 fn help() {
-    eprintln!("usage: windesktop <manifest|layout|ls [DIR]|cat FILE|run TARGET [ARGS...]|reg list|reg get KEY NAME|reg set KEY NAME VAL|svc list|svc start|stop NAME|proc|startmenu [add NAME TARGET]|settings [get K|set K V]>");
+    eprintln!("usage: windesktop <desktop [--start] [--out FILE]|manifest|layout|ls [DIR]|cat FILE|run TARGET [ARGS...]|reg list|reg get KEY NAME|reg set KEY NAME VAL|svc list|svc start|stop NAME|proc|startmenu [add NAME TARGET]|settings [get K|set K V]>");
 }
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -276,6 +276,21 @@ fn main() {
         "proc" => cmd_proc(),
         "startmenu" => cmd_startmenu(rest),
         "settings" => cmd_settings(rest),
+        "desktop" => {
+            // Render the Windows-style desktop (wallpaper, taskbar, Start
+            // button, clock, optional Start menu and sample windows) to PPM.
+            let start_open = rest.iter().any(|a| a == "--start");
+            let out_path = rest.iter().position(|a| a == "--out").and_then(|i| rest.get(i + 1)).cloned()
+                .unwrap_or_else(|| "windesktop.ppm".into());
+            let windows = vec![
+                desk::desktop::ShellWindow { title: "Windulator Explorer".into(), x: 120, y: 90, w: 380, h: 220, color: desk::desktop::Rgb(0xf0, 0xf0, 0xf0) },
+                desk::desktop::ShellWindow { title: "Registry Editor".into(), x: 540, y: 150, w: 320, h: 180, color: desk::desktop::Rgb(0xff, 0xff, 0xff) },
+            ];
+            let fb = desk::desktop::render_desktop(&windows, start_open, desk::desktop::default_menu_items(), "12:00");
+            let ppm = fb.to_ppm();
+            if let Err(e) = std::fs::write(&out_path, &ppm) { eprintln!("desktop: {out_path}: {e}"); std::process::exit(1); }
+            println!("desktop {}x{} start={} -> {} ({} bytes)", fb.w, fb.h, start_open, out_path, ppm.len());
+        }
         "summary" => {
             println!("WINDESKTOP_SUMMARY_BEGIN");
             println!("dirs={}", desk::manifest::SYSTEM_DIRS.len());

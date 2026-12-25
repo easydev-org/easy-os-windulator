@@ -118,6 +118,10 @@ dlg_out="$("$RT" "$OUT/dlg.exe" 2>/dev/null || true)"
 echo "dialog: $dlg_out"
 echo "$dlg_out" | grep -Fq 'open ok=1 file=C:\Users\user\Documents\hello.txt' || ok=0
 
+# --- desktop shell render: wallpaper, windows, taskbar, Start menu -> PPM ---
+"$WD" desktop --start --out "$WINDULATOR_ROOT/desktop.ppm" >/dev/null
+"$HERE/check_ppm.py" "$WINDULATOR_ROOT/desktop.ppm" || ok=0
+
 # --- cargo unit tests for the desktop crate ---
 ( cd "$ROOT" && /usr/bin/cargo test --release --offline -p windulator-desktop 2>&1 | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed' ) || ok=0
 
