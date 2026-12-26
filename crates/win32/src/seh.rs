@@ -293,11 +293,20 @@ fn dynamic_function_entry(pc: u64) -> Option<(u64, *const RuntimeFunction, Runti
             if !rf.is_null() {
                 let e = unsafe { *rf };
                 let rva = pc.wrapping_sub(base) as u32;
-                if rva >= e.begin && rva < e.end { return Some((base, rf, e)); }
+                if rva >= e.begin && rva < e.end { return Some((base, rf, resolve_entry(base, e))); }
             }
         }
     }
     None
+}
+
+/// Resolve an indirect RUNTIME_FUNCTION entry (UnwindData low bit set, as
+/// emitted for cold code regions): the low bits hold the RVA of the hot
+/// function's RUNTIME_FUNCTION relative to the image base.
+fn resolve_entry(base: u64, e: RuntimeFunction) -> RuntimeFunction {
+    if e.unwind & 1 == 0 { return e; }
+    let ptr = (base + (e.unwind & !1) as u64) as *const RuntimeFunction;
+    unsafe { *ptr }
 }
 
 fn find_function_entry_ptr(pc: u64) -> Option<(u64, *const RuntimeFunction, RuntimeFunction)> {
@@ -306,7 +315,7 @@ fn find_function_entry_ptr(pc: u64) -> Option<(u64, *const RuntimeFunction, Runt
         // Callback-provided function table entry.
         let e = unsafe { *table };
         let rva = pc.wrapping_sub(base) as u32;
-        if rva >= e.begin && rva < e.end { return Some((base, table, e)); }
+        if rva >= e.begin && rva < e.end { return Some((base, table, resolve_entry(base, e))); }
         return None;
     }
     let rva = pc.wrapping_sub(base) as u32;
@@ -316,7 +325,7 @@ fn find_function_entry_ptr(pc: u64) -> Option<(u64, *const RuntimeFunction, Runt
         let e = unsafe { *table.add(mid) };
         if rva < e.begin { hi = mid; }
         else if rva >= e.end { lo = mid + 1; }
-        else { return Some((base, unsafe { table.add(mid) }, e)); }
+        else { return Some((base, unsafe { table.add(mid) }, resolve_entry(base, e))); }
     }
     None
 }
@@ -326,7 +335,7 @@ fn find_function_entry(pc: u64) -> Option<(u64, RuntimeFunction)> {
     if count == 0 {
         let e = unsafe { *table };
         let rva = pc.wrapping_sub(base) as u32;
-        if rva >= e.begin && rva < e.end { return Some((base, e)); }
+        if rva >= e.begin && rva < e.end { return Some((base, resolve_entry(base, e))); }
         return None;
     }
     let rva = pc.wrapping_sub(base) as u32;
@@ -336,7 +345,7 @@ fn find_function_entry(pc: u64) -> Option<(u64, RuntimeFunction)> {
         let e = unsafe { *table.add(mid) };
         if rva < e.begin { hi = mid; }
         else if rva >= e.end { lo = mid + 1; }
-        else { return Some((base, e)); }
+        else { return Some((base, resolve_entry(base, e))); }
     }
     None
 }
@@ -689,6 +698,7 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         }
     };
     let (base, entry) = rf;
+    let entry = resolve_entry(base, entry);
     if let Some(ui0) = parse_unwind_info(base, entry.unwind) {
         // Walk (possibly chained) unwind-info levels innermost-first; each
         // level uses its own frame register/offset, prolog bounds and codes.
@@ -771,7 +781,13 @@ pub extern "win64" fn crt_rtl_lookup_function_entry(pc: u64, image_base_out: *mu
                     let cur = unsafe { *table.add(mid) };
                     if rva < cur.begin { hi = mid; }
                     else if rva >= cur.end { lo = mid + 1; }
-                    else { return unsafe { table.add(mid) as *mut RuntimeFunction }; }
+                    else {
+                        let e = unsafe { *table.add(mid) };
+                        if e.unwind & 1 != 0 {
+                            return (base + (e.unwind & !1) as u64) as *mut RuntimeFunction;
+                        }
+                        return unsafe { table.add(mid) as *mut RuntimeFunction };
+                    }
                 }
             }
             core::ptr::null_mut()
