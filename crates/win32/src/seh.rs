@@ -488,11 +488,14 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
     let (base, entry) = rf;
     let rva = control_pc.wrapping_sub(base) as u32;
     if let Some(ui) = parse_unwind_info(base, entry.unwind) {
-        let in_prolog = rva < ui.prolog_size as u32;
+        // Offsets in unwind codes are relative to the function start, not to
+        // the image base.
+        let fn_off = rva.saturating_sub(entry.begin);
+        let in_prolog = fn_off < ui.prolog_size as u32;
         // EstablisherFrame is the frame's RSP after the prolog (the value at
         // which the return address sits), which is ctx.rsp once unwind codes
         // have been applied but before popping the return address.
-        apply_unwind_codes_ptrs(&ui, ctx, if in_prolog { Some(rva as u8) } else { None }, context_pointers as *mut NonVolatileContextPointers);
+        apply_unwind_codes_ptrs(&ui, ctx, if in_prolog { Some(fn_off as u8) } else { None }, context_pointers as *mut NonVolatileContextPointers);
         if !establisher_frame.is_null() { *establisher_frame = (*ctx).rsp; }
         let ret = *((*ctx).rsp as *const u64);
         (*ctx).rsp += 8;
@@ -604,8 +607,9 @@ fn frame_establisher_rsp(pc: u64, ctx: &Context) -> u64 {
         let rva = pc.wrapping_sub(base) as u32;
         if let Some(ui) = parse_unwind_info(base, entry.unwind) {
             let mut tmp = *ctx;
-            let in_prolog = rva < ui.prolog_size as u32;
-            apply_unwind_codes(&ui, &mut tmp, if in_prolog { Some(rva as u8) } else { None });
+            let fn_off = rva.saturating_sub(entry.begin);
+            let in_prolog = fn_off < ui.prolog_size as u32;
+            apply_unwind_codes(&ui, &mut tmp, if in_prolog { Some(fn_off as u8) } else { None });
             return tmp.rsp;
         }
     }
