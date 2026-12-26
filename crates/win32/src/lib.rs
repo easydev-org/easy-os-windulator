@@ -10,6 +10,7 @@
 #![allow(static_mut_refs)]
 
 pub mod seh;
+pub mod threads;
 pub mod dllmgr;
 pub mod win32k;
 pub mod scm;
@@ -1762,10 +1763,35 @@ extern "win64" fn k32_locate_xstate_feature(_mask: u64, _feature: u32, _off: *mu
     let _ = _off;
     core::ptr::null_mut()
 }
-extern "win64" fn k32_initialize_context(_ctx: *mut c_void, _flags: u32, mask: u64, _out: *mut u64) -> BOOL {
-    if !_out.is_null() { unsafe { *_out = mask; } }
-    let _ = _ctx;
-    TRUE
+/// Size of the Win64 CONTEXT (0x4d0 = 1232).  InitializeContext writes the
+/// context into a caller buffer aligned to 16 bytes; the buffer is at least
+/// this large.  When the buffer is NULL or too small it fails with
+/// ERROR_INSUFFICIENT_BUFFER and reports the required size, which CoreCLR
+/// relies on to `_alloca` a correctly-sized context (and in GC threads to
+/// allocate its OS context).
+const CONTEXT64_SIZE: u32 = 0x4d0;
+fn init_context_buffer(buf: *mut c_void, flags: u32, out_ctx: *mut *mut c_void, out_len: *mut u32) -> BOOL {
+    unsafe {
+        if out_len.is_null() { set_last_error_win(87); return FALSE; }
+        let need = CONTEXT64_SIZE;
+        if buf.is_null() || *out_len < need {
+            *out_len = need;
+            set_last_error_win(122);
+            return FALSE;
+        }
+        core::ptr::write_bytes(buf as *mut u8, 0, need as usize);
+        // CONTEXT: ContextFlags at +0x30, MxCsr at +0x34, FXSAVE at +0x100.
+        *(buf as *mut u8).add(0x30).cast::<u32>() = flags;
+        *(buf as *mut u8).add(0x34).cast::<u32>() = 0x1f80;
+        *(buf as *mut u8).add(0x100).cast::<u16>() = 0x037f;
+        *(buf as *mut u8).add(0x100 + 24).cast::<u32>() = 0x1f80;
+        if !out_ctx.is_null() { *out_ctx = buf; }
+        *out_len = need;
+        TRUE
+    }
+}
+extern "win64" fn k32_initialize_context(ctx: *mut c_void, flags: u32, out_ctx: *mut *mut c_void, out_len: *mut u32) -> BOOL {
+    init_context_buffer(ctx, flags, out_ctx, out_len)
 }
 extern "win64" fn k32_copy_context(_dst: *mut c_void, _src: *const c_void, _mask: u64) -> BOOL { TRUE }
 extern "win64" fn k32_set_xstate_features_mask(_ctx: *mut c_void, _mask: u64) -> BOOL { TRUE }
@@ -1789,9 +1815,18 @@ extern "win64" fn k32_get_temp_path2_w(buf: *mut u16, size: u32) -> u32 {
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as u32
 }
-extern "win64" fn k32_initialize_context2(_ctx: *mut c_void, _flags: u32, _buf: *mut c_void, _size: usize) -> BOOL { TRUE }
+extern "win64" fn k32_initialize_context2(ctx: *mut c_void, flags: u32, out_ctx: *mut *mut c_void, out_len: *mut u32, _mask: u64) -> BOOL {
+    init_context_buffer(ctx, flags, out_ctx, out_len)
+}
 extern "win64" fn k32_rtl_dll_shutdown_in_progress() -> u8 { 0 }
-extern "win64" fn k32_queue_user_apc2(_t: HANDLE, _f: usize, _p: *mut c_void, _flags: u32) -> BOOL { TRUE }
+extern "win64" fn k32_queue_user_apc2(_t: HANDLE, _f: usize, _p: *mut c_void, _flags: u32) -> BOOL {
+    // CoreCLR probes QueueUserAPC2 at startup (with SpecialUserModeApcWithContextFlags)
+    // to decide whether to inject activated APCs for GC suspension.  We don't implement
+    // special user-mode APC delivery, so report unsupported; CoreCLR then uses
+    // context-based redirection via SuspendThread/GetThreadContext/SetThreadContext,
+    // which the host implements with signal-based thread suspension.
+    FALSE
+}
 extern "win64" fn k32_set_thread_description(_t: HANDLE, _d: *const u16) -> i32 { 0 }
 extern "win64" fn k32_event_set_information(_reg: *mut c_void, _cls: i32, _info: *mut c_void, _len: u32) -> u32 { 0 }
 extern "win64" fn k32_get_user_preferred_ui_languages(_flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {

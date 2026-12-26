@@ -8,8 +8,10 @@
 //! process exit, and a few memory/time helpers, enough for a minimal
 //! mingw-linked hello program to run under `windulator-rt` on Linux.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use core::ffi::c_void;
 
 use windulator_peapi::*;
@@ -1201,7 +1203,47 @@ fn event_take(h: u64) -> bool {
 }
 static mut SYNC_EVENTS: Option<Map2<u64, bool>> = None;
 static mut SYNC_THREADS: Option<Map2<u64, ThreadState>> = None;
-pub struct ThreadState { pub finished: std::sync::atomic::AtomicBool, pub tid: DWORD }
+pub use windulator_win32::threads::ThreadCtl;
+pub type ThreadState = Arc<ThreadCtl>;
+const PSEUDO_CURRENT_THREAD: u64 = 0xffff_ffff_ffff_fffe;
+
+static THREAD_REG: OnceLock<Mutex<HashMap<u64, Arc<ThreadCtl>>>> = OnceLock::new();
+fn thread_reg() -> &'static Mutex<HashMap<u64, Arc<ThreadCtl>>> {
+    THREAD_REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn thread_ctl(h: u64) -> Option<Arc<ThreadCtl>> {
+    thread_reg().lock().unwrap().get(&h).cloned()
+}
+thread_local! {
+    static CURRENT_CTL: Cell<*const ThreadCtl> = const { Cell::new(core::ptr::null()) };
+}
+/// Lazily register the calling (main) thread and return its ctl + handle.
+fn ensure_current_thread_ctl() -> (Arc<ThreadCtl>, u64) {
+    let p = CURRENT_CTL.with(|c| c.get());
+    if !p.is_null() {
+        let ctl = unsafe { Arc::increment_strong_count(p); Arc::from_raw(p) };
+        // Find the handle for this ctl.
+        for (h, c) in thread_reg().lock().unwrap().iter() {
+            if Arc::as_ptr(c) == p { return (ctl, *h); }
+        }
+        let id = new_sync(4) as u64;
+        unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id, ctl.clone()); }
+        thread_reg().lock().unwrap().insert(id, ctl.clone());
+        return (ctl, id);
+    }
+    let id = new_sync(4) as u64;
+    let ctl = Arc::new(ThreadCtl::new());
+    unsafe {
+        extern "C" { fn gettid() -> i32; }
+        ctl.tid.store(gettid() as u32, Ordering::SeqCst);
+    }
+    CURRENT_CTL.with(|c| c.set(Arc::as_ptr(&ctl)));
+    windulator_win32::threads::install();
+    windulator_win32::threads::set_current(Arc::as_ptr(&ctl));
+    unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id, ctl.clone()); }
+    thread_reg().lock().unwrap().insert(id, ctl.clone());
+    (ctl, id)
+}
 extern "win64" fn k32_create_waitable_timer_ex(_sa: *mut c_void, _manual: BOOL, _flags: u32, _name: LPCWSTR) -> HANDLE {
     k32_create_event_w(core::ptr::null_mut(), 1, 0, core::ptr::null())
 }
@@ -1303,6 +1345,12 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         }
         register_handle(nh, HandleKind::File, inh != 0);
         unsafe { *dst = nh as HANDLE; }
+        return TRUE;
+    }
+    if v == PSEUDO_CURRENT_THREAD {
+        let (_ctl, h) = ensure_current_thread_ctl();
+        register_handle(h, HandleKind::Sync, inh != 0);
+        unsafe { *dst = h as HANDLE; }
         return TRUE;
     }
     // Process/thread/sync handles: share the same table entry (refcount-free
@@ -2061,13 +2109,24 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
     let id_u = new_sync(4) as u64;
     let id = id_u;
     register_handle(id, HandleKind::Sync, false);
-    unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id as u64, ThreadState { finished: std::sync::atomic::AtomicBool::new(false), tid: 0 }); }
+    unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id as u64, Arc::new(ThreadCtl::new())); }
+    thread_reg().lock().unwrap().insert(id as u64, unsafe { SYNC_THREADS.as_ref().unwrap().get(&(id as u64)).unwrap().clone() });
     let id_u: u64 = id_u;
+    let ctl = unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&id_u)).cloned() }.unwrap();
+    let ctl_for_thread = ctl.clone();
     let h = std::thread::spawn(move || {
         install_teb_thread();
         CURRENT_THREAD_HANDLE.with(|c| *c.borrow_mut() = id_u);
+        ctl_for_thread.tid.store(unsafe { gettid() as u32 }, Ordering::SeqCst);
+        windulator_win32::threads::install();
+        CURRENT_CTL.with(|c| c.set(Arc::as_ptr(&ctl_for_thread)));
+        windulator_win32::threads::set_current(Arc::as_ptr(&ctl_for_thread));
         let ff: extern "win64" fn(*mut c_void) -> DWORD = unsafe { core::mem::transmute(f) };
         let rc = ff(p as *mut c_void);
+        // Remember a valid context and mark finished before the OS thread goes
+        // away: CoreCLR can still try to suspend a just-exited thread handle.
+        windulator_win32::threads::capture_current(&ctl_for_thread);
+        ctl_for_thread.finished.store(true, Ordering::SeqCst);
         finish_current_thread();
         let _ = (gettid, rc);
     });
@@ -2533,10 +2592,34 @@ extern "win64" fn k32_get_process_affinity_mask(_h: HANDLE, proc: *mut usize, sy
 extern "win64" fn k32_set_process_affinity_mask(_h: HANDLE, _mask: usize) -> BOOL { TRUE }
 extern "win64" fn k32_get_thread_priority(_h: HANDLE) -> i32 { 0 }
 extern "win64" fn k32_set_thread_priority(_h: HANDLE, _p: i32) -> BOOL { TRUE }
-extern "win64" fn k32_suspend_thread(_h: HANDLE) -> DWORD { 0 }
-extern "win64" fn k32_resume_thread(_h: HANDLE) -> DWORD { 0 }
-extern "win64" fn k32_get_thread_context(_h: HANDLE, _ctx: *mut c_void) -> BOOL { FALSE }
-extern "win64" fn k32_set_thread_context(_h: HANDLE, _ctx: *const c_void) -> BOOL { FALSE }
+extern "win64" fn k32_suspend_thread(h: HANDLE) -> DWORD {
+    let v = h as u64;
+    let ctl = if v == PSEUDO_CURRENT_THREAD { ensure_current_thread_ctl().0 } else { match thread_ctl(v) { Some(c) => c, None => { set_last_error(6); return 0xffff_ffff; } } };
+    if ctl.finished.load(Ordering::SeqCst) { set_last_error(6); return 0xffff_ffff; }
+    let r = windulator_win32::threads::suspend(&ctl);
+    if std::env::var_os("WINDULATOR_THREAD_DEBUG").is_some() { eprintln!("[k32] SuspendThread h={:#x} tid={} -> {} has_ctx={}", v, ctl.tid.load(Ordering::SeqCst), r, ctl.has_ctx.load(Ordering::SeqCst)); }
+    r
+}
+extern "win64" fn k32_resume_thread(h: HANDLE) -> DWORD {
+    let v = h as u64;
+    let ctl = if v == PSEUDO_CURRENT_THREAD { ensure_current_thread_ctl().0 } else { match thread_ctl(v) { Some(c) => c, None => { set_last_error(6); return 0xffff_ffff; } } };
+    windulator_win32::threads::resume(&ctl)
+}
+extern "win64" fn k32_get_thread_context(h: HANDLE, ctx: *mut c_void) -> BOOL {
+    if ctx.is_null() { set_last_error(87); return FALSE; }
+    let v = h as u64;
+    let ctl = if v == PSEUDO_CURRENT_THREAD { ensure_current_thread_ctl().0 } else { match thread_ctl(v) { Some(c) => c, None => { set_last_error(6); return FALSE; } } };
+    if ctl.finished.load(Ordering::SeqCst) { set_last_error(6); return FALSE; }
+    let ok = windulator_win32::threads::copy_ctx(&ctl, ctx);
+    if std::env::var_os("WINDULATOR_THREAD_DEBUG").is_some() { eprintln!("[k32] GetThreadContext h={:#x} tid={} -> {}", v, ctl.tid.load(Ordering::SeqCst), ok); }
+    if ok { TRUE } else { set_last_error(5); FALSE }
+}
+extern "win64" fn k32_set_thread_context(h: HANDLE, ctx: *const c_void) -> BOOL {
+    if ctx.is_null() { set_last_error(87); return FALSE; }
+    let v = h as u64;
+    let ctl = if v == PSEUDO_CURRENT_THREAD { ensure_current_thread_ctl().0 } else { match thread_ctl(v) { Some(c) => c, None => { set_last_error(6); return FALSE; } } };
+    if windulator_win32::threads::set_ctx(&ctl, ctx) { TRUE } else { set_last_error(5); FALSE }
+}
 
 
 // ---- console / process / volume / console-info breadth (phase 3) -------------
@@ -3130,8 +3213,10 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
 
 extern "win64" fn k32_try_enter_cs(cs: *mut c_void) -> BOOL { k32_enter_cs(cs); TRUE }
 extern "win64" fn k32_get_thread_id(h: HANDLE) -> DWORD {
+    let v = h as u64;
+    if v == PSEUDO_CURRENT_THREAD { extern "C" { fn gettid() -> i32; } return unsafe { gettid() as u32 }; }
+    if let Some(c) = thread_ctl(v) { let t = c.tid.load(Ordering::SeqCst); if t != 0 { return t; } }
     extern "C" { fn gettid() -> i32; }
-    let _ = h;
     unsafe { gettid() as u32 }
 }
 

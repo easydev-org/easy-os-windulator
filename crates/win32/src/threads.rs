@@ -1,0 +1,356 @@
+//! Cross-thread suspension and register-context capture for the base-linux
+//! host backend.
+//!
+//! CoreCLR's GC suspends every other managed thread with `SuspendThread`,
+//! captures its register context with `GetThreadContext`, scans its stack,
+//! and resumes it with `ResumeThread`.  The host implements that with a
+//! dedicated signal (SIGUSR1): `SuspendThread` sends the signal to the target
+//! thread, whose handler records the interrupted register state from the
+//! Linux ucontext and blocks on a futex until `ResumeThread` wakes it.
+
+use core::cell::{Cell, UnsafeCell};
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::seh::{Context, CONTEXT_FULL};
+
+extern "C" {
+    fn syscall(n: i64, ...) -> i64;
+    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+    fn _Unwind_Backtrace(trace: extern "C" fn(*mut c_void, *mut c_void) -> i32, arg: *mut c_void) -> i32;
+    fn _Unwind_GetIP(ctx: *mut c_void) -> usize;
+    fn _Unwind_GetCFA(ctx: *mut c_void) -> usize;
+    fn _Unwind_GetGR(ctx: *mut c_void, index: i32) -> usize;
+}
+
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    _pad: i32,
+    restorer: usize,
+}
+
+const SIGUSR1: i32 = 10;
+const SA_SIGINFO: i32 = 4;
+const SA_RESTART: i32 = 0x1000_0000;
+const SYS_GETPID: i64 = 39;
+const SYS_TGKILL: i64 = 234;
+const SYS_FUTEX: i64 = 202;
+const FUTEX_WAIT: i64 = 0;
+const FUTEX_WAKE: i64 = 1;
+
+/// Per-thread suspension/context state shared between the kernel32 thread
+/// table and the signal handler.
+pub struct ThreadCtl {
+    pub finished: AtomicBool,
+    pub tid: AtomicU32,
+    guest: UnsafeCell<GuestFrame>,
+    ucontext: AtomicU64,
+    pub suspend_count: AtomicU32,
+    captured: AtomicU32,
+    resume_gen: AtomicU32,
+    pub has_ctx: AtomicBool,
+    ctx: core::cell::UnsafeCell<Context>,
+}
+unsafe impl Sync for ThreadCtl {}
+unsafe impl Send for ThreadCtl {}
+
+impl ThreadCtl {
+    pub fn new() -> Self {
+        ThreadCtl {
+            finished: AtomicBool::new(false),
+            tid: AtomicU32::new(0),
+            guest: core::cell::UnsafeCell::new(GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 }),
+            ucontext: AtomicU64::new(0),
+            suspend_count: AtomicU32::new(0),
+            captured: AtomicU32::new(0),
+            resume_gen: AtomicU32::new(0),
+            has_ctx: AtomicBool::new(false),
+            ctx: core::cell::UnsafeCell::new(unsafe { core::mem::zeroed() }),
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_CTL: Cell<*const ThreadCtl> = const { Cell::new(core::ptr::null()) };
+}
+
+/// Bind the current host thread to its `ThreadCtl` (called when a Win32
+/// thread starts and lazily for the main thread).
+pub fn set_current(ctl: *const ThreadCtl) {
+    CURRENT_CTL.with(|c| c.set(ctl));
+}
+
+/// Snapshot the current thread's register state into `ctl`.
+pub fn capture_current(ctl: &ThreadCtl) {
+    unsafe {
+        let ctx = &mut *ctl.ctx.get();
+        crate::seh::crt_rtl_capture_context(ctx as *mut Context);
+        ctx.context_flags = CONTEXT_FULL;
+        ctl.has_ctx.store(true, Ordering::SeqCst);
+        ctl.captured.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Copy the captured context into a Win64 `CONTEXT` buffer.
+///
+/// If the thread was suspended while blocked inside host (Rust) wait code,
+/// its RIP/RSP point at frames with no Windows unwind metadata.  CoreCLR's
+/// GC stack walker cannot unwind those, so report the context of the nearest
+/// Windows caller instead: scan the captured stack for the first return
+/// address that lies in a PE module (CoreCLR / managed code) and present that
+/// frame's context (callee-saved registers are preserved by the host frames).
+pub fn copy_ctx(ctl: &ThreadCtl, out: *mut c_void) -> bool {
+    if out.is_null() || !ctl.has_ctx.load(Ordering::SeqCst) { return false; }
+    unsafe {
+        let src = &*ctl.ctx.get();
+        let mut ctx = *src;
+        let mut g = *ctl.guest.get();
+        if (g.rip == 0 || !crate::seh::is_pe_code(g.rip)) && src.rsp != 0 {
+            // Fallback when host DWARF unwinding could not reach the PE caller
+            // (e.g. interrupted inside a syscall / leaf libc frame): locate the
+            // nearest return address into PE code on the suspended stack.
+            let mut sp = src.rsp;
+            let top = sp.saturating_add(0x40000);
+            while sp < top {
+                let v = *(sp as *const u64);
+                if v != 0 && crate::seh::is_pe_code(v) {
+                    g.rip = v;
+                    g.rsp = sp + 8;
+                    g.rbp = src.rbp; g.rbx = src.rbx; g.rsi = src.rsi; g.rdi = src.rdi;
+                    g.r12 = src.r12; g.r13 = src.r13; g.r14 = src.r14; g.r15 = src.r15;
+                    break;
+                }
+                sp += 8;
+            }
+        }
+        if g.rip != 0 && g.rsp != 0 {
+            ctx.rip = g.rip;
+            ctx.rsp = g.rsp;
+            ctx.rbp = g.rbp;
+            ctx.rbx = g.rbx;
+            ctx.rsi = g.rsi;
+            ctx.rdi = g.rdi;
+            ctx.r12 = g.r12;
+            ctx.r13 = g.r13;
+            ctx.r14 = g.r14;
+            ctx.r15 = g.r15;
+        }
+        // Windows reports trap-frame state when the caller asks with
+        // CONTEXT_EXCEPTION_REQUEST; CoreCLR's IsContextSafeToRedirect requires
+        // CONTEXT_EXCEPTION_REPORTING to be set (and no ACTIVE bits), otherwise
+        // it refuses to redirect and GC suspension spins forever.
+        let req = (out as *const Context).read().context_flags;
+        if req & 0x4000_0000 != 0 {
+            ctx.context_flags = (ctx.context_flags & !0x1800_0000) | 0x8000_0000;
+        }
+        core::ptr::copy_nonoverlapping(&ctx as *const Context as *const u8, out as *mut u8, core::mem::size_of::<Context>());
+    }
+    true
+}
+
+const URC_NORMAL_STOP: i32 = 4;
+const URC_CONTINUE_UNWIND: i32 = 8;
+
+#[derive(Clone, Copy)]
+struct GuestFrame {
+    rip: u64, rsp: u64, rbp: u64, rbx: u64, rsi: u64, rdi: u64,
+    r12: u64, r13: u64, r14: u64, r15: u64,
+}
+struct WalkState {
+    guest: GuestFrame,
+    last: GuestFrame,
+    have_last: bool,
+}
+unsafe fn read_frame_regs(ctx: *mut c_void, ip: u64, rsp: u64) -> GuestFrame {
+    // DWARF x86_64 register numbers.
+    GuestFrame {
+        rip: ip,
+        rsp,
+        rbp: _Unwind_GetGR(ctx, 6) as u64,
+        rbx: _Unwind_GetGR(ctx, 3) as u64,
+        rsi: _Unwind_GetGR(ctx, 4) as u64,
+        rdi: _Unwind_GetGR(ctx, 5) as u64,
+        r12: _Unwind_GetGR(ctx, 12) as u64,
+        r13: _Unwind_GetGR(ctx, 13) as u64,
+        r14: _Unwind_GetGR(ctx, 14) as u64,
+        r15: _Unwind_GetGR(ctx, 15) as u64,
+    }
+}
+extern "C" fn find_guest_frame(ctx: *mut c_void, arg: *mut c_void) -> i32 {
+    unsafe {
+        let ip = _Unwind_GetIP(ctx) as u64;
+        let st = &mut *(arg as *mut WalkState);
+        let cfa = _Unwind_GetCFA(ctx) as u64;
+        if ip != 0 && crate::seh::is_pe_code(ip) {
+            st.guest = read_frame_regs(ctx, ip, _Unwind_GetGR(ctx, 7) as u64);
+            return URC_NORMAL_STOP;
+        }
+        // Remember the last host (Rust) frame: when the DWARF unwinder cannot
+        // continue into PE code (no FDE), the PE return address sits at CFA-8
+        // of that frame and the PE caller's RSP is exactly that CFA.
+        // Only IP and CFA are read here: `_Unwind_GetGR` can fault for frames
+        // whose CFI leaves a register undefined.
+        if cfa >= 16 {
+            st.last = GuestFrame { rip: ip, rsp: cfa, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 };
+            st.have_last = true;
+        }
+    }
+    URC_CONTINUE_UNWIND
+}
+
+extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
+    let p = CURRENT_CTL.with(|c| c.get());
+    if p.is_null() { return; }
+    let ctl = unsafe { &*p };
+    unsafe {
+        // Linux x86_64 ucontext_t: uc_mcontext at +40; gregset order:
+        // R8,R9,R10,R11,R12,R13,R14,R15,RDI,RSI,RBP,RBX,RDX,RAX,RCX,RSP,RIP,EFL.
+        let gregs = uctx.add(40) as *const u64;
+        let g = |i: usize| *gregs.add(i);
+        let ctx = &mut *ctl.ctx.get();
+        *ctx = core::mem::zeroed();
+        ctx.context_flags = CONTEXT_FULL;
+        ctx.rax = g(13); ctx.rcx = g(14); ctx.rdx = g(12); ctx.rbx = g(11);
+        ctx.rsp = g(15); ctx.rbp = g(10); ctx.rsi = g(9); ctx.rdi = g(8);
+        ctx.r8 = g(0); ctx.r9 = g(1); ctx.r10 = g(2); ctx.r11 = g(3);
+        ctx.r12 = g(4); ctx.r13 = g(5); ctx.r14 = g(6); ctx.r15 = g(7);
+        ctx.rip = g(16);
+        ctx.eflags = g(17) as u32;
+    }
+    // Find the guest (PE) frame that called into the host, using the host's
+    // own DWARF unwinder; the interrupted registers are inside a Rust wait
+    // helper whose frames have no Windows unwind metadata.
+    let mut st = WalkState {
+        guest: GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 },
+        last: GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 },
+        have_last: false,
+    };
+    unsafe {
+        _Unwind_Backtrace(find_guest_frame, &mut st as *mut WalkState as *mut c_void);
+        let mut gf = st.guest;
+        if gf.rip == 0 && st.have_last && st.last.rsp >= 8 {
+            let ret = *((st.last.rsp - 8) as *const u64);
+            if ret != 0 && crate::seh::is_pe_code(ret) {
+                // Present the call site in the PE caller: RIP = return address,
+                // RSP = CFA (points at the return-address slot on the guest stack).
+                // Callee-saved registers come from the interrupted ucontext; the
+                // host frames below preserve them across the guest call for the
+                // registers they do not themselves use.
+                let ur = &*ctl.ctx.get();
+                gf = GuestFrame {
+                    rip: ret, rsp: st.last.rsp,
+                    rbp: ur.rbp, rbx: ur.rbx, rsi: ur.rsi, rdi: ur.rdi,
+                    r12: ur.r12, r13: ur.r13, r14: ur.r14, r15: ur.r15,
+                };
+            }
+        }
+        *ctl.guest.get() = gf;
+    }
+    ctl.ucontext.store(uctx as u64, Ordering::SeqCst);
+    ctl.has_ctx.store(true, Ordering::SeqCst);
+    ctl.captured.fetch_add(1, Ordering::SeqCst);
+    // Block until resumed.  Use a raw futex so this is async-signal-safe.
+    while ctl.suspend_count.load(Ordering::SeqCst) > 0 {
+        let gen = ctl.resume_gen.load(Ordering::SeqCst);
+        unsafe {
+            syscall(SYS_FUTEX, &ctl.resume_gen as *const _ as *const u32, FUTEX_WAIT, gen, 0u64, core::ptr::null::<u32>(), 0u32);
+        }
+    }
+    ctl.ucontext.store(0, Ordering::SeqCst);
+}
+
+/// Apply a Win64 `CONTEXT` to the suspended thread's saved register state.
+/// While the thread is stopped in the signal handler its Linux ucontext is
+/// live; writing the registers there makes the kernel restore them when the
+/// handler returns (this is how CoreCLR redirects threads to its
+/// RedirectedHandledJITCase stub during GC suspension).
+pub fn set_ctx(ctl: &ThreadCtl, inp: *const c_void) -> bool {
+    if inp.is_null() || !ctl.has_ctx.load(Ordering::SeqCst) { return false; }
+    unsafe {
+        let src = &*(inp as *const Context);
+        let mut ctx = *src;
+        // Keep the shadow copy in sync (GetThreadContext after SetThreadContext).
+        *ctl.ctx.get() = ctx;
+        let uc = ctl.ucontext.load(Ordering::SeqCst);
+        if uc != 0 {
+            let uctx = uc as *mut u8;
+            let gregs = uctx.add(40) as *mut u64;
+            let mut set = |i: usize, v: u64| *gregs.add(i) = v;
+            set(0, ctx.r8); set(1, ctx.r9); set(2, ctx.r10); set(3, ctx.r11);
+            set(4, ctx.r12); set(5, ctx.r13); set(6, ctx.r14); set(7, ctx.r15);
+            set(8, ctx.rdi); set(9, ctx.rsi); set(10, ctx.rbp); set(11, ctx.rbx);
+            set(12, ctx.rdx); set(13, ctx.rax); set(14, ctx.rcx); set(15, ctx.rsp);
+            set(16, ctx.rip); set(17, ctx.eflags as u64);
+        }
+        // If the new context is in guest (PE) code, the redirection replaced
+        // the host-side frame; keep guest snapshot consistent.
+        let g = &mut *ctl.guest.get();
+        if ctx.rip != 0 && crate::seh::is_pe_code(ctx.rip) {
+            g.rip = ctx.rip; g.rsp = ctx.rsp;
+        }
+        let _ = &mut ctx;
+    }
+    true
+}
+
+/// Install the suspension signal handler (idempotent).
+pub fn install() {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::SeqCst) { return; }
+    let act = SigAction {
+        handler: suspend_handler as usize,
+        mask: [0; 16],
+        flags: SA_SIGINFO | SA_RESTART,
+        _pad: 0,
+        restorer: 0,
+    };
+    unsafe { sigaction(SIGUSR1, &act, core::ptr::null_mut()); }
+}
+
+/// Suspend `ctl`'s thread (returns the previous suspend count, like Win32).
+pub fn suspend(ctl: &ThreadCtl) -> u32 {
+    let prev = ctl.suspend_count.fetch_add(1, Ordering::SeqCst);
+    if prev == 0 {
+        // A thread that has already exited cannot receive the signal; keep the
+        // context captured at exit so GetThreadContext still succeeds (CoreCLR
+        // may still hold its handle in the thread list during GC suspension).
+        if ctl.finished.load(Ordering::SeqCst) {
+            return prev;
+        }
+        let seq = ctl.captured.load(Ordering::SeqCst);
+        ctl.has_ctx.store(false, Ordering::SeqCst);
+        let tid = ctl.tid.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let pid = syscall(SYS_GETPID);
+                syscall(SYS_TGKILL, pid, tid as i64, SIGUSR1 as i64);
+            }
+        }
+        // Wait until the handler has captured the target's registers (so the
+        // thread is really stopped before SuspendThread returns, matching the
+        // Windows contract that a following GetThreadContext is consistent).
+        let start = std::time::Instant::now();
+        while ctl.captured.load(Ordering::SeqCst) == seq {
+            if start.elapsed() > std::time::Duration::from_secs(5) { break; }
+            std::thread::yield_now();
+        }
+    }
+    prev
+}
+
+/// Resume `ctl`'s thread (returns the previous suspend count, like Win32).
+pub fn resume(ctl: &ThreadCtl) -> u32 {
+    let prev = ctl.suspend_count.load(Ordering::SeqCst);
+    if prev == 0 { return 0; }
+    let now = prev - 1;
+    ctl.suspend_count.store(now, Ordering::SeqCst);
+    if now == 0 {
+        ctl.resume_gen.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            syscall(SYS_FUTEX, &ctl.resume_gen as *const _ as *const u32, FUTEX_WAKE, i32::MAX as i64, core::ptr::null::<u32>(), 0u32);
+        }
+    }
+    prev
+}

@@ -165,6 +165,17 @@ fn set_table(base: u64, count: u32, table: *const RuntimeFunction) {
         g.push(ModuleRange { base, code_size: 0x4000_0000, table: table as u64, count });
     }
 }
+/// True if `pc` lies in a PE module (static image or callback-registered JIT
+/// code range), i.e. has Windows unwind metadata the CLR stack walker can use.
+pub fn is_pe_code(pc: u64) -> bool {
+    if module_table(pc).is_some() { return true; }
+    let g = MODULES.lock().unwrap();
+    for m in g.iter() {
+        if pc >= m.base && pc < m.base + m.code_size.max(0x1000) { return true; }
+    }
+    false
+}
+
 pub fn register_function_table(base: u64, count: u32, table: *const RuntimeFunction) {
     set_table(base, count, table);
 }
@@ -369,7 +380,21 @@ fn set_int_reg(ctx: &mut Context, reg: usize, val: u64) {
 }
 
 /// Replay unwind codes to restore the caller's context (epilog state).
+/// `KNONVOLATILE_CONTEXT_POINTERS` (Win64, 256 bytes): 16 XMM pointers then
+/// 16 integer register pointers (Rax..R15).  CoreCLR's GC stack walker uses
+/// these to locate live nonvolatile roots in the unwound frame and to patch
+/// them in place after relocation.
+#[repr(C)]
+pub struct NonVolatileContextPointers {
+    pub xmm: [*mut u8; 16],
+    pub int: [*mut u64; 16],
+}
+
 fn apply_unwind_codes(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset: Option<u8>) {
+    apply_unwind_codes_ptrs(ui, ctx, in_prolog_offset, core::ptr::null_mut())
+}
+
+fn apply_unwind_codes_ptrs(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset: Option<u8>, cptrs: *mut NonVolatileContextPointers) {
     // Win64 unwind: `frame` is the establisher frame RSP used as the base for
     // SAVE_NONVOL offsets.  For a frame register it is computed first.
     let mut frame = ctx.rsp;
@@ -392,7 +417,9 @@ fn apply_unwind_codes(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset: Opti
         }
         match c.op() {
             UnwindOp::PushNonVol => {
-                let val = unsafe { *(ctx.rsp as *const u64) };
+                let slot = ctx.rsp;
+                let val = unsafe { *(slot as *const u64) };
+                if !cptrs.is_null() { unsafe { *(*cptrs).int.get_unchecked_mut(c.info() as usize) = slot as *mut u64; } }
                 ctx.rsp += 8;
                 set_int_reg(ctx, c.info() as usize, val);
             }
@@ -406,12 +433,16 @@ fn apply_unwind_codes(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset: Opti
             }
             UnwindOp::SaveNonVol => {
                 let offset_bytes = (c.arg as u64) * 8;
-                let val = unsafe { *((frame + offset_bytes) as *const u64) };
+                let slot = frame + offset_bytes;
+                let val = unsafe { *(slot as *const u64) };
+                if !cptrs.is_null() { unsafe { *(*cptrs).int.get_unchecked_mut(c.info() as usize) = slot as *mut u64; } }
                 set_int_reg(ctx, c.info() as usize, val);
             }
             UnwindOp::SaveNonVolFar => {
                 let offset_bytes = c.arg as u64;
-                let val = unsafe { *((frame + offset_bytes) as *const u64) };
+                let slot = frame + offset_bytes;
+                let val = unsafe { *(slot as *const u64) };
+                if !cptrs.is_null() { unsafe { *(*cptrs).int.get_unchecked_mut(c.info() as usize) = slot as *mut u64; } }
                 set_int_reg(ctx, c.info() as usize, val);
             }
             UnwindOp::SaveXmm128 | UnwindOp::SaveXmm128Far | UnwindOp::PushMachframe => {}
@@ -433,7 +464,12 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
     establisher_frame: *mut u64,
     context_pointers: *mut c_void,
 ) -> usize {
-    let _ = context_pointers;
+    // NOTE: do not clear `context_pointers`.  CoreCLR pre-fills it with
+    // `FillContextPointers` so every RNax..R15 slot points into the live
+    // CONTEXT; `RtlVirtualUnwind` must only overwrite slots for registers
+    // restored from unwind info, leaving the rest valid.  Zeroing here makes
+    // `GcInfoDecoder::GetRegisterSlot` return NULL for register roots and the
+    // GC then calls `Promote(NULL, ...)` -> fail-fast 0x80131506.
     if context.is_null() { return 0; }
     let ctx = &mut *context;
     let rf = if !function_entry.is_null() {
@@ -458,7 +494,7 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         // EstablisherFrame is the frame's RSP after the prolog (the value at
         // which the return address sits), which is ctx.rsp once unwind codes
         // have been applied but before popping the return address.
-        apply_unwind_codes(&ui, ctx, if in_prolog { Some(rva as u8) } else { None });
+        apply_unwind_codes_ptrs(&ui, ctx, if in_prolog { Some(rva as u8) } else { None }, context_pointers as *mut NonVolatileContextPointers);
         if !establisher_frame.is_null() { *establisher_frame = (*ctx).rsp; }
         let ret = *((*ctx).rsp as *const u64);
         (*ctx).rsp += 8;
