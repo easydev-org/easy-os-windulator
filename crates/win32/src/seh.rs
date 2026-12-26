@@ -553,6 +553,15 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
     let sr = saved;
     let rip_v = sr.rip;
     let rsp_v = sr.rsp;
+    unsafe {
+        if CONSOL_ACTIVE {
+            if let Some(tc) = CONSOL_TARGET_CTX {
+                // A throw originating above the target frame is unrelated to
+                // the catch continuation: drop stale consolidate state.
+                if rsp_v > tc.rsp + 0x2000 || rsp_v + 0x2000 < tc.rsp { CONSOL_TARGET_CTX = None; CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
+            }
+        }
+    }
     let mut er = ExceptionRecord {
         code, flags, record: core::ptr::null_mut(), address: rip_v as *mut c_void,
         num_params: nargs.min(15), _pad: 0, info: [0; 15],
@@ -561,6 +570,9 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
         let cnt = (nargs as usize).min(15);
         for i in 0..cnt { er.info[i] = *args.add(i); }
     }
+    // On the C++ rethrow path the arguments are {0x19930520, 0, 0, 0}; the
+    // original exception record is restored inside the personality when a
+    // handler matches. Do not mutate the record here.
     if std::env::var_os("WINDULATOR_SEH_DEBUG").is_some() && code == CXX_EXCEPTION_CODE {
         eprintln!("[seh] cxx raise rip={rip_v:#x} nargs={nargs} params=[{:x}, {:x}, {:x}, {:x}]", er.info[0], er.info[1], er.info[2], er.info[3]);
     }
@@ -599,9 +611,9 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
         guard += 1;
         if guard > 100_000 { break; }
         if debug { eprintln!("[seh] raise pc={pc:#x} rsp={:#x}", cur.rsp); }
-        if unsafe { CONSOL_DEPTH > 0 && CONSOL_TARGET_CTX.is_some() } && find_function_entry(pc).is_none() {
+        if unsafe { CONSOL_ACTIVE && CONSOL_TARGET_CTX.is_some() } && find_function_entry(pc).is_none() {
             if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
-                unsafe { CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
+                unsafe { CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
                 cur = tc;
                 pc = cur.rip;
                 continue;
@@ -616,7 +628,7 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                 let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void);
                 if h != 0 {
                     let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, 0, (&cur as *const Context) as u64, h as u64, handler_data as u64, 0, 0, 0];
-                    if debug { eprintln!("[seh] handler {h:#x} frame={frame:#x}"); }
+                    if debug { eprintln!("[seh] handler {h:#x} base={base:#x} rva={:#x} frame={frame:#x}", h.wrapping_sub(base as usize)); }
                     let rc = call_win64_handler(h, &er as *const ExceptionRecord as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
                     if debug { eprintln!("[seh] handler returned {rc}"); }
                     // EXCEPTION_DISPOSITION: ExceptionContinueExecution == 0,
@@ -634,9 +646,9 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                 // consolidate call frame with no unwind metadata): if we are
                 // inside a rethrow from a catch funclet, return to the
                 // consolidate target frame's context.
-                if unsafe { CONSOL_DEPTH > 0 && CONSOL_TARGET_CTX.is_some() } {
+                if unsafe { CONSOL_ACTIVE && CONSOL_TARGET_CTX.is_some() } {
                     if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
-                        unsafe { CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
+                        unsafe { CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
                         cur = tc;
                         pc = cur.rip;
                         continue;
@@ -717,9 +729,9 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                 // consolidate call frame with no unwind metadata): if we are
                 // inside a rethrow from a catch funclet, return to the
                 // consolidate target frame's context.
-                if unsafe { CONSOL_DEPTH > 0 && CONSOL_TARGET_CTX.is_some() } {
+                if unsafe { CONSOL_ACTIVE && CONSOL_TARGET_CTX.is_some() } {
                     if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
-                        unsafe { CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
+                        unsafe { CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
                         cur = tc;
                         pc = cur.rip;
                         continue;
@@ -913,11 +925,14 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
         CONSOL_TARGET_CTX = Some(cur);
         let cont = winulator_call_consolidate(&cur, (*er).info[0], er);
         if debug { eprintln!("[seh] consolidate catch -> cont={cont:#x} rsp={:#x}", cur.rsp); }
-        let mut tc = CONSOL_TARGET_CTX.take().unwrap_or(cur);
-        CONSOL_DEPTH = 0;
-        CONSOL_RET_ADDR = 0;
+        // Keep CONSOL_TARGET_CTX set so that a rethrow inside the catch
+        // funclet can resume search from the target frame.
+        let mut tc = CONSOL_TARGET_CTX.unwrap_or(cur);
         tc.rip = cont;
         cur = tc;
+        CONSOL_ACTIVE = true;
+        // Clear when the continuation is not going to rethrow? We cannot know;
+        // clear on the next unrelated exception entry instead (see below).
     } else if !consolidate && target_ip != 0 {
         cur.rip = target_ip;
     }
@@ -1375,6 +1390,10 @@ unsafe extern "win64" fn winulator_call_consolidate(ctx: *const Context, cb: u64
 static mut CONSOL_SAVED_CTX: *mut Context = core::ptr::null_mut();
 static mut CONSOL_RET_ADDR: u64 = 0;
 static mut CONSOL_TARGET_CTX: Option<Context> = None;
+// Set while running a catch continuation after a consolidate unwind; if the
+// catch funclet rethrows, unwinding hits our synthetic frame (no module) and
+// must resume searching from the target frame context.
+static mut CONSOL_ACTIVE: bool = false;
 
 /// When an exception is thrown inside a STATUS_UNWIND_CONSOLIDATE catch
 /// callback (e.g. a C++ rethrow), unwinding reaches our synthetic call frame;
@@ -1500,16 +1519,18 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
 
     // Rethrow: 'throw;' raises with null object and throw info.
     if rec.code == CXX_EXCEPTION_CODE && rec.info[1] == 0 && rec.info[2] == 0 {
+        if debug { eprintln!("[cxx] rethrow detected at frame={establisher_frame:#x} pc={control_pc:#x}"); }
         RETHROW_REC.with(|r| {
             if let Some(prev) = *r.borrow() { *rec = prev; }
         });
+        if debug { eprintln!("[cxx] rethrow restored type={:#x}", rec.info[2]); }
     }
     if rec.code != CXX_EXCEPTION_CODE { return 1; }
     if debug {
         eprintln!("[cxx] search pc={control_pc:#x} frame={establisher_frame:#x} magic={:#x} trylevel={} try_count={}", fi.magic, trylevel, fi.try_count);
     }
     if let Some((handler, start_level)) = find_catch_block(rec, orig_frame, image_base, control_pc, &fi) {
-        if debug { eprintln!("[cxx] matched catch handler={handler:#x} start_level={start_level}"); }
+        if debug { eprintln!("[cxx] matched catch handler={handler:#x} start_level={start_level} pc={control_pc:#x}"); }
         let mut catch_rec = ExceptionRecord {
             code: STATUS_UNWIND_CONSOLIDATE,
             flags: 1,

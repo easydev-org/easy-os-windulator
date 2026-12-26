@@ -1949,7 +1949,22 @@ extern "win64" fn k32_move_file_with_progress_w(a: LPCWSTR, b: LPCWSTR, _flags: 
     if std::fs::rename(sa, sb).is_ok() { TRUE } else { FALSE }
 }
 extern "win64" fn k32_global_memory_status_ex(m: *mut u8) -> BOOL {
-    if !m.is_null() { unsafe { for i in 0..64 { *m.add(i) = 0; } *(m as *mut u32) = 64; *(m.add(8) as *mut u64) = 8u64 << 30; *(m.add(16) as *mut u64) = 4u64 << 30; } }
+    // MEMORYSTATUSEX: dwLength, dwMemoryLoad, ullTotalPhys, ullAvailPhys,
+    // ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual,
+    // ullAvailExtendedVirtual.
+    if !m.is_null() {
+        unsafe {
+            for i in 0..64 { *m.add(i) = 0; }
+            *(m as *mut u32) = 64;
+            *(m.add(4) as *mut u32) = 25;
+            *(m.add(8) as *mut u64) = 8u64 << 30;
+            *(m.add(16) as *mut u64) = 6u64 << 30;
+            *(m.add(24) as *mut u64) = 16u64 << 30;
+            *(m.add(32) as *mut u64) = 12u64 << 30;
+            *(m.add(40) as *mut u64) = 0x7fff_0000_0000;
+            *(m.add(48) as *mut u64) = 0x7000_0000_0000;
+        }
+    }
     TRUE
 }
 extern "win64" fn k32_get_process_times(_p: HANDLE, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> BOOL {
