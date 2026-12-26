@@ -300,3 +300,26 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 - [x] `tests/shell` E2E (path helpers, known folders, SHFileOperation,
       CommandLineToArgvW, VS_VERSION_INFO readback, ShellExecuteW launching a
       real PE child).
+
+## M13 — easyos full backend (done for the matrix)
+
+- [x] `windulator-loader` is `no_std` + `alloc` (default `std` feature adds the
+      base-linux `LinuxHost`); the parser and the `Host`-driven mapper
+      (`map_image_with`) run unchanged on the easyos ring-3 server.
+- [x] `Host` trait covers guest virtual addresses, dual mapping
+      (`alloc`/`writable`/`protect`/`resolve`/`missing`): `LinuxHost` maps
+      anonymous pages with `mmap`, the easyos server's `EasyHost` retypes
+      Frames from the boot Untyped and maps each page into its scratch window
+      (writable) and into a fresh guest VSpace (PE ImageBase).
+- [x] `tests/easyos/windinserver.rs` rewritten on top of the shared loader:
+      runs **two** real Win64 PE64 guests (`hello.exe`, `hello2.exe`, exit
+      code 7) in one boot, each in a fresh VSpace/TCB, capturing stdout
+      through the shared output page.
+- [x] `tests/easyos/run_windinserver.sh` regenerates the embedded guests +
+      Win64 stub page and compares the easyos output with host
+      `windulator-rt` byte-for-byte: `EASYOS_WINDINSERVER_MATRIX_PASS`.
+- [ ] Full Win32 DLL set inside the easyos server (the server currently
+      provides the Win64 stub page for GetStdHandle/WriteFile; a full guest
+      matrix would embed the Rust DLL implementations or delegate over IPC).
+- [ ] easyos filesystem / console / process services (FsSession, child
+      processes, network) for real applications.

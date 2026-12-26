@@ -54,7 +54,7 @@ crates/rt          base-linux runner: maps the PE, installs a Win64 TEB via
 tools/abi          symbol gate (SDK probes + L2 corpus vs export tables)
 docs/PLAN.md       phased plan (L1: open-source rebuilds; L2: prebuilt binaries)
 docs/FINDINGS.md   observations, ABI notes, toolchain details
-tests/             host E2E suites: hello, crt, cpp, seh+threads, l2 (curl)
+tests/             host E2E suites: hello, crt, cpp, seh+threads, proc, handles, exceptions, rsrc_tls, mapping, ntdll, ucrt, gdi, shell, winhttp, com, easyos, l2
 ```
 
 ## Status (host / base-linux)
@@ -83,7 +83,7 @@ com/run.sh               PHASE_M10_COM_PASS
 easyos/run.sh            SKIP (host; EASYOS_WINDESKTOP_MATRIX_PASS in pod)
 easyos/run_windinserver.sh SKIP (host; EASYOS_WINDINSERVER_PASS in pod)
 l2/run.sh                L2_APPS_PASS         curl 8.24.0, jq 1.8.2 (MSVC), BusyBox 1.39, 7-Zip 24.09 (MSVC, i/t/l/x)
-summary: 20 passed, 2 skipped, 0 failed   (pod: 22 passed, 0 skipped, 0 failed)
+summary: 21 passed, 2 skipped, 0 failed   (pod: 23 passed, 0 skipped, 0 failed)
 ```
 
 `tools/abi/symbol_gate.py` compiles Win32 probes against the real mingw-w64

@@ -6,6 +6,17 @@
 //! resolve imports through a caller-provided symbol resolver; apply base
 //! relocations if the image is not loaded at its preferred base; return the
 //! entry point address.
+//!
+//! The parser and the `Host`-driven mapper are `no_std` + `alloc` so the same
+//! code runs on the base-linux runner and inside the easyos ring-3
+//! `windinserver` (which supplies a `Host` that maps Frames into a guest VSpace).
+//! The default `std` feature adds the base-linux `LinuxHost` backend.
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use alloc::format;
 
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x20b;
@@ -293,11 +304,15 @@ pub fn prot_for(ch: u32) -> i32 {
 // the loader run on both backends without touching the PE parsing code.
 
 pub trait Host {
-    /// Reserve `len` bytes at `preferred` (if free) or anywhere; returns the
-    /// base address, or null on failure.
-    fn alloc(&mut self, preferred: *mut u8, len: usize) -> *mut u8;
-    /// Change protection of `[addr, addr+len)`.
-    fn protect(&mut self, addr: *mut u8, len: usize, prot: i32);
+    /// Reserve `len` bytes for the image at guest virtual address `preferred`
+    /// (or anywhere when `preferred == 0`); returns the guest base address.
+    fn alloc(&mut self, preferred: u64, len: usize) -> Option<u64>;
+    /// Return a writable pointer (in the host's own address space) for guest
+    /// memory at `addr`.  On base-linux this is the address itself; on easyos
+    /// the image is dual-mapped so this is the server's scratch mapping.
+    fn writable(&mut self, addr: u64) -> *mut u8;
+    /// Change protection of guest memory `[addr, addr+len)`.
+    fn protect(&mut self, addr: u64, len: usize, prot: i32);
     /// Resolve an imported symbol (dll, name/ordinal) to an address.
     fn resolve(&mut self, dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> Option<u64>;
     /// Optional diagnostic stub for unresolved imports.
@@ -312,14 +327,12 @@ pub trait Host {
 /// through `host.resolve`, then apply page protections.
 pub fn map_image_with<H: Host>(host: &mut H, file: &[u8], pe: &Pe) -> Result<MappedImage, String> {
     let size = (pe.size_of_image as usize + 0xfff) & !0xfff;
-    let base = host.alloc(pe.image_base as *mut u8, size);
-    if base.is_null() || base == !0usize as *mut u8 { return Err("host alloc failed".into()); }
-    let base_addr = base as u64;
+    let base_addr = host.alloc(pe.image_base, size).ok_or_else(|| "host alloc failed".to_string())?;
     let relocated = base_addr != pe.image_base;
     let slide = if relocated { base_addr.wrapping_sub(pe.image_base) } else { 0 };
 
     let hdr = (pe.size_of_headers as usize).min(file.len());
-    unsafe { std::ptr::copy_nonoverlapping(file.as_ptr(), base, hdr); }
+    unsafe { core::ptr::copy_nonoverlapping(file.as_ptr(), host.writable(base_addr), hdr); }
     let mut protected: Vec<(u32, u32, i32)> = Vec::new();
     for s in &pe.sections {
         let vo = s.virtual_address as usize;
@@ -328,7 +341,7 @@ pub fn map_image_with<H: Host>(host: &mut H, file: &[u8], pe: &Pe) -> Result<Map
         if raw > 0 && copy_len > 0 {
             let src = s.pointer_to_raw_data as usize;
             if src + copy_len <= file.len() && vo + copy_len <= size {
-                unsafe { std::ptr::copy_nonoverlapping(file.as_ptr().add(src), base.add(vo), copy_len); }
+                unsafe { core::ptr::copy_nonoverlapping(file.as_ptr().add(src), host.writable(base_addr + vo as u64), copy_len); }
             }
         }
         protected.push((s.virtual_address, s.virtual_size.max(s.size_of_raw_data), prot_for(s.characteristics)));
@@ -342,7 +355,7 @@ pub fn map_image_with<H: Host>(host: &mut H, file: &[u8], pe: &Pe) -> Result<Map
                     if off + 8 > file.len() { continue; }
                     let cur = rd64(file, off);
                     let nv = cur.wrapping_add(slide);
-                    unsafe { *(base.add(r.rva as usize) as *mut u64) = nv; }
+                    unsafe { *(host.writable(base_addr + r.rva as u64) as *mut u64) = nv; }
                 }
                 0 => {}
                 _ => {}
@@ -357,41 +370,48 @@ pub fn map_image_with<H: Host>(host: &mut H, file: &[u8], pe: &Pe) -> Result<Map
                 None => host.missing(&dll, f.name.as_deref(), f.ordinal, f.by_ordinal),
             };
             if (f.iat_rva as usize) + 8 > size { return Err("bad IAT rva".into()); }
-            unsafe { *(base.add(f.iat_rva as usize) as *mut u64) = addr; }
+            unsafe { *(host.writable(base_addr + f.iat_rva as u64) as *mut u64) = addr; }
         }
     }
     for (rva, len, prot) in protected {
         let start = (rva as usize) & !0xfff;
         let end = ((rva as usize) + (len as usize) + 0xfff) & !0xfff;
         if end > size { continue; }
-        host.protect(unsafe { base.add(start) }, end - start, prot);
+        host.protect(base_addr + start as u64, end - start, prot);
     }
-    host.protect(base, pe.size_of_headers as usize, PROT_READ);
+    host.protect(base_addr, pe.size_of_headers as usize, PROT_READ);
     Ok(MappedImage { base: base_addr, size, entry: base_addr + pe.entry_rva as u64, pe: pe.clone() })
 }
 
 // ---- Linux host mapping (base-linux backend) ------------------------------
 
+#[cfg(feature = "std")]
 extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
 }
 
 /// base-linux `Host` implementation (anonymous mmap/mprotect).
+#[cfg(feature = "std")]
 pub struct LinuxHost<R> {
     pub resolve_fn: R,
     pub stubs: bool,
 }
+#[cfg(feature = "std")]
 impl<R: FnMut(&str, Option<&str>, u16, bool) -> Option<u64>> Host for LinuxHost<R> {
-    fn alloc(&mut self, preferred: *mut u8, len: usize) -> *mut u8 {
-        let mut base = unsafe { mmap(preferred, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) };
+    fn alloc(&mut self, preferred: u64, len: usize) -> Option<u64> {
+        let pref = preferred as *mut u8;
+        let mut base = if preferred != 0 {
+            unsafe { mmap(pref, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) }
+        } else { !0usize as *mut u8 };
         if base == !0usize as *mut u8 || base.is_null() {
-            base = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+            base = unsafe { mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
         }
-        base
+        if base == !0usize as *mut u8 || base.is_null() { None } else { Some(base as u64) }
     }
-    fn protect(&mut self, addr: *mut u8, len: usize, prot: i32) {
-        if !addr.is_null() && len > 0 { unsafe { mprotect(addr, len, prot); } }
+    fn writable(&mut self, addr: u64) -> *mut u8 { addr as *mut u8 }
+    fn protect(&mut self, addr: u64, len: usize, prot: i32) {
+        if addr != 0 && len > 0 { unsafe { mprotect(addr as *mut u8, len, prot); } }
     }
     fn resolve(&mut self, dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> Option<u64> {
         (self.resolve_fn)(dll, name, ordinal, by_ordinal)
@@ -402,7 +422,9 @@ impl<R: FnMut(&str, Option<&str>, u16, bool) -> Option<u64>> Host for LinuxHost<
 }
 
 const PROT_READ: i32 = 1;
+#[cfg(feature = "std")]
 const PROT_WRITE: i32 = 2;
+#[cfg(feature = "std")]
 const PROT_EXEC: i32 = 4;
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_ANONYMOUS: i32 = 0x20;
@@ -412,6 +434,7 @@ const MAP_FIXED_NOREPLACE: i32 = 0x100000;
 /// Sections are copied to `ImageBase + VirtualAddress`, the IAT is bound via
 /// `resolve`, and base relocations are applied when the image was not loaded
 /// at its preferred base.
+#[cfg(feature = "std")]
 pub fn map_image(
     file: &[u8],
     pe: &Pe,
@@ -423,11 +446,12 @@ pub fn map_image(
 
 /// A small trampoline written with an `int3` so unresolved imports trap with a
 /// clear fault instead of jumping to 0.
+#[cfg(feature = "std")]
 fn missing_stub(dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> u64 {
-    static mut PAGE: *mut u8 = std::ptr::null_mut();
+    static mut PAGE: *mut u8 = core::ptr::null_mut();
     unsafe {
         if PAGE.is_null() {
-            let p = mmap(std::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            let p = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if p == !0usize as *mut u8 { return 0; }
             PAGE = p;
             // int3; ret
