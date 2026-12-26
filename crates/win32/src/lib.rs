@@ -1869,18 +1869,6 @@ extern "win64" fn k32_k32_get_process_memory_info(_p: HANDLE, _c: *mut c_void, _
     TRUE
 }
 extern "win64" fn k32_raise_fail_fast_exception(_rec: *mut c_void, _ctx: *mut c_void, _flags: u32) -> ! {
-    if std::env::var_os("WINDULATOR_VU_RING").is_some() {
-        unsafe {
-            let n = seh::VU_IDX.load(core::sync::atomic::Ordering::Relaxed);
-            let start = n.saturating_sub(80);
-            for k in start..n {
-                let r = seh::VU_RING[k & 255];
-                let pc = crate::dllmgr::find_module_by_addr(r.pc).map(|m| format!("{} +{:#x}", m.name, r.pc - m.base)).unwrap_or(format!("{:#x}", r.pc));
-                let rip = crate::dllmgr::find_module_by_addr(r.rip).map(|m| format!("{} +{:#x}", m.name, r.rip - m.base)).unwrap_or(format!("{:#x}", r.rip));
-                eprintln!("[vuring] tid={} pc={} rsp={:#x} -> rip={} orsp={:#x} mask={:04x}", r.tid, pc, r.rsp, rip, r.orsp, r.nullmask);
-            }
-        }
-    }
     std::process::abort()
 }
 /// RtlRestoreContext(ContextRecord, ExceptionRecord): restore the full Win64

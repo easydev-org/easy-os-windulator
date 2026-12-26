@@ -652,28 +652,6 @@ fn get_int_reg(ctx: &Context, reg: usize) -> u64 {
     }
 }
 
-// Debug ring of recent RtlVirtualUnwind calls (env-gated).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VuRec { pub tid: u64, pub pc: u64, pub rsp: u64, pub rip: u64, pub orsp: u64, pub nullmask: u32, pub ret_handler: u32 }
-pub static mut VU_RING: [VuRec; 256] = [VuRec { tid: 0, pc: 0, rsp: 0, rip: 0, orsp: 0, nullmask: 0, ret_handler: 0 }; 256];
-pub static VU_IDX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-pub static VU_TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-#[inline]
-unsafe fn vu_record(pc: u64, rsp: u64, rip: u64, orsp: u64, nullmask: u32, h: usize) {
-    if !VU_TRACE.load(core::sync::atomic::Ordering::Relaxed) { return; }
-    let i = VU_IDX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 255;
-    let tid = { extern "C" { fn gettid() -> i32; } gettid() as u64 };
-    VU_RING[i] = VuRec { tid, pc, rsp, rip, orsp, nullmask, ret_handler: (h != 0) as u32 };
-}
-unsafe fn vu_nullmask(cptrs: *mut c_void) -> u32 {
-    if cptrs.is_null() { return 0xffff_ffff; }
-    let p = (cptrs as *const u8).add(0x80) as *const *mut u64;
-    let mut m = 0u32;
-    for i in 0..16 { if (*p.add(i)).is_null() { m |= 1 << i; } }
-    m
-}
-
 /// RtlVirtualUnwind(HandlerType, ImageBase, ControlPc, FunctionEntry, Context,
 /// HandlerData, EstablisherFrame, ContextPointers) -> handler address (or 0).
 #[no_mangle]
@@ -694,9 +672,6 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
     // `GcInfoDecoder::GetRegisterSlot` return NULL for register roots and the
     // GC then calls `Promote(NULL, ...)` -> fail-fast 0x80131506.
     if context.is_null() { return 0; }
-    let in_mask = vu_nullmask(context_pointers);
-    let in_pc = control_pc;
-    let in_rsp = (*context).rsp;
     let ctx = &mut *context;
     let rf = if !function_entry.is_null() {
         let (base, _) = match find_function_entry(control_pc) { Some(x) => x, None => (0, RuntimeFunction { begin: 0, end: 0, unwind: 0 }) };
@@ -755,7 +730,6 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         let ret = *((*ctx).rsp as *const u64);
         (*ctx).rsp += 8;
         (*ctx).rip = ret;
-        vu_record(in_pc, in_rsp, ret, (*ctx).rsp, in_mask, 0);
         let ui = cur_ui;
         if let Some(hrva) = ui.handler {
             // For dynamic function tables (RtlInstallFunctionTableCallback) the
@@ -775,7 +749,6 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         let ret = *((*ctx).rsp as *const u64);
         (*ctx).rsp += 8;
         (*ctx).rip = ret;
-        vu_record(in_pc, in_rsp, ret, (*ctx).rsp, in_mask, 0);
     }
     0
 }

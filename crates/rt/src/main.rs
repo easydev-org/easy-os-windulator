@@ -356,9 +356,6 @@ fn main() {
         Ok(pe) => pe,
         Err(e) => { eprintln!("windulator: parse {path}: {e}"); std::process::exit(1); }
     };
-    if std::env::var_os("WINDULATOR_VU_RING").is_some() {
-        windulator_win32::seh::VU_TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
     let verbose = std::env::var_os("WINDULATOR_VERBOSE").is_some();
     if verbose {
         eprintln!(
