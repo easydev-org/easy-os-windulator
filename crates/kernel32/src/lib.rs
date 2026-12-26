@@ -393,11 +393,16 @@ extern "win64" fn k32_get_system_time_as_file_time(lp: *mut u64) {
 }
 extern "win64" fn k32_get_console_mode(h: HANDLE, mode: *mut DWORD) -> BOOL {
     if mode.is_null() { return FALSE; }
-    // Report a plain console mode (ENABLE_PROCESSED_INPUT for input,
-    // ENABLE_PROCESSED_OUTPUT for output) even when the host fd is a pipe:
-    // Rust/MSVC console probes treat a failure here as a hard I/O error.
     let v = h as u64;
-    unsafe { *mode = if v == STD_HANDLE_TAG { 0x1 } else { 0x3 }; }
+    if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) {
+        let fd = (v - STD_HANDLE_TAG) as i32;
+        if unsafe { isatty(fd) } == 0 { set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        unsafe { *mode = if fd == 0 { 0x1 } else { 0x3 }; }
+        return TRUE;
+    }
+    // Non-standard handles: report a console-like mode so console apps still
+    // work when wrapped by pseudo handles.
+    unsafe { *mode = 0x3; }
     TRUE
 }
 extern "win64" fn k32_set_console_mode(_h: HANDLE, _mode: DWORD) -> BOOL { TRUE }

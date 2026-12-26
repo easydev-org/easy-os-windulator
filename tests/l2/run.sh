@@ -93,6 +93,30 @@ else
   echo "SKIP busybox (not present)"
 fi
 
+# ripgrep 14.1.1 (Rust MSVC binary): Rust std runtime, real heap, NtReadFile/
+# NtWriteFile, file mappings, ProcessPrng, environment/string APIs.
+RG_EXE="${RG_EXE:-/tmp/wapps/ripgrep-14.1.1-x86_64-pc-windows-msvc/rg.exe}"
+if [ -f "$RG_EXE" ]; then
+  rgv="$("$RT" "$RG_EXE" --version 2>/dev/null | head -1)"
+  echo "ripgrep version: $rgv"
+  echo "$rgv" | grep -q '^ripgrep 14\.' || ok=0
+  rgdir="$(mktemp -d /tmp/windulator_rg.XXXXXX)"
+  printf 'hello world\nfoo bar\nhello again\n' > "$rgdir/a.txt"
+  rg1="$("$RT" "$RG_EXE" -n hello "$rgdir/a.txt" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')"
+  echo "ripgrep mmap: $(echo "$rg1" | tr '\n' ' ')"
+  echo "$rg1" | grep -q '1:hello world' || ok=0
+  echo "$rg1" | grep -q '3:hello again' || ok=0
+  rg2="$("$RT" "$RG_EXE" --no-mmap -c 'h\w+o' "$rgdir/a.txt" 2>/dev/null)"
+  echo "ripgrep no-mmap count: $rg2"
+  [ "$rg2" = "2" ] || ok=0
+  rg3="$(printf 'alpha\nbeta\ngamma\n' | "$RT" "$RG_EXE" beta 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')"
+  echo "ripgrep stdin: $rg3"
+  [ "$rg3" = "beta" ] || ok=0
+  rm -rf "$rgdir"
+else
+  echo "SKIP ripgrep (not present)"
+fi
+
 # 7-Zip 24.09 (MSVC build, loads 7z.dll): MSVC C++ exception personality
 # (__CxxFrameHandler FuncInfo/try-map/RTTI + RtlUnwindEx consolidate),
 # oleaut32 BSTR/VARIANT, real file APIs.

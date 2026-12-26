@@ -345,6 +345,28 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 - [x] Headless window semantics: `CW_USEDEFAULT` placement, `SWP_SHOWWINDOW`,
       `WINDOWPLACEMENT.showCmd`, `GetStartupInfoA/W` `wShowWindow`,
       `SHGetFileInfoW` fields, `CoTaskMemAlloc`/`Free` allocator consistency.
+- [x] `ripgrep 14.1.1` (Rust MSVC binary): runs default mmap mode, `--no-mmap`
+      and stdin search; verified `--version`, line-numbered/regex/count output
+      and stdin filtering (`tests/l2`, part of `L2_APPS_PASS`). Required real
+      `HeapAlloc/ReAlloc/Size/Free`, `NtReadFile/NtWriteFile` handle bridges,
+      `ProcessPrng` (bcryptprimitives), `CompareString/LCMapString/GetStringType`,
+      `CreateWaitableTimerExW/SetWaitableTimer`, environment strings,
+      `IsDebuggerPresent/EncodePointer`, `GetComputerNameExW`, `FindFirstFileExW`,
+      `GetModuleHandleExW`, `GetFinalPathNameByHandleW`, `ReadFileEx/WriteFileEx`,
+      ProcThreadAttribute, `WaitOnAddress/WakeByAddress*`, real
+      `GetFileInformationByHandle(Ex)`, file-backed `MapViewOfFile` fallback
+      copy, `GetFullPathNameW` arg order, `CreateFileW` `INVALID_HANDLE_VALUE`/
+      `OPEN_EXISTING` semantics, `GetConsoleMode` on pipes.
+- [ ] `.NET 8` Win64 app (experimental, in progress): a real self-contained
+      .NET 8 console app (`hello.exe` built with the .NET SDK win-x64) is
+      loaded through `hostfxr.dll` -> `hostpolicy.dll` -> `coreclr.dll`
+      (PE DIR64 relocation fix, full-path `LoadLibraryExW`/`GetModuleHandleExW`,
+      backslash `GetModuleFileNameW`, dynamic TLS slot extension for late-loaded
+      DLLs, UCRT ctype/FILE buffer/wide printf+vsscanf/onexit/mathf breadth,
+      CoreCLR kernel32/advapi32/ole32/oleaut32/version surface, SEH
+      `ExceptionContinueExecution`/`ExceptionContinueSearch` disposition fix).
+      CoreCLR currently crashes during runtime startup before managed code runs;
+      not yet a working E2E test.
 - [ ] Full common controls (list-view/tree-view rendering, real toolbar
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).
