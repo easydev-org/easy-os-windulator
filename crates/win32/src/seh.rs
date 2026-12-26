@@ -231,6 +231,21 @@ pub fn parse_unwind_info(base: u64, rva: u32) -> Option<UnwindInfo> {
         let _ = slots_used;
         let aligned = 4 + (((count as usize + 1) & !1) * 2);
         if aligned > off { off = aligned; }
+        // UNW_FLAG_CHAININFO (0x4): the trailing data is a RUNTIME_FUNCTION
+        // {begin, end, unwind} chaining to the primary function's unwind info.
+        // The handler and its data come from the chained entry.
+        if flags & 4 != 0 {
+            let ch_begin = *(p.add(off) as *const u32);
+            let _ch_end = *(p.add(off + 4) as *const u32);
+            let ch_unwind = *(p.add(off + 8) as *const u32);
+            let _ = ch_begin;
+            if let Some(parent) = parse_unwind_info(base, ch_unwind) {
+                let mut merged = parent;
+                merged.codes.extend_from_slice(&codes);
+                return Some(merged);
+            }
+            return None;
+        }
         let (handler, handler_data) = if flags & 3 != 0 {
             let hrva = *(p.add(off) as *const u32);
             (Some(hrva), p.add(off + 4))
@@ -553,15 +568,6 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
     let sr = saved;
     let rip_v = sr.rip;
     let rsp_v = sr.rsp;
-    unsafe {
-        if CONSOL_ACTIVE {
-            if let Some(tc) = CONSOL_TARGET_CTX {
-                // A throw originating above the target frame is unrelated to
-                // the catch continuation: drop stale consolidate state.
-                if rsp_v > tc.rsp + 0x2000 || rsp_v + 0x2000 < tc.rsp { CONSOL_TARGET_CTX = None; CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
-            }
-        }
-    }
     let mut er = ExceptionRecord {
         code, flags, record: core::ptr::null_mut(), address: rip_v as *mut c_void,
         num_params: nargs.min(15), _pad: 0, info: [0; 15],
@@ -618,10 +624,10 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
             if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
                 unsafe { CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
                 cur = tc;
-                // The target frame's catch already handled the exception; a
-                // rethrow must continue searching outward, which the
-                // personality's in-catch logic handles when it sees the
-                // target frame's context.
+                // Unwinding out of the consolidate catch funclet: resume the
+                // search at the target frame's caller, like Windows' synthetic
+                // call_consolidate_callback machine frame does.
+                cur = unwind_one_frame(&cur);
                 pc = cur.rip;
                 continue;
             }
@@ -635,7 +641,8 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                 let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void);
                 if h != 0 {
                     let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, 0, (&cur as *const Context) as u64, h as u64, handler_data as u64, 0, 0, 0];
-                    if debug { eprintln!("[seh] handler {h:#x} base={base:#x} rva={:#x} frame={frame:#x}", h.wrapping_sub(base as usize)); }
+                    if debug { eprintln!("[seh] handler {h:#x} base={base:#x} rva={:#x} frame={frame:#x} ercode={:#x} erinfo1={:#x} erinfo2={:#x}", h.wrapping_sub(base as usize), er.code, er.info[1], er.info[2]); }
+                    LAST_HANDLER_CTX.with(|c| *c.borrow_mut() = Some((frame, cur)));
                     let rc = call_win64_handler(h, &er as *const ExceptionRecord as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
                     if debug { eprintln!("[seh] handler returned {rc}"); }
                     // EXCEPTION_DISPOSITION: ExceptionContinueExecution == 0,
@@ -656,7 +663,7 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                 if unsafe { CONSOL_ACTIVE && CONSOL_TARGET_CTX.is_some() } {
                     if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
                         unsafe { CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
-                        cur = tc;
+                        cur = unwind_one_frame(&tc);
                         pc = cur.rip;
                         continue;
                     }
@@ -898,6 +905,19 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
         let frame = cur.rsp;
         let fe = find_function_entry(pc);
         let (base, _) = match fe { Some(x) => x, None => {
+            if consolidate && end_frame != 0 {
+                // Unwinding out of a consolidate catch funclet hit our
+                // synthetic trampoline frame (no PE unwind metadata).  Resume
+                // at the consolidate target frame's context so its handler gets
+                // EXCEPTION_TARGET_UNWIND.
+                let tc = LAST_HANDLER_CTX.with(|c| c.borrow().clone());
+                if let Some((hf, hc)) = tc {
+                    if hf == end_frame {
+                        cur = hc;
+                        continue;
+                    }
+                }
+            }
             // Leaf frame: pop return address.
             let ret = *(cur.rsp as *const u64);
             cur.rsp += 8;
@@ -950,6 +970,14 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
 
 // ---- per-thread TLS/FLS -----------------------------------------------------
 
+thread_local! {
+    static RETHROW_CATCH: std::cell::RefCell<u64> = const { std::cell::RefCell::new(0) };
+    static RETHROW_FROM: std::cell::RefCell<u64> = const { std::cell::RefCell::new(0) };
+    // Context of the frame whose handler is currently being invoked (search
+    // phase).  Used by RtlUnwindEx when unwinding out of a consolidate catch
+    // funclet to resume at the target frame.
+    static LAST_HANDLER_CTX: std::cell::RefCell<Option<(u64, Context)>> = const { std::cell::RefCell::new(None) };
+}
 static TLS_SLOTS: OnceLock<Mutex<HashMap<std::thread::ThreadId, Vec<u64>>>> = OnceLock::new();
 static TLS_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 fn tls_map() -> &'static Mutex<HashMap<std::thread::ThreadId, Vec<u64>>> {
@@ -1121,7 +1149,7 @@ const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
 #[derive(Clone, Copy)]
 struct FuncInfo {
     magic: u32, unwind_count: u32, unwind_table: u64, try_count: u32, try_map: u64,
-    ipmap_count: u32, ipmap: u64, unwind_help: i32,
+    ipmap_count: u32, ipmap: u64, unwind_help: i32, flags: u32,
 }
 
 unsafe fn read_func_info(p: *const u8) -> FuncInfo {
@@ -1130,6 +1158,7 @@ unsafe fn read_func_info(p: *const u8) -> FuncInfo {
         magic: g(0), unwind_count: g(4), unwind_table: g(8) as u64, try_count: g(12),
         try_map: g(16) as u64, ipmap_count: g(20), ipmap: g(24) as u64,
         unwind_help: g(28) as i32,
+        flags: if g(0) >= 0x1993_0520 { g(32) } else { 0 },
     }
 }
 unsafe fn u32_at(base: u64, rva: u64) -> u32 { *((base + rva) as *const u32) }
@@ -1280,6 +1309,7 @@ unsafe fn cxx_local_unwind(frame: u64, base: u64, control_pc: u64, fi: &FuncInfo
 /// Returns (handler address, tryblock start_level).
 unsafe fn find_catch_block(rec: &ExceptionRecord, frame: u64, base: u64, control_pc: u64,
                            fi: &FuncInfo) -> Option<(u64, i32)> {
+    let skip_handler = RETHROW_FROM.with(|r| *r.borrow());
     let exc_base = if rec.num_params == 4 { rec.info[3] } else { base };
     let exc_type = rec.info[2];
     let object = rec.info[1];
@@ -1314,6 +1344,7 @@ unsafe fn find_catch_block(rec: &ExceptionRecord, frame: u64, base: u64, control
             let td_rva = u32_at(base, cb + 4) as u64;
             let offset = u32_at(base, cb + 8) as u64;
             let handler_rva = u32_at(base, cb + 12) as u64;
+            if skip_handler != 0 && base + handler_rva == skip_handler { continue; }
             let catch_td = if td_rva != 0 { base + td_rva } else { 0 };
             let Some(mt) = find_caught_type(exc_type, exc_base, catch_td, cflags) else { continue; };
             if catch_td != 0 && offset != 0 {
@@ -1334,6 +1365,9 @@ static mut CONSOL_DEPTH: u64 = 0;
 #[no_mangle]
 #[unsafe(naked)]
 unsafe extern "win64" fn winulator_call_consolidate(ctx: *const Context, cb: u64, rec: *mut ExceptionRecord) -> u64 {
+    // Mirrors Wine's call_consolidate_callback: the callback runs on the
+    // current (unwinder) stack with the target frame's nonvolatile registers
+    // restored from the context; the target frame pointer is passed in RDX.
     core::arch::naked_asm!(
         "push rbx",
         "push rbp",
@@ -1345,6 +1379,7 @@ unsafe extern "win64" fn winulator_call_consolidate(ctx: *const Context, cb: u64
         "push r15",
         "mov r9, rsp",
         "mov [rip + {saved_ctx}], rcx",
+        "mov [rip + {saved_cb}], rdx",
         "mov rax, [rip + {depth}]",
         "mov r10, rax",
         "inc rax",
@@ -1355,11 +1390,8 @@ unsafe extern "win64" fn winulator_call_consolidate(ctx: *const Context, cb: u64
         "mov [r11 + r10 + 8], rcx",
         "lea rax, [rip + 2f]",
         "mov [rip + {ret}], rax",
-        "mov r9, [rcx + 0x98]",
-        "sub r9, 0x100",
-        "and r9, -16",
-        "mov rsp, r9",
-        "sub rsp, 0x20",
+        // Align stack and allocate shadow space for the Win64 call.
+        "sub rsp, 0x28",
         "mov rbx, [rcx + 0x90]",
         "mov rbp, [rcx + 0xa0]",
         "mov rsi, [rcx + 0xa8]",
@@ -1368,9 +1400,9 @@ unsafe extern "win64" fn winulator_call_consolidate(ctx: *const Context, cb: u64
         "mov r13, [rcx + 0xe0]",
         "mov r14, [rcx + 0xe8]",
         "mov r15, [rcx + 0xf0]",
-        "mov r9, rdx",
-        "mov rcx, r8",
-        "call r9",
+        "mov rdx, [r8 + 0x40]",       // rec->info[1] = catcher frame
+        "mov rcx, r8",                // rec
+        "call qword ptr [rip + {saved_cb}]",
         "2:",
         "mov r10, [rip + {depth}]",
         "dec r10",
@@ -1393,15 +1425,32 @@ unsafe extern "win64" fn winulator_call_consolidate(ctx: *const Context, cb: u64
         slots = sym CONSOL_SLOTS,
         saved_ctx = sym CONSOL_SAVED_CTX,
         ret = sym CONSOL_RET_ADDR,
+        saved_cb = sym CONSOL_SAVED_CB,
     );
 }
 static mut CONSOL_SAVED_CTX: *mut Context = core::ptr::null_mut();
+static mut CONSOL_SAVED_CB: u64 = 0;
 static mut CONSOL_RET_ADDR: u64 = 0;
 static mut CONSOL_TARGET_CTX: Option<Context> = None;
 // Set while running a catch continuation after a consolidate unwind; if the
 // catch funclet rethrows, unwinding hits our synthetic frame (no module) and
 // must resume searching from the target frame context.
 static mut CONSOL_ACTIVE: bool = false;
+
+/// Advance a context one frame outward using its PE unwind info.
+fn unwind_one_frame(c: &Context) -> Context {
+    let mut next = *c;
+    if let Some((base, _)) = find_function_entry(c.rip) {
+        let fe_ptr = find_function_entry_ptr(c.rip).map(|x| x.1 as *mut RuntimeFunction).unwrap_or(core::ptr::null_mut());
+        let mut hd: *mut c_void = core::ptr::null_mut();
+        let _ = unsafe { crt_rtl_virtual_unwind(0, base, c.rip, fe_ptr, &mut next as *mut Context, &mut hd as *mut *mut c_void) };
+    } else {
+        let ret = unsafe { *(c.rsp as *const u64) };
+        next.rsp += 8;
+        next.rip = ret;
+    }
+    next
+}
 
 /// When an exception is thrown inside a STATUS_UNWIND_CONSOLIDATE catch
 /// callback (e.g. a C++ rethrow), unwinding reaches our synthetic call frame;
@@ -1486,6 +1535,7 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
     let trylevel = ip_to_state(&fi, image_base, control_pc);
     let mut orig_frame = establisher_frame;
     let mut unwindlevel: i32 = -1;
+    let _ = fi.flags;
 
     // Nested exception thrown inside a catch handler: recover the original
     // frame from the catch block's saved frame slot.
@@ -1528,10 +1578,17 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
     // Rethrow: 'throw;' raises with null object and throw info.
     if rec.code == CXX_EXCEPTION_CODE && rec.info[1] == 0 && rec.info[2] == 0 {
         if debug { eprintln!("[cxx] rethrow detected at frame={establisher_frame:#x} pc={control_pc:#x}"); }
+        // Remember the catch function that handled the original throw; on a
+        // rethrow the same catch must be skipped.
         RETHROW_REC.with(|r| {
-            if let Some(prev) = *r.borrow() { *rec = prev; }
+            if let Some(prev) = *r.borrow() {
+                if debug { eprintln!("[cxx] rethrow restored type={:#x}", prev.info[2]); }
+                *rec = prev;
+            }
         });
-        if debug { eprintln!("[cxx] rethrow restored type={:#x}", rec.info[2]); }
+        RETHROW_FROM.with(|r| {
+            *r.borrow_mut() = RETHROW_CATCH.with(|c| *c.borrow());
+        });
     }
     if rec.code != CXX_EXCEPTION_CODE { return 1; }
     if debug {
@@ -1539,6 +1596,8 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
     }
     if let Some((handler, start_level)) = find_catch_block(rec, orig_frame, image_base, control_pc, &fi) {
         if debug { eprintln!("[cxx] matched catch handler={handler:#x} start_level={start_level} pc={control_pc:#x}"); }
+        RETHROW_CATCH.with(|c| *c.borrow_mut() = handler);
+        RETHROW_FROM.with(|r| *r.borrow_mut() = 0);
         let mut catch_rec = ExceptionRecord {
             code: STATUS_UNWIND_CONSOLIDATE,
             flags: 1,

@@ -607,6 +607,21 @@ fn wstr_to_string(p: *const u16) -> String {
 /// Translate a Win32 path into a host path: backslashes to slashes, and
 /// `X:\...` / `X:/...` drive letters mapped onto the host root (C: -> /).
 pub fn win_path(p: &str) -> String {
+    // Extended-length paths: \\?\X:... or \\?\UNC\server\share... and
+    // the \\.\device form.
+    let mut p = p.to_string();
+    if let Some(rest) = p.strip_prefix("\\\\?\\") {
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            p = format!("//{}", unc);
+        } else if rest.starts_with('\\') {
+            p = rest.to_string();
+        } else {
+            // \\?\tmp\... (POSIX-rooted): keep absolute.
+            p = format!("/{}", rest);
+        }
+    } else if let Some(rest) = p.strip_prefix("\\\\.\\") {
+        p = rest.to_string();
+    }
     let mut s = p.replace('\\', "/");
     if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
         let rest = &s[2..];

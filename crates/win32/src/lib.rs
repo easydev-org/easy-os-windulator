@@ -1187,7 +1187,6 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("SetFileAttributesW", k32_set_file_attributes_w as usize),
         ("RemoveDirectoryW", k32_remove_directory_w as usize),
         ("OpenFileMappingW", k32_open_file_mapping_w as usize),
-        ("OpenEventW", k32_open_event_w as usize),
         ("MoveFileWithProgressW", k32_move_file_with_progress_w as usize),
         ("GlobalMemoryStatusEx", k32_global_memory_status_ex as usize),
         ("GetProcessTimes", k32_get_process_times as usize),

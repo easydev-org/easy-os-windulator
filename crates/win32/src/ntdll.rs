@@ -361,6 +361,7 @@ pub unsafe extern "win64" fn crt_nt_allocate_virtual_memory(
     let req = *base as usize;
     let flags = if req != 0 { 0x22 | 0x100000 /* MAP_FIXED_NOREPLACE */ } else { 0x22 };
     let p = sys_mmap(if req != 0 { (req & !0xfff) as *mut u8 } else { core::ptr::null_mut() }, len, 3, flags, -1, 0);
+    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[ntA] base={req:#x} len={len:#x} type={alloc_type:#x} prot={protect:#x} -> {p:p}"); }
     if p == !0usize as *mut u8 || p.is_null() { return STATUS_NO_MEMORY; }
     *base = p as *mut c_void;
     *size = len;
