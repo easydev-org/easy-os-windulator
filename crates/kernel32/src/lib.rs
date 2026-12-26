@@ -162,6 +162,9 @@ const HEAP_HEADER: usize = 16;
 extern "win64" fn k32_heap_alloc(_heap: HANDLE, flags: DWORD, dw_bytes: SIZE_T) -> LPVOID {
     let sz = dw_bytes.max(1);
     let p = unsafe { malloc(sz + HEAP_HEADER) };
+    if std::env::var_os("WINDULATOR_TRACE_API").is_some() && (p.is_null() || sz >= 0x100000) {
+        eprintln!("[k32] HeapAlloc size={dw_bytes:#x} -> {p:p}");
+    }
     if p.is_null() { return core::ptr::null_mut(); }
     unsafe {
         core::ptr::write_unaligned(p as *mut usize, sz);
@@ -311,8 +314,32 @@ extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T)
     } else { 0 }
 }
 extern "win64" fn k32_virtual_protect(addr: LPVOID, size: SIZE_T, newprot: DWORD, old: *mut DWORD) -> BOOL {
-    let _ = (addr, size, newprot);
+    if addr.is_null() || size == 0 { set_last_error(87); return FALSE; }
     if !old.is_null() { unsafe { *old = 0x04; } }
+    // Windows protection -> host PROT_* bits (R=1,W=2,X=4).  Guard/noaccess
+    // map to no access; execute-only is not representable portably.
+    let base = newprot & 0xff;
+    let prot = match base {
+        0x01 => 0,       // PAGE_NOACCESS
+        0x02 => 1,       // PAGE_READONLY
+        0x04 => 3,       // PAGE_READWRITE
+        0x08 => 2,       // PAGE_WRITECOPY
+        0x10 => 5,       // PAGE_EXECUTE
+        0x20 => 5,       // PAGE_EXECUTE_READ
+        0x40 => 7,       // PAGE_EXECUTE_READWRITE
+        0x80 => 6,       // PAGE_EXECUTE_WRITECOPY
+        _ => 3,
+    };
+    extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; }
+    let ps = 4096usize;
+    let start = (addr as usize) & !(ps - 1);
+    let end = ((addr as usize) + size + ps - 1) & !(ps - 1);
+    let r = unsafe { mprotect(start as *mut u8, end - start, prot) };
+    if r != 0 {
+        // Address range may not be page-mapped here (e.g. scratch); report
+        // the requested change without failing the caller.
+        return TRUE;
+    }
     TRUE
 }
 
@@ -1017,13 +1044,36 @@ extern "win64" fn k32_cancel_io_ex(h: HANDLE, _ov: *mut c_void) -> BOOL { let _ 
 
 // virtual memory
 extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWORD, protect: DWORD) -> LPVOID {
-    let _ = (alloc_type, protect);
     let sz = (size + 0xfff) & !0xfff;
-    let p = unsafe { mmap(addr as *mut u8, sz.max(0x1000), 3, 0x22, -1, 0) };
-    if p == !0usize as *mut u8 { core::ptr::null_mut() } else { p as LPVOID }
+    if sz == 0 { set_last_error(87); return core::ptr::null_mut(); }
+    // Honour the requested base when given (CoreCLR and other allocators
+    // reserve address space at specific locations).  On failure with a fixed
+    // address, Windows returns NULL rather than relocating.
+    let p = if !addr.is_null() {
+        unsafe { mmap(addr as *mut u8, sz, 3, 0x22 | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0) }
+    } else {
+        unsafe { mmap(core::ptr::null_mut(), sz, 3, 0x22, -1, 0) }
+    };
+    if p == !0usize as *mut u8 {
+        // A fixed-address request may partially overlap; report failure.
+        set_last_error(487);
+        if std::env::var_os("WINDULATOR_TRACE_API").is_some() && !addr.is_null() {
+            eprintln!("[k32] VirtualAlloc fixed addr={addr:p} size={size:#x} failed");
+        }
+        return core::ptr::null_mut();
+    }
+    let _ = (alloc_type, protect);
+    if std::env::var_os("WINDULATOR_TRACE_API").is_some() && size >= 0x100000 {
+        eprintln!("[k32] VirtualAlloc addr={addr:p} size={size:#x} type={alloc_type:#x} prot={protect:#x} -> {p:p}");
+    }
+    p as LPVOID
 }
-extern "win64" fn k32_virtual_free(addr: LPVOID, _size: SIZE_T, _free_type: DWORD) -> BOOL {
-    let _ = addr;
+extern "win64" fn k32_virtual_free(addr: LPVOID, size: SIZE_T, _free_type: DWORD) -> BOOL {
+    if !addr.is_null() && size > 0 {
+        extern "C" { fn munmap(a: *mut u8, l: usize) -> i32; }
+        let sz = (size + 0xfff) & !0xfff;
+        unsafe { munmap(addr as *mut u8, sz); }
+    }
     TRUE
 }
 extern "win64" fn k32_get_system_info(si: *mut u8) -> () {

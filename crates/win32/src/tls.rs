@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 const MAX_TLS_IMAGES: usize = 64;
 
 struct TlsImage {
+    base: u64,
     index_ptr: u64,
     callbacks: u64,
     raw_start: u64,
@@ -74,6 +75,7 @@ pub fn register_image(base: u64, size: u64) -> Option<u32> {
         // already been relocated by the loader when the image was slid.
         let d = b.add(tls_rva as usize);
         let img = TlsImage {
+            base,
             index_ptr: rd64(d.add(16)),
             callbacks: rd64(d.add(24)),
             raw_start: rd64(d),
@@ -106,20 +108,34 @@ pub fn register_image(base: u64, size: u64) -> Option<u32> {
 pub fn run_callbacks(reason: u32) {
     let list: Vec<(u64, u64)> = {
         let g = images().lock().unwrap();
-        g.iter().filter(|i| i.callbacks != 0).map(|i| (0u64, i.callbacks)).collect()
+        g.iter().filter(|i| i.callbacks != 0).map(|i| (i.base, i.callbacks)).collect()
     };
-    for (_base, cb) in list {
+    invoke_callback_list(&list, reason);
+}
+
+fn invoke_callback_list(list: &[(u64, u64)], reason: u32) {
+    for &(base, cb) in list {
         unsafe {
             let mut p = cb as *const u64;
             let mut n = 0;
             while *p != 0 && n < 64 {
                 let f: extern "win64" fn(u64, u32, *mut core::ffi::c_void) = core::mem::transmute(*p);
-                f(0, reason, core::ptr::null_mut());
+                f(base, reason, core::ptr::null_mut());
                 p = p.add(1);
                 n += 1;
             }
         }
     }
+}
+
+/// Invoke TLS callbacks of a single image (called when a DLL is loaded after
+/// process startup, mirroring the loader's per-module callback invocation).
+pub fn run_image_callbacks(base: u64, reason: u32) {
+    let list: Vec<(u64, u64)> = {
+        let g = images().lock().unwrap();
+        g.iter().filter(|i| i.base == base && i.callbacks != 0).map(|i| (i.base, i.callbacks)).collect()
+    };
+    invoke_callback_list(&list, reason);
 }
 
 /// TEB->ThreadLocalStoragePointer (+0x58) points at an array of per-image TLS

@@ -1672,9 +1672,11 @@ extern "win64" fn k32_encode_pointer(p: *const c_void) -> *mut c_void { p as *mu
 extern "win64" fn k32_decode_pointer(p: *const c_void) -> *mut c_void { p as *mut c_void }
 extern "win64" fn k32_initialize_slist_head(_h: *mut c_void) { if !_h.is_null() { unsafe { *( _h as *mut u64) = 0; } } }
 extern "win64" fn k32_rtl_pc_to_file_header(pc: u64, base: *mut u64) -> u64 {
+    // Returns the base address of the image containing Pc (and writes it to
+    // BaseOfImage); 0 when no loaded module covers the address.
     if let Some(m) = crate::dllmgr::find_module_by_addr(pc) {
         if !base.is_null() { unsafe { *base = m.base; } }
-        return pc;
+        return m.base;
     }
     0
 }
