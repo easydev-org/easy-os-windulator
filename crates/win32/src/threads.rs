@@ -308,6 +308,13 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
                 ctx.rsp = prev.rsp;
                 ctx.rbp = prev.rbp; ctx.rbx = prev.rbx; ctx.rsi = prev.rsi; ctx.rdi = prev.rdi;
                 ctx.r12 = prev.r12; ctx.r13 = prev.r13; ctx.r14 = prev.r14; ctx.r15 = prev.r15;
+                // The volatile registers in the interrupted ucontext belong to
+                // host (Rust/libc) code, not to the PE call site.  The GC scans
+                // this synthetic frame as the active frame and reports live
+                // registers at the call site; clear the volatile ones so host
+                // temporaries cannot be mistaken for managed object roots.
+                ctx.rax = 0; ctx.rcx = 0; ctx.rdx = 0;
+                ctx.r8 = 0; ctx.r9 = 0; ctx.r10 = 0; ctx.r11 = 0;
             }
         } else {
             // No trampoline snapshot: this thread was interrupted in arbitrary
