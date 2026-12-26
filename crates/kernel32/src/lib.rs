@@ -451,7 +451,31 @@ extern "win64" fn k32_sleep_condition_variable_cs(cv: *mut c_void, cs: *mut c_vo
 extern "win64" fn k32_wake_condition_variable(_cv: *mut c_void) {}
 extern "win64" fn k32_wake_all_condition_variable(_cv: *mut c_void) {}
 
-// synchronization: minimal single-thread semantics (events/mutexes are ids)
+// ---- M7: wait notification hub ---------------------------------------------
+// A global generation counter + condvar.  SetEvent / thread-finish /
+// ReleaseSemaphore bump the generation and wake waiters; convar waits use a
+// short timeout so process handles (host children) are still polled.
+static WAIT_GEN: std::sync::OnceLock<(std::sync::Mutex<u64>, std::sync::Condvar)> = std::sync::OnceLock::new();
+fn wait_hub() -> &'static (std::sync::Mutex<u64>, std::sync::Condvar) {
+    WAIT_GEN.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+fn notify_waiters() {
+    let hub = wait_hub();
+    let mut g = hub.0.lock().unwrap();
+    *g = g.wrapping_add(1);
+    hub.1.notify_all();
+}
+/// Sleep until either a waiter notification arrives or `timeout` elapses
+/// (bounded by 8 ms so poll-only objects such as process handles still make
+/// progress).
+fn wait_notified(timeout: std::time::Duration) {
+    let hub = wait_hub();
+    let t = timeout.min(std::time::Duration::from_millis(8));
+    let g = hub.0.lock().unwrap();
+    let _ = hub.1.wait_timeout(g, t).unwrap();
+}
+
+// synchronization objects (events/mutexes/semaphores are ids)
 static mut SYNC_NEXT: u64 = 0x2000;
 static mut SYNC_TYPES: Option<Map2<u64, u32>> = None;
 fn new_sync(kind: u32) -> HANDLE {
@@ -488,7 +512,11 @@ fn event_take(h: u64) -> bool {
 static mut SYNC_EVENTS: Option<Map2<u64, bool>> = None;
 static mut SYNC_THREADS: Option<Map2<u64, ThreadState>> = None;
 pub struct ThreadState { pub finished: std::sync::atomic::AtomicBool, pub tid: DWORD }
-extern "win64" fn k32_set_event(h: HANDLE) -> BOOL { unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, true); } TRUE }
+extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
+    unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, true); }
+    notify_waiters();
+    TRUE
+}
 extern "win64" fn k32_reset_event(h: HANDLE) -> BOOL { unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, false); } TRUE }
 extern "win64" fn k32_create_mutex_a(_attr: *mut c_void, _initial: BOOL, name: LPCSTR) -> HANDLE {
     let _ = name;
@@ -532,9 +560,30 @@ extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HA
             if wait_all == 0 && sig { return i as DWORD; }
         }
         if wait_all != 0 { if all { return 0; } } else if any { return first_idx.unwrap_or(0) as DWORD; }
-        if let Some(d) = deadline { if std::time::Instant::now() >= d { return 0x102; } }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        let remain = match deadline {
+            Some(d) => {
+                let now = std::time::Instant::now();
+                if now >= d { return 0x102; }
+                d - now
+            }
+            None => std::time::Duration::from_millis(8),
+        };
+        wait_notified(remain);
     }
+}
+extern "win64" fn k32_wait_for_multiple_objects_ex(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD, _alert: BOOL, _apc: *mut DWORD) -> DWORD {
+    k32_wait_for_multiple_objects(count, handles, wait_all, ms)
+}
+extern "win64" fn k32_signal_object_and_wait(h_sig: HANDLE, h_wait: HANDLE, ms: DWORD, _alert: BOOL) -> DWORD {
+    k32_set_event(h_sig);
+    k32_wait_for_single_object(h_wait, ms)
+}
+extern "win64" fn k32_get_exit_code_thread(h: HANDLE, code: *mut DWORD) -> BOOL {
+    if code.is_null() { return FALSE; }
+    let v = h as u64;
+    let done = unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&v)).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true) };
+    unsafe { *code = if done { 0 } else { 259 }; }
+    TRUE
 }
 extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDLE, dst: *mut HANDLE, _access: DWORD, _inh: BOOL, _opts: DWORD) -> BOOL {
     if dst.is_null() { return FALSE; }
@@ -1013,6 +1062,7 @@ fn finish_current_thread() {
                 st.finished.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
+        notify_waiters();
     }
 }
 extern "win64" fn k32_crt_thread_tramp(p: *mut c_void) -> DWORD {
@@ -1670,6 +1720,9 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("ReleaseMutex", k32_release_mutex as usize),
         ("WaitForSingleObject", k32_wait_for_single_object as usize),
         ("WaitForSingleObjectEx", k32_wait_for_single_object_ex as usize),
+        ("WaitForMultipleObjectsEx", k32_wait_for_multiple_objects_ex as usize),
+        ("SignalObjectAndWait", k32_signal_object_and_wait as usize),
+        ("GetExitCodeThread", k32_get_exit_code_thread as usize),
         ("WaitForMultipleObjects", k32_wait_for_multiple_objects as usize),
         ("DuplicateHandle", k32_duplicate_handle as usize),
         ("SetHandleInformation", k32_set_handle_information as usize),
