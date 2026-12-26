@@ -359,10 +359,24 @@ pub unsafe extern "win64" fn crt_nt_allocate_virtual_memory(
     let len = (*size + 0xfff) & !0xfff;
     if len == 0 { return STATUS_INVALID_PARAMETER; }
     let req = *base as usize;
-    let flags = if req != 0 { 0x22 | 0x100000 /* MAP_FIXED_NOREPLACE */ } else { 0x22 };
-    let p = sys_mmap(if req != 0 { (req & !0xfff) as *mut u8 } else { core::ptr::null_mut() }, len, 3, flags, -1, 0);
+    // Windows allocation granularity is 64KB; CoreCLR derives heap-segment
+    // descriptors from the high bits of the returned address.
+    let p = if req != 0 {
+        let p = sys_mmap((req & !0xfff) as *mut u8, len, 3, 0x22 | 0x100000, -1, 0);
+        if p == !0usize as *mut u8 { return STATUS_NO_MEMORY; }
+        p
+    } else {
+        let total = len + 0x10000;
+        let raw = sys_mmap(core::ptr::null_mut(), total, 3, 0x22, -1, 0);
+        if raw == !0usize as *mut u8 || raw.is_null() { return STATUS_NO_MEMORY; }
+        let base_a = (raw as usize + 0xffff) & !0xffffusize;
+        let head = base_a - raw as usize;
+        let tail = total - head - len;
+        if head > 0 { sys_munmap(raw, head); }
+        if tail > 0 { sys_munmap((base_a + len) as *mut u8, tail); }
+        base_a as *mut u8
+    };
     if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[ntA] base={req:#x} len={len:#x} type={alloc_type:#x} prot={protect:#x} -> {p:p}"); }
-    if p == !0usize as *mut u8 || p.is_null() { return STATUS_NO_MEMORY; }
     *base = p as *mut c_void;
     *size = len;
     let _ = (alloc_type, protect);

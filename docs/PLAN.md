@@ -357,28 +357,27 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       `GetFileInformationByHandle(Ex)`, file-backed `MapViewOfFile` fallback
       copy, `GetFullPathNameW` arg order, `CreateFileW` `INVALID_HANDLE_VALUE`/
       `OPEN_EXISTING` semantics, `GetConsoleMode` on pipes.
-- [ ] `.NET 8` Win64 app (experimental, in progress): a real self-contained
-      .NET 8 console app (`hello.exe` built with the .NET SDK win-x64) is
-      loaded through `hostfxr.dll` -> `hostpolicy.dll` -> `coreclr.dll`
-      (PE DIR64 relocation fix, full-path `LoadLibraryExW`/`GetModuleHandleExW`,
-      backslash `GetModuleFileNameW`, dynamic TLS slot extension for late-loaded
-      DLLs, UCRT ctype/FILE buffer/wide printf+vsscanf/onexit/mathf breadth,
-      CoreCLR kernel32/advapi32/ole32/oleaut32/version surface, SEH
-      `ExceptionContinueExecution`/`ExceptionContinueSearch` disposition fix).
-      Further SEH progress: `RtlPcToFileHeader` returns the module base, TLS
-      callbacks get the module base and run on DLL load, `RtlVirtualUnwind`
-      passes a valid `HandlerData` pointer, `STATUS_UNWIND_CONSOLIDATE`
-      (0x80000029) invokes the catch funclet on the target frame, and
-      `VirtualAlloc`/`NtAllocateVirtualMemory` honour fixed-base requests.
-      CoreCLR now catches its own C++ startup exceptions, completes its GC
-      heap reservation (lazy huge `VirtualAlloc(MEM_RESERVE)` for the 256GB
-      GC reserve), initializes the thread pool (named events via
-      `CreateEventW`/`OpenEventW`), loads `System.Private.CoreLib.dll`
-      (`\\?\` extended paths) and reaches managed-assembly loading. The
-      current blocker is a CoreCLR fault in the managed-assembly/locale
-      initialization path (`GetLocaleInfoEx`/`GetUserDefaultLocaleName`
-      callers) shortly after `System.Private.CoreLib.dll` is mapped. Not yet a
-      working E2E test.
+- [x] `.NET 8` Win64 app (`tests/dotnet/run.sh`, `DOTNET_E2E_PASS`): a real
+      self-contained .NET 8 console app (`hello.exe` built with the .NET SDK
+      win-x64) runs through `hostfxr.dll` -> `hostpolicy.dll` -> `coreclr.dll`
+      to JIT-compiled managed code and prints `hello dotnet on windulator`,
+      `squares=1,4,9,16,25` and `args=...` (exit code 0), with both the real
+      ICU globalization path and `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`.
+      Required fixes along the way: PE DIR64 relocation; full-path
+      `LoadLibraryExW`/`GetModuleHandleExW`; drive-qualified
+      `GetModuleFileNameW` (`C:\...`) and matching DLL search-path
+      normalization; `\\?\` extended paths; dynamic TLS slot extension;
+      C++ SEH `STATUS_UNWIND_CONSOLIDATE`/rethrow/CHAININFO semantics;
+      lazy 256GB GC heap reservations with per-page commit; named events
+      (`CreateEventW`/`OpenEventW`); real SRWLock/ConditionVariable/InitOnce/
+      CriticalSection blocking primitives; 64KB `VirtualAlloc`/
+      `NtAllocateVirtualMemory` granularity; flat mapping of IL-only PE32
+      managed assemblies; `RtlInstallFunctionTableCallback` for JIT unwind
+      info; `icu.dll` Win64->SysV ABI bridge to host libicuuc/libicui18n;
+      kernel32/advapi32 breadth (`GetUserPreferredUILanguages`,
+      `GetSystemTimePreciseAsFileTime`, `GetTempPath2W`,
+      `GetCurrentPackageId`, `EventSetInformation`, `RoInitialize`,
+      `GetLocaleInfoEx` locale values).
 - [ ] Full common controls (list-view/tree-view rendering, real toolbar
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).

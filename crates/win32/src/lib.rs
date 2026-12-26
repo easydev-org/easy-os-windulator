@@ -1320,6 +1320,15 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("RoInitialize", k32_ro_initialize as usize),
         ("RoUninitialize", k32_ro_uninitialize as usize),
         ("SetThreadErrorMode", k32_set_thread_error_mode as usize),
+        ("GetCurrentPackageId", k32_get_current_package_id as usize),
+        ("GetSystemTimePreciseAsFileTime", k32_get_system_time_precise_as_file_time as usize),
+        ("GetTempPath2W", k32_get_temp_path2_w as usize),
+        ("InitializeContext2", k32_initialize_context2 as usize),
+        ("RtlDllShutdownInProgress", k32_rtl_dll_shutdown_in_progress as usize),
+        ("QueueUserAPC2", k32_queue_user_apc2 as usize),
+        ("SetThreadDescription", k32_set_thread_description as usize),
+        ("EventSetInformation", k32_event_set_information as usize),
+        ("GetUserPreferredUILanguages", k32_get_user_preferred_ui_languages as usize),
         ("VirtualAllocExNuma", k32_virtual_alloc_ex_numa as usize),
         ("VirtualUnlock", k32_virtual_unlock as usize),
         ("CreateSemaphoreExW", k32_create_semaphore_ex_w as usize),
@@ -1494,10 +1503,35 @@ extern "win64" fn k32_flush_process_write_buffers() {}
 extern "win64" fn k32_debug_break() { std::process::abort() }
 extern "win64" fn k32_heap_create(_opts: u32, _init: usize, _max: usize) -> HANDLE { 0x1000 as HANDLE }
 extern "win64" fn k32_heap_destroy(_h: HANDLE) -> BOOL { TRUE }
-extern "win64" fn k32_get_locale_info_ex(_name: LPCWSTR, _ty: u32, buf: *mut u16, cch: i32) -> i32 {
-    let s: Vec<u16> = "1\0".encode_utf16().collect();
-    if !buf.is_null() && cch > 0 { unsafe { for i in 0..cch as usize { *buf.add(i) = 0; } *buf = b'1' as u16; } }
-    s.len() as i32
+extern "win64" fn k32_get_locale_info_ex(_name: LPCWSTR, ty: u32, buf: *mut u16, cch: i32) -> i32 {
+    // LOCALE_* constants used by .NET / CoreCLR globalization
+    let val: &str = match ty {
+        0x5c /* LOCALE_SNAME */ | 0x02 /* LOCALE_SLANGUAGE */ => "en-US",
+        0x59 /* LOCALE_SISO639LANGNAME */ => "en",
+        0x5a /* LOCALE_SISO3166CTRYNAME */ => "US",
+        0x0e /* LOCALE_SLIST */ => ",",
+        0x0d /* LOCALE_SDECIMAL */ => ".",
+        0x0f /* LOCALE_SGROUPING */ => "3;0",
+        0x10 /* LOCALE_IDIGITS */ => "2",
+        0x11 /* LOCALE_ILZERO */ => "1",
+        0x12 /* LOCALE_SNATIVEDIGITS */ => "0123456789",
+        0x14 /* LOCALE_SCURRENCY */ => "$",
+        0x16 /* LOCALE_IDIGITSUBSTITUTION */ => "1",
+        0x1004 /* LOCALE_IDEFAULTANSICODEPAGE */ => "1252",
+        0x1003 /* LOCALE_IDEFAULTCODEPAGE */ => "437",
+        0x1a /* LOCALE_SDATE */ => "/",
+        0x1d /* LOCALE_STIME */ => ":",
+        0x1f /* LOCALE_STHOUSAND */ => ",",
+        0x23 /* LOCALE_SINTLSYMBOL */ => "USD",
+        0x28 /* LOCALE_ICURRDIGITS */ => "2",
+        0x0a /* LOCALE_IDEFAULTLANGUAGE */ => "en-US",
+        _ => "1",
+    };
+    let w: Vec<u16> = val.encode_utf16().chain(core::iter::once(0)).collect();
+    if buf.is_null() || cch == 0 { return w.len() as i32; }
+    let n = w.len().min(cch as usize);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); }
+    n as i32
 }
 extern "win64" fn k32_get_locale_info_a(_locale: u32, _ty: u32, buf: *mut u8, cch: i32) -> i32 {
     if !buf.is_null() && cch > 0 { unsafe { for i in 0..cch as usize { *buf.add(i) = 0; } *buf = b'1'; } }
@@ -1574,6 +1608,40 @@ extern "win64" fn k32_queue_user_apc(_t: HANDLE, _f: usize, _p: *mut c_void) -> 
 extern "win64" fn k32_ro_initialize(_t: u32) -> i32 { 0 }
 extern "win64" fn k32_ro_uninitialize() {}
 extern "win64" fn k32_set_thread_error_mode(_mode: u32, old: *mut u32) -> BOOL { if !old.is_null() { unsafe { *old = 0; } } TRUE }
+extern "win64" fn k32_get_current_package_id(_len: *mut u32, _buf: *mut u8) -> i32 { 15700 /* APPMODEL_ERROR_NO_PACKAGE */ }
+#[no_mangle]
+pub extern "win64" fn k32_dump_missing_imports() {}
+extern "win64" fn k32_get_system_time_precise_as_file_time(lp: *mut u64) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ft = (d.as_secs() + 11644473600) * 10_000_000 + (d.subsec_nanos() as u64 / 100);
+    if !lp.is_null() { unsafe { *lp = ft; } }
+}
+extern "win64" fn k32_get_temp_path2_w(buf: *mut u16, size: u32) -> u32 {
+    let s: Vec<u16> = "C:\\tmp\\".encode_utf16().collect();
+    if buf.is_null() || size == 0 { return s.len() as u32 + 1; }
+    let n = s.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as u32
+}
+extern "win64" fn k32_initialize_context2(_ctx: *mut c_void, _flags: u32, _buf: *mut c_void, _size: usize) -> BOOL { TRUE }
+extern "win64" fn k32_rtl_dll_shutdown_in_progress() -> u8 { 0 }
+extern "win64" fn k32_queue_user_apc2(_t: HANDLE, _f: usize, _p: *mut c_void, _flags: u32) -> BOOL { TRUE }
+extern "win64" fn k32_set_thread_description(_t: HANDLE, _d: *const u16) -> i32 { 0 }
+extern "win64" fn k32_event_set_information(_reg: *mut c_void, _cls: i32, _info: *mut c_void, _len: u32) -> u32 { 0 }
+extern "win64" fn k32_get_user_preferred_ui_languages(_flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {
+    // BOOL GetUserPreferredUILanguages(DWORD flags, PULONG num, PWSTR buffer, PULONG size)
+    let lang: Vec<u16> = "en-US\0en\0".encode_utf16().collect();
+    if !num.is_null() { unsafe { *num = 2; } }
+    if buf.is_null() || size.is_null() {
+        if !size.is_null() { unsafe { *size = lang.len() as u32; } }
+        return TRUE;
+    }
+    let cap = unsafe { *size } as usize;
+    if cap < lang.len() { unsafe { *size = lang.len() as u32; } return FALSE; }
+    unsafe { core::ptr::copy_nonoverlapping(lang.as_ptr(), buf, lang.len()); *size = lang.len() as u32; }
+    TRUE
+}
 extern "win64" fn k32_virtual_alloc_ex_numa(_p: HANDLE, addr: *mut c_void, size: usize, _t: u32, _pr: u32, _node: u32) -> *mut c_void {
     unsafe { libc_mmap(addr as *mut u8, (size + 0xfff) & !0xfff, 3, 0x22, -1, 0) as *mut c_void }
 }
@@ -1620,7 +1688,16 @@ extern "win64" fn k32_rtl_unwind(_end_frame: *mut c_void, _target_ip: *mut c_voi
     // Legacy RtlUnwind: jump to target if provided, else return.
     if !_target_ip.is_null() { unsafe { let f: extern "win64" fn() = core::mem::transmute(_target_ip as usize); f(); } }
 }
-extern "win64" fn k32_rtl_install_function_table_callback(_base: u64, _end: u32, _cb: usize, _ctx: *mut c_void, _out: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_rtl_install_function_table_callback(table_id: u64, base: u64, length: u32, cb: usize, _ctx: *mut c_void, _dll: *mut c_void) -> BOOL {
+    // WINAPI RtlInstallFunctionTableCallback(TableIdentifier, BaseAddress,
+    // Length, Callback, Context, OutOfProcessCallbackDll).  TableIdentifier is
+    // BaseAddress | flags; Length is the byte length of the code range.
+    let base = if base != 0 { base } else { table_id & !0x7 };
+    if base > 0x10000 && length > 0 {
+        seh::install_function_table_callback(base, base + length as u64, cb, _ctx as u64);
+    }
+    TRUE
+}
 extern "win64" fn k32_wer_register_runtime_exception_module(_a: usize, _b: *mut c_void) -> BOOL { TRUE }
 extern "win64" fn k32_get_file_version_info_size_ex_w(_flags: u32, f: LPCWSTR, h: *mut u32) -> u32 {
     crate::shell::version_get_size_w(f, h)

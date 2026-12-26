@@ -199,6 +199,130 @@ extern "win64" fn k32_get_command_line_a() -> LPSTR {
 
 // ---- module / proc lookup ---------------------------------------------------
 
+// ---- ICU (libicu* native) Win64 -> SysV thunk bridge ----------------------
+// CoreCLR on Windows imports globalization functions from icu.dll using the
+// Microsoft x64 calling convention.  On Linux the same APIs live in
+// libicuuc/libicui18n with the System V AMD64 ABI, so GetProcAddress returns
+// small generated thunks that shuffle the argument registers and jump to the
+// host function.
+#[repr(C)]
+struct IcuThunk { target: usize, code: usize }
+static mut ICU_THUNKS: Option<Vec<IcuThunk>> = None;
+static mut ICU_CODE: *mut u8 = core::ptr::null_mut();
+static mut ICU_NEXT: usize = 0;
+
+#[unsafe(naked)]
+unsafe extern "win64" fn icu_abi_trampoline() {
+    // Win64 -> SysV AMD64 bridge.  Preserves all Win64 nonvolatile state
+    // (rdi, rsi, xmm6-xmm15) and shifts stack arguments (arg7+ at Win64
+    // rsp+0x38) to the SysV positions before calling the host function in r11.
+    core::arch::naked_asm!(
+        "sub rsp, 0x118",
+        "mov [rsp + 0x40], rdi",
+        "mov [rsp + 0x48], rsi",
+        "movdqu [rsp + 0x50], xmm6",
+        "movdqu [rsp + 0x60], xmm7",
+        "movdqu [rsp + 0x70], xmm8",
+        "movdqu [rsp + 0x80], xmm9",
+        "movdqu [rsp + 0x90], xmm10",
+        "movdqu [rsp + 0xa0], xmm11",
+        "movdqu [rsp + 0xb0], xmm12",
+        "movdqu [rsp + 0xc0], xmm13",
+        "movdqu [rsp + 0xd0], xmm14",
+        "movdqu [rsp + 0xe0], xmm15",
+        // SysV stack args 7..10 from Win64 stack args (old rsp+0x38..).
+        "mov rax, [rsp + 0x150]",
+        "mov [rsp + 0x00], rax",
+        "mov rax, [rsp + 0x158]",
+        "mov [rsp + 0x08], rax",
+        "mov rax, [rsp + 0x160]",
+        "mov [rsp + 0x10], rax",
+        "mov rax, [rsp + 0x168]",
+        "mov [rsp + 0x18], rax",
+        // Register args: Win64 rcx,rdx,r8,r9 -> SysV rdi,rsi,rdx,rcx.
+        "mov rdi, rcx",
+        "mov rsi, rdx",
+        "mov rdx, r8",
+        "mov rcx, r9",
+        "mov r8, [rsp + 0x140]",
+        "mov r9, [rsp + 0x148]",
+        "call r11",
+        "mov rdi, [rsp + 0x40]",
+        "mov rsi, [rsp + 0x48]",
+        "movdqu xmm6, [rsp + 0x50]",
+        "movdqu xmm7, [rsp + 0x60]",
+        "movdqu xmm8, [rsp + 0x70]",
+        "movdqu xmm9, [rsp + 0x80]",
+        "movdqu xmm10, [rsp + 0x90]",
+        "movdqu xmm11, [rsp + 0xa0]",
+        "movdqu xmm12, [rsp + 0xb0]",
+        "movdqu xmm13, [rsp + 0xc0]",
+        "movdqu xmm14, [rsp + 0xd0]",
+        "movdqu xmm15, [rsp + 0xe0]",
+        "add rsp, 0x118",
+        "ret",
+    );
+}
+
+fn icu_make_thunk(target: usize) -> usize {
+    unsafe {
+        if ICU_CODE.is_null() {
+            extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+            let p = mmap(core::ptr::null_mut(), 0x10000, 7, 0x22, -1, 0);
+            if p == !0usize as *mut u8 || p.is_null() { return 0; }
+            ICU_CODE = p;
+            ICU_THUNKS = Some(Vec::new());
+        }
+        if let Some(v) = ICU_THUNKS.as_ref() {
+            if let Some(t) = v.iter().find(|t| t.target == target) { return t.code; }
+        }
+        if ICU_NEXT + 32 > 0x10000 { return 0; }
+        let code = ICU_CODE.add(ICU_NEXT);
+        ICU_NEXT += 32;
+        // mov r11, imm64 ; mov rax, imm64(common) ; jmp rax
+        *code.add(0) = 0x49; *code.add(1) = 0xbb;
+        core::ptr::write_unaligned(code.add(2) as *mut u64, target as u64);
+        *code.add(10) = 0x48; *code.add(11) = 0xb8;
+        core::ptr::write_unaligned(code.add(12) as *mut u64, icu_abi_trampoline as usize as u64);
+        *code.add(20) = 0xff; *code.add(21) = 0xe0;
+        let addr = code as usize;
+        if let Some(v) = ICU_THUNKS.as_mut() { v.push(IcuThunk { target, code: addr }); }
+        addr
+    }
+}
+
+extern "C" { fn dlopen(filename: *const i8, flag: i32) -> *mut c_void; fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void; }
+
+static mut ICU_HANDLES: Option<Vec<*mut c_void>> = None;
+fn icu_lookup(name: &str) -> Option<usize> {
+    unsafe {
+        if ICU_HANDLES.is_none() {
+            let mut v = Vec::new();
+            for lib in ["libicuuc.so.78", "libicui18n.so.78", "libicutu.so.78", "libicudata.so.78",
+                        "libicuuc.so", "libicui18n.so", "libicuuc.so.72", "libicui18n.so.72",
+                        "libicuuc.so.74", "libicui18n.so.74"] {
+                let mut c = lib.as_bytes().to_vec(); c.push(0);
+                let h = dlopen(c.as_ptr() as *const i8, 2 /* RTLD_NOW */);
+                if !h.is_null() { v.push(h); }
+            }
+            ICU_HANDLES = Some(v);
+        }
+        let hs = ICU_HANDLES.as_ref().unwrap();
+        let mut cands = vec![name.to_string()];
+        for ver in (50..=90).rev() {
+            cands.push(format!("{name}_{ver}"));
+        }
+        for cand in &cands {
+            let mut c = cand.as_bytes().to_vec(); c.push(0);
+            for &h in hs {
+                let p = dlsym(h, c.as_ptr() as *const i8);
+                if !p.is_null() { return Some(p as usize); }
+            }
+        }
+        None
+    }
+}
+
 extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -> LPVOID {
     // GetProcAddress takes either a string pointer or an ordinal in the low
     // 16 bits of the pointer value (HIWORD == 0).
@@ -212,6 +336,16 @@ extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -
     }
     let h = hmodule as usize as u64;
     let name = unsafe { cstr_to_string(lp_proc_name) };
+    if h == ICU_FAKE_BASE {
+        if let Some(t) = icu_lookup(&name) {
+            let code = icu_make_thunk(t);
+            if code != 0 { return code as LPVOID; }
+            set_last_error(ERROR_PROC_NOT_FOUND);
+            return core::ptr::null_mut();
+        }
+        set_last_error(ERROR_PROC_NOT_FOUND);
+        return core::ptr::null_mut();
+    }
     // Real DLL export, then built-in tables.
     if hmodule.is_null() {
         // NULL means the main executable module.
@@ -221,6 +355,8 @@ extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -
         return a as LPVOID;
     }
     if let Some(a) = lookup_kernel32(&name) { return a as LPVOID; }
+    // kernel32-extra surface (also reachable via api-ms-win-core-* sets).
+    if let Some(a) = windulator_win32::kernel32_extra_table().get(&name) { return *a as LPVOID; }
     if let Some(a) = windulator_msvcrt::symbol_table().get(&name) { return *a as LPVOID; }
     for (_dll, tbl) in windulator_win32::symbol_tables() {
         if let Some(a) = tbl.get(&name) { return *a as LPVOID; }
@@ -247,10 +383,58 @@ extern "win64" fn k32_tls_get_value(index: DWORD) -> LPVOID { windulator_win32::
 extern "win64" fn k32_tls_set_value(index: DWORD, val: LPVOID) -> BOOL { windulator_win32::seh::crt_tls_set_value(index, val) }
 extern "win64" fn k32_tls_free(index: DWORD) -> BOOL { windulator_win32::seh::crt_tls_free(index) }
 
-// ---- critical sections (single-threaded: no-op that records value) ---------
-extern "win64" fn k32_enter_cs(cs: *mut c_void) -> () { if !cs.is_null() { unsafe { *(cs as *mut i32) = 1; } } }
-extern "win64" fn k32_leave_cs(cs: *mut c_void) -> () { if !cs.is_null() { unsafe { *(cs as *mut i32) = 0; } } }
-extern "win64" fn k32_init_cs(cs: *mut c_void) -> () { if !cs.is_null() { unsafe { *(cs as *mut i32) = 0; } } }
+// ---- critical sections / SRW locks / condition variables -------------------
+// Real blocking synchronization primitives.  State lives in the caller's
+// structure (opaque to callers), and blocking parks on a global notification
+// hub so CoreCLR's GC/threadpool/JIT threads can synchronize correctly.
+fn current_tid() -> u32 {
+    extern "C" { fn gettid() -> i32; }
+    unsafe { gettid() as u32 }
+}
+fn spin_until<F: Fn() -> bool>(mut f: F) {
+    let mut spins = 0u32;
+    loop {
+        if f() { return; }
+        spins = spins.wrapping_add(1);
+        if spins < 400 { std::thread::yield_now(); }
+        else { wait_notified(std::time::Duration::from_millis(20), false); spins = 0; }
+    }
+}
+extern "win64" fn k32_enter_cs(cs: *mut c_void) -> () {
+    if cs.is_null() { return; }
+    let tid = current_tid();
+    let owner = unsafe { cs.add(16) as *mut u32 };
+    loop {
+        let cur = unsafe { core::ptr::read_volatile(owner) };
+        if cur == tid {
+            unsafe { let rc = cs.add(12) as *mut u32; *rc = *rc + 1; }
+            return;
+        }
+        if cur == 0 && unsafe { core::sync::atomic::AtomicU32::from_ptr(owner).compare_exchange(0, tid, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() } {
+            unsafe { let rc = cs.add(12) as *mut u32; *rc = 1; }
+            return;
+        }
+        spin_until(|| unsafe { core::ptr::read_volatile(owner) == 0 });
+    }
+}
+extern "win64" fn k32_leave_cs(cs: *mut c_void) -> () {
+    if cs.is_null() { return; }
+    let rc = unsafe { cs.add(12) as *mut u32 };
+    let r = unsafe { *rc };
+    if r > 1 { unsafe { *rc = r - 1; } return; }
+    unsafe {
+        *rc = 0;
+        core::ptr::write_volatile(cs.add(16) as *mut u32, 0);
+    }
+    notify_waiters();
+}
+extern "win64" fn k32_init_cs(cs: *mut c_void) -> () {
+    if !cs.is_null() {
+        unsafe {
+            for off in [8usize, 12, 16] { core::ptr::write_volatile(cs.add(off) as *mut u32, 0); }
+        }
+    }
+}
 extern "win64" fn k32_delete_cs(cs: *mut c_void) -> () { let _ = cs; }
 extern "win64" fn k32_sleep(ms: DWORD) -> () { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
 extern "win64" fn k32_set_uef(f: *mut c_void) -> *mut c_void { let _ = f; core::ptr::null_mut() }
@@ -381,7 +565,14 @@ fn module_path_for(h: HMODULE) -> String {
     } else {
         windulator_win32::dllmgr::find_module_by_base(h as u64).map(|m| m.path).unwrap_or_else(|| "app.exe".into())
     };
-    p.replace('/', "\\")
+    let mut s = p.replace('/', "\\");
+    if s.starts_with('\\') {
+        // POSIX-rooted host paths are presented as an absolute C: drive path.
+        s.insert_str(0, "C:");
+    } else if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+        // already drive-qualified
+    }
+    s
 }
 extern "win64" fn k32_get_module_file_name_a(h: HMODULE, buf: LPSTR, size: DWORD) -> DWORD {
     if buf.is_null() || size == 0 { return 0; }
@@ -538,32 +729,136 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     }
     TRUE
 }
-extern "win64" fn k32_acquire_srw_exclusive(_lock: *mut c_void) {}
-extern "win64" fn k32_release_srw_exclusive(_lock: *mut c_void) {}
-extern "win64" fn k32_acquire_srw_shared(_lock: *mut c_void) {}
-extern "win64" fn k32_release_srw_shared(_lock: *mut c_void) {}
-extern "win64" fn k32_try_acquire_srw_exclusive(_lock: *mut c_void) -> u8 { 1 }
-extern "win64" fn k32_initialize_srw_lock(_lock: *mut c_void) {}
-extern "win64" fn k32_init_once_begin(_init: *mut c_void) -> BOOL { TRUE }
-extern "win64" fn k32_init_once_complete(_init: *mut c_void, _ctx: *mut c_void, _cb: usize) {}
-extern "win64" fn k32_init_once_execute_once(_init: *mut c_void, cb: extern "win64" fn(*mut c_void, *mut c_void) -> BOOL, ctx: *mut c_void, param: *mut c_void) -> BOOL {
+// SRWLOCK is a single pointer-sized word.  Encoding: 0 = free, 1 = exclusive,
+// 0x8000_0000 + n = n shared readers.
+const SRW_SHARED: u32 = 0x8000_0000;
+fn srw_at(lock: *mut c_void) -> &'static core::sync::atomic::AtomicU32 {
+    unsafe { core::sync::atomic::AtomicU32::from_ptr(lock as *mut u32) }
+}
+extern "win64" fn k32_acquire_srw_exclusive(lock: *mut c_void) {
+    if lock.is_null() { return; }
+    let a = srw_at(lock);
+    loop {
+        if a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() { return; }
+        wait_notified(std::time::Duration::from_millis(20), false);
+    }
+}
+extern "win64" fn k32_try_acquire_srw_exclusive(lock: *mut c_void) -> u8 {
+    if lock.is_null() { return 1; }
+    if srw_at(lock).compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() { 1 } else { 0 }
+}
+extern "win64" fn k32_release_srw_exclusive(lock: *mut c_void) {
+    if lock.is_null() { return; }
+    srw_at(lock).store(0, core::sync::atomic::Ordering::Release);
+    notify_waiters();
+}
+extern "win64" fn k32_acquire_srw_shared(lock: *mut c_void) {
+    if lock.is_null() { return; }
+    let a = srw_at(lock);
+    loop {
+        let cur = a.load(core::sync::atomic::Ordering::Acquire);
+        if cur != 1 {
+            let nv = if cur == 0 { SRW_SHARED + 1 } else { cur + 1 };
+            if a.compare_exchange(cur, nv, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() { return; }
+        }
+        wait_notified(std::time::Duration::from_millis(20), false);
+    }
+}
+extern "win64" fn k32_release_srw_shared(lock: *mut c_void) {
+    if lock.is_null() { return; }
+    let a = srw_at(lock);
+    let mut cur = a.load(core::sync::atomic::Ordering::Acquire);
+    loop {
+        let nv = if cur <= SRW_SHARED + 1 { 0 } else { cur - 1 };
+        match a.compare_exchange_weak(cur, nv, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire) {
+            Ok(_) => break,
+            Err(c) => cur = c,
+        }
+    }
+    notify_waiters();
+}
+extern "win64" fn k32_initialize_srw_lock(lock: *mut c_void) { if !lock.is_null() { srw_at(lock).store(0, core::sync::atomic::Ordering::Release); } }
+// INIT_ONCE: first word 0=uninit, 1=running, 2=done.
+extern "win64" fn k32_init_once_begin(init: *mut c_void) -> BOOL {
+    if init.is_null() { return TRUE; }
+    let a = unsafe { core::sync::atomic::AtomicU32::from_ptr(init as *mut u32) };
+    if a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() { return TRUE; }
+    spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) == 2);
+    FALSE
+}
+extern "win64" fn k32_init_once_complete(init: *mut c_void, _ctx: *mut c_void, _cb: usize) {
+    if init.is_null() { return; }
+    let a = unsafe { core::sync::atomic::AtomicU32::from_ptr(init as *mut u32) };
+    a.store(2, core::sync::atomic::Ordering::Release);
+    notify_waiters();
+}
+extern "win64" fn k32_init_once_execute_once(init: *mut c_void, cb: extern "win64" fn(*mut c_void, *mut c_void) -> BOOL, ctx: *mut c_void, param: *mut c_void) -> BOOL {
     let _ = param;
-    unsafe { cb(_init, ctx) }
+    if init.is_null() { return unsafe { cb(init, ctx) }; }
+    let a = unsafe { core::sync::atomic::AtomicU32::from_ptr(init as *mut u32) };
+    let cur = a.load(core::sync::atomic::Ordering::Acquire);
+    if cur == 2 { return FALSE; }
+    if cur == 0 && a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() {
+        let rc = unsafe { cb(init, ctx) };
+        a.store(2, core::sync::atomic::Ordering::Release);
+        notify_waiters();
+        return if rc != 0 { 1 } else { 0 };
+    }
+    spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) == 2);
+    1
 }
 extern "win64" fn k32_init_cs_ex(cs: *mut c_void, _spin: DWORD, _flags: DWORD) -> BOOL { k32_init_cs(cs); TRUE }
 extern "win64" fn k32_init_cs_and_spin(cs: *mut c_void, _spin: DWORD) -> BOOL { k32_init_cs(cs); TRUE }
 extern "win64" fn k32_sleep_ex(ms: DWORD, _alertable: BOOL) -> DWORD { k32_sleep(ms); 0 }
 extern "win64" fn k32_initialize_condition_variable(cv: *mut c_void) { if !cv.is_null() { unsafe { *(cv as *mut u64) = 0; } } }
-extern "win64" fn k32_sleep_condition_variable_cs(cv: *mut c_void, cs: *mut c_void, _timeout: DWORD) -> BOOL {
-    if !cv.is_null() { k32_leave_cs(cs); k32_enter_cs(cs); }
+extern "win64" fn k32_sleep_condition_variable_cs(cv: *mut c_void, cs: *mut c_void, timeout: DWORD) -> BOOL {
+    if cv.is_null() { return TRUE; }
+    let gen_before = { let hub = wait_hub(); *hub.0.lock().unwrap() };
+    k32_leave_cs(cs);
+    // Wait for a wake notification or the timeout.
+    let deadline = if timeout == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64)) };
+    let hub = wait_hub();
+    let mut g = hub.0.lock().unwrap();
+    loop {
+        if *g != gen_before { break; }
+        match deadline {
+            Some(d) => {
+                let now = std::time::Instant::now();
+                if now >= d { break; }
+                let (ng, _) = hub.1.wait_timeout(g, d - now).unwrap();
+                g = ng;
+            }
+            None => { g = hub.1.wait(g).unwrap(); }
+        }
+    }
+    drop(g);
+    k32_enter_cs(cs);
     TRUE
 }
-extern "win64" fn k32_wake_condition_variable(_cv: *mut c_void) {}
-extern "win64" fn k32_wake_all_condition_variable(_cv: *mut c_void) {}
+extern "win64" fn k32_wake_condition_variable(_cv: *mut c_void) { notify_waiters(); }
+extern "win64" fn k32_wake_all_condition_variable(_cv: *mut c_void) { notify_waiters(); }
 extern "win64" fn k32_sleep_condition_variable_srw(cv: *mut c_void, srw: *mut c_void, timeout: DWORD, flags: DWORD) -> BOOL {
-    // Release the SRW lock around the sleep, like SleepConditionVariableCS.
-    let _ = (cv, timeout, flags);
-    if !srw.is_null() { k32_release_srw_exclusive(srw); std::thread::yield_now(); k32_acquire_srw_exclusive(srw); }
+    if cv.is_null() { return TRUE; }
+    let _ = flags;
+    let gen_before = { let hub = wait_hub(); *hub.0.lock().unwrap() };
+    k32_release_srw_exclusive(srw);
+    let deadline = if timeout == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64)) };
+    let hub = wait_hub();
+    let mut g = hub.0.lock().unwrap();
+    loop {
+        if *g != gen_before { break; }
+        match deadline {
+            Some(d) => {
+                let now = std::time::Instant::now();
+                if now >= d { break; }
+                let (ng, _) = hub.1.wait_timeout(g, d - now).unwrap();
+                g = ng;
+            }
+            None => { g = hub.1.wait(g).unwrap(); }
+        }
+    }
+    drop(g);
+    k32_acquire_srw_exclusive(srw);
     TRUE
 }
 extern "win64" fn k32_interlocked_flush_slist(head: *mut c_void) -> *mut c_void {
@@ -1076,6 +1371,21 @@ fn win_prot_to_host(prot: DWORD) -> i32 {
     }
 }
 extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; fn munmap(a: *mut u8, l: usize) -> i32; }
+/// Allocate a mapping whose base is 64KB aligned, like Windows VirtualAlloc
+/// (allocation granularity).  CoreCLR's GC derives segment descriptors from
+/// `addr & ~0xffff`, so non-aligned bases corrupt its lookups.
+fn mmap_aligned_zero(sz: usize, prot: i32, map_prot: i32) -> *mut u8 {
+    let total = sz + 0x10000;
+    let raw = unsafe { mmap(core::ptr::null_mut(), total, map_prot, 0x22, -1, 0) };
+    if raw == !0usize as *mut u8 || raw.is_null() { return core::ptr::null_mut(); }
+    let base = (raw as usize + 0xffff) & !0xffffusize;
+    let head = base - raw as usize;
+    let tail = total - head - sz;
+    if head > 0 { unsafe { munmap(raw, head); } }
+    if tail > 0 { unsafe { munmap((base + sz) as *mut u8, tail); } }
+    if prot != 3 { unsafe { mprotect(base as *mut u8, sz, prot); } }
+    base as *mut u8
+}
 extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWORD, protect: DWORD) -> LPVOID {
     let sz = (size + 0xfff) & !0xfff;
     if sz == 0 { set_last_error(87); return core::ptr::null_mut(); }
@@ -1131,8 +1441,8 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
             if p == !0usize as *mut u8 { set_last_error(487); return core::ptr::null_mut(); }
             p
         } else {
-            let p = unsafe { mmap(core::ptr::null_mut(), sz, 3, 0x22 | 0x4000 /* MAP_NORESERVE */, -1, 0) };
-            if p == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
+            let p = mmap_aligned_zero(sz, if want_commit { host_prot } else { 3 }, 0x22 | 0x4000 /* MAP_NORESERVE */);
+            if p.is_null() { set_last_error(8); return core::ptr::null_mut(); }
             p
         };
         res.push((base as usize, sz));
@@ -1140,9 +1450,9 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         base as LPVOID
     } else if want_commit {
         if req == 0 {
-            // MEM_COMMIT without an address: let the host pick a range.
-            let p = unsafe { mmap(core::ptr::null_mut(), sz, host_prot, 0x22, -1, 0) };
-            if p == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
+            // MEM_COMMIT without an address: pick a 64KB-aligned range.
+            let p = mmap_aligned_zero(sz, host_prot, 0x22);
+            if p.is_null() { set_last_error(8); return core::ptr::null_mut(); }
             return p as LPVOID;
         }
         // If the range is inside a reservation we own, back the pages (lazy
@@ -1178,10 +1488,13 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         p as LPVOID
     } else {
         // No flags: plain Private mapping (Windows treats 0 as MEM_COMMIT).
-        let p = if req != 0 {
-            unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x100000, -1, 0) }
-        } else { unsafe { mmap(core::ptr::null_mut(), sz, host_prot, 0x22, -1, 0) } };
-        if p == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
+        if req != 0 {
+            let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x100000, -1, 0) };
+            if p == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
+            return p as LPVOID;
+        }
+        let p = mmap_aligned_zero(sz, host_prot, 0x22);
+        if p.is_null() { set_last_error(8); return core::ptr::null_mut(); }
         p as LPVOID
     }
 }
@@ -1697,10 +2010,12 @@ fn k32_load_library_w_str(n: &str) -> HMODULE {
     }
 }
 static mut WINDULATOR_MODULE_CACHE: Option<Map2<String, u64>> = None;
+pub const ICU_FAKE_BASE: u64 = 0x7ff8_0003_0000;
 fn synthetic_base(name: &str) -> u64 {
     match name {
         "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" => 0x7ff800000000,
         "msvcrt.dll" | "ucrtbase.dll" => 0x7ff800010000,
+        n if n == "icu.dll" || n.starts_with("icu") && n.ends_with(".dll") || n == "icu" => ICU_FAKE_BASE,
         _ => 0x7ff800020000,
     }
 }
@@ -2532,7 +2847,16 @@ extern "win64" fn k32_get_environ_w(name: LPCWSTR, buf: LPWSTR, size: DWORD) -> 
 
 
 extern "win64" fn k32_load_library_ex_a(name: LPCSTR, _h: HANDLE, _flags: DWORD) -> HMODULE { k32_load_library_a(name) }
-extern "win64" fn k32_load_library_ex_w(name: LPCWSTR, _h: HANDLE, _flags: DWORD) -> HMODULE { k32_load_library_w(name) }
+extern "win64" fn k32_load_library_ex_w(name: LPCWSTR, _h: HANDLE, flags: DWORD) -> HMODULE {
+    if name.is_null() { return 0x140000000 as HMODULE; }
+    let n = unsafe { wstr_to_string(name) };
+    if flags & 0x2 != 0 { // LOAD_LIBRARY_AS_DATAFILE / LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+        if let Some(m) = windulator_win32::dllmgr::load_library_as_data(&n) { return m.base as HMODULE; }
+        set_last_error(ERROR_MOD_NOT_FOUND);
+        return core::ptr::null_mut();
+    }
+    k32_load_library_w_str(&n)
+}
 extern "win64" fn k32_get_system_directory_a(buf: LPSTR, size: UINT) -> UINT {
     let s = b"C:\\Windows\\System32";
     if buf.is_null() || size as usize <= s.len() { return (s.len() + 1) as UINT; }

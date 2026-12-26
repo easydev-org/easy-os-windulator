@@ -347,7 +347,9 @@ pub fn map_image_with<H: Host>(host: &mut H, file: &[u8], pe: &Pe) -> Result<Map
         protected.push((s.virtual_address, s.virtual_size.max(s.size_of_raw_data), prot_for(s.characteristics)));
     }
     if slide != 0 {
-        if !pe.has_reloc_dir { return Err("image not at preferred base and has no relocations".into()); }
+        // Images without a relocation directory (e.g. IL-only managed
+        // assemblies) are mapped at any free base without fixups, like the
+        // Windows loader does; only apply relocations when present.
         for r in &pe.relocs {
             let off = rva_to_off(pe, r.rva).ok_or("bad reloc rva")?;
             match r.typ {

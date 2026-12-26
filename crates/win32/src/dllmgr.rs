@@ -316,14 +316,28 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
     // Full / relative path given: try it directly (Win32 backslash paths,
     // leading "\" from a Windows-style root like "\tmp\...", or a host path).
     let path = {
-        let direct = name.replace('\\', "/");
+        // Normalize Win32 paths: drive-qualified ("C:\\tmp\\x.dll"), POSIX-rooted
+        // ("\\tmp\\x.dll") and host ("/tmp/x.dll") forms all locate the same file.
+        let mut w = name.to_string();
+        let bytes = w.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            w = w[2..].to_string();
+        }
+        let direct = w.replace('\\', "/");
         let cand = if direct.starts_with('/') { direct.clone() } else { format!("/{direct}") };
         if std::path::Path::new(&direct).is_file() { direct }
         else if std::path::Path::new(&cand).is_file() { cand }
         else { locate_dll(&lower)? }
     };
     let file = std::fs::read(&path).ok()?;
-    let pe = windulator_loader::parse(&file).ok()?;
+    let pe = match windulator_loader::parse(&file) {
+        Ok(p) => p,
+        Err(_) => {
+            // Managed assemblies are often IL-only PE32 (x86) images: map them
+            // flat as data (headers + sections) for metadata reading.
+            return map_flat_pe(&file, &path, &lower);
+        }
+    };
     // Map the DLL with a resolver that can recursively load other real DLLs.
     let img = windulator_loader::map_image(&file, &pe, |dll, sym, ord, by_ord| {
         let base_addr = {
@@ -360,6 +374,108 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
 
 /// Free a loaded module (we keep the mapping until process exit, like
 /// Windows refcounted modules; FreeLibrary just drops the reference).
+/// Map an arbitrary PE image (including IL-only PE32 managed assemblies) flat
+/// at a free address: copy headers and each section at its RVA.  No imports,
+/// relocations or DllMain are processed.
+fn map_flat_pe(file: &[u8], path: &str, lower: &str) -> Option<ModuleInfo> {
+    if file.len() < 0x40 || &file[0..2] != b"MZ" { return None; }
+    let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().ok()?) as usize;
+    if e_lfanew + 24 > file.len() || &file[e_lfanew..e_lfanew + 4] != b"PE\0\0" { return None; }
+    let coff = e_lfanew + 4;
+    let nsec = u16::from_le_bytes(file[coff + 2..coff + 4].try_into().ok()?) as usize;
+    let optsz = u16::from_le_bytes(file[coff + 16..coff + 18].try_into().ok()?) as usize;
+    let opt = coff + 20;
+    let magic = u16::from_le_bytes(file[opt..opt + 2].try_into().ok()?);
+    let (size_of_image, size_of_headers) = if magic == 0x20b {
+        (u32::from_le_bytes(file[opt + 56..opt + 60].try_into().ok()?),
+         u32::from_le_bytes(file[opt + 60..opt + 64].try_into().ok()?))
+    } else if magic == 0x10b {
+        (u32::from_le_bytes(file[opt + 56..opt + 60].try_into().ok()?),
+         u32::from_le_bytes(file[opt + 60..opt + 64].try_into().ok()?))
+    } else { return None; };
+    let size = (size_of_image as usize + 0xfff) & !0xfff;
+    extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+    let p = unsafe { mmap(core::ptr::null_mut(), size, 3, 0x22, -1, 0) };
+    if p == !0usize as *mut u8 || p.is_null() { return None; }
+    let base = p as u64;
+    let hdr = (size_of_headers as usize).min(file.len()).min(size);
+    unsafe { core::ptr::copy_nonoverlapping(file.as_ptr(), p, hdr); }
+    let sec_table = opt + optsz;
+    for i in 0..nsec {
+        let o = sec_table + i * 40;
+        if o + 40 > file.len() { break; }
+        let vsz = u32::from_le_bytes(file[o + 8..o + 12].try_into().ok()?) as usize;
+        let va = u32::from_le_bytes(file[o + 12..o + 16].try_into().ok()?) as usize;
+        let raw = u32::from_le_bytes(file[o + 16..o + 20].try_into().ok()?) as usize;
+        let ptr = u32::from_le_bytes(file[o + 20..o + 24].try_into().ok()?) as usize;
+        let len = raw.min(vsz.max(raw)).min(file.len().saturating_sub(ptr));
+        if len > 0 && va + len <= size {
+            unsafe { core::ptr::copy_nonoverlapping(file.as_ptr().add(ptr), p.add(va), len); }
+        }
+    }
+    let info = ModuleInfo {
+        name: lower.to_string(), path: path.to_string(), base, size: size as u64,
+        entry: 0, exports: HashMap::new(), ordinal_exports: HashMap::new(), is_dll: true,
+    };
+    manager().lock().unwrap().modules.push(info.clone());
+    refresh_peb_ldr();
+    Some(info)
+}
+
+/// Load a PE file as a data file (LOAD_LIBRARY_AS_DATAFILE): map its bytes at a
+/// fresh base without relocations, imports or DllMain.  Used by CoreCLR to read
+/// managed assemblies (which are IL-only, may lack relocations, and share the
+/// host executable's preferred base).
+pub fn load_library_as_data(name: &str) -> Option<ModuleInfo> {
+    let lower = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    let lower = if lower.ends_with(".dll") { lower } else { format!("{lower}.dll") };
+    if let Some(m) = find_module(&lower) { return Some(m); }
+    let mut w = name.to_string();
+    let bytes = w.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() { w = w[2..].to_string(); }
+    let direct = w.replace('\\', "/");
+    let cand = if direct.starts_with('/') { direct.clone() } else { format!("/{direct}") };
+    let path = if std::path::Path::new(&direct).is_file() { direct }
+        else if std::path::Path::new(&cand).is_file() { cand }
+        else {
+            // Resource/satellite DLLs requested by full path (e.g.
+            // C:\...\out\en-US\mscorrc.dll) fall back to the bare file name
+            // searched next to the application (en-US resources are not
+            // shipped, only the neutral mscorrc.dll).
+            let base = lower.clone();
+            if let Some(p) = locate_dll(&base) { p } else { return None; }
+        };
+    let file = std::fs::read(&path).ok()?;
+    let pe = windulator_loader::parse(&file).ok()?;
+    let mut host = DataHost;
+    let img = windulator_loader::map_image_with(&mut host, &file, &pe).ok()?;
+    let info = ModuleInfo {
+        name: lower.clone(), path: path.clone(), base: img.base, size: img.size as u64,
+        entry: 0, exports: HashMap::new(), ordinal_exports: HashMap::new(), is_dll: true,
+    };
+    manager().lock().unwrap().modules.push(info.clone());
+    refresh_peb_ldr();
+    Some(info)
+}
+
+/// Host that maps a PE image at any free address and performs no relocation or
+/// import resolution (data-file semantics).
+struct DataHost;
+impl windulator_loader::Host for DataHost {
+    fn alloc(&mut self, _preferred: u64, len: usize) -> Option<u64> {
+        extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+        let p = unsafe { mmap(core::ptr::null_mut(), len, 3, 0x22, -1, 0) };
+        if p == !0usize as *mut u8 || p.is_null() { None } else { Some(p as u64) }
+    }
+    fn writable(&mut self, addr: u64) -> *mut u8 { addr as *mut u8 }
+    fn protect(&mut self, addr: u64, len: usize, prot: i32) {
+        extern "C" { fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32; }
+        unsafe { mprotect(addr as *mut u8, len, prot); }
+    }
+    fn resolve(&mut self, _dll: &str, _name: Option<&str>, _ord: u16, _by_ord: bool) -> Option<u64> { Some(0) }
+    fn missing(&mut self, _dll: &str, _name: Option<&str>, _ord: u16, _by_ord: bool) -> u64 { 0 }
+}
+
 pub fn free_library(_base: u64) -> bool { true }
 
 fn alloc_stub(label: &str) -> u64 {

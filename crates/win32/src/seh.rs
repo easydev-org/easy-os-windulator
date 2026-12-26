@@ -99,6 +99,16 @@ unsafe impl Send for UnwindInfo {}
 struct ModuleRange { base: u64, code_size: u64, table: u64, count: u32 }
 static MODULES: Mutex<Vec<ModuleRange>> = Mutex::new(Vec::new());
 
+// Dynamic function tables (RtlInstallFunctionTableCallback): used by CoreCLR
+// for JIT-generated code.  The callback returns a pointer to a RUNTIME_FUNCTION
+// for the control PC (or NULL), given (control_pc, context).
+type FuncTableCallback = extern "win64" fn(u64, *mut c_void) -> *const RuntimeFunction;
+static CALLBACKS: Mutex<Vec<(u64, u64, FuncTableCallback, u64)>> = Mutex::new(Vec::new());
+pub fn install_function_table_callback(base: u64, end: u64, cb: usize, ctx: u64) {
+    let f: FuncTableCallback = unsafe { core::mem::transmute(cb) };
+    CALLBACKS.lock().unwrap().push((base, end, f, ctx));
+}
+
 /// Register the main image (or a fitted DLL) and scan its `.pdata` section.
 pub fn register_pe_tables(base: u64, size: u64) {
     {
@@ -155,11 +165,46 @@ fn module_table(pc: u64) -> Option<(u64, *const RuntimeFunction, u32)> {
             return Some((m.base, m.table as *const RuntimeFunction, m.count));
         }
     }
+    drop(g);
+    let cbs = CALLBACKS.lock().unwrap().clone();
+    for (base, end, cb, ctx) in cbs {
+        if pc >= base && pc < end {
+            // Ask the runtime for the function entry covering this PC.
+            let rf = unsafe { cb(pc, ctx as *mut c_void) };
+            if !rf.is_null() {
+                return Some((base, rf, 0));
+            }
+        }
+    }
+    None
+}
+
+/// Dynamic-table lookup: RtlInstallFunctionTableCallback returns a single
+/// RUNTIME_FUNCTION (not a sorted table), so handle it separately.
+fn dynamic_function_entry(pc: u64) -> Option<(u64, *const RuntimeFunction, RuntimeFunction)> {
+    let cbs = CALLBACKS.lock().unwrap().clone();
+    for (base, end, cb, ctx) in cbs {
+        if pc >= base && pc < end {
+            let rf = unsafe { cb(pc, ctx as *mut c_void) };
+            if !rf.is_null() {
+                let e = unsafe { *rf };
+                let rva = pc.wrapping_sub(base) as u32;
+                if rva >= e.begin && rva < e.end { return Some((base, rf, e)); }
+            }
+        }
+    }
     None
 }
 
 fn find_function_entry_ptr(pc: u64) -> Option<(u64, *const RuntimeFunction, RuntimeFunction)> {
     let (base, table, count) = match module_table(pc) { Some(x) => x, None => return None };
+    if count == 0 {
+        // Callback-provided function table entry.
+        let e = unsafe { *table };
+        let rva = pc.wrapping_sub(base) as u32;
+        if rva >= e.begin && rva < e.end { return Some((base, table, e)); }
+        return None;
+    }
     let rva = pc.wrapping_sub(base) as u32;
     let (mut lo, mut hi) = (0usize, count as usize);
     while lo < hi {
@@ -174,6 +219,12 @@ fn find_function_entry_ptr(pc: u64) -> Option<(u64, *const RuntimeFunction, Runt
 
 fn find_function_entry(pc: u64) -> Option<(u64, RuntimeFunction)> {
     let (base, table, count) = match module_table(pc) { Some(x) => x, None => return None };
+    if count == 0 {
+        let e = unsafe { *table };
+        let rva = pc.wrapping_sub(base) as u32;
+        if rva >= e.begin && rva < e.end { return Some((base, e)); }
+        return None;
+    }
     let rva = pc.wrapping_sub(base) as u32;
     let (mut lo, mut hi) = (0usize, count as usize);
     while lo < hi {
@@ -416,6 +467,7 @@ pub extern "win64" fn crt_rtl_lookup_function_entry(pc: u64, _image_base: u64, _
         Some((base, e)) => {
             // Return pointer into the registered table.
             if let Some((_, table, count)) = module_table(pc) {
+                if count == 0 { return table as *mut RuntimeFunction; }
                 let rva = pc.wrapping_sub(base) as u32;
                 let (mut lo, mut hi) = (0usize, count as usize);
                 while lo < hi {
