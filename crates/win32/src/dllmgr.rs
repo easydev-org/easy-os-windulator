@@ -49,6 +49,15 @@ pub fn set_resolver(r: SymbolResolver) {
 
 /// Register the main executable image (already mapped by the runner).
 pub fn register_main_image(path: &str, base: u64, size: u64, entry: u64, is_dll: bool) {
+    // Store an absolute host path for the main image so GetModuleFileName
+    // returns a usable full path (CoreCLR apphost derives the managed DLL
+    // path from it).
+    let abs_path = if std::path::Path::new(path).is_absolute() {
+        path.to_string()
+    } else {
+        std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string())
+    };
+    let path = abs_path.as_str();
     let mut m = manager().lock().unwrap();
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
     m.exe_path = path.to_string();
@@ -304,7 +313,15 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
     let lower = if lower.ends_with(".dll") { lower } else { format!("{lower}.dll") };
     if let Some(m) = find_module(&lower) { return Some(m); }
     let resolver = manager().lock().unwrap().resolver?;
-    let path = locate_dll(&lower)?;
+    // Full / relative path given: try it directly (Win32 backslash paths,
+    // leading "\" from a Windows-style root like "\tmp\...", or a host path).
+    let path = {
+        let direct = name.replace('\\', "/");
+        let cand = if direct.starts_with('/') { direct.clone() } else { format!("/{direct}") };
+        if std::path::Path::new(&direct).is_file() { direct }
+        else if std::path::Path::new(&cand).is_file() { cand }
+        else { locate_dll(&lower)? }
+    };
     let file = std::fs::read(&path).ok()?;
     let pe = windulator_loader::parse(&file).ok()?;
     // Map the DLL with a resolver that can recursively load other real DLLs.

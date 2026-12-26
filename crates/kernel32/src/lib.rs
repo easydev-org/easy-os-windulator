@@ -264,10 +264,15 @@ extern "win64" fn k32_multibyte_to_widechar(cp: UINT, _flags: DWORD, src: LPCSTR
     } else { unsafe { core::slice::from_raw_parts(src, srclen as usize).to_vec() } };
     let text = if cp == 65001 { String::from_utf8_lossy(&bytes).into_owned() } else { bytes.iter().map(|&b| b as char).collect::<String>() };
     let wide: Vec<u16> = text.encode_utf16().collect();
-    if dst.is_null() || dstlen == 0 { return (wide.len() + if srclen < 0 { 1 } else { 0 }) as INT; }
+    let want_nul = srclen < 0;
+    if dst.is_null() || dstlen == 0 { return (wide.len() + if want_nul { 1 } else { 0 }) as INT; }
+    if want_nul {
+        if dstlen as usize <= wide.len() { return 0; }
+        unsafe { core::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len()); *dst.add(wide.len()) = 0; }
+        return (wide.len() + 1) as INT;
+    }
     let n = wide.len().min(dstlen as usize);
     unsafe { core::ptr::copy_nonoverlapping(wide.as_ptr(), dst, n); }
-    if srclen < 0 && (n as INT) < dstlen { unsafe { *dst.add(n) = 0; } }
     n as INT
 }
 extern "win64" fn k32_widechar_to_multibyte(cp: UINT, _flags: DWORD, src: LPCWSTR, srclen: INT, dst: LPSTR, dstlen: INT, _defchar: LPCSTR, _useddef: *mut BOOL) -> INT {
@@ -277,10 +282,15 @@ extern "win64" fn k32_widechar_to_multibyte(cp: UINT, _flags: DWORD, src: LPCWST
     } else { unsafe { core::slice::from_raw_parts(src, srclen as usize).to_vec() } };
     let text = String::from_utf16_lossy(&w);
     let bytes: Vec<u8> = if cp == 65001 { text.into_bytes() } else { text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect() };
-    if dst.is_null() || dstlen == 0 { return (bytes.len() + if srclen < 0 { 1 } else { 0 }) as INT; }
+    let want_nul = srclen < 0;
+    if dst.is_null() || dstlen == 0 { return (bytes.len() + if want_nul { 1 } else { 0 }) as INT; }
+    if want_nul {
+        if dstlen as usize <= bytes.len() { return 0; }
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()); *dst.add(bytes.len()) = 0; }
+        return (bytes.len() + 1) as INT;
+    }
     let n = bytes.len().min(dstlen as usize);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n); }
-    if srclen < 0 && (n as INT) < dstlen { unsafe { *dst.add(n) = 0; } }
     n as INT
 }
 
@@ -339,11 +349,15 @@ extern "win64" fn k32_get_module_handle_w(name: LPCWSTR) -> HMODULE {
     k32_get_module_handle_a(b.as_ptr() as LPCSTR)
 }
 fn module_path_for(h: HMODULE) -> String {
-    if h.is_null() {
-        return windulator_win32::dllmgr::find_module_by_base(windulator_win32::dllmgr::main_base())
-            .map(|m| m.path).unwrap_or_else(|| "app.exe".into());
-    }
-    windulator_win32::dllmgr::find_module_by_base(h as u64).map(|m| m.path).unwrap_or_else(|| "app.exe".into())
+    // GetModuleFileName returns Windows-style backslash paths; callers (e.g.
+    // the CoreCLR apphost) split on '\\' to locate the managed assembly.
+    let p = if h.is_null() {
+        windulator_win32::dllmgr::find_module_by_base(windulator_win32::dllmgr::main_base())
+            .map(|m| m.path).unwrap_or_else(|| "app.exe".into())
+    } else {
+        windulator_win32::dllmgr::find_module_by_base(h as u64).map(|m| m.path).unwrap_or_else(|| "app.exe".into())
+    };
+    p.replace('/', "\\")
 }
 extern "win64" fn k32_get_module_file_name_a(h: HMODULE, buf: LPSTR, size: DWORD) -> DWORD {
     if buf.is_null() || size == 0 { return 0; }
@@ -517,6 +531,31 @@ extern "win64" fn k32_sleep_condition_variable_cs(cv: *mut c_void, cs: *mut c_vo
 }
 extern "win64" fn k32_wake_condition_variable(_cv: *mut c_void) {}
 extern "win64" fn k32_wake_all_condition_variable(_cv: *mut c_void) {}
+extern "win64" fn k32_sleep_condition_variable_srw(cv: *mut c_void, srw: *mut c_void, timeout: DWORD, flags: DWORD) -> BOOL {
+    // Release the SRW lock around the sleep, like SleepConditionVariableCS.
+    let _ = (cv, timeout, flags);
+    if !srw.is_null() { k32_release_srw_exclusive(srw); std::thread::yield_now(); k32_acquire_srw_exclusive(srw); }
+    TRUE
+}
+extern "win64" fn k32_interlocked_flush_slist(head: *mut c_void) -> *mut c_void {
+    if head.is_null() { return core::ptr::null_mut(); }
+    let p = unsafe { *(head as *mut *mut c_void) };
+    unsafe { *(head as *mut *mut c_void) = core::ptr::null_mut(); }
+    p
+}
+extern "win64" fn k32_interlocked_push_entry_slist(head: *mut c_void, entry: *mut c_void) -> *mut c_void {
+    if head.is_null() || entry.is_null() { return core::ptr::null_mut(); }
+    let old = unsafe { *(head as *mut *mut c_void) };
+    // SINGLE_LIST_ENTRY.Next at offset 0
+    unsafe { *(entry as *mut *mut c_void) = old; *(head as *mut *mut c_void) = entry; }
+    old
+}
+extern "win64" fn k32_interlocked_pop_entry_slist(head: *mut c_void) -> *mut c_void {
+    if head.is_null() { return core::ptr::null_mut(); }
+    let p = unsafe { *(head as *mut *mut c_void) };
+    if !p.is_null() { unsafe { *(head as *mut *mut c_void) = *(p as *mut *mut c_void); } }
+    p
+}
 
 // ---- M7: job objects --------------------------------------------------------
 // A job is a named or anonymous container of processes with basic limits and
@@ -2360,6 +2399,10 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("SleepConditionVariableCS", k32_sleep_condition_variable_cs as usize),
         ("WakeConditionVariable", k32_wake_condition_variable as usize),
         ("WakeAllConditionVariable", k32_wake_all_condition_variable as usize),
+        ("SleepConditionVariableSRW", k32_sleep_condition_variable_srw as usize),
+        ("InterlockedFlushSList", k32_interlocked_flush_slist as usize),
+        ("InterlockedPushEntrySList", k32_interlocked_push_entry_slist as usize),
+        ("InterlockedPopEntrySList", k32_interlocked_pop_entry_slist as usize),
         ("CreateEventA", k32_create_event_a as usize),
         ("CreateEventW", k32_create_event_w as usize),
         ("SetEvent", k32_set_event as usize),
@@ -2651,4 +2694,12 @@ pub extern "C" fn __windulator_nt_write(h: *mut c_void, buf: *const c_void, n: u
     if r < 0 { set_last_error(5); return 0; }
     if !out.is_null() { unsafe { *out = r as u32; } }
     1
+}
+#[no_mangle]
+pub extern "C" fn __windulator_new_sync(kind: u32) -> *mut c_void {
+    new_sync(kind)
+}
+#[no_mangle]
+pub extern "C" fn __windulator_set_last_error(e: u32) {
+    set_last_error(e);
 }

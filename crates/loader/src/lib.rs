@@ -351,7 +351,8 @@ pub fn map_image_with<H: Host>(host: &mut H, file: &[u8], pe: &Pe) -> Result<Map
         for r in &pe.relocs {
             let off = rva_to_off(pe, r.rva).ok_or("bad reloc rva")?;
             match r.typ {
-                3 => {
+                // IMAGE_REL_BASED_DIR64 (10) on x64; HIGHLOW (3) for completeness.
+                3 | 10 => {
                     if off + 8 > file.len() { continue; }
                     let cur = rd64(file, off);
                     let nv = cur.wrapping_add(slide);

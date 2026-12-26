@@ -605,8 +605,9 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                     if debug { eprintln!("[seh] handler {h:#x} frame={frame:#x}"); }
                     let rc = call_win64_handler(h, &er as *const ExceptionRecord as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
                     if debug { eprintln!("[seh] handler returned {rc}"); }
-                    if rc != 0 {
-                        // Handler did not consume the exception: resume.
+                    // EXCEPTION_DISPOSITION: ExceptionContinueExecution == 0,
+                    // ExceptionContinueSearch == 1.
+                    if rc == 0 {
                         restore_context(&cur);
                     }
                 }
@@ -678,7 +679,7 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                 if h != 0 {
                     let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, 0, (&cur as *const Context) as u64, h as u64, handler_data as u64, 0, 0, 0];
                     let rc = call_win64_handler(h, &er as *const ExceptionRecord as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
-                    if rc != 0 { restore_context(&cur); }
+                    if rc == 0 { restore_context(&cur); }
                 }
                 pc = next.rip;
                 cur = next;
@@ -959,7 +960,7 @@ pub unsafe extern "win64" fn crt_c_specific_handler(
     context_record: *mut Context,
     dispatcher_context: *mut u64,
 ) -> i32 {
-    if exception_record.is_null() || context_record.is_null() || dispatcher_context.is_null() { return 0; }
+    if exception_record.is_null() || context_record.is_null() || dispatcher_context.is_null() { return 1; }
     let er = &mut *exception_record;
     let ctx = &mut *context_record;
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
@@ -970,7 +971,7 @@ pub unsafe extern "win64" fn crt_c_specific_handler(
     let history_table = *dc.add(8);
     let mut scope_index = *dc.add(9) as u32;
     let handler_data = *dc.add(7) as *const u32;
-    if handler_data.is_null() { return 0; }
+    if handler_data.is_null() { return 1; }
     let count = *handler_data;
     let recs = handler_data.add(1) as *const ScopeRecord;
     let pc_rel = control_pc.wrapping_sub(image_base) as u32;
@@ -995,7 +996,7 @@ pub unsafe extern "win64" fn crt_c_specific_handler(
             let mut ep = ExceptionPointers { er: exception_record, ctx: context_record };
             call_handler_on_frame(establisher_frame, handler, &mut ep as *mut ExceptionPointers as u64, establisher_frame);
         }
-        return 0;
+        return 1;
     }
 
     // Search phase: run filters; when one selects a handler, start the unwind
@@ -1018,7 +1019,7 @@ pub unsafe extern "win64" fn crt_c_specific_handler(
             if debug { eprintln!("[cseh] filter {handler:#x} -> {rc}"); }
             match rc {
                 1 => execute = true,
-                -1 => return 1, // EXCEPTION_CONTINUE_EXECUTION
+                -1 => return 0, // EXCEPTION_CONTINUE_EXECUTION
                 _ => continue,
             }
         }
@@ -1028,7 +1029,7 @@ pub unsafe extern "win64" fn crt_c_specific_handler(
                 exception_record as *mut c_void, er.code as u64, context_record, history_table as *mut c_void);
         }
     }
-    0
+    1
 }
 
 // ---- MSVC C++ exception personality (__CxxFrameHandler3/4) -----------------
@@ -1279,14 +1280,14 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
     context_record: *mut Context,
     dispatcher_context: *mut u64,
 ) -> i32 {
-    if exception_record.is_null() || dispatcher_context.is_null() { return 0; }
+    if exception_record.is_null() || dispatcher_context.is_null() { return 1; }
     let rec = &mut *exception_record;
     let dc = dispatcher_context as *const u64;
     let control_pc = *dc.add(0);
     let image_base = *dc.add(1);
     let history_table = *dc.add(8);
     let handler_data = *dc.add(7) as *const u8;
-    if handler_data.is_null() { return 0; }
+    if handler_data.is_null() { return 1; }
     // __CxxFrameHandler3 (VC8+) stores a 4-byte RVA to FuncInfo in the handler
     // data; the old __CxxFrameHandler (VC6, used by msvcrt.dll) stores the
     // FuncInfo itself as the handler data.  Detect by the magic word.
@@ -1301,7 +1302,7 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
     if debug { eprintln!("[cxx] handler entry pc={control_pc:#x} fi_ptr={fi_ptr:p} magic={:#x} try_count={} ipcount={} flags={:#x} code={:#x} np={}", fi.magic, fi.try_count, fi.ipmap_count, rec.flags, rec.code, rec.num_params); }
     if fi.magic < 0x1993_0520 || fi.magic > 0x1993_0522 {
         if debug { eprintln!("[cxx] unknown FuncInfo magic {:#x}", fi.magic); }
-        return 0;
+        return 1;
     }
     let trylevel = ip_to_state(&fi, image_base, control_pc);
     let mut orig_frame = establisher_frame;
@@ -1341,9 +1342,9 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
             unwindlevel
         };
         cxx_local_unwind(orig_frame, image_base, control_pc, &fi, target);
-        return 0;
+        return 1;
     }
-    if fi.try_count == 0 { return 0; }
+    if fi.try_count == 0 { return 1; }
 
     // Rethrow: 'throw;' raises with null object and throw info.
     if rec.code == CXX_EXCEPTION_CODE && rec.info[1] == 0 && rec.info[2] == 0 {
@@ -1351,7 +1352,7 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
             if let Some(prev) = *r.borrow() { *rec = prev; }
         });
     }
-    if rec.code != CXX_EXCEPTION_CODE { return 0; }
+    if rec.code != CXX_EXCEPTION_CODE { return 1; }
     if debug {
         eprintln!("[cxx] search pc={control_pc:#x} frame={establisher_frame:#x} magic={:#x} trylevel={} try_count={}", fi.magic, trylevel, fi.try_count);
     }
@@ -1380,7 +1381,7 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
             &mut catch_rec as *mut ExceptionRecord as *mut c_void, 0,
             context_record, history_table as *mut c_void);
     }
-    0
+    1
 }
 
 /// _CxxThrowException(object, throw_info): raises CXX_EXCEPTION with

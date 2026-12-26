@@ -1281,6 +1281,61 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("WakeByAddressSingle", k32_wake_by_address_single as usize),
         ("ProcessPrng", k32_process_prng as usize),
         ("GetUserProfileDirectoryW", k32_get_user_profile_directory_w as usize),
+        ("OutputDebugStringW", k32_output_debug_string_w as usize),
+        ("OutputDebugStringA", k32_output_debug_string_w as usize),
+        ("CreateActCtxW", k32_create_act_ctx_w as usize),
+        ("ActivateActCtx", k32_activate_act_ctx as usize),
+        ("DeactivateActCtx", k32_deactivate_act_ctx as usize),
+        ("ReleaseActCtx", k32_release_act_ctx as usize),
+        ("AddRefActCtx", k32_add_ref_act_ctx as usize),
+        ("FlushInstructionCache", k32_flush_instruction_cache as usize),
+        ("FlushProcessWriteBuffers", k32_flush_process_write_buffers as usize),
+        ("DebugBreak", k32_debug_break as usize),
+        ("HeapCreate", k32_heap_create as usize),
+        ("HeapDestroy", k32_heap_destroy as usize),
+        ("GetLocaleInfoEx", k32_get_locale_info_ex as usize),
+        ("GetLocaleInfoA", k32_get_locale_info_a as usize),
+        ("GetLocaleInfoW", k32_get_locale_info_a as usize),
+        ("GetSystemDefaultLCID", k32_get_system_default_lcid as usize),
+        ("GetUserDefaultLCID", k32_get_user_default_lcid as usize),
+        ("GetUserDefaultLocaleName", k32_get_user_default_locale_name as usize),
+        ("GetStringTypeExW", k32_get_string_type_ex_w as usize),
+        ("GetStringTypeExA", k32_get_string_type_ex_w as usize),
+        ("GetLogicalProcessorInformation", k32_get_logical_processor_information as usize),
+        ("GetLogicalProcessorInformationEx", k32_get_logical_processor_information_ex as usize),
+        ("GetActiveProcessorGroupCount", k32_get_active_processor_group_count as usize),
+        ("GetCurrentProcessorNumberEx", k32_get_current_processor_number_ex as usize),
+        ("GetNumaHighestNodeNumber", k32_get_numa_highest_node_number as usize),
+        ("GetNumaProcessorNodeEx", k32_get_numa_processor_node_ex as usize),
+        ("GetProcessGroupAffinity", k32_get_process_group_affinity as usize),
+        ("GetThreadGroupAffinity", k32_get_thread_group_affinity as usize),
+        ("SetThreadGroupAffinity", k32_set_thread_group_affinity as usize),
+        ("GetThreadIdealProcessorEx", k32_get_thread_ideal_processor_ex as usize),
+        ("SetThreadIdealProcessorEx", k32_set_thread_ideal_processor_ex as usize),
+        ("GetEnabledXStateFeatures", k32_get_enabled_xstate_features as usize),
+        ("LocateXStateFeature", k32_locate_xstate_feature as usize),
+        ("InitializeContext", k32_initialize_context as usize),
+        ("CopyContext", k32_copy_context as usize),
+        ("SetXStateFeaturesMask", k32_set_xstate_features_mask as usize),
+        ("QueueUserAPC", k32_queue_user_apc as usize),
+        ("RoInitialize", k32_ro_initialize as usize),
+        ("RoUninitialize", k32_ro_uninitialize as usize),
+        ("SetThreadErrorMode", k32_set_thread_error_mode as usize),
+        ("VirtualAllocExNuma", k32_virtual_alloc_ex_numa as usize),
+        ("VirtualUnlock", k32_virtual_unlock as usize),
+        ("CreateSemaphoreExW", k32_create_semaphore_ex_w as usize),
+        ("CreateMemoryResourceNotification", k32_create_memory_resource_notification as usize),
+        ("CreateThreadpoolTimer", k32_create_threadpool_timer as usize),
+        ("SetThreadpoolTimer", k32_set_threadpool_timer as usize),
+        ("CloseThreadpoolTimer", k32_close_threadpool_timer as usize),
+        ("ConnectNamedPipe", k32_connect_named_pipe as usize),
+        ("DisconnectNamedPipe", k32_disconnect_named_pipe as usize),
+        ("K32GetProcessMemoryInfo", k32_k32_get_process_memory_info as usize),
+        ("RaiseFailFastException", k32_raise_fail_fast_exception as usize),
+        ("RtlRestoreContext", k32_rtl_restore_context as usize),
+        ("RtlUnwind", k32_rtl_unwind as usize),
+        ("RtlInstallFunctionTableCallback", k32_rtl_install_function_table_callback as usize),
+        ("WerRegisterRuntimeExceptionModule", k32_wer_register_runtime_exception_module as usize),
     ] { m.insert(n.to_string(), a as u64); }
     m
 }
@@ -1408,6 +1463,208 @@ extern "win64" fn k32_process32_first(_snap: HANDLE, entry: *mut u8) -> BOOL {
 }
 extern "win64" fn k32_process32_next(_snap: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_set_console_title_w(_title: LPCWSTR) -> BOOL { TRUE }
+extern "win64" fn k32_output_debug_string_w(s: LPCWSTR) {
+    let t = unsafe { wstr(s) };
+    if !t.is_empty() { eprintln!("[debug] {t}"); }
+}
+extern "win64" fn k32_create_act_ctx_w(_act: *mut c_void, _file: LPCWSTR, _flags: u32, _src: *mut c_void) -> u64 { 0x10001 }
+extern "win64" fn k32_activate_act_ctx(_cookie: u64, _out: *mut u64) -> BOOL { TRUE }
+extern "win64" fn k32_deactivate_act_ctx(_cookie: u64) -> BOOL { TRUE }
+extern "win64" fn k32_release_act_ctx(_h: u64) -> BOOL { TRUE }
+extern "win64" fn k32_add_ref_act_ctx(_h: u64) -> BOOL { TRUE }
+extern "win64" fn adv_reg_get_value_w(root: usize, sub: LPCWSTR, value: LPCWSTR, _flags: u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
+    let mut k = 0usize;
+    let sub_s = if sub.is_null() { String::new() } else { unsafe { wstr(sub) } };
+    let r = adv_reg_open_key_ex_w(root, sub, 0, 0x20019, &mut k as *mut usize);
+    if r != 0 { return r; }
+    let r2 = adv_reg_query_value_ex_w(k, value, core::ptr::null_mut(), typ, data, len);
+    adv_reg_close_key(k);
+    r2
+}
+extern "win64" fn adv_register_event_source_w(_server: LPCWSTR, _source: LPCWSTR) -> HANDLE { 0xE001 as HANDLE }
+extern "win64" fn adv_deregister_event_source(h: HANDLE) -> BOOL { let _ = h; TRUE }
+extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32, _strings: u32, _slen: u32, _data: *const u8, _dlen: u32, _raw: *const u8) -> BOOL { TRUE }
+
+
+extern "C" { fn __windulator_set_last_error(e: u32); }
+pub fn set_last_error_win(e: u32) { unsafe { __windulator_set_last_error(e); } }
+
+// ---- .NET CoreCLR kernel32 breadth ----------------------------------------
+extern "win64" fn k32_flush_instruction_cache(_p: HANDLE, _base: *const c_void, _size: usize) -> BOOL { TRUE }
+extern "win64" fn k32_flush_process_write_buffers() {}
+extern "win64" fn k32_debug_break() { std::process::abort() }
+extern "win64" fn k32_heap_create(_opts: u32, _init: usize, _max: usize) -> HANDLE { 0x1000 as HANDLE }
+extern "win64" fn k32_heap_destroy(_h: HANDLE) -> BOOL { TRUE }
+extern "win64" fn k32_get_locale_info_ex(_name: LPCWSTR, _ty: u32, buf: *mut u16, cch: i32) -> i32 {
+    let s: Vec<u16> = "1\0".encode_utf16().collect();
+    if !buf.is_null() && cch > 0 { unsafe { for i in 0..cch as usize { *buf.add(i) = 0; } *buf = b'1' as u16; } }
+    s.len() as i32
+}
+extern "win64" fn k32_get_locale_info_a(_locale: u32, _ty: u32, buf: *mut u8, cch: i32) -> i32 {
+    if !buf.is_null() && cch > 0 { unsafe { for i in 0..cch as usize { *buf.add(i) = 0; } *buf = b'1'; } }
+    2
+}
+extern "win64" fn k32_get_system_default_lcid() -> u32 { 0x0409 }
+extern "win64" fn k32_get_user_default_lcid() -> u32 { 0x0409 }
+extern "win64" fn k32_get_user_default_locale_name(buf: *mut u16, cch: i32) -> i32 {
+    let w: Vec<u16> = "en-US\0".encode_utf16().collect();
+    if !buf.is_null() && cch > 0 { let n = w.len().min(cch as usize); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); } }
+    w.len() as i32
+}
+extern "win64" fn k32_get_string_type_ex_w(_locale: u32, _flags: u32, src: LPCWSTR, cch: i32, out: *mut u16) -> BOOL {
+    k32_get_string_type_w(0, 0, src, cch, out)
+}
+extern "win64" fn k32_get_logical_processor_information(buf: *mut u8, len: *mut u32) -> BOOL {
+    // One SYSTEM_LOGICAL_PROCESSOR_INFORMATION entry: ProcessorMask, Relationship=RelationProcessorCore(0), flags.
+    if len.is_null() { return FALSE; }
+    let need = 32u32;
+    let cap = unsafe { *len };
+    unsafe { *len = need; }
+    if buf.is_null() || cap < need { crate::set_last_error_win(122); return FALSE; }
+    unsafe {
+        core::ptr::write_bytes(buf, 0, need as usize);
+        *(buf as *mut u64) = 0xff; // processor mask
+        *(buf.add(8) as *mut u32) = 0; // RelationProcessorCore
+        *(buf.add(12) as *mut u8) = 1; // flags: ProcessorCore
+    }
+    TRUE
+}
+extern "win64" fn k32_get_logical_processor_information_ex(_rel: u32, buf: *mut u8, len: *mut u32, _retsize: *mut u32, _rel2: *mut u32) -> BOOL {
+    if len.is_null() { return FALSE; }
+    let cap = unsafe { *len };
+    unsafe { *len = 48; if !_retsize.is_null() { *_retsize = 48; } }
+    if buf.is_null() || cap < 48 { crate::set_last_error_win(122); return FALSE; }
+    unsafe {
+        core::ptr::write_bytes(buf, 0, 48);
+        *(buf as *mut u32) = 0;      // RelationshipProcessorCore
+        *(buf.add(4) as *mut u32) = 48; // Size
+        *(buf.add(8) as *mut u64) = 0xff; // ProcessorMask
+        *(buf.add(16) as *mut u8) = 1;   // Flags
+    }
+    TRUE
+}
+extern "win64" fn k32_get_active_processor_group_count() -> u16 { 1 }
+extern "win64" fn k32_get_current_processor_number_ex(_out: *mut u8) -> () { if !_out.is_null() { unsafe { *(_out as *mut u32) = 0; } } }
+extern "win64" fn k32_get_numa_highest_node_number(out: *mut u32) -> BOOL { if !out.is_null() { unsafe { *out = 0; } } TRUE }
+extern "win64" fn k32_get_numa_processor_node_ex(_p: *const c_void, out: *mut u8) -> BOOL { if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 4); } } TRUE }
+extern "win64" fn k32_get_process_group_affinity(_p: HANDLE, count: *mut u16, groups: *mut u16) -> BOOL {
+    if !count.is_null() { unsafe { *count = 1; } }
+    if !groups.is_null() { unsafe { *groups = 0; } }
+    TRUE
+}
+extern "win64" fn k32_get_thread_group_affinity(_h: HANDLE, out: *mut u8) -> BOOL {
+    if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 16); *(out.add(8) as *mut u16) = 0; *(out.add(10) as *mut u16) = 1; *(out as *mut u64) = 0xff; } }
+    TRUE
+}
+extern "win64" fn k32_set_thread_group_affinity(_h: HANDLE, _g: *const u8) -> BOOL { TRUE }
+extern "win64" fn k32_get_thread_ideal_processor_ex(_h: HANDLE, _out: *mut u8) -> BOOL { if !_out.is_null() { unsafe { *(_out as *mut u32) = 0; } } TRUE }
+extern "win64" fn k32_set_thread_ideal_processor_ex(_h: HANDLE, _out: *mut u8) -> BOOL { if !_out.is_null() { unsafe { *(_out as *mut u32) = 0; } } TRUE }
+extern "win64" fn k32_get_enabled_xstate_features() -> u64 { 0 }
+extern "win64" fn k32_locate_xstate_feature(_mask: u64, feature: u32, _off: *mut u32) -> *mut c_void {
+    let _ = (feature, _off);
+    if _mask == 0 { core::ptr::null_mut() } else { 0x1000 as *mut c_void }
+}
+extern "win64" fn k32_initialize_context(_ctx: *mut c_void, _flags: u32, mask: u64, _out: *mut u64) -> BOOL {
+    if !_out.is_null() { unsafe { *_out = mask; } }
+    let _ = _ctx;
+    TRUE
+}
+extern "win64" fn k32_copy_context(_dst: *mut c_void, _src: *const c_void, _mask: u64) -> BOOL { TRUE }
+extern "win64" fn k32_set_xstate_features_mask(_ctx: *mut c_void, _mask: u64) -> BOOL { TRUE }
+extern "win64" fn k32_queue_user_apc(_t: HANDLE, _f: usize, _p: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_ro_initialize(_t: u32) -> i32 { 0 }
+extern "win64" fn k32_ro_uninitialize() {}
+extern "win64" fn k32_set_thread_error_mode(_mode: u32, old: *mut u32) -> BOOL { if !old.is_null() { unsafe { *old = 0; } } TRUE }
+extern "win64" fn k32_virtual_alloc_ex_numa(_p: HANDLE, addr: *mut c_void, size: usize, _t: u32, _pr: u32, _node: u32) -> *mut c_void {
+    unsafe { libc_mmap(addr as *mut u8, (size + 0xfff) & !0xfff, 3, 0x22, -1, 0) as *mut c_void }
+}
+extern "win64" fn k32_virtual_unlock(_addr: *mut c_void, _size: usize) -> BOOL { TRUE }
+extern "win64" fn k32_create_semaphore_ex_w(sa: *mut c_void, init: i32, max: i32, name: LPCWSTR, _flags: u32, _access: u32) -> HANDLE {
+    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
+    let _ = (sa, init, max, name);
+    unsafe { __windulator_new_sync(6) }
+}
+extern "win64" fn k32_create_memory_resource_notification(_kind: u32, _name: LPCWSTR) -> HANDLE {
+    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
+    unsafe { __windulator_new_sync(5) }
+}
+extern "win64" fn k32_create_threadpool_timer(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void {
+    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
+    let _ = (cb, ctx);
+    unsafe { __windulator_new_sync(5) }
+}
+extern "win64" fn k32_set_threadpool_timer(_t: *mut c_void, _due: *const c_void, _period: u32, _ms: u32) {}
+extern "win64" fn k32_close_threadpool_timer(_t: *mut c_void) {}
+extern "win64" fn k32_connect_named_pipe(_h: HANDLE, _ov: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_disconnect_named_pipe(_h: HANDLE) -> BOOL { TRUE }
+extern "win64" fn k32_k32_get_process_memory_info(_p: HANDLE, _c: *mut c_void, _cb: u32) -> BOOL {
+    if !_c.is_null() { unsafe { core::ptr::write_bytes(_c as *mut u8, 0, 84); *(_c as *mut u32) = 84; } }
+    TRUE
+}
+extern "win64" fn k32_raise_fail_fast_exception(_rec: *mut c_void, _ctx: *mut c_void, _flags: u32) -> ! {
+    if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
+        let ra = unsafe { *((&_flags as *const u32 as usize + 8) as *const u64) };
+        eprintln!("[windulator] RaiseFailFastException return={ra:#x}");
+    }
+    std::process::abort()
+}
+extern "win64" fn k32_rtl_restore_context(ctx: *mut c_void, _rec: *mut c_void) -> ! {
+    // CONTEXT64: Rip at +0xf8, Rsp at +0x98.
+    let p = ctx as *const u8;
+    let rip = if ctx.is_null() { 0 } else { unsafe { *(p.add(0xf8) as *const u64) } };
+    let rsp = if ctx.is_null() { 0 } else { unsafe { *(p.add(0x98) as *const u64) } };
+    unsafe {
+        core::arch::asm!("mov rsp, {rsp}; jmp {rip}", rsp = in(reg) rsp, rip = in(reg) rip, options(noreturn));
+    }
+}
+extern "win64" fn k32_rtl_unwind(_end_frame: *mut c_void, _target_ip: *mut c_void, _rec: *mut c_void, _retval: *mut c_void) -> () {
+    // Legacy RtlUnwind: jump to target if provided, else return.
+    if !_target_ip.is_null() { unsafe { let f: extern "win64" fn() = core::mem::transmute(_target_ip as usize); f(); } }
+}
+extern "win64" fn k32_rtl_install_function_table_callback(_base: u64, _end: u32, _cb: usize, _ctx: *mut c_void, _out: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_wer_register_runtime_exception_module(_a: usize, _b: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_get_file_version_info_size_ex_w(_flags: u32, f: LPCWSTR, h: *mut u32) -> u32 {
+    crate::shell::version_get_size_w(f, h)
+}
+extern "win64" fn k32_get_file_version_info_ex_w(_flags: u32, f: LPCWSTR, h: u32, len: u32, data: *mut u8) -> BOOL {
+    if crate::shell::version_get_info_w(f, h, len, data as *mut c_void) != 0 { TRUE } else { FALSE }
+}
+extern "win64" fn adv_event_register(_prov: *mut c_void, _cb: usize, _ctx: *mut c_void, _reg: *mut u64) -> i32 {
+    if !_reg.is_null() { unsafe { *_reg = 1; } }
+    0
+}
+extern "win64" fn adv_event_write(_reg: u64, _desc: *mut c_void) -> i32 { 0 }
+extern "win64" fn adv_get_sid_sub_authority(sid: *mut u8, n: u32) -> *mut u32 {
+    if sid.is_null() { core::ptr::null_mut() } else { unsafe { sid.add(8 + 4 * n as usize) as *mut u32 } }
+}
+extern "win64" fn adv_get_sid_sub_authority_count(sid: *mut u8) -> *mut u8 {
+    if sid.is_null() { core::ptr::null_mut() } else { unsafe { sid.add(1) } }
+}
+extern "win64" fn adv_open_thread_token(_t: HANDLE, _acc: u32, _imp: BOOL, out: *mut HANDLE) -> BOOL {
+    if !out.is_null() { unsafe { *out = 0xE002 as HANDLE; } }
+    TRUE
+}
+extern "win64" fn adv_set_thread_token(_t: HANDLE, _tok: HANDLE) -> BOOL { TRUE }
+extern "win64" fn adv_revert_to_self() -> BOOL { TRUE }
+extern "win64" fn adv_set_kernel_object_security(_h: HANDLE, _si: u32, _sd: *const u8) -> BOOL { TRUE }
+extern "win64" fn com_clsid_from_progid(progid: LPCWSTR, out: *mut c_void) -> i32 {
+    let s = if progid.is_null() { String::new() } else { unsafe { wstr(progid) } };
+    if s.is_empty() || out.is_null() { return -2147221164 } // REGDB_E_CLASSNOTREG
+    unsafe { core::ptr::write_bytes(out as *mut u8, 0, 16); }
+    if s.eq_ignore_ascii_case("Shell.Application") {
+        let g: [u8; 16] = [0x20,0xee,0x13,0x13,0x7e,0x9a,0x7d,0x40,0x87,0x7a,0x56,0x2b,0xa2,0x2a,0x5c,0x0f];
+        unsafe { core::ptr::copy_nonoverlapping(g.as_ptr(), out as *mut u8, 16); }
+        return 0;
+    }
+    -2147221164
+}
+extern "win64" fn com_noop(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize) -> i32 { 0 }
+extern "win64" fn com_noop2(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize, _f: usize) -> i32 { 0 }
+extern "win64" fn com_create_stream_on_hglobal(_mem: *mut c_void, _flags: u32, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    -2147024809
+}
+extern "win64" fn com_co_wait_for_multiple_handles(_flags: u32, _count: u32, _handles: *const HANDLE, _ms: u32, _index: *mut u32) -> i32 { 0 }
 
 // ---- M14: modern app breadth (ripgrep / Rust MSVC runtime) ----------------
 extern "win64" fn k32_is_debugger_present() -> BOOL { FALSE }
@@ -1526,11 +1783,29 @@ extern "win64" fn k32_get_module_handle_ex_w(flags: u32, name: LPCWSTR, out: *mu
         unsafe { *out = 0; }
         return FALSE;
     }
-    let n = unsafe { wstr(name) };
-    let base = if n.is_empty() { crate::dllmgr::main_base() } else {
-        crate::dllmgr::find_module(&n.to_ascii_lowercase()).map(|m| m.base)
-            .or_else(|| crate::dllmgr::find_module(&format!("{}.dll", n.to_ascii_lowercase())).map(|m| m.base))
-            .unwrap_or(0)
+    let n = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
+    let lower = n.to_ascii_lowercase();
+    let base = if lower.is_empty() {
+        crate::dllmgr::main_base()
+    } else {
+        // Match by exact module name, "<name>.dll", basename, or full path.
+        let base_name = lower.rsplit(['\\', '/']).next().unwrap_or(&lower).to_string();
+        let mut found = crate::dllmgr::find_module(&lower).map(|m| m.base)
+            .or_else(|| crate::dllmgr::find_module(&format!("{lower}.dll")).map(|m| m.base))
+            .or_else(|| crate::dllmgr::find_module(&base_name).map(|m| m.base))
+            .or_else(|| crate::dllmgr::find_module(&format!("{base_name}.dll")).map(|m| m.base));
+        if found.is_none() {
+            // Try to load it (LoadLibraryExW then GetModuleHandleExW PIN is the
+            // common CoreCLR pattern).
+            let cand = n.replace('\\', "/");
+            let host = if std::path::Path::new(&cand).is_file() { Some(cand.clone()) }
+                else if std::path::Path::new(&format!("/{cand}")).is_file() { Some(format!("/{cand}")) }
+                else { None };
+            if let Some(hp) = host {
+                if let Some(m) = crate::dllmgr::load_library(&hp) { found = Some(m.base); }
+            }
+        }
+        found.unwrap_or(0)
     };
     unsafe { *out = base; }
     if base != 0 { TRUE } else { FALSE }
@@ -1774,6 +2049,7 @@ extern "win64" fn ole_variant_copy(dst: *mut u8, src: *const u8) -> i32 {
 extern "win64" fn ole_set_error_info(_hr: i32, _pe: *mut c_void) -> i32 { 0 }
 extern "win64" fn ole_get_error_info(_hr: i32, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
 extern "win64" fn ole_sys_realloc_string(_pb: *mut *mut u8, _psz: *const u16) -> i32 { 0 }
+extern "win64" fn ole_unimplemented(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> i32 { 0x8000_4005u32 as i32 }
 
 
 // ---- MSVC CRT/C++ support exports & 7-Zip kernel32 breadth (phase 4/M4/M1) ----
@@ -1925,14 +2201,57 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("LsaOpenPolicy", adv_lsa_open_policy as usize),
         ("LsaClose", adv_lsa_close as usize),
         ("LsaAddAccountRights", adv_lsa_add_account_rights as usize),
+        ("RegGetValueW", adv_reg_get_value_w as usize),
+        ("RegGetValueA", adv_reg_get_value_w as usize),
+        ("RegisterEventSourceW", adv_register_event_source_w as usize),
+        ("RegisterEventSourceA", adv_register_event_source_w as usize),
+        ("DeregisterEventSource", adv_deregister_event_source as usize),
+        ("ReportEventW", adv_report_event_w as usize),
+        ("ReportEventA", adv_report_event_w as usize),
+        ("EventRegister", adv_event_register as usize),
+        ("EventUnregister", adv_event_write as usize),
+        ("EventWrite", adv_event_write as usize),
+        ("EventWriteTransfer", adv_event_write as usize),
+        ("GetSidSubAuthority", adv_get_sid_sub_authority as usize),
+        ("GetSidSubAuthorityCount", adv_get_sid_sub_authority_count as usize),
+        ("OpenThreadToken", adv_open_thread_token as usize),
+        ("SetThreadToken", adv_set_thread_token as usize),
+        ("RevertToSelf", adv_revert_to_self as usize),
+        ("SetKernelObjectSecurity", adv_set_kernel_object_security as usize),
     ]);
     for (k, v) in scm::table() { adv.insert(k, v); }
     dlls.insert("advapi32.dll".into(), adv);
     dlls.insert("shell32.dll".into(), shell::shell32_table());
     let _ = 0;
     dlls.insert("shlwapi.dll".into(), shell::shlwapi_table());
-    dlls.insert("ole32.dll".into(), com::table());
-    dlls.insert("version.dll".into(), shell::version_table());
+    {
+        let mut ole32 = com::table();
+        for (n, a) in [
+            ("CLSIDFromProgID", com_clsid_from_progid as usize),
+            ("CoCreateFreeThreadedMarshaler", com_noop2 as usize),
+            ("CoGetContextToken", com_noop as usize),
+            ("CoGetMarshalSizeMax", com_noop as usize),
+            ("CoGetObjectContext", com_noop as usize),
+            ("CoMarshalInterface", com_noop2 as usize),
+            ("CoRegisterInitializeSpy", com_noop as usize),
+            ("CoReleaseMarshalData", com_noop as usize),
+            ("CoRevokeInitializeSpy", com_noop as usize),
+            ("CoUnmarshalInterface", com_noop as usize),
+            ("CoWaitForMultipleHandles", com_co_wait_for_multiple_handles as usize),
+            ("CreateStreamOnHGlobal", com_create_stream_on_hglobal as usize),
+        ] { ole32.insert(n.to_string(), a as u64); }
+        dlls.insert("ole32.dll".into(), ole32);
+    }
+    {
+        let mut ver = shell::version_table();
+        for (n, a) in [
+            ("GetFileVersionInfoExW", k32_get_file_version_info_ex_w as usize),
+            ("GetFileVersionInfoSizeExW", k32_get_file_version_info_size_ex_w as usize),
+            ("GetFileVersionInfoExA", k32_get_file_version_info_ex_w as usize),
+            ("GetFileVersionInfoSizeExA", k32_get_file_version_info_size_ex_w as usize),
+        ] { ver.insert(n.to_string(), a as u64); }
+        dlls.insert("version.dll".into(), ver);
+    }
     dlls.insert("winhttp.dll".into(), winhttp::table());
     dlls.insert("shcore.dll".into(), table(vec![]));
     let mut ole = table(vec![
@@ -1950,9 +2269,19 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("SysReAllocString", ole_sys_realloc_string as usize),
     ]);
     // Ordinals used by 7-Zip's OLEAUT32 imports (from oleaut32.spec):
+    // Extra ordinals CoreCLR imports; unimplemented ones return S_OK / null.
+    let mut ole_noop_ord: Vec<(&str, usize)> = vec![("VariantInit", ole_variant_init as usize)];
+    let _ = &mut ole_noop_ord;
     for (ord, name) in [(2u16, "SysAllocString"), (4, "SysAllocStringLen"), (6, "SysFreeString"),
-                        (7, "SysStringLen"), (9, "VariantClear"), (10, "VariantCopy"), (149, "SysStringByteLen"), (150, "SysAllocStringByteLen")] {
+                        (7, "SysStringLen"), (8, "VariantInit"), (9, "VariantClear"), (10, "VariantCopy"),
+                        (149, "SysStringByteLen"), (150, "SysAllocStringByteLen")] {
         if let Some(a) = ole.get(name).copied() { ole.insert(format!("#{ord}"), a); }
+    }
+    for ord in [12u16, 16, 17, 18, 20, 26, 37, 41, 44, 77, 147, 162, 164, 183, 200, 201, 202, 228, 323, 411] {
+        ole.entry(format!("#{ord}")).or_insert(ole_unimplemented as u64);
+    }
+    for ord in [200u16, 201] {
+        if let Some(a) = ole.get(if ord == 200 { "GetErrorInfo" } else { "SetErrorInfo" }).copied() { ole.insert(format!("#{ord}"), a); }
     }
     dlls.insert("oleaut32.dll".into(), ole);
     // ntdll.dll (our windulator-ntdll surface): Rtl* + SEH/TLS.
