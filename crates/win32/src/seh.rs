@@ -90,6 +90,8 @@ pub struct UnwindInfo {
     pub codes: Vec<UnwindCode>,
     pub handler: Option<u32>,
     pub handler_data: *const u8,
+    /// Chained parent entry for UNW_FLAG_CHAININFO records.
+    pub chain: Option<RuntimeFunction>,
 }
 unsafe impl Send for UnwindInfo {}
 
@@ -388,23 +390,21 @@ pub fn parse_unwind_info(base: u64, rva: u32) -> Option<UnwindInfo> {
         // UNW_FLAG_CHAININFO (0x4): the trailing data is a RUNTIME_FUNCTION
         // {begin, end, unwind} chaining to the primary function's unwind info.
         // The handler and its data come from the chained entry.
+        let mut chain = None;
+        let mut handler = None;
+        let mut handler_data: *const u8 = core::ptr::null();
         if flags & 4 != 0 {
-            let ch_begin = *(p.add(off) as *const u32);
-            let _ch_end = *(p.add(off + 4) as *const u32);
-            let ch_unwind = *(p.add(off + 8) as *const u32);
-            let _ = ch_begin;
-            if let Some(parent) = parse_unwind_info(base, ch_unwind) {
-                let mut merged = parent;
-                merged.codes.extend_from_slice(&codes);
-                return Some(merged);
-            }
-            return None;
-        }
-        let (handler, handler_data) = if flags & 3 != 0 {
+            chain = Some(RuntimeFunction {
+                begin: *(p.add(off) as *const u32),
+                end: *(p.add(off + 4) as *const u32),
+                unwind: *(p.add(off + 8) as *const u32),
+            });
+        } else if flags & 3 != 0 {
             let hrva = *(p.add(off) as *const u32);
-            (Some(hrva), p.add(off + 4))
-        } else { (None, core::ptr::null()) };
-        Some(UnwindInfo { version: b0 & 7, flags, prolog_size, frame_reg, frame_offset, codes, handler, handler_data })
+            handler = Some(hrva);
+            handler_data = p.add(off + 4);
+        }
+        Some(UnwindInfo { version: b0 & 7, flags, prolog_size, frame_reg, frame_offset, codes, handler, handler_data, chain })
     }
 }
 
@@ -479,18 +479,24 @@ fn apply_unwind_codes(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset: Opti
 }
 
 fn apply_unwind_codes_ptrs(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset: Option<u8>, cptrs: *mut NonVolatileContextPointers) {
-    // Win64 unwind: `frame` is the establisher frame RSP used as the base for
-    // SAVE_NONVOL offsets.  For a frame register it is computed first.
     let mut frame = ctx.rsp;
-    if ui.frame_reg != 0 && in_prolog_offset.is_none() {
+    apply_one_level(ui, ctx, in_prolog_offset, cptrs, &mut frame);
+}
+
+/// Apply one unwind-info level.  `frame` is the shared establisher-frame base
+/// persisting across chained levels; a level with a frame register recomputes
+/// it from the live context (Wine semantics).
+fn apply_one_level(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset: Option<u8>, cptrs: *mut NonVolatileContextPointers, frame: &mut u64) {
+    if ui.frame_reg != 0 {
         let reg = (ui.frame_reg & 0xf) as usize;
         let fp = match reg {
             5 => ctx.rbp, 6 => ctx.rsi, 7 => ctx.rdi,
             8 => ctx.r8, 9 => ctx.r9, 10 => ctx.r10, 11 => ctx.r11,
             12 => ctx.r12, 13 => ctx.r13, 14 => ctx.r14, 15 => ctx.r15, _ => 0,
         };
-        frame = fp.wrapping_sub((ui.frame_offset as u64) * 16);
+        *frame = fp.wrapping_sub((ui.frame_offset as u64) * 16);
     }
+    let frame = *frame;
     // UNWIND_CODE entries are sorted by descending prolog offset; replay them
     // in array order (from the last prolog operation backwards).
     let n = ui.codes.len();
@@ -646,6 +652,28 @@ fn get_int_reg(ctx: &Context, reg: usize) -> u64 {
     }
 }
 
+// Debug ring of recent RtlVirtualUnwind calls (env-gated).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VuRec { pub tid: u64, pub pc: u64, pub rsp: u64, pub rip: u64, pub orsp: u64, pub nullmask: u32, pub ret_handler: u32 }
+pub static mut VU_RING: [VuRec; 256] = [VuRec { tid: 0, pc: 0, rsp: 0, rip: 0, orsp: 0, nullmask: 0, ret_handler: 0 }; 256];
+pub static VU_IDX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub static VU_TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[inline]
+unsafe fn vu_record(pc: u64, rsp: u64, rip: u64, orsp: u64, nullmask: u32, h: usize) {
+    if !VU_TRACE.load(core::sync::atomic::Ordering::Relaxed) { return; }
+    let i = VU_IDX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 255;
+    let tid = { extern "C" { fn gettid() -> i32; } gettid() as u64 };
+    VU_RING[i] = VuRec { tid, pc, rsp, rip, orsp, nullmask, ret_handler: (h != 0) as u32 };
+}
+unsafe fn vu_nullmask(cptrs: *mut c_void) -> u32 {
+    if cptrs.is_null() { return 0xffff_ffff; }
+    let p = (cptrs as *const u8).add(0x80) as *const *mut u64;
+    let mut m = 0u32;
+    for i in 0..16 { if (*p.add(i)).is_null() { m |= 1 << i; } }
+    m
+}
+
 /// RtlVirtualUnwind(HandlerType, ImageBase, ControlPc, FunctionEntry, Context,
 /// HandlerData, EstablisherFrame, ContextPointers) -> handler address (or 0).
 #[no_mangle]
@@ -666,6 +694,9 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
     // `GcInfoDecoder::GetRegisterSlot` return NULL for register roots and the
     // GC then calls `Promote(NULL, ...)` -> fail-fast 0x80131506.
     if context.is_null() { return 0; }
+    let in_mask = vu_nullmask(context_pointers);
+    let in_pc = control_pc;
+    let in_rsp = (*context).rsp;
     let ctx = &mut *context;
     let rf = if !function_entry.is_null() {
         let (base, _) = match find_function_entry(control_pc) { Some(x) => x, None => (0, RuntimeFunction { begin: 0, end: 0, unwind: 0 }) };
@@ -683,30 +714,49 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         }
     };
     let (base, entry) = rf;
-    let rva = control_pc.wrapping_sub(base) as u32;
-    if let Some(ui) = parse_unwind_info(base, entry.unwind) {
-        // Offsets in unwind codes are relative to the function start, not to
-        // the image base.
-        let fn_off = rva.saturating_sub(entry.begin);
-        let in_prolog = fn_off < ui.prolog_size as u32;
-        // If the thread is inside a function epilogue (already restored RSP
-        // and nonvolatiles), decode and apply it instead of the prolog codes.
-        if !in_prolog && ui.flags & 4 == 0 && !ui.codes.is_empty()
-            && is_inside_epilog(control_pc, base, &entry) {
-            interpret_epilog(control_pc, ctx, context_pointers as *mut NonVolatileContextPointers);
-            if !establisher_frame.is_null() {
-                *establisher_frame = if ui.frame_reg != 0 { (*ctx).rsp.wrapping_sub(8) } else { (*ctx).rsp };
+    if let Some(ui0) = parse_unwind_info(base, entry.unwind) {
+        // Walk (possibly chained) unwind-info levels innermost-first; each
+        // level uses its own frame register/offset, prolog bounds and codes.
+        let mut cur_entry = entry;
+        let mut cur_ui = ui0;
+        let mut frame = (*ctx).rsp;
+        let mut depth = 0u32;
+        let mut first = true;
+        loop {
+            depth += 1;
+            if depth > 32 { break; }
+            let lrva = control_pc.wrapping_sub(base) as u32;
+            let lfn = lrva.saturating_sub(cur_entry.begin);
+            let lprolog = lfn < cur_ui.prolog_size as u32;
+            if first {
+                if !lprolog && cur_ui.chain.is_none() && !cur_ui.codes.is_empty()
+                    && is_inside_epilog(control_pc, base, &cur_entry) {
+                    interpret_epilog(control_pc, ctx, context_pointers as *mut NonVolatileContextPointers);
+                    if !establisher_frame.is_null() {
+                        *establisher_frame = if cur_ui.frame_reg != 0 { (*ctx).rsp.wrapping_sub(8) } else { (*ctx).rsp };
+                    }
+                    return 0;
+                }
             }
-                return 0;
+            apply_one_level(&cur_ui, ctx, if lprolog { Some(lfn as u8) } else { None },
+                context_pointers as *mut NonVolatileContextPointers, &mut frame);
+            if let Some(ch) = cur_ui.chain {
+                if let Some(par) = parse_unwind_info(base, ch.unwind) {
+                    cur_entry = ch;
+                    cur_ui = par;
+                    first = false;
+                    continue;
+                }
+                break;
+            }
+            break;
         }
-        // EstablisherFrame is the frame's RSP after the prolog (the value at
-        // which the return address sits), which is ctx.rsp once unwind codes
-        // have been applied but before popping the return address.
-        apply_unwind_codes_ptrs(&ui, ctx, if in_prolog { Some(fn_off as u8) } else { None }, context_pointers as *mut NonVolatileContextPointers);
         if !establisher_frame.is_null() { *establisher_frame = (*ctx).rsp; }
         let ret = *((*ctx).rsp as *const u64);
         (*ctx).rsp += 8;
         (*ctx).rip = ret;
+        vu_record(in_pc, in_rsp, ret, (*ctx).rsp, in_mask, 0);
+        let ui = cur_ui;
         if let Some(hrva) = ui.handler {
             // For dynamic function tables (RtlInstallFunctionTableCallback) the
             // code-heap personality routine sits at base+0, so a zero handler
@@ -725,6 +775,7 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         let ret = *((*ctx).rsp as *const u64);
         (*ctx).rsp += 8;
         (*ctx).rip = ret;
+        vu_record(in_pc, in_rsp, ret, (*ctx).rsp, in_mask, 0);
     }
     0
 }
@@ -820,12 +871,26 @@ pub extern "win64" fn crt_rtl_remove_vectored_exception_handler(handler: *mut c_
 /// against RtlUnwindEx's TargetFrame.
 fn frame_establisher_rsp(pc: u64, ctx: &Context) -> u64 {
     if let Some((base, entry)) = find_function_entry(pc) {
-        let rva = pc.wrapping_sub(base) as u32;
-        if let Some(ui) = parse_unwind_info(base, entry.unwind) {
+        if let Some(mut ui) = parse_unwind_info(base, entry.unwind) {
             let mut tmp = *ctx;
-            let fn_off = rva.saturating_sub(entry.begin);
-            let in_prolog = fn_off < ui.prolog_size as u32;
-            apply_unwind_codes(&ui, &mut tmp, if in_prolog { Some(fn_off as u8) } else { None });
+            let mut cur_entry = entry;
+            let mut frame = tmp.rsp;
+            let mut depth = 0;
+            loop {
+                depth += 1;
+                if depth > 32 { break; }
+                let rva = pc.wrapping_sub(base) as u32;
+                let fn_off = rva.saturating_sub(cur_entry.begin);
+                let in_prolog = fn_off < ui.prolog_size as u32;
+                apply_one_level(&ui, &mut tmp, if in_prolog { Some(fn_off as u8) } else { None },
+                    core::ptr::null_mut(), &mut frame);
+                if let Some(ch) = ui.chain {
+                    if let Some(par) = parse_unwind_info(base, ch.unwind) {
+                        cur_entry = ch; ui = par; continue;
+                    }
+                }
+                break;
+            }
             return tmp.rsp;
         }
     }
