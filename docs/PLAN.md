@@ -365,8 +365,15 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       DLLs, UCRT ctype/FILE buffer/wide printf+vsscanf/onexit/mathf breadth,
       CoreCLR kernel32/advapi32/ole32/oleaut32/version surface, SEH
       `ExceptionContinueExecution`/`ExceptionContinueSearch` disposition fix).
-      CoreCLR currently crashes during runtime startup before managed code runs;
-      not yet a working E2E test.
+      Further SEH progress: `RtlPcToFileHeader` returns the module base, TLS
+      callbacks get the module base and run on DLL load, `RtlVirtualUnwind`
+      passes a valid `HandlerData` pointer, `STATUS_UNWIND_CONSOLIDATE`
+      (0x80000029) invokes the catch funclet on the target frame, and
+      `VirtualAlloc`/`NtAllocateVirtualMemory` honour fixed-base requests.
+      CoreCLR now catches its own C++ startup exceptions (no longer looping)
+      and reaches its "Failed to create CoreCLR" path; the remaining blocker
+      is a C++ rethrow from inside the consolidate catch funclet during
+      runtime startup. Not yet a working E2E test.
 - [ ] Full common controls (list-view/tree-view rendering, real toolbar
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).
