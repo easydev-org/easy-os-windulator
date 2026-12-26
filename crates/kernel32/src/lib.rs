@@ -311,7 +311,6 @@ extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T)
     } else { 0 }
 }
 extern "win64" fn k32_virtual_protect(addr: LPVOID, size: SIZE_T, newprot: DWORD, old: *mut DWORD) -> BOOL {
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VP] addr={addr:p} size={size:#x} new={newprot:#x}"); }
     if addr.is_null() || size == 0 { set_last_error(87); return FALSE; }
     if !old.is_null() { unsafe { *old = 0x04; } }
     // Windows protection -> host PROT_* bits (R=1,W=2,X=4).  Guard/noaccess
@@ -867,7 +866,6 @@ fn create_event_common(attr: *mut c_void, manual: BOOL, initial: BOOL, name: Opt
         if let Some(&h) = named_events().get(n) { return h as HANDLE; }
     }
     let h = new_sync(if manual != 0 { 11 } else { 1 });
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[EV] create h={:#x} manual={} init={} name={:?}", h as u64, manual, initial, name); }
     if unsafe { sa_inherit(attr) } { set_handle_inherit(h as u64, true); }
     unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, initial != 0); }
     if let Some(n) = name { named_events().insert(n, h as u64); }
@@ -917,7 +915,6 @@ extern "win64" fn k32_set_waitable_timer(h: HANDLE, _due: *const i64, _period: i
 }
 extern "win64" fn k32_cancel_waitable_timer(h: HANDLE) -> BOOL { k32_reset_event(h) }
 extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[EV] set h={:#x}", h as u64); }
     unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, true); }
     notify_waiters();
     TRUE
@@ -941,7 +938,6 @@ extern "win64" fn k32_wait_for_single_object_ex(h: HANDLE, ms: DWORD, _alert: BO
 extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD {
     if count == 0 || handles.is_null() { return 0x102; }
     let hs: Vec<u64> = unsafe { (0..count as usize).map(|i| *handles.add(i) as u64).collect() };
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[WAIT] n={count} hs={hs:x?} all={wait_all} ms={ms:#x}"); }
     let deadline = if ms == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)) };
     loop {
         let mut any = false;
@@ -1081,7 +1077,6 @@ fn win_prot_to_host(prot: DWORD) -> i32 {
 }
 extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; fn munmap(a: *mut u8, l: usize) -> i32; }
 extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWORD, protect: DWORD) -> LPVOID {
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VA] addr={addr:p} size={size:#x} type={alloc_type:#x} prot={protect:#x}"); }
     let sz = (size + 0xfff) & !0xfff;
     if sz == 0 { set_last_error(87); return core::ptr::null_mut(); }
     const MEM_COMMIT: DWORD = 0x1000;
@@ -1119,7 +1114,6 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
                 b & !0xffffusize
             };
             res.push((base, sz));
-            if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VA] lazy reserve {base:#x} size={sz:#x}"); }
             if want_commit {
                 let p = unsafe { mmap(base as *mut u8, sz, host_prot, 0x22 | 0x4000 | 0x100000, -1, 0) };
                 if p == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
@@ -1143,7 +1137,6 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         };
         res.push((base as usize, sz));
         if want_commit { unsafe { mprotect(base, sz, host_prot); } }
-        if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VA] reserve -> {base:p}"); }
         base as LPVOID
     } else if want_commit {
         if req == 0 {
@@ -1163,7 +1156,6 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
                 // Already mapped (a previous commit): just update protection.
                 unsafe { mprotect(req as *mut u8, sz, host_prot); }
             }
-            if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VA] commit in reservation {req:#x} size={sz:#x} -> {p:p}"); }
             return req as LPVOID;
         }
         // Commit a new region at a fixed address (CoreCLR also commits ranges
@@ -1173,7 +1165,9 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         // no-op on Windows and leaves the existing protection untouched.
         let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x100000, -1, 0) };
         if p == !0usize as *mut u8 {
-            if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VA] already committed {req:#x} size={sz:#x}"); }
+            // Already mapped: committing again applies the requested protection
+            // (Windows semantics for re-committing committed pages).
+            let mr = unsafe { mprotect(req as *mut u8, sz, host_prot) };
             return req as LPVOID;
         }
         p as LPVOID
@@ -1189,7 +1183,6 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
 // Small helper to produce a non-null BOOL-like sentinel for the release path.
 fn TRUE_PTR() -> LPVOID { 1 as LPVOID }
 extern "win64" fn k32_virtual_free(addr: LPVOID, size: SIZE_T, free_type: DWORD) -> BOOL {
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VF] addr={addr:p} size={size:#x} type={free_type:#x}"); }
     if addr.is_null() { set_last_error(87); return FALSE; }
     let req = addr as usize;
     let mut res = valloc_res().lock().unwrap();
@@ -1496,12 +1489,10 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
         match g.get(&hv) {
             Some(m) => (m.fd, m.size, m.prot, m.shared.clone()),
             None => {
-                if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[MV] bad handle {hv:#x}"); }
                 set_last_error(6); return core::ptr::null_mut();
             }
         }
     };
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[MV] entry h={hv:#x} fd={fd:?} total={total:#x} prot={prot:#x} off={offhi}:{offlo} size={size:#x} fixed={fixed:p}"); }
     let off = ((offhi as u64) << 32 | offlo as u64) as usize;
     if off >= total && total != 0 { set_last_error(87); return core::ptr::null_mut(); }
     let mut len = if size == 0 { total.saturating_sub(off) } else { size };
@@ -1520,14 +1511,10 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
         let addr = if fixed.is_null() { core::ptr::null_mut() } else { fixed };
         let flags = 0x01 /* MAP_SHARED */ | if fixed.is_null() { 0 } else { 0x10 /* MAP_FIXED */ };
         let p = unsafe { mmap(addr, map_len, prot_bits, flags, fd, off as i64) };
-        if std::env::var_os("WINDULATOR_TRACE_API").is_some() {
-            eprintln!("[MV] file mmap fd={fd} off={off:#x} map_len={map_len:#x} prot={prot_bits} flags={flags:#x} -> {p:p}");
-        }
         if p == !0usize as *mut u8 || p.is_null() {
             // Fall back to a private anonymous copy of the file contents.
             let q = unsafe { mmap(core::ptr::null_mut(), map_len, 3, 0x22, -1, 0) };
             if q == !0usize as *mut u8 || q.is_null() {
-                if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[MV] fallback fail off={off:#x} len={len:#x} map_len={map_len:#x} total={total:#x} fd={fd}"); }
                 set_last_error(8); return core::ptr::null_mut();
             }
             // Copy the file bytes into the anonymous mapping.
@@ -1562,7 +1549,6 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
 extern "win64" fn k32_map_view_of_file(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: SIZE_T) -> LPVOID {
     let p = map_view_common(h, access, offhi, offlo, size, core::ptr::null_mut());
     if p.is_null() {
-        if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[MV] MapViewOfFile h={:#x} access={access:#x} off={offhi}:{offlo} size={size:#x} -> NULL", h as u64); }
     }
     p
 }
@@ -1753,7 +1739,6 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
     let f: usize = start;
     let p = param as usize;
     let id_u = new_sync(4) as u64;
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[TH] create h={:#x} start={:#x}", id_u, start); }
     let id = id_u;
     register_handle(id, HandleKind::Sync, false);
     unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id as u64, ThreadState { finished: std::sync::atomic::AtomicBool::new(false), tid: 0 }); }
