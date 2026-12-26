@@ -370,10 +370,14 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       passes a valid `HandlerData` pointer, `STATUS_UNWIND_CONSOLIDATE`
       (0x80000029) invokes the catch funclet on the target frame, and
       `VirtualAlloc`/`NtAllocateVirtualMemory` honour fixed-base requests.
-      CoreCLR now catches its own C++ startup exceptions (no longer looping)
-      and reaches its "Failed to create CoreCLR" path; the remaining blocker
-      is a C++ rethrow from inside the consolidate catch funclet during
-      runtime startup. Not yet a working E2E test.
+      CoreCLR now catches its own C++ startup exceptions, completes its GC
+      heap reservation (lazy huge `VirtualAlloc(MEM_RESERVE)` for the 256GB
+      GC reserve), initializes the thread pool (named events via
+      `CreateEventW`/`OpenEventW`), loads `System.Private.CoreLib.dll`
+      (`\\?\` extended paths) and reaches managed-assembly loading. The
+      current blocker is a fault in CoreCLR's executable-memory commit path
+      (`VirtualAlloc(MEM_COMMIT, PAGE_EXECUTE_READ)` over an already-mapped
+      page). Not yet a working E2E test.
 - [ ] Full common controls (list-view/tree-view rendering, real toolbar
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).

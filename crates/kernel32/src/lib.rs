@@ -311,6 +311,7 @@ extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T)
     } else { 0 }
 }
 extern "win64" fn k32_virtual_protect(addr: LPVOID, size: SIZE_T, newprot: DWORD, old: *mut DWORD) -> BOOL {
+    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VP] addr={addr:p} size={size:#x} new={newprot:#x}"); }
     if addr.is_null() || size == 0 { set_last_error(87); return FALSE; }
     if !old.is_null() { unsafe { *old = 0x04; } }
     // Windows protection -> host PROT_* bits (R=1,W=2,X=4).  Guard/noaccess
@@ -1128,15 +1129,18 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         }
         // Address must be 64KB aligned on Windows; reserve at the requested
         // address if possible, else let the host pick a free range.
-        let mut base = if req != 0 {
+        let base = if req != 0 {
+            // Fixed-address reservation: must fail (not relocate) when the
+            // range is already occupied, like Windows.
             let aligned_down = req & !0xffffusize;
             let p = unsafe { mmap(aligned_down as *mut u8, sz, 3, 0x22 | 0x4000 /* MAP_NORESERVE */ | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0) };
-            if p == !0usize as *mut u8 { core::ptr::null_mut() } else { p }
-        } else { core::ptr::null_mut() };
-        if base.is_null() {
-            base = unsafe { mmap(core::ptr::null_mut(), sz, 3, 0x22 | 0x4000 /* MAP_NORESERVE */, -1, 0) };
-            if base == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
-        }
+            if p == !0usize as *mut u8 { set_last_error(487); return core::ptr::null_mut(); }
+            p
+        } else {
+            let p = unsafe { mmap(core::ptr::null_mut(), sz, 3, 0x22 | 0x4000 /* MAP_NORESERVE */, -1, 0) };
+            if p == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
+            p
+        };
         res.push((base as usize, sz));
         if want_commit { unsafe { mprotect(base, sz, host_prot); } }
         if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VA] reserve -> {base:p}"); }
@@ -1164,8 +1168,14 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         }
         // Commit a new region at a fixed address (CoreCLR also commits ranges
         // allocated by VirtualAlloc on the host).
+        // Not inside a tracked reservation.  If the range is already mapped
+        // (e.g. a file view or pages committed earlier), committing again is a
+        // no-op on Windows and leaves the existing protection untouched.
         let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x100000, -1, 0) };
-        if p == !0usize as *mut u8 { set_last_error(487); return core::ptr::null_mut(); }
+        if p == !0usize as *mut u8 {
+            if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[VA] already committed {req:#x} size={sz:#x}"); }
+            return req as LPVOID;
+        }
         p as LPVOID
     } else {
         // No flags: plain Private mapping (Windows treats 0 as MEM_COMMIT).
