@@ -252,8 +252,12 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
     ctl.has_ctx.store(true, Ordering::SeqCst);
     ctl.captured.fetch_add(1, Ordering::SeqCst);
     // Block until resumed.  Use a raw futex so this is async-signal-safe.
-    while ctl.suspend_count.load(Ordering::SeqCst) > 0 {
+    // Load the generation BEFORE re-checking the suspend count: resume()
+    // clears the count, bumps the generation and wakes; if we read the count
+    // first we can miss the wake and sleep forever (lost wakeup).
+    loop {
         let gen = ctl.resume_gen.load(Ordering::SeqCst);
+        if ctl.suspend_count.load(Ordering::SeqCst) == 0 { break; }
         unsafe {
             syscall(SYS_FUTEX, &ctl.resume_gen as *const _ as *const u32, FUTEX_WAIT, gen, 0u64, core::ptr::null::<u32>(), 0u32);
         }
@@ -287,9 +291,12 @@ pub fn set_ctx(ctl: &ThreadCtl, inp: *const c_void) -> bool {
         // If the new context is in guest (PE) code, the redirection replaced
         // the host-side frame; keep guest snapshot consistent.
         let g = &mut *ctl.guest.get();
-        if ctx.rip != 0 && crate::seh::is_pe_code(ctx.rip) {
-            g.rip = ctx.rip; g.rsp = ctx.rsp;
-        }
+        // Replace the snapshot entirely: CoreCLR redirects RIP to a stub that
+        // continues on the same stack, and a later GetThreadContext must see
+        // exactly this context (not re-apply the pre-redirect guest frame).
+        g.rip = ctx.rip; g.rsp = ctx.rsp;
+        g.rbp = ctx.rbp; g.rbx = ctx.rbx; g.rsi = ctx.rsi; g.rdi = ctx.rdi;
+        g.r12 = ctx.r12; g.r13 = ctx.r13; g.r14 = ctx.r14; g.r15 = ctx.r15;
         let _ = &mut ctx;
     }
     true
