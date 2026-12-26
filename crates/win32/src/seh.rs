@@ -168,12 +168,10 @@ fn set_table(base: u64, count: u32, table: *const RuntimeFunction) {
 /// True if `pc` lies in a PE module (static image or callback-registered JIT
 /// code range), i.e. has Windows unwind metadata the CLR stack walker can use.
 pub fn is_pe_code(pc: u64) -> bool {
-    if module_table(pc).is_some() { return true; }
-    let g = MODULES.lock().unwrap();
-    for m in g.iter() {
-        if pc >= m.base && pc < m.base + m.code_size.max(0x1000) { return true; }
-    }
-    false
+    // Must be covered by a real function-table entry (executable code), not
+    // merely inside a module image: data pointers inside coreclr's image would
+    // otherwise be mistaken for return addresses when scanning a stack.
+    find_function_entry(pc).is_some()
 }
 
 pub fn register_function_table(base: u64, count: u32, table: *const RuntimeFunction) {
