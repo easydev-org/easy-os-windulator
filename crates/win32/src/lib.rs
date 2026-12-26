@@ -1869,20 +1869,50 @@ extern "win64" fn k32_k32_get_process_memory_info(_p: HANDLE, _c: *mut c_void, _
     TRUE
 }
 extern "win64" fn k32_raise_fail_fast_exception(_rec: *mut c_void, _ctx: *mut c_void, _flags: u32) -> ! {
-    if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
-        let ra = unsafe { *((&_flags as *const u32 as usize + 8) as *const u64) };
-        eprintln!("[windulator] RaiseFailFastException return={ra:#x}");
-    }
     std::process::abort()
 }
-extern "win64" fn k32_rtl_restore_context(ctx: *mut c_void, _rec: *mut c_void) -> ! {
-    // CONTEXT64: Rip at +0xf8, Rsp at +0x98.
-    let p = ctx as *const u8;
-    let rip = if ctx.is_null() { 0 } else { unsafe { *(p.add(0xf8) as *const u64) } };
-    let rsp = if ctx.is_null() { 0 } else { unsafe { *(p.add(0x98) as *const u64) } };
-    unsafe {
-        core::arch::asm!("mov rsp, {rsp}; jmp {rip}", rsp = in(reg) rsp, rip = in(reg) rip, options(noreturn));
-    }
+/// RtlRestoreContext(ContextRecord, ExceptionRecord): restore the full Win64
+/// CONTEXT and continue at Context.Rip.  CoreCLR's redirected-GC-suspension
+/// stub ends by calling this to resume the interrupted thread; restoring only
+/// RIP/RSP would leave nonvolatile registers and SSE state clobbered by the
+/// stub, which then corrupts the thread's subsequent stack walk.
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn k32_rtl_restore_context(ctx: *mut c_void, _rec: *mut c_void) -> ! {
+    core::arch::naked_asm!(
+        // rdx = CONTEXT* (rcx is itself restored from the context).
+        "mov rdx, rcx",
+        "test rdx, rdx",
+        "jz 2f",
+        // FP environment: MXCSR and FXSAVE area (CONTEXT+0x100).
+        "ldmxcsr dword ptr [rdx + 0x34]",
+        "fxrstor [rdx + 0x100]",
+        // EFLAGS.
+        "push qword ptr [rdx + 0x44]",
+        "popfq",
+        // Switch to the saved stack, push the resume RIP for the final ret.
+        "mov rsp, [rdx + 0x98]",
+        "push qword ptr [rdx + 0xf8]",
+        // Integer registers (all except rdx, and rax last).
+        "mov rcx, [rdx + 0x80]",
+        "mov rbx, [rdx + 0x90]",
+        "mov rbp, [rdx + 0xa0]",
+        "mov rsi, [rdx + 0xa8]",
+        "mov rdi, [rdx + 0xb0]",
+        "mov r8,  [rdx + 0xb8]",
+        "mov r9,  [rdx + 0xc0]",
+        "mov r10, [rdx + 0xc8]",
+        "mov r11, [rdx + 0xd0]",
+        "mov r12, [rdx + 0xd8]",
+        "mov r13, [rdx + 0xe0]",
+        "mov r14, [rdx + 0xe8]",
+        "mov r15, [rdx + 0xf0]",
+        "mov rax, [rdx + 0x78]",
+        "mov rdx, [rdx + 0x88]",
+        "ret",
+        "2:",
+        "ud2",
+    );
 }
 extern "win64" fn k32_rtl_unwind(_end_frame: *mut c_void, _target_ip: *mut c_void, _rec: *mut c_void, _retval: *mut c_void) -> () {
     // Legacy RtlUnwind: jump to target if provided, else return.

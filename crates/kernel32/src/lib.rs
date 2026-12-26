@@ -438,7 +438,8 @@ extern "win64" fn k32_init_cs(cs: *mut c_void) -> () {
     }
 }
 extern "win64" fn k32_delete_cs(cs: *mut c_void) -> () { let _ = cs; }
-extern "win64" fn k32_sleep(ms: DWORD) -> () { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
+#[inline(never)]
+extern "win64" fn k32_sleep_impl(ms: DWORD) -> () { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
 extern "win64" fn k32_set_uef(f: *mut c_void) -> *mut c_void { let _ = f; core::ptr::null_mut() }
 extern "win64" fn k32_is_dbcs_lead_byte_ex(_cp: UINT, _b: DWORD) -> BOOL { FALSE }
 
@@ -600,6 +601,20 @@ extern "win64" fn k32_query_performance_frequency(lp: *mut i64) -> BOOL {
 extern "win64" fn k32_get_tick_count64() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+extern "win64" fn k32_get_system_times(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> BOOL {
+    // FILETIME values in 100ns units.  Return plausible monotonic-ish values;
+    // CoreCLR's PortableThreadPool GateThread only samples deltas.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 / 100)
+        .unwrap_or(0);
+    unsafe {
+        if !idle.is_null() { *idle = now / 4; }
+        if !kernel.is_null() { *kernel = now / 8; }
+        if !user.is_null() { *user = now / 8; }
+    }
+    TRUE
 }
 extern "win64" fn k32_get_system_time_as_file_time(lp: *mut u64) {
     // FILETIME: 100ns intervals since 1601-01-01.
@@ -811,9 +826,11 @@ extern "win64" fn k32_init_once_execute_once(init: *mut c_void, cb: extern "win6
 }
 extern "win64" fn k32_init_cs_ex(cs: *mut c_void, _spin: DWORD, _flags: DWORD) -> BOOL { k32_init_cs(cs); TRUE }
 extern "win64" fn k32_init_cs_and_spin(cs: *mut c_void, _spin: DWORD) -> BOOL { k32_init_cs(cs); TRUE }
-extern "win64" fn k32_sleep_ex(ms: DWORD, _alertable: BOOL) -> DWORD { k32_sleep(ms); 0 }
+#[inline(never)]
+extern "win64" fn k32_sleep_ex_impl(ms: DWORD, _alertable: BOOL) -> DWORD { k32_sleep_impl(ms); 0 }
 extern "win64" fn k32_initialize_condition_variable(cv: *mut c_void) { if !cv.is_null() { unsafe { *(cv as *mut u64) = 0; } } }
-extern "win64" fn k32_sleep_condition_variable_cs(cv: *mut c_void, cs: *mut c_void, timeout: DWORD) -> BOOL {
+#[inline(never)]
+extern "win64" fn k32_sleep_condition_variable_cs_impl(cv: *mut c_void, cs: *mut c_void, timeout: DWORD) -> BOOL {
     if cv.is_null() { return TRUE; }
     let gen_before = { let hub = wait_hub(); *hub.0.lock().unwrap() };
     k32_leave_cs(cs);
@@ -839,7 +856,8 @@ extern "win64" fn k32_sleep_condition_variable_cs(cv: *mut c_void, cs: *mut c_vo
 }
 extern "win64" fn k32_wake_condition_variable(_cv: *mut c_void) { notify_waiters(); }
 extern "win64" fn k32_wake_all_condition_variable(_cv: *mut c_void) { notify_waiters(); }
-extern "win64" fn k32_sleep_condition_variable_srw(cv: *mut c_void, srw: *mut c_void, timeout: DWORD, flags: DWORD) -> BOOL {
+#[inline(never)]
+extern "win64" fn k32_sleep_condition_variable_srw_impl(cv: *mut c_void, srw: *mut c_void, timeout: DWORD, flags: DWORD) -> BOOL {
     if cv.is_null() { return TRUE; }
     let _ = flags;
     let gen_before = { let hub = wait_hub(); *hub.0.lock().unwrap() };
@@ -1266,13 +1284,16 @@ extern "win64" fn k32_create_mutex_w(_attr: *mut c_void, _initial: BOOL, name: L
     new_sync(2)
 }
 extern "win64" fn k32_release_mutex(_h: HANDLE) -> BOOL { TRUE }
-extern "win64" fn k32_wait_for_single_object(h: HANDLE, ms: DWORD) -> DWORD {
-    k32_wait_for_multiple_objects(1, &h as *const HANDLE, TRUE, ms)
+#[inline(never)]
+extern "win64" fn k32_wait_for_single_object_impl(h: HANDLE, ms: DWORD) -> DWORD {
+    k32_wait_for_multiple_objects_impl(1, &h as *const HANDLE, TRUE, ms)
 }
-extern "win64" fn k32_wait_for_single_object_ex(h: HANDLE, ms: DWORD, _alert: BOOL) -> DWORD {
-    k32_wait_for_single_object(h, ms)
+#[inline(never)]
+extern "win64" fn k32_wait_for_single_object_ex_impl(h: HANDLE, ms: DWORD, _alert: BOOL) -> DWORD {
+    k32_wait_for_single_object_impl(h, ms)
 }
-extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD {
+#[inline(never)]
+extern "win64" fn k32_wait_for_multiple_objects_impl(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD {
     if count == 0 || handles.is_null() { return 0x102; }
     let hs: Vec<u64> = unsafe { (0..count as usize).map(|i| *handles.add(i) as u64).collect() };
     let deadline = if ms == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)) };
@@ -1313,14 +1334,15 @@ extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HA
 }
 #[no_mangle]
 pub extern "win64" fn k32_wait_handles_pub(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD {
-    k32_wait_for_multiple_objects(count, handles, wait_all, ms)
+    k32_wait_for_multiple_objects_impl(count, handles, wait_all, ms)
 }
-extern "win64" fn k32_wait_for_multiple_objects_ex(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD, _alert: BOOL, _apc: *mut DWORD) -> DWORD {
-    k32_wait_for_multiple_objects(count, handles, wait_all, ms)
+#[inline(never)]
+extern "win64" fn k32_wait_for_multiple_objects_ex_impl(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD, _alert: BOOL, _apc: *mut DWORD) -> DWORD {
+    k32_wait_for_multiple_objects_impl(count, handles, wait_all, ms)
 }
 extern "win64" fn k32_signal_object_and_wait(h_sig: HANDLE, h_wait: HANDLE, ms: DWORD, _alert: BOOL) -> DWORD {
     k32_set_event(h_sig);
-    k32_wait_for_single_object(h_wait, ms)
+    k32_wait_for_single_object_impl(h_wait, ms)
 }
 extern "win64" fn k32_get_exit_code_thread(h: HANDLE, code: *mut DWORD) -> BOOL {
     if code.is_null() { return FALSE; }
@@ -1395,7 +1417,7 @@ extern "win64" fn k32_get_overlapped_result(h: HANDLE, ov: *mut c_void, transfer
     unsafe {
         let p = ov as *const u8;
         let evh = *(p.add(24) as *const u64) as HANDLE;
-        if wait != 0 && !evh.is_null() { k32_wait_for_single_object(evh, 0xffffffff); }
+        if wait != 0 && !evh.is_null() { k32_wait_for_single_object_impl(evh, 0xffffffff); }
         let status = *(p as *const u64);
         let bytes = *(p.add(8) as *const u64);
         if !transferred.is_null() { *transferred = bytes as DWORD; }
@@ -3004,6 +3026,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("GetModuleFileNameW", k32_get_module_file_name_w as usize),
         ("QueryPerformanceFrequency", k32_query_performance_frequency as usize),
         ("GetTickCount64", k32_get_tick_count64 as usize),
+        ("GetSystemTimes", k32_get_system_times as usize),
         ("GetSystemTimeAsFileTime", k32_get_system_time_as_file_time as usize),
         ("GetConsoleMode", k32_get_console_mode as usize),
         ("SetConsoleMode", k32_set_console_mode as usize),
@@ -3027,12 +3050,12 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("InitOnceExecuteOnce", k32_init_once_execute_once as usize),
         ("InitializeCriticalSectionEx", k32_init_cs_ex as usize),
         ("InitializeCriticalSectionAndSpinCount", k32_init_cs_and_spin as usize),
-        ("SleepEx", k32_sleep_ex as usize),
+        ("SleepEx", k32_sleep_ex_tramp as usize),
         ("InitializeConditionVariable", k32_initialize_condition_variable as usize),
-        ("SleepConditionVariableCS", k32_sleep_condition_variable_cs as usize),
+        ("SleepConditionVariableCS", k32_sleep_condition_variable_cs_tramp as usize),
         ("WakeConditionVariable", k32_wake_condition_variable as usize),
         ("WakeAllConditionVariable", k32_wake_all_condition_variable as usize),
-        ("SleepConditionVariableSRW", k32_sleep_condition_variable_srw as usize),
+        ("SleepConditionVariableSRW", k32_sleep_condition_variable_srw_tramp as usize),
         ("InterlockedFlushSList", k32_interlocked_flush_slist as usize),
         ("InterlockedPushEntrySList", k32_interlocked_push_entry_slist as usize),
         ("InterlockedPopEntrySList", k32_interlocked_pop_entry_slist as usize),
@@ -3040,8 +3063,8 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("CreateEventW", k32_create_event_w as usize),
         ("CreateIoCompletionPort", k32_create_io_completion_port as usize),
         ("PostQueuedCompletionStatus", k32_post_queued_completion_status as usize),
-        ("GetQueuedCompletionStatus", k32_get_queued_completion_status as usize),
-        ("GetQueuedCompletionStatusEx", k32_get_queued_completion_status_ex as usize),
+        ("GetQueuedCompletionStatus", k32_get_queued_completion_status_tramp as usize),
+        ("GetQueuedCompletionStatusEx", k32_get_queued_completion_status_ex_tramp as usize),
         ("OpenEventA", k32_open_event_a as usize),
         ("OpenEventW", k32_open_event_w as usize),
         ("SetEvent", k32_set_event as usize),
@@ -3053,12 +3076,12 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("CreateMutexA", k32_create_mutex_a as usize),
         ("CreateMutexW", k32_create_mutex_w as usize),
         ("ReleaseMutex", k32_release_mutex as usize),
-        ("WaitForSingleObject", k32_wait_for_single_object as usize),
-        ("WaitForSingleObjectEx", k32_wait_for_single_object_ex as usize),
-        ("WaitForMultipleObjectsEx", k32_wait_for_multiple_objects_ex as usize),
+        ("WaitForSingleObject", k32_wait_for_single_object_tramp as usize),
+        ("WaitForSingleObjectEx", k32_wait_for_single_object_ex_tramp as usize),
+        ("WaitForMultipleObjectsEx", k32_wait_for_multiple_objects_ex_tramp as usize),
         ("SignalObjectAndWait", k32_signal_object_and_wait as usize),
         ("GetExitCodeThread", k32_get_exit_code_thread as usize),
-        ("WaitForMultipleObjects", k32_wait_for_multiple_objects as usize),
+        ("WaitForMultipleObjects", k32_wait_for_multiple_objects_tramp as usize),
         ("DuplicateHandle", k32_duplicate_handle as usize),
         ("SetHandleInformation", k32_set_handle_information as usize),
         ("GetHandleInformation", k32_get_handle_information as usize),
@@ -3247,7 +3270,7 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("LeaveCriticalSection", k32_leave_cs as usize),
         ("InitializeCriticalSection", k32_init_cs as usize),
         ("DeleteCriticalSection", k32_delete_cs as usize),
-        ("Sleep", k32_sleep as usize),
+        ("Sleep", k32_sleep_tramp as usize),
         ("SetUnhandledExceptionFilter", k32_set_uef as usize),
         ("IsDBCSLeadByteEx", k32_is_dbcs_lead_byte_ex as usize),
         ("MultiByteToWideChar", k32_multibyte_to_widechar as usize),
@@ -3320,7 +3343,8 @@ fn iocp_pop(timeout_ms: u32) -> Option<IocpPacket> {
         }
     }
 }
-extern "win64" fn k32_get_queued_completion_status(port: HANDLE, bytes: *mut u32, key: *mut usize, ov: *mut *mut c_void, timeout: u32) -> BOOL {
+#[inline(never)]
+extern "win64" fn k32_get_queued_completion_status_impl(port: HANDLE, bytes: *mut u32, key: *mut usize, ov: *mut *mut c_void, timeout: u32) -> BOOL {
     let _ = port;
     match iocp_pop(timeout) {
         Some(p) => {
@@ -3334,7 +3358,8 @@ extern "win64" fn k32_get_queued_completion_status(port: HANDLE, bytes: *mut u32
         None => { set_last_error(258); FALSE }
     }
 }
-extern "win64" fn k32_get_queued_completion_status_ex(port: HANDLE, entries: *mut u8, count: u32, removed: *mut u32, timeout: u32, _alertable: BOOL) -> BOOL {
+#[inline(never)]
+extern "win64" fn k32_get_queued_completion_status_ex_impl(port: HANDLE, entries: *mut u8, count: u32, removed: *mut u32, timeout: u32, _alertable: BOOL) -> BOOL {
     let _ = port;
     if entries.is_null() || count == 0 { set_last_error(87); return FALSE; }
     let first = match iocp_pop(timeout) {
@@ -3361,6 +3386,489 @@ extern "win64" fn k32_get_queued_completion_status_ex(port: HANDLE, entries: *mu
     }
     if !removed.is_null() { unsafe { *removed = n; } }
     TRUE
+}
+
+
+// ---- blocking-API entry trampolines -----------------------------------------
+//
+// A managed thread frequently blocks inside a kernel32 wait/sleep API.  When
+// the GC suspends it there, its interrupted RIP is in host (Rust/libc) code,
+// which has no Windows unwind metadata.  Each trampoline snapshots the PE
+// caller frame into the thread's ThreadCtl before forwarding to the real
+// implementation, so GetThreadContext presents a genuine PE frame (and the
+// caller's nonvolatile registers) to CoreCLR's stack walker.
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_sleep_tramp",
+    ".type k32_sleep_tramp, @function",
+    "k32_sleep_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_sleep_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_sleep_ex_tramp",
+    ".type k32_sleep_ex_tramp, @function",
+    "k32_sleep_ex_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_sleep_ex_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_wait_for_single_object_tramp",
+    ".type k32_wait_for_single_object_tramp, @function",
+    "k32_wait_for_single_object_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_wait_for_single_object_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_wait_for_single_object_ex_tramp",
+    ".type k32_wait_for_single_object_ex_tramp, @function",
+    "k32_wait_for_single_object_ex_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_wait_for_single_object_ex_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_wait_for_multiple_objects_tramp",
+    ".type k32_wait_for_multiple_objects_tramp, @function",
+    "k32_wait_for_multiple_objects_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_wait_for_multiple_objects_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_wait_for_multiple_objects_ex_tramp",
+    ".type k32_wait_for_multiple_objects_ex_tramp, @function",
+    "k32_wait_for_multiple_objects_ex_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_wait_for_multiple_objects_ex_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_sleep_condition_variable_cs_tramp",
+    ".type k32_sleep_condition_variable_cs_tramp, @function",
+    "k32_sleep_condition_variable_cs_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_sleep_condition_variable_cs_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_sleep_condition_variable_srw_tramp",
+    ".type k32_sleep_condition_variable_srw_tramp, @function",
+    "k32_sleep_condition_variable_srw_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_sleep_condition_variable_srw_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_get_queued_completion_status_tramp",
+    ".type k32_get_queued_completion_status_tramp, @function",
+    "k32_get_queued_completion_status_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_get_queued_completion_status_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+core::arch::global_asm!(
+    ".text",
+    ".globl k32_get_queued_completion_status_ex_tramp",
+    ".type k32_get_queued_completion_status_ex_tramp, @function",
+    "k32_get_queued_completion_status_ex_tramp:",
+    "sub rsp, 0x98",
+    "mov [rsp + 0x20], rcx",
+    "mov [rsp + 0x28], rdx",
+    "mov [rsp + 0x30], r8",
+    "mov [rsp + 0x38], r9",
+    "mov [rsp + 0x40], rbx",
+    "mov [rsp + 0x48], rbp",
+    "mov [rsp + 0x50], rsi",
+    "mov [rsp + 0x58], rdi",
+    "mov [rsp + 0x60], r12",
+    "mov [rsp + 0x68], r13",
+    "mov [rsp + 0x70], r14",
+    "mov [rsp + 0x78], r15",
+    "mov rax, [rsp + 0x98]",
+    "mov [rsp + 0x80], rax",
+    "lea rax, [rsp + 0xa0]",
+    "mov [rsp + 0x88], rax",
+    "lea rcx, [rsp + 0x40]",
+    "call {cap}",
+    "mov rcx, [rsp + 0x20]",
+    "mov rdx, [rsp + 0x28]",
+    "mov r8,  [rsp + 0x30]",
+    "mov r9,  [rsp + 0x38]",
+    "mov rbx, [rsp + 0x40]",
+    "mov rbp, [rsp + 0x48]",
+    "mov rsi, [rsp + 0x50]",
+    "mov rdi, [rsp + 0x58]",
+    "mov r12, [rsp + 0x60]",
+    "mov r13, [rsp + 0x68]",
+    "mov r14, [rsp + 0x70]",
+    "mov r15, [rsp + 0x78]",
+    "call {real}",
+    "mov [rsp + 0x80], rax",
+    "call {clr}",
+    "mov rax, [rsp + 0x80]",
+    "add rsp, 0x98",
+    "ret",
+    clr = sym windulator_win32::threads::clear_entry_win64,
+    real = sym k32_get_queued_completion_status_ex_impl,
+    cap = sym windulator_win32::threads::capture_entry_win64,
+);
+
+extern "C" {
+    fn k32_sleep_tramp();
+    fn k32_sleep_ex_tramp();
+    fn k32_wait_for_single_object_tramp();
+    fn k32_wait_for_single_object_ex_tramp();
+    fn k32_wait_for_multiple_objects_tramp();
+    fn k32_wait_for_multiple_objects_ex_tramp();
+    fn k32_sleep_condition_variable_cs_tramp();
+    fn k32_sleep_condition_variable_srw_tramp();
+    fn k32_get_queued_completion_status_tramp();
+    fn k32_get_queued_completion_status_ex_tramp();
 }
 
 pub fn symbol_table() -> HashMap<String, u64> {

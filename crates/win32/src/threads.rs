@@ -48,8 +48,11 @@ pub struct ThreadCtl {
     guest: UnsafeCell<GuestFrame>,
     ucontext: AtomicU64,
     pub suspend_count: AtomicU32,
-    captured: AtomicU32,
-    resume_gen: AtomicU32,
+    /// Suspend request sequence, incremented by suspend() on 0->1.
+    req: AtomicU32,
+    /// Last request sequence the signal handler captured; also the futex word
+    /// used to wake both the suspend waiter and the parked handler.
+    ack: AtomicU32,
     pub has_ctx: AtomicBool,
     ctx: core::cell::UnsafeCell<Context>,
 }
@@ -64,8 +67,8 @@ impl ThreadCtl {
             guest: core::cell::UnsafeCell::new(GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 }),
             ucontext: AtomicU64::new(0),
             suspend_count: AtomicU32::new(0),
-            captured: AtomicU32::new(0),
-            resume_gen: AtomicU32::new(0),
+            req: AtomicU32::new(0),
+            ack: AtomicU32::new(0),
             has_ctx: AtomicBool::new(false),
             ctx: core::cell::UnsafeCell::new(unsafe { core::mem::zeroed() }),
         }
@@ -82,6 +85,51 @@ pub fn set_current(ctl: *const ThreadCtl) {
     CURRENT_CTL.with(|c| c.set(ctl));
 }
 
+/// Called from the naked entry trampolines of blocking kernel32 Win64 APIs
+/// with a pointer to a saved record:
+///   [0]=rbx [1]=rbp [2]=rsi [3]=rdi [4]=r12 [5]=r13 [6]=r14 [7]=r15
+///   [8]=return address (PE caller RIP) [9]=caller RSP after return
+/// If the caller is PE code, remember that exact caller frame so a GC
+/// suspension delivered while the thread is blocked inside host code can
+/// present a real PE frame to CoreCLR's stack walker.
+#[no_mangle]
+pub extern "win64" fn capture_entry_win64(rec: *const u64) {
+    unsafe {
+        let rip = *rec.add(8);
+        if !crate::seh::is_pe_code(rip) { return; }
+        let p = CURRENT_CTL.with(|c| c.get());
+        if p.is_null() { return; }
+        let ctl = &*p;
+        let g = &mut *ctl.guest.get();
+        *g = GuestFrame {
+            rip,
+            rsp: *rec.add(9),
+            rbp: *rec.add(1),
+            rbx: *rec.add(0),
+            rsi: *rec.add(2),
+            rdi: *rec.add(3),
+            r12: *rec.add(4),
+            r13: *rec.add(5),
+            r14: *rec.add(6),
+            r15: *rec.add(7),
+        };
+    }
+}
+
+/// Clear the blocking-call guest snapshot after the blocking API returns, so
+/// a later suspension in non-trampoline host code does not report a stale
+/// caller frame that is no longer on the stack.
+#[no_mangle]
+pub extern "win64" fn clear_entry_win64() {
+    let p = CURRENT_CTL.with(|c| c.get());
+    if p.is_null() { return; }
+    let ctl = unsafe { &*p };
+    unsafe {
+        let g = &mut *ctl.guest.get();
+        *g = GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 };
+    }
+}
+
 /// Snapshot the current thread's register state into `ctl`.
 pub fn capture_current(ctl: &ThreadCtl) {
     unsafe {
@@ -89,10 +137,8 @@ pub fn capture_current(ctl: &ThreadCtl) {
         crate::seh::crt_rtl_capture_context(ctx as *mut Context);
         ctx.context_flags = CONTEXT_FULL;
         ctl.has_ctx.store(true, Ordering::SeqCst);
-        ctl.captured.fetch_add(1, Ordering::SeqCst);
     }
 }
-
 /// Copy the captured context into a Win64 `CONTEXT` buffer.
 ///
 /// If the thread was suspended while blocked inside host (Rust) wait code,
@@ -104,39 +150,7 @@ pub fn capture_current(ctl: &ThreadCtl) {
 pub fn copy_ctx(ctl: &ThreadCtl, out: *mut c_void) -> bool {
     if out.is_null() || !ctl.has_ctx.load(Ordering::SeqCst) { return false; }
     unsafe {
-        let src = &*ctl.ctx.get();
-        let mut ctx = *src;
-        let mut g = *ctl.guest.get();
-        if (g.rip == 0 || !crate::seh::is_pe_code(g.rip)) && src.rsp != 0 {
-            // Fallback when host DWARF unwinding could not reach the PE caller
-            // (e.g. interrupted inside a syscall / leaf libc frame): locate the
-            // nearest return address into PE code on the suspended stack.
-            let mut sp = src.rsp;
-            let top = sp.saturating_add(0x40000);
-            while sp < top {
-                let v = *(sp as *const u64);
-                if v != 0 && crate::seh::is_pe_code(v) {
-                    g.rip = v;
-                    g.rsp = sp + 8;
-                    g.rbp = src.rbp; g.rbx = src.rbx; g.rsi = src.rsi; g.rdi = src.rdi;
-                    g.r12 = src.r12; g.r13 = src.r13; g.r14 = src.r14; g.r15 = src.r15;
-                    break;
-                }
-                sp += 8;
-            }
-        }
-        if g.rip != 0 && g.rsp != 0 {
-            ctx.rip = g.rip;
-            ctx.rsp = g.rsp;
-            ctx.rbp = g.rbp;
-            ctx.rbx = g.rbx;
-            ctx.rsi = g.rsi;
-            ctx.rdi = g.rdi;
-            ctx.r12 = g.r12;
-            ctx.r13 = g.r13;
-            ctx.r14 = g.r14;
-            ctx.r15 = g.r15;
-        }
+        let mut ctx = *ctl.ctx.get();
         // Windows reports trap-frame state when the caller asks with
         // CONTEXT_EXCEPTION_REQUEST; CoreCLR's IsContextSafeToRedirect requires
         // CONTEXT_EXCEPTION_REPORTING to be set (and no ACTIVE bits), otherwise
@@ -187,12 +201,21 @@ extern "C" fn find_guest_frame(ctx: *mut c_void, arg: *mut c_void) -> i32 {
             st.guest = read_frame_regs(ctx, ip, _Unwind_GetGR(ctx, 7) as u64);
             return URC_NORMAL_STOP;
         }
-        // Remember the last host (Rust) frame: when the DWARF unwinder cannot
-        // continue into PE code (no FDE), the PE return address sits at CFA-8
-        // of that frame and the PE caller's RSP is exactly that CFA.
-        // Only IP and CFA are read here: `_Unwind_GetGR` can fault for frames
-        // whose CFI leaves a register undefined.
+        // Boundary frame: this host (Rust/Win64-ABI) frame returns into PE
+        // code (its return address sits at CFA-8).  libgcc cannot unwind past
+        // this point (PE code has no DWARF FDE), so present the call site in
+        // the PE caller directly: RIP = return address, RSP = CFA, and the
+        // callee-saved registers as restored by this frame's CFI (which are
+        // the values the PE caller had; the interrupted ucontext registers are
+        // inside SysV host code and may already have been clobbered).
         if cfa >= 16 {
+            let ret = *((cfa - 8) as *const u64);
+            if ret != 0 && crate::seh::is_pe_code(ret) {
+                st.guest = read_frame_regs(ctx, ip, cfa);
+                st.guest.rip = ret;
+                st.guest.rsp = cfa;
+                return URC_NORMAL_STOP;
+            }
             st.last = GuestFrame { rip: ip, rsp: cfa, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 };
             st.have_last = true;
         }
@@ -200,10 +223,34 @@ extern "C" fn find_guest_frame(ctx: *mut c_void, arg: *mut c_void) -> i32 {
     URC_CONTINUE_UNWIND
 }
 
+/// Walk this thread's stack with the host DWARF unwinder and return the
+/// first PE (guest) caller frame, if any.
+fn discover_guest_frame() -> GuestFrame {
+    let mut st = WalkState {
+        guest: GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 },
+        last: GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 },
+        have_last: false,
+    };
+    unsafe {
+        _Unwind_Backtrace(find_guest_frame, &mut st as *mut WalkState as *mut c_void);
+    }
+    let mut gf = st.guest;
+    if gf.rip == 0 && st.have_last && st.last.rsp >= 8 {
+        let ret = unsafe { *((st.last.rsp - 8) as *const u64) };
+        if ret != 0 && crate::seh::is_pe_code(ret) {
+            gf = st.last;
+            gf.rip = ret;
+            gf.rsp = st.last.rsp;
+        }
+    }
+    gf
+}
+
 extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
     let p = CURRENT_CTL.with(|c| c.get());
     if p.is_null() { return; }
     let ctl = unsafe { &*p };
+    let mut sig_rip = 0u64;
     unsafe {
         // Linux x86_64 ucontext_t: uc_mcontext at +40; gregset order:
         // R8,R9,R10,R11,R12,R13,R14,R15,RDI,RSI,RBP,RBX,RDX,RAX,RCX,RSP,RIP,EFL.
@@ -217,49 +264,77 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
         ctx.r8 = g(0); ctx.r9 = g(1); ctx.r10 = g(2); ctx.r11 = g(3);
         ctx.r12 = g(4); ctx.r13 = g(5); ctx.r14 = g(6); ctx.r15 = g(7);
         ctx.rip = g(16);
+        sig_rip = ctx.rip;
         ctx.eflags = g(17) as u32;
+        // CoreCLR copies the whole CONTEXT (incl. FLOATING_POINT) and later
+        // restores it with RtlRestoreContext -> fxrstor.  A zeroed FXSAVE area
+        // would load FCW/MXCSR = 0 (all SSE exceptions unmasked); initialize
+        // an x87/SSE default environment.
+        ctx.mx_csr = 0x1f80;
+        let fx = (ctx as *mut Context as *mut u8).add(0x100);
+        // Preserve the interrupted thread's x87/SSE state (FXSAVE layout) from
+        // the Linux ucontext so restore_context / RtlRestoreContext (fxrstor)
+        // do not clobber live XMM6-15 values.
+        let fpregs = *(uctx.add(224) as *const *const u8);
+        if !fpregs.is_null() {
+            core::ptr::copy_nonoverlapping(fpregs, fx, 512);
+            let mx = *(fpregs.add(24) as *const u32);
+            if mx != 0 { ctx.mx_csr = mx; }
+        } else {
+            *(fx as *mut u16) = 0x037f;
+            *(fx.add(24) as *mut u32) = 0x1f80;
+        }
     }
-    // Find the guest (PE) frame that called into the host, using the host's
-    // own DWARF unwinder; the interrupted registers are inside a Rust wait
-    // helper whose frames have no Windows unwind metadata.
-    let mut st = WalkState {
-        guest: GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 },
-        last: GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 },
-        have_last: false,
-    };
-    unsafe {
-        _Unwind_Backtrace(find_guest_frame, &mut st as *mut WalkState as *mut c_void);
-        let mut gf = st.guest;
-        if gf.rip == 0 && st.have_last && st.last.rsp >= 8 {
-            let ret = *((st.last.rsp - 8) as *const u64);
-            if ret != 0 && crate::seh::is_pe_code(ret) {
-                // Present the call site in the PE caller: RIP = return address,
-                // RSP = CFA (points at the return-address slot on the guest stack).
-                // Callee-saved registers come from the interrupted ucontext; the
-                // host frames below preserve them across the guest call for the
-                // registers they do not themselves use.
-                let ur = &*ctl.ctx.get();
-                gf = GuestFrame {
-                    rip: ret, rsp: st.last.rsp,
-                    rbp: ur.rbp, rbx: ur.rbx, rsi: ur.rsi, rdi: ur.rdi,
-                    r12: ur.r12, r13: ur.r13, r14: ur.r14, r15: ur.r15,
-                };
+    // Choose the frame to report to CoreCLR's stack walker:
+    //  - if interrupted in PE code (managed/CoreCLR), the ucontext is exact;
+    //  - otherwise the thread was blocked in host code: use the PE caller
+    //    snapshot captured by the entry trampoline of the blocking API;
+    //  - fall back to unwrapping the host frames with the DWARF unwinder.
+    if !crate::seh::is_pe_code(sig_rip) {
+        let prev = unsafe { *ctl.guest.get() };
+        if prev.rip != 0 && crate::seh::is_pe_code(prev.rip) {
+            unsafe {
+                let ctx = &mut *ctl.ctx.get();
+                ctx.rip = prev.rip;
+                ctx.rsp = prev.rsp;
+                ctx.rbp = prev.rbp; ctx.rbx = prev.rbx; ctx.rsi = prev.rsi; ctx.rdi = prev.rdi;
+                ctx.r12 = prev.r12; ctx.r13 = prev.r13; ctx.r14 = prev.r14; ctx.r15 = prev.r15;
+            }
+        } else {
+            // No trampoline snapshot: this thread was interrupted in arbitrary
+            // host code (e.g. a Rust helper).  Unwrap the host stack (the
+            // signal frame sits on top of the interrupted stack and is
+            // walkable) and present the first PE caller frame.
+            let gf = discover_guest_frame();
+            if gf.rip != 0 {
+                unsafe {
+                    let ctx = &mut *ctl.ctx.get();
+                    ctx.rip = gf.rip;
+                    ctx.rsp = gf.rsp;
+                    ctx.rbp = gf.rbp; ctx.rbx = gf.rbx; ctx.rsi = gf.rsi; ctx.rdi = gf.rdi;
+                    ctx.r12 = gf.r12; ctx.r13 = gf.r13; ctx.r14 = gf.r14; ctx.r15 = gf.r15;
+                }
             }
         }
-        *ctl.guest.get() = gf;
     }
     ctl.ucontext.store(uctx as u64, Ordering::SeqCst);
     ctl.has_ctx.store(true, Ordering::SeqCst);
-    ctl.captured.fetch_add(1, Ordering::SeqCst);
-    // Block until resumed.  Use a raw futex so this is async-signal-safe.
-    // Load the generation BEFORE re-checking the suspend count: resume()
-    // clears the count, bumps the generation and wakes; if we read the count
-    // first we can miss the wake and sleep forever (lost wakeup).
+    // Acknowledge this suspend request and wake the suspend() waiter.
+    let my = ctl.req.load(Ordering::SeqCst);
+    ctl.ack.store(my, Ordering::SeqCst);
+    unsafe {
+        syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAKE, i32::MAX as i64, core::ptr::null::<u32>(), 0u32);
+    }
+    // Park until resumed, or until a NEW suspend request supersedes this one
+    // (resume() then suspend() while we are still in the handler).  If a new
+    // request arrives we must return so the pending SIGUSR1 runs a fresh
+    // capture instead of leaving that request unanswered.
     loop {
-        let gen = ctl.resume_gen.load(Ordering::SeqCst);
+        let cur = ctl.ack.load(Ordering::SeqCst);
+        if cur != my || ctl.req.load(Ordering::SeqCst) != my { break; }
         if ctl.suspend_count.load(Ordering::SeqCst) == 0 { break; }
         unsafe {
-            syscall(SYS_FUTEX, &ctl.resume_gen as *const _ as *const u32, FUTEX_WAIT, gen, 0u64, core::ptr::null::<u32>(), 0u32);
+            syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAIT, cur, 0u64, core::ptr::null::<u32>(), 0u32);
         }
     }
     ctl.ucontext.store(0, Ordering::SeqCst);
@@ -326,7 +401,7 @@ pub fn suspend(ctl: &ThreadCtl) -> u32 {
         if ctl.finished.load(Ordering::SeqCst) {
             return prev;
         }
-        let seq = ctl.captured.load(Ordering::SeqCst);
+        let my = ctl.req.fetch_add(1, Ordering::SeqCst) + 1;
         ctl.has_ctx.store(false, Ordering::SeqCst);
         let tid = ctl.tid.load(Ordering::SeqCst);
         if tid != 0 {
@@ -335,14 +410,21 @@ pub fn suspend(ctl: &ThreadCtl) -> u32 {
                 syscall(SYS_TGKILL, pid, tid as i64, SIGUSR1 as i64);
             }
         }
-        // Wait until the handler has captured the target's registers (so the
-        // thread is really stopped before SuspendThread returns, matching the
-        // Windows contract that a following GetThreadContext is consistent).
-        let start = std::time::Instant::now();
-        while ctl.captured.load(Ordering::SeqCst) == seq {
-            if start.elapsed() > std::time::Duration::from_secs(5) { break; }
-            std::thread::yield_now();
+        // Also wake a handler left parked by a previous request (it will see
+        // req != my and return, letting the queued SIGUSR1 run).
+        unsafe {
+            syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAKE, i32::MAX as i64, core::ptr::null::<u32>(), 0u32);
         }
+        let start = std::time::Instant::now();
+        while ctl.ack.load(Ordering::SeqCst) != my {
+            if start.elapsed() > std::time::Duration::from_secs(5) { break; }
+            let cur = ctl.ack.load(Ordering::SeqCst);
+            if cur == my { break; }
+            unsafe {
+                syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAIT, cur, 1_000_000u64, core::ptr::null::<u32>(), 0u32);
+            }
+        }
+        // Ensure has_ctx is visible after ack (handler stores ack after ctx).
     }
     prev
 }
@@ -354,10 +436,13 @@ pub fn resume(ctl: &ThreadCtl) -> u32 {
     let now = prev - 1;
     ctl.suspend_count.store(now, Ordering::SeqCst);
     if now == 0 {
-        ctl.resume_gen.fetch_add(1, Ordering::SeqCst);
+        // Wake the parked handler (futex on ack).  Do not change ack itself:
+        // suspend() compares ack == req, and the next request bumps req.
+        let cur = ctl.ack.load(Ordering::SeqCst);
         unsafe {
-            syscall(SYS_FUTEX, &ctl.resume_gen as *const _ as *const u32, FUTEX_WAKE, i32::MAX as i64, core::ptr::null::<u32>(), 0u32);
+            syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAKE, i32::MAX as i64, core::ptr::null::<u32>(), 0u32);
         }
+        let _ = cur;
     }
     prev
 }
