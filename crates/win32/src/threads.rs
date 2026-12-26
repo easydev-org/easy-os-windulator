@@ -329,6 +329,9 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
                     ctx.rsp = gf.rsp;
                     ctx.rbp = gf.rbp; ctx.rbx = gf.rbx; ctx.rsi = gf.rsi; ctx.rdi = gf.rdi;
                     ctx.r12 = gf.r12; ctx.r13 = gf.r13; ctx.r14 = gf.r14; ctx.r15 = gf.r15;
+                    // Volatile registers belong to host code, not the PE caller.
+                    ctx.rax = 0; ctx.rcx = 0; ctx.rdx = 0;
+                    ctx.r8 = 0; ctx.r9 = 0; ctx.r10 = 0; ctx.r11 = 0;
                 }
             }
         }
