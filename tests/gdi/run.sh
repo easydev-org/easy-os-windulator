@@ -101,5 +101,6 @@ echo "$out" | grep -q '^compat lines=16 px0=0,0,255$' || ok=0
 echo "$out" | grep -q '^dib=1 bits=1$' || ok=0
 echo "$out" | grep -q '^dib lines=8 corner=255,0,0 other=0,255,0$' || ok=0
 echo "$out" | grep -q '^blt=0,255,0$' || ok=0
-echo "$out" | grep -qE '^text w=[3-9][0-9] h=16$' || ok=0
+# TrueType path: w 30..49, h=16; fallback 8x8 path (no system fonts): 5*8=40, h=12.
+echo "$out" | grep -qE '^text w=[3-9][0-9] h=(16|12)$' || ok=0
 if [ "$ok" -eq 1 ]; then echo "PHASE_M11_GDI_PASS"; else echo "PHASE_M11_GDI_FAIL"; exit 1; fi

@@ -126,12 +126,23 @@ PY
 ( cd "$WWW" && timeout 20 python3 server.py "$PORT" >/dev/null 2>&1 ) &
 srv=$!
 # Wait for the server to accept connections (avoid a startup race).
-for _ in $(seq 1 50); do
-  (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && { exec 3>&-; break; }
-  sleep 0.1
-done
+python3 - "$PORT" <<'PY' || true
+import socket, sys, time
+port = int(sys.argv[1])
+for _ in range(100):
+    try:
+        s = socket.create_connection(('127.0.0.1', port), 0.2)
+        s.close()
+        break
+    except OSError:
+        time.sleep(0.1)
+PY
 set +e
 out="$("$RT" "$OUT/http.exe" 127.0.0.1 "$PORT" 2>/dev/null)"; rc=$?
+if [ "$rc" -ne 0 ] || ! echo "$out" | grep -q '^missing=404$'; then
+  # Retry once if the server was still warming up.
+  out="$("$RT" "$OUT/http.exe" 127.0.0.1 "$PORT" 2>/dev/null)"; rc=$?
+fi
 set -e
 kill "$srv" 2>/dev/null || true
 wait "$srv" 2>/dev/null || true
