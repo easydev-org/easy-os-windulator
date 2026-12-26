@@ -18,6 +18,7 @@ pub mod tls;
 pub mod ntdll;
 pub mod winhttp;
 pub mod com;
+pub mod font;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }

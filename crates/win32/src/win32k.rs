@@ -294,7 +294,29 @@ fn glyph(c: char) -> [u8; 8] {
         _ => [0x7e,0x42,0x42,0x42,0x42,0x42,0x7e,0],
     }
 }
+/// Text drawing: use the TrueType rasterizer when a system font is available
+/// (DejaVu/Liberation via `crate::font`), otherwise the built-in 8x8 font.
 fn draw_text(dc: &mut Dc, x: i32, y: i32, text: &str, color: u32, bg: Option<u32>, scale: i32) {
+    if crate::font::font().is_some() && scale <= 1 {
+        if let Some(bgc) = bg {
+            let (tw, _th) = crate::font::measure(text, 16);
+            fill_rect(dc, x, y, x + tw.max(1), y + 19, bgc);
+        }
+        let mut line_y = y;
+        for line in text.split('\n') {
+            // Collect glyph pixels first to avoid borrowing `dc` twice.
+            let mut ops: Vec<(i32, i32, u32)> = Vec::new();
+            let _ = crate::font::draw(line, x, line_y, 16, color, None,
+                |px, py, c| ops.push((px, py, c)), |_a, _b, _c, _d, _col| {});
+            for (px, py, c) in ops {
+                if px >= 0 && py >= 0 && px < dc.w && py < dc.h {
+                    dc.px[(py * dc.w + px) as usize] = c & 0x00ff_ffff;
+                }
+            }
+            line_y += 19;
+        }
+        return;
+    }
     let s = scale.max(1);
     let mut cx = x;
     for ch in text.chars() {
@@ -993,8 +1015,15 @@ extern "win64" fn gdi_stretch_blt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src:
 }
 extern "win64" fn gdi_get_text_extent_point_32_w(_dc: HDC, text: *const u16, len: i32, size: *mut i32) -> i32 {
     if size.is_null() { return 0; }
-    let n = if len >= 0 { len } else { win64_wstr(text).chars().count() as i32 };
-    unsafe { *size = n * 8; *size.add(1) = 12; }
+    let s = if len >= 0 && !text.is_null() {
+        String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, len as usize) })
+    } else { win64_wstr(text) };
+    if crate::font::font().is_some() {
+        let (w, h) = crate::font::measure(&s, 16);
+        unsafe { *size = w; *size.add(1) = h; }
+    } else {
+        unsafe { *size = s.chars().count() as i32 * 8; *size.add(1) = 12; }
+    }
     1
 }
 extern "win64" fn gdi_draw_text_w(dc: HDC, text: *const u16, len: i32, rc: *mut i32, _flags: u32) -> i32 {
