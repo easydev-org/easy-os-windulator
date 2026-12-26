@@ -402,7 +402,30 @@ extern "win64" fn k32_get_environment_variable_a(name: LPCSTR, buf: LPSTR, size:
 extern "win64" fn k32_get_current_process() -> HANDLE { 0xffffffffffffffffu64 as HANDLE }
 extern "win64" fn k32_get_current_thread() -> HANDLE { 0xfffffffffffffffeu64 as HANDLE }
 extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
-    let _ = h;
+    let v = h as u64;
+    // Process/thread handles live in the process table.
+    if let Some(pid) = proc_handle_pid(v) {
+        if let Ok(mut g) = procs().lock() {
+            g.by_handle.remove(&v);
+            g.by_pid.remove(&pid);
+        }
+        return TRUE;
+    }
+    // Standard handles are not closable objects in this model.
+    if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) { return TRUE; }
+    // File/pipe handles: close the underlying host fd.
+    let fd = unsafe { FILES.as_mut().and_then(|m| m.remove(&v)) };
+    if let Some(fd) = fd {
+        extern "C" { fn close(fd: i32) -> i32; }
+        unsafe { close(fd); }
+        return TRUE;
+    }
+    // Sync objects (events/mutexes/semaphores) are released by dropping state.
+    unsafe {
+        if let Some(m) = SYNC_TYPES.as_mut() { m.remove(&v); }
+        if let Some(m) = SYNC_EVENTS.as_mut() { m.remove(&v); }
+        if let Some(m) = SYNC_THREADS.as_mut() { m.remove(&v); }
+    }
     TRUE
 }
 extern "win64" fn k32_acquire_srw_exclusive(_lock: *mut c_void) {}
@@ -483,42 +506,58 @@ extern "win64" fn k32_wait_for_single_object_ex(h: HANDLE, ms: DWORD, _alert: BO
     k32_wait_for_single_object(h, ms)
 }
 extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD {
-    if count == 0 || handles.is_null() { return 0; }
+    if count == 0 || handles.is_null() { return 0x102; }
     let hs: Vec<u64> = unsafe { (0..count as usize).map(|i| *handles.add(i) as u64).collect() };
     let deadline = if ms == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)) };
-    // Events/mutexes have mutable state; thread/process handles are signalled
-    // when the thread has finished.
     loop {
         let mut any = false;
         let mut all = true;
+        let mut first_idx: Option<usize> = None;
         for (i, &h) in hs.iter().enumerate() {
-            let kind = unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&h).copied()) }.unwrap_or(0);
-            if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
-                let sigv = match kind {
-                    1 | 11 => event_take(h),
-                    4 => unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&h)).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true) },
-                    _ => true,
-                };
-                static mut LOGGED: u32 = 0;
-                unsafe { if LOGGED < 20 { LOGGED += 1; eprintln!("[windulator] wait h={h:#x} kind={kind} sig={sigv} all={wait_all} ms={ms}"); } }
+            // Process handles: poll the host child.
+            if proc_handle_pid(h).is_some() {
+                let sig = proc_poll(h);
+                if sig { any = true; if first_idx.is_none() { first_idx = Some(i); } } else { all = false; }
+                if wait_all == 0 && sig { return i as DWORD; }
+                continue;
             }
+            let kind = unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&h).copied()) }.unwrap_or(0);
             let sig = match kind {
                 1 | 11 => event_take(h),
                 4 => unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&h)).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true) },
                 2 => true, // mutex: single-threaded approximation always acquire
                 _ => true,
             };
-            if sig { any = true; } else { all = false; }
+            if sig { any = true; if first_idx.is_none() { first_idx = Some(i); } } else { all = false; }
             if wait_all == 0 && sig { return i as DWORD; }
         }
-        let done = if wait_all != 0 { all } else { any };
-        if done { return 0; } // WAIT_OBJECT_0 (wait_all) or first signalled below
+        if wait_all != 0 { if all { return 0; } } else if any { return first_idx.unwrap_or(0) as DWORD; }
         if let Some(d) = deadline { if std::time::Instant::now() >= d { return 0x102; } }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDLE, dst: *mut HANDLE, _access: DWORD, _inh: BOOL, _opts: DWORD) -> BOOL {
-    if !dst.is_null() { unsafe { *dst = src; } }
+    if dst.is_null() { return FALSE; }
+    let v = src as u64;
+    // Duplicate file/pipe handles by duplicating the underlying fd.
+    let fd = unsafe { FILES.as_ref().and_then(|m| m.get(&v).copied()) };
+    if let Some(fd) = fd {
+        extern "C" { fn dup(fd: i32) -> i32; }
+        let nfd = unsafe { dup(fd) };
+        if nfd < 0 { set_last_error(8); return FALSE; }
+        unsafe {
+            if FILES.is_none() { FILES = Some(Map2::new()); }
+            FILES.as_mut().unwrap().insert(nfd as u64 + 0x10000, nfd);
+        }
+        unsafe { *dst = (nfd as u64 + 0x10000) as HANDLE; }
+        return TRUE;
+    }
+    // Process/thread handles: share the same table entry (refcount-free model).
+    if proc_handle_pid(v).is_some() {
+        unsafe { *dst = src; }
+        return TRUE;
+    }
+    unsafe { *dst = src; }
     TRUE
 }
 extern "win64" fn k32_set_handle_information(h: HANDLE, _mask: DWORD, _flags: DWORD) -> BOOL { let _ = h; TRUE }
@@ -796,7 +835,22 @@ extern "win64" fn k32_get_version() -> DWORD { 0x000A0000 } // 10.0
 extern "win64" fn k32_verify_version_info_w(_info: *mut c_void, _type: DWORD, _cond: u64) -> BOOL { TRUE }
 extern "win64" fn k32_ver_set_condition_mask(_mask: u64, _type: u32, _cond: u8) -> u64 { 0 }
 extern "win64" fn k32_set_console_ctrl_handler(_h: usize) -> BOOL { TRUE }
-extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL { let _ = (h, code); std::process::exit((code & 0xff) as i32) }
+extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL {
+    let v = h as u64;
+    if v == 0xffff_ffff_ffff_ffff { std::process::exit((code & 0xff) as i32); }
+    if let Some(pid) = proc_handle_pid(v) {
+        let mut g = procs().lock().unwrap();
+        if let Some(pe) = g.by_handle.get_mut(&v) {
+            let _ = pe.child.kill();
+            let _ = pe.child.wait();
+            pe.exit_code = Some(code);
+            pe.exited = true;
+            g.by_pid.remove(&pid);
+            return TRUE;
+        }
+    }
+    std::process::exit((code & 0xff) as i32)
+}
 extern "win64" fn k32_load_library_a(name: LPCSTR) -> HMODULE {
     if name.is_null() { return 0x140000000 as HMODULE; }
     let n = unsafe { cstr_to_string(name) };
@@ -1136,7 +1190,17 @@ extern "win64" fn k32_set_file_pointer_ex(h: HANDLE, dist: i64, newpos: *mut i64
 extern "win64" fn k32_get_local_time(st: *mut SYSTEMTIME) { k32_get_system_time(st); }
 extern "win64" fn k32_get_native_system_info(si: *mut u8) { k32_get_system_info(si); }
 extern "win64" fn k32_get_startup_info_a(si: *mut u8) { if !si.is_null() { unsafe { for i in 0..104 { *si.add(i) = 0; } *(si as *mut u32) = 104; } } }
-extern "win64" fn k32_get_startup_info_w(si: *mut u8) { if !si.is_null() { unsafe { for i in 0..104 { *si.add(i) = 0; } *(si as *mut u32) = 104; } } }
+extern "win64" fn k32_get_startup_info_w(si: *mut u8) {
+    if si.is_null() { return; }
+    unsafe {
+        for i in 0..104 { *si.add(i) = 0; }
+        *(si as *mut u32) = 104;
+        *(si.add(60) as *mut u32) = 0x100; // STARTF_USESTDHANDLES
+        *(si.add(80) as *mut u64) = STD_HANDLE_TAG + 0;
+        *(si.add(88) as *mut u64) = STD_HANDLE_TAG + 1;
+        *(si.add(96) as *mut u64) = STD_HANDLE_TAG + 2;
+    }
+}
 extern "win64" fn k32_get_temp_path_a(buf: LPSTR, size: DWORD) -> DWORD {
     let p = std::env::temp_dir().to_string_lossy().into_owned() + "/";
     let b = p.as_bytes();
@@ -1211,7 +1275,6 @@ extern "win64" fn k32_get_thread_priority(_h: HANDLE) -> i32 { 0 }
 extern "win64" fn k32_set_thread_priority(_h: HANDLE, _p: i32) -> BOOL { TRUE }
 extern "win64" fn k32_suspend_thread(_h: HANDLE) -> DWORD { 0 }
 extern "win64" fn k32_resume_thread(_h: HANDLE) -> DWORD { 0 }
-extern "win64" fn k32_open_process(_access: DWORD, _inherit: BOOL, _pid: DWORD) -> HANDLE { 0xffffffffu64 as HANDLE }
 extern "win64" fn k32_get_thread_context(_h: HANDLE, _ctx: *mut c_void) -> BOOL { FALSE }
 extern "win64" fn k32_set_thread_context(_h: HANDLE, _ctx: *const c_void) -> BOOL { FALSE }
 
@@ -1276,13 +1339,253 @@ extern "win64" fn k32_find_first_volume_w(_buf: LPWSTR, size: DWORD) -> HANDLE {
 extern "win64" fn k32_find_next_volume_a(_h: HANDLE, _buf: LPSTR, _size: DWORD) -> BOOL { set_last_error(18); FALSE }
 extern "win64" fn k32_find_next_volume_w(_h: HANDLE, _buf: LPWSTR, _size: DWORD) -> BOOL { set_last_error(18); FALSE }
 extern "win64" fn k32_find_volume_close(_h: HANDLE) -> BOOL { TRUE }
-extern "win64" fn k32_create_process_a(_app: LPCSTR, _cmd: LPSTR, _pa: *mut c_void, _ta: *mut c_void, _inherit: BOOL, _flags: DWORD, _env: *mut c_void, _cwd: LPCSTR, _si: *mut c_void, _pi: *mut u8) -> BOOL {
-    if !_pi.is_null() { unsafe { for i in 0..16 { *_pi.add(i) = 0; } } }
-    FALSE
+// ---- M7: object manager (process table) + real CreateProcess ---------------
+//
+// Win32 HANDLEs are opaque process-wide values.  File/pipe handles live in
+// `FILES` (fd + 0x10000); sync objects in `SYNC_*`; processes live here.
+// Each spawned process is a real host child (`windulator-rt <exe> [args...]`)
+// with inherited/redirected std handles, an optional environment block and
+// working directory.  Wait/GetExitCodeProcess observe the host child.
+struct ProcEntry {
+    child: std::process::Child,
+    pid: u32,
+    exited: bool,
+    exit_code: Option<u32>,
 }
-extern "win64" fn k32_create_process_w(_app: LPCWSTR, _cmd: LPWSTR, _pa: *mut c_void, _ta: *mut c_void, _inherit: BOOL, _flags: DWORD, _env: *mut c_void, _cwd: LPCWSTR, _si: *mut c_void, _pi: *mut u8) -> BOOL {
-    if !_pi.is_null() { unsafe { for i in 0..16 { *_pi.add(i) = 0; } } }
-    FALSE
+struct ProcTable {
+    by_handle: HashMap<u64, ProcEntry>,
+    by_pid: HashMap<u32, u64>,
+    next_handle: u64,
+}
+static PROCS: std::sync::OnceLock<std::sync::Mutex<ProcTable>> = std::sync::OnceLock::new();
+fn procs() -> &'static std::sync::Mutex<ProcTable> {
+    PROCS.get_or_init(|| std::sync::Mutex::new(ProcTable { by_handle: HashMap::new(), by_pid: HashMap::new(), next_handle: 0x50000 }))
+}
+fn proc_handle_pid(h: u64) -> Option<u32> {
+    procs().lock().ok()?.by_handle.get(&h).map(|p| p.pid)
+}
+fn proc_handle_for_pid(pid: u32) -> Option<u64> {
+    procs().lock().ok()?.by_pid.get(&pid).copied()
+}
+/// Poll a process handle: returns true when the process has exited (and caches
+/// its exit code).  Non-process handles return false.
+fn proc_poll(h: u64) -> bool {
+    let mut g = match procs().lock() { Ok(g) => g, Err(_) => return false };
+    let mut remove_pid: Option<u32> = None;
+    {
+        let Some(pe) = g.by_handle.get_mut(&h) else { return false; };
+        if !pe.exited {
+            match pe.child.try_wait() {
+                Ok(Some(st)) => {
+                    pe.exited = true;
+                    pe.exit_code = Some(st.code().unwrap_or(0) as u32);
+                    remove_pid = Some(pe.pid);
+                }
+                Ok(None) => return false,
+                Err(_) => { pe.exited = true; pe.exit_code = Some(0xffff_ffff); }
+            }
+        }
+    }
+    let _ = remove_pid;
+    true
+}
+fn proc_exit_code(h: u64) -> Option<u32> {
+    proc_poll(h);
+    let g = procs().lock().ok()?;
+    g.by_handle.get(&h).and_then(|p| if p.exited { Some(p.exit_code.unwrap_or(0)) } else { None })
+}
+
+/// Parse a Windows command line into argv (whitespace separated, double quotes
+/// group, backslash-escaped quotes minimal).
+fn split_cmdline(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut has = false;
+    let mut it = cmd.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => { in_q = !in_q; has = true; }
+            '\\' if it.peek() == Some(&'"') => { it.next(); cur.push('"'); has = true; }
+            c if c.is_whitespace() && !in_q => {
+                if has { out.push(core::mem::take(&mut cur)); has = false; }
+            }
+            c => { cur.push(c); has = true; }
+        }
+    }
+    if has { out.push(cur); }
+    out
+}
+
+/// Locate the windulator runner binary (the current executable, or
+/// `$WINDULATOR_RT`).
+fn runner_exe() -> String {
+    if let Ok(p) = std::env::var("WINDULATOR_RT") { if !p.is_empty() { return p; } }
+    match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(_) => "windulator-rt".into(),
+    }
+}
+
+/// Resolve a Windows executable path to a host path: absolute (drive or
+/// slash), relative to the current directory, or searched in
+/// `$WINDULATOR_LIBPATH` and `$PATH`.
+fn resolve_exe_host(app: &str) -> Option<String> {
+    let p = kpath(app);
+    if std::path::Path::new(&p).is_file() { return Some(p); }
+    let mut dirs: Vec<String> = Vec::new();
+    if let Ok(lp) = std::env::var("WINDULATOR_LIBPATH") { dirs.extend(lp.split(':').filter(|s| !s.is_empty()).map(|s| s.to_string())); }
+    if let Ok(path) = std::env::var("PATH") { dirs.extend(path.split(':').filter(|s| !s.is_empty()).map(|s| s.to_string())); }
+    for d in dirs {
+        let c = format!("{d}/{p}");
+        if std::path::Path::new(&c).is_file() { return Some(c); }
+    }
+    None
+}
+
+/// Read a UTF-16 environment block (`K=V\0...\0\0`) into (key, value) pairs.
+unsafe fn read_env_block_w(p: *const u16) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if p.is_null() { return out; }
+    let mut i = 0usize;
+    loop {
+        let start = p.add(i);
+        if *start == 0 { break; }
+        let mut n = 0usize;
+        while *start.add(n) != 0 { n += 1; }
+        let s = String::from_utf16_lossy(core::slice::from_raw_parts(start, n));
+        if let Some((k, v)) = s.split_once('=') { out.push((k.to_string(), v.to_string())); }
+        i += n + 1;
+        if i > 65536 { break; }
+    }
+    out
+}
+unsafe fn read_env_block_a(p: *const u8) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if p.is_null() { return out; }
+    let mut i = 0usize;
+    loop {
+        let start = p.add(i);
+        if *start == 0 { break; }
+        let mut n = 0usize;
+        while *start.add(n) != 0 { n += 1; }
+        let s = String::from_utf8_lossy(core::slice::from_raw_parts(start, n)).into_owned();
+        if let Some((k, v)) = s.split_once('=') { out.push((k.to_string(), v.to_string())); }
+        i += n + 1;
+        if i > 65536 { break; }
+    }
+    out
+}
+
+/// STARTUPINFOW x64 offsets: dwFlags@60, hStdInput@80, hStdOutput@88, hStdError@96.
+const STARTF_USESTDHANDLES: u32 = 0x100;
+fn startup_std_handles(si: *const u8) -> (Option<i32>, Option<i32>, Option<i32>) {
+    if si.is_null() { return (None, None, None); }
+    let flags = unsafe { *(si.add(60) as *const u32) };
+    if flags & STARTF_USESTDHANDLES == 0 { return (None, None, None); }
+    let hin = unsafe { *(si.add(80) as *const u64) };
+    let hout = unsafe { *(si.add(88) as *const u64) };
+    let herr = unsafe { *(si.add(96) as *const u64) };
+    (file_fd(hin as HANDLE), file_fd(hout as HANDLE), file_fd(herr as HANDLE))
+}
+
+/// Shared CreateProcess implementation.  `env` is either null (inherit) or a
+/// pointer to a KEY=VALUE\0...\0\0 block; `wide_env` selects UTF-16.
+fn create_process_common(
+    app: Option<String>, cmdline: Option<String>, inherit: BOOL, flags: DWORD,
+    env: *const u8, wide_env: bool, cwd: Option<String>, si: *const u8, pi: *mut u8,
+) -> BOOL {
+    let _ = (inherit, flags);
+    if pi.is_null() { set_last_error(87); return FALSE; }
+    unsafe { for i in 0..24 { *pi.add(i) = 0; } }
+    let line = cmdline.unwrap_or_default();
+    let argv = split_cmdline(&line);
+    let exe_arg = match app {
+        Some(a) if !a.is_empty() => a,
+        _ => match argv.first() { Some(a) => a.clone(), None => { set_last_error(87); return FALSE; } },
+    };
+    let exe_host = match resolve_exe_host(&exe_arg) {
+        Some(p) => p,
+        None => { set_last_error(2); return FALSE; }
+    };
+    let child_args: Vec<String> = argv.iter().skip(1).cloned().collect();
+    let rt = runner_exe();
+    let mut cmd = std::process::Command::new(&rt);
+    cmd.arg(&exe_host);
+    for a in &child_args { cmd.arg(a); }
+    // Environment block.
+    if !env.is_null() {
+        let vars = if wide_env { unsafe { read_env_block_w(env as *const u16) } } else { unsafe { read_env_block_a(env) } };
+        cmd.env_clear();
+        for (k, v) in vars { cmd.env(k, v); }
+    }
+    if let Some(dir) = cwd {
+        if !dir.is_empty() {
+            let hp = kpath(&dir);
+            if std::path::Path::new(&hp).is_dir() { cmd.current_dir(hp); }
+        }
+    }
+    // Std handles: redirect when STARTF_USESTDHANDLES is set and the handle is
+    // a real file/pipe (standard handles mean "inherit").
+    let (hin, hout, herr) = startup_std_handles(si);
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    extern "C" { fn dup(fd: i32) -> i32; }
+    let dup_fd = |fd: i32| -> Option<std::fs::File> { let d = unsafe { dup(fd) }; if d < 0 { None } else { Some(unsafe { std::fs::File::from_raw_fd(d) }) } };
+    if let Some(fd) = hin { if let Some(f) = dup_fd(fd) { cmd.stdin(unsafe { std::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
+    if let Some(fd) = hout { if let Some(f) = dup_fd(fd) { cmd.stdout(unsafe { std::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
+    if let Some(fd) = herr { if let Some(f) = dup_fd(fd) { cmd.stderr(unsafe { std::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            let mut g = procs().lock().unwrap();
+            let h = g.next_handle; g.next_handle += 1;
+            g.by_handle.insert(h, ProcEntry { child, pid, exited: false, exit_code: None });
+            g.by_pid.insert(pid, h);
+            // PROCESS_INFORMATION: hProcess@0, hThread@8, dwProcessId@16, dwThreadId@20.
+            unsafe {
+                *(pi as *mut u64) = h;
+                *(pi.add(8) as *mut u64) = h; // no separate thread object; alias
+                *(pi.add(16) as *mut u32) = pid;
+                *(pi.add(20) as *mut u32) = pid;
+            }
+            TRUE
+        }
+        Err(e) => {
+            if std::env::var_os("WINDULATOR_VERBOSE").is_some() { eprintln!("[windulator] CreateProcess spawn {rt} {exe_host} failed: {e}"); }
+            set_last_error(2);
+            FALSE
+        }
+    }
+}
+extern "win64" fn k32_create_process_a(app: LPCSTR, cmd: LPSTR, _pa: *mut c_void, _ta: *mut c_void, inherit: BOOL, flags: DWORD, env: *mut c_void, cwd: LPCSTR, si: *mut c_void, pi: *mut u8) -> BOOL {
+    let a = if app.is_null() { None } else { Some(unsafe { cstr_to_string(app) }) };
+    let c = if cmd.is_null() { None } else { Some(unsafe { cstr_to_string(cmd) }) };
+    let d = if cwd.is_null() { None } else { Some(unsafe { cstr_to_string(cwd) }) };
+    create_process_common(a, c, inherit, flags, env as *const u8, false, d, si as *const u8, pi)
+}
+extern "win64" fn k32_create_process_w(app: LPCWSTR, cmd: LPWSTR, _pa: *mut c_void, _ta: *mut c_void, inherit: BOOL, flags: DWORD, env: *mut c_void, cwd: LPCWSTR, si: *mut c_void, pi: *mut u8) -> BOOL {
+    let a = if app.is_null() { None } else { Some(unsafe { wstr_to_string(app) }) };
+    let c = if cmd.is_null() { None } else { Some(unsafe { wstr_to_string(cmd) }) };
+    let d = if cwd.is_null() { None } else { Some(unsafe { wstr_to_string(cwd) }) };
+    create_process_common(a, c, inherit, flags, env as *const u8, true, d, si as *const u8, pi)
+}
+extern "win64" fn k32_get_exit_code_process(h: HANDLE, code: *mut DWORD) -> BOOL {
+    if code.is_null() { return FALSE; }
+    let v = h as u64;
+    if v == 0xffff_ffff_ffff_ffff { unsafe { *code = 0; } return TRUE; } // STILL_ACTIVE
+    match proc_exit_code(v) {
+        Some(c) => { unsafe { *code = c; } TRUE }
+        None => { unsafe { *code = 259 /* STILL_ACTIVE */; } TRUE }
+    }
+}
+extern "win64" fn k32_get_process_id(h: HANDLE) -> DWORD {
+    let v = h as u64;
+    if v == 0xffff_ffff_ffff_ffff { return std::process::id(); }
+    proc_handle_pid(v).unwrap_or(0)
+}
+extern "win64" fn k32_open_process(_access: DWORD, _inherit: BOOL, pid: DWORD) -> HANDLE {
+    if pid == std::process::id() { return 0xffff_ffff_ffff_ffffu64 as HANDLE; }
+    match proc_handle_for_pid(pid) { Some(h) => h as HANDLE, None => { set_last_error(87); core::ptr::null_mut() } }
 }
 extern "win64" fn k32_create_remote_thread(_p: HANDLE, _sa: *mut c_void, _stack: usize, _start: usize, _param: *mut c_void, _flags: DWORD, _tid: *mut DWORD) -> HANDLE { core::ptr::null_mut() }
 extern "win64" fn k32_device_io_control(_h: HANDLE, _code: DWORD, _in: *mut c_void, _inlen: DWORD, _out: *mut c_void, _outlen: DWORD, _ret: *mut DWORD, _ov: *mut c_void) -> BOOL { FALSE }
@@ -1470,6 +1773,8 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("FindVolumeClose", k32_find_volume_close as usize),
         ("CreateProcessA", k32_create_process_a as usize),
         ("CreateProcessW", k32_create_process_w as usize),
+        ("GetExitCodeProcess", k32_get_exit_code_process as usize),
+        ("GetProcessId", k32_get_process_id as usize),
         ("CreateRemoteThread", k32_create_remote_thread as usize),
         ("DeviceIoControl", k32_device_io_control as usize),
         ("GetEnvironmentVariableW", k32_get_environ_w as usize),
