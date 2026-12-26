@@ -16,6 +16,10 @@ use windulator_peapi as peapi;
 extern "C" {
     fn syscall(n: i64, ...) -> i64;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn pthread_self() -> usize;
+    fn pthread_getattr_np(thread: usize, attr: *mut u8) -> i32;
+    fn pthread_attr_getstack(attr: *const u8, stackaddr: *mut *mut u8, stacksize: *mut usize) -> i32;
+    fn pthread_attr_destroy(attr: *mut u8) -> i32;
 }
 
 const SYS_ARCH_PRCTL: i64 = 158;
@@ -405,7 +409,30 @@ fn main() {
         eprintln!("[windulator] TLS directory slot={:?}", tls_slot);
     }
 
-    let teb = install_teb(0, 0);
+    // Report the main thread's real stack bounds in the TEB (NT_TIB
+    // StackBase/StackLimit); CoreCLR uses them for stack-overflow and GC
+    // stack scanning bounds.
+    let (mut sb, mut sl) = (0u64, 0u64);
+    unsafe {
+        #[repr(C)] struct Attr([u8; 128]);
+        let mut attr = Attr([0u8; 128]);
+        if pthread_getattr_np(pthread_self(), attr.0.as_mut_ptr()) == 0 {
+            let mut addr: *mut u8 = core::ptr::null_mut();
+            let mut size: usize = 0;
+            if pthread_attr_getstack(attr.0.as_ptr(), &mut addr, &mut size) == 0 && size > 0 {
+                sl = addr as u64;
+                sb = addr as u64 + size as u64;
+            }
+            pthread_attr_destroy(attr.0.as_mut_ptr());
+        }
+    }
+    if sb == 0 {
+        let sp: u64;
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp); }
+        sb = (sp + 0xfff) & !0xfff;
+        sl = sb.saturating_sub(0x100000);
+    }
+    let teb = install_teb(sb, sl);
     windulator_win32::dllmgr::set_peb(teb.peb_addr);
     windulator_win32::tls::install_thread_tls(teb.teb_addr);
     install_hw_exception_handlers();
