@@ -1033,6 +1033,8 @@ fn table2(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
 pub fn kernel32_extra_table() -> HashMap<String, u64> {
     let mut m = HashMap::new();
     for (n, a) in vec![
+        ("AddVectoredExceptionHandler", seh::crt_rtl_add_vectored_exception_handler as usize),
+        ("RemoveVectoredExceptionHandler", seh::crt_rtl_remove_vectored_exception_handler as usize),
         ("ReadConsoleInputA", k32_read_console_input_a as usize),
         ("ReadConsoleInputW", k32_read_console_input_w as usize),
         ("ReadProcessMemory", k32_read_process_memory as usize),

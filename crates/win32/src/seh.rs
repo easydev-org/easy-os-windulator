@@ -567,6 +567,21 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
     ORIG_EXC.with(|c| *c.borrow_mut() = Some((ctx, er)));
 
+    // Vectored exception handlers run first (before frame-based dispatch),
+    // like RtlDispatchException on Windows.  EXCEPTION_CONTINUE_EXECUTION (-1)
+    // resumes with the (possibly modified) context.
+    {
+        let vh: Vec<usize> = VECTORED.lock().unwrap().clone();
+        for h in vh {
+            #[repr(C)]
+            struct ExceptionPointers { er: *mut ExceptionRecord, ctx: *mut Context }
+            let mut ep = ExceptionPointers { er: &mut er as *mut ExceptionRecord, ctx: &mut ctx as *mut Context };
+            let f: extern "win64" fn(*mut ExceptionPointers) -> i32 = unsafe { core::mem::transmute(h) };
+            let rc = f(&mut ep);
+            if rc == -1 { restore_context(&ctx); }
+        }
+    }
+
     // Phase 1: walk frames from the raising PC outward, calling each frame's
     // language-specific handler.  A handler that finds a catcher normally
     // calls RtlUnwindEx (which never returns); a handler returning nonzero
@@ -609,6 +624,76 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
         }
     }
     eprintln!("[windulator] unhandled exception {code:#x} at rip={rip_v:#x}");
+    std::process::abort();
+}
+
+/// Dispatch a hardware exception (signal) captured by the host backend.
+/// `regs` layout (10 u64): rip, rsp, rbx, rbp, rsi, rdi, r12, r13, r14, r15.
+/// `info` holds up to `nargs` exception parameters (access violation:
+/// [0]=0 read / 1 write, [1]=faulting address).
+#[no_mangle]
+pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32, info: *const u64, regs: *const u64) -> ! {
+    let r = core::slice::from_raw_parts(regs, 10);
+    let mut er = ExceptionRecord {
+        code, flags, record: core::ptr::null_mut(), address: r[0] as *mut c_void,
+        num_params: nargs.min(15), _pad: 0, info: [0; 15],
+    };
+    if !info.is_null() && nargs > 0 {
+        for i in 0..er.num_params as usize { er.info[i] = *info.add(i); }
+    }
+    let mut ctx: Context = core::mem::zeroed();
+    ctx.context_flags = CONTEXT_FULL;
+    ctx.rip = r[0]; ctx.rsp = r[1];
+    ctx.rbx = r[2]; ctx.rbp = r[3]; ctx.rsi = r[4]; ctx.rdi = r[5];
+    ctx.r12 = r[6]; ctx.r13 = r[7]; ctx.r14 = r[8]; ctx.r15 = r[9];
+    let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    if debug { eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x}", ctx.rip, ctx.rsp); }
+    ORIG_EXC.with(|c| *c.borrow_mut() = Some((ctx, er)));
+    // Vectored handlers first, then frame dispatch.
+    {
+        let vh: Vec<usize> = VECTORED.lock().unwrap().clone();
+        for h in vh {
+            #[repr(C)]
+            struct ExceptionPointers { er: *mut ExceptionRecord, ctx: *mut Context }
+            let mut ep = ExceptionPointers { er: &mut er as *mut ExceptionRecord, ctx: &mut ctx as *mut Context };
+            let f: extern "win64" fn(*mut ExceptionPointers) -> i32 = core::mem::transmute(h);
+            let rc = f(&mut ep);
+            if rc == -1 { restore_context(&ctx); }
+        }
+    }
+    let mut pc = ctx.rip;
+    let mut cur = ctx;
+    let mut guard = 0u32;
+    loop {
+        guard += 1;
+        if guard > 100_000 { break; }
+        if debug { eprintln!("[seh] hw raise pc={pc:#x} rsp={:#x}", cur.rsp); }
+        match find_function_entry(pc) {
+            Some((base, _entry)) => {
+                let frame = cur.rsp;
+                let fe_ptr = find_function_entry_ptr(pc).map(|x| x.1 as *mut RuntimeFunction).unwrap_or(core::ptr::null_mut());
+                let mut handler_data: *mut c_void = core::ptr::null_mut();
+                let mut next = cur;
+                let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void);
+                if h != 0 {
+                    let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, 0, (&cur as *const Context) as u64, h as u64, handler_data as u64, 0, 0, 0];
+                    let rc = call_win64_handler(h, &er as *const ExceptionRecord as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
+                    if rc != 0 { restore_context(&cur); }
+                }
+                pc = next.rip;
+                cur = next;
+                if pc == 0 { break; }
+            }
+            None => {
+                let ret = *(cur.rsp as *const u64);
+                cur.rsp += 8;
+                cur.rip = ret;
+                pc = ret;
+                if pc == 0 { break; }
+            }
+        }
+    }
+    eprintln!("[windulator] unhandled hardware exception {code:#x} at rip={:#x}", ctx.rip);
     std::process::abort();
 }
 
@@ -1318,6 +1403,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("RtlAddVectoredExceptionHandler", crt_rtl_add_vectored_exception_handler as usize),
         ("RtlRemoveVectoredExceptionHandler", crt_rtl_remove_vectored_exception_handler as usize),
         ("RaiseException", crt_raise_exception as usize),
+        ("RtlRaiseException", crt_raise_exception as usize),
         ("TlsAlloc", crt_tls_alloc as usize),
         ("TlsGetValue", crt_tls_get_value as usize),
         ("TlsSetValue", crt_tls_set_value as usize),

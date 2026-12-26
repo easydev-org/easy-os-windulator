@@ -186,3 +186,22 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 - [ ] Full per-process handle table + inheritance flags (currently process-wide).
 - [ ] Blocking waits via futex/condvar instead of polling.
 - [ ] `CreateProcess` handle inheritance beyond std handles; job objects.
+
+## M8 — hardware exceptions & ntdll surface (in progress)
+
+- [x] Hardware faults mapped to NT exceptions on base-linux: SIGSEGV ->
+      STATUS_ACCESS_VIOLATION (0xC0000005, params [access, address]),
+      SIGFPE -> STATUS_INTEGER_DIVIDE_BY_ZERO (0xC0000094),
+      SIGILL -> STATUS_ILLEGAL_INSTRUCTION (0xC000001D),
+      SIGTRAP/int3 -> STATUS_BREAKPOINT (0x80000003), SIGBUS -> AV.
+- [x] Vectored exception handlers run first (AddVectoredExceptionHandler /
+      RemoveVectoredExceptionHandler / RtlAddVectoredExceptionHandler),
+      can continue execution by fixing the faulting CONTEXT.
+- [x] `RtlRaiseException` exported alongside `RaiseException`.
+- [x] `tests/exceptions` covers real CPU faults caught by `__try/__except`,
+      filters inspecting ExceptionRecord params, and vectored continue.
+- [ ] Full ntdll surface (NtCreateFile/NtReadFile/NtAllocateVirtualMemory/...,
+      RtlInitUnicodeString, RtlNtStatusToDosError).
+- [ ] PE `.rsrc` resource directory parser + LoadStringW/LoadIconW/LoadBitmapW.
+- [ ] PE TLS directory: TLS callbacks on process/thread init, real TLS slots.
+- [ ] CreateFileMapping/MapViewOfFile real backings, OVERLAPPED I/O.

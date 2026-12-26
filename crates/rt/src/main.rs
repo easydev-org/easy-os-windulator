@@ -21,6 +21,84 @@ extern "C" {
 const SYS_ARCH_PRCTL: i64 = 158;
 const ARCH_SET_GS: i64 = 0x1001;
 
+// ---- M8: host signal -> Win32 hardware exception dispatch -------------------
+//
+// On base-linux, CPU faults (access violation, divide by zero, illegal
+// instruction, int3) arrive as POSIX signals.  We install a SA_SIGINFO handler
+// for each, read the guest register state from the Linux ucontext and dispatch
+// the corresponding NT exception through windulator_win32::seh (vectored
+// handlers first, then the x64 unwind table walk).  A handler that catches the
+// exception continues in the guest via restore_context, abandoning the signal
+// frame.
+
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    _pad: i32,
+    restorer: usize,
+}
+extern "C" {
+    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+}
+
+const SIGILL: i32 = 4;
+const SIGTRAP: i32 = 5;
+const SIGBUS: i32 = 7;
+const SIGFPE: i32 = 8;
+const SIGSEGV: i32 = 11;
+const SA_SIGINFO: i32 = 4;
+const SA_NODEFER: i32 = 0x4000_0000;
+
+extern "C" fn hw_signal_handler(sig: i32, info: *const u8, uctx: *mut u8) {
+    unsafe {
+        // Linux x86_64 ucontext_t: uc_mcontext at +40; gregset_t:
+        // R8=0,R9=1,R10=2,R11=3,R12=4,R13=5,R14=6,R15=7,RDI=8,RSI=9,RBP=10,
+        // RBX=11,RDX=12,RAX=13,RCX=14,RSP=15,RIP=16,EFL=17,CSGSFS=18,ERR=19.
+        let gregs = uctx.add(40) as *const u64;
+        let g = |i: usize| *gregs.add(i);
+        let rip = g(16);
+        let rsp = g(15);
+        let regs: [u64; 10] = [
+            rip, rsp, g(11), g(10), g(9), g(8), g(4), g(5), g(6), g(7),
+        ];
+        let si_code = if info.is_null() { 0 } else { *(info.add(8) as *const i32) };
+        let si_addr = if info.is_null() { 0 } else { *(info.add(16) as *const u64) };
+        let mut params: [u64; 2] = [0, 0];
+        let (code, nargs): (u32, u32) = match sig {
+            SIGSEGV | SIGBUS => {
+                // ExceptionInformation[0]: 0 = read, 1 = write; [1] = address.
+                params = [0, si_addr];
+                (0xC000_0005, 2)
+            }
+            SIGFPE => {
+                if si_code == 2 /* FPE_INTOVF */ { (0xC000_0095, 0) } else { (0xC000_0094, 0) }
+            }
+            SIGILL => (0xC000_001D, 0),
+            SIGTRAP => (0x8000_0003, 0),
+            _ => (0xC000_0005, 2),
+        };
+        if std::env::var_os("WINDULATOR_SEH_DEBUG").is_some() {
+            eprintln!("[windulator] signal {sig} si_code={si_code} addr={si_addr:#x} -> NT {code:#x} rip={rip:#x} rsp={rsp:#x}");
+        }
+        windulator_win32::seh::crt_seh_raise_hw(code, 0, nargs, params.as_ptr(), regs.as_ptr());
+    }
+}
+
+fn install_hw_exception_handlers() {
+    for sig in [SIGSEGV, SIGFPE, SIGILL, SIGTRAP, SIGBUS] {
+        let act = SigAction {
+            handler: hw_signal_handler as usize,
+            mask: [0; 16],
+            flags: SA_SIGINFO | SA_NODEFER,
+            _pad: 0,
+            restorer: 0,
+        };
+        unsafe { sigaction(sig, &act, core::ptr::null_mut()); }
+    }
+}
+
 // ---- Linux-host TEB / GS base -------------------------------------------------
 //
 // On Windows x64, `gs:[0x30]` points at the TEB (thread environment block) and
@@ -325,6 +403,7 @@ fn main() {
 
     let teb = install_teb(0, 0);
     windulator_win32::dllmgr::set_peb(teb.peb_addr);
+    install_hw_exception_handlers();
     if verbose {
         eprintln!("[windulator] TEB gs base={:#x} PEB={:#x}", teb.teb_addr, teb.peb_addr);
     }
