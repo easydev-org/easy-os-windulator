@@ -104,13 +104,86 @@ static MODULES: Mutex<Vec<ModuleRange>> = Mutex::new(Vec::new());
 // for the control PC (or NULL), given (control_pc, context).
 type FuncTableCallback = extern "win64" fn(u64, *mut c_void) -> *const RuntimeFunction;
 static CALLBACKS: Mutex<Vec<(u64, u64, FuncTableCallback, u64)>> = Mutex::new(Vec::new());
+
+// Async-signal-safe snapshot of the tables.  The SIGUSR1 suspension handler
+// must never take locks or allocate (the interrupted thread may hold them),
+// so writers publish an immutable snapshot behind a single atomic pointer.
+#[derive(Clone, Copy)]
+struct SnapEntry {
+    base: u64, end: u64, table: u64, count: u32, cb: usize, cb_ctx: u64,
+}
+#[repr(C)]
+struct Snap { len: usize }
+static SNAP: core::sync::atomic::AtomicPtr<Snap> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+fn rebuild_snapshot() {
+    let mods = MODULES.lock().unwrap().clone();
+    let cbs = CALLBACKS.lock().unwrap().clone();
+    let mut v: Vec<SnapEntry> = Vec::with_capacity(mods.len() + cbs.len());
+    for m in mods {
+        v.push(SnapEntry { base: m.base, end: m.base.saturating_add(m.code_size), table: m.table, count: m.count, cb: 0, cb_ctx: 0 });
+    }
+    for (b, e, cb, ctx) in cbs {
+        v.push(SnapEntry { base: b, end: e, table: 0, count: 0, cb: cb as usize, cb_ctx: ctx });
+    }
+    let layout = std::alloc::Layout::from_size_align(
+        core::mem::size_of::<Snap>() + v.len() * core::mem::size_of::<SnapEntry>(), 8).unwrap();
+    let raw = unsafe { std::alloc::alloc(layout) } as *mut Snap;
+    if raw.is_null() { return; }
+    unsafe {
+        (*raw).len = v.len();
+        let dst = (raw as *mut u8).add(core::mem::size_of::<Snap>()) as *mut SnapEntry;
+        for (i, e) in v.iter().enumerate() { dst.add(i).write(*e); }
+    }
+    SNAP.store(raw, core::sync::atomic::Ordering::Release);
+}
+
+fn snap_entries<'a>(snap: *const Snap) -> &'a [SnapEntry] {
+    unsafe {
+        let len = (*snap).len;
+        let p = (snap as *const u8).add(core::mem::size_of::<Snap>()) as *const SnapEntry;
+        core::slice::from_raw_parts(p, len)
+    }
+}
+
+/// Lock-free, allocation-free PE-code test usable from a signal handler.
+/// Does not invoke dynamic-table callbacks (they may lock/allocate).
+pub fn is_pe_code_async(pc: u64) -> bool {
+    let snap = SNAP.load(core::sync::atomic::Ordering::Acquire);
+    if snap.is_null() { return false; }
+    for e in snap_entries(snap) {
+        if pc < e.base || pc >= e.end { continue; }
+        // Dynamic callback ranges cover CoreCLR code heaps (JIT code); any
+        // address inside them is executable code, so accept it without
+        // invoking the callback (which may take locks).
+        if e.cb != 0 { return true; }
+        if e.count == 0 || e.table == 0 { continue; }
+        let table = e.table as *const RuntimeFunction;
+        let rva = pc.wrapping_sub(e.base) as u32;
+        let (mut lo, mut hi) = (0usize, e.count as usize);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let cur = unsafe { *table.add(mid) };
+            if rva < cur.begin { hi = mid; }
+            else if rva >= cur.end { lo = mid + 1; }
+            else { return true; }
+        }
+    }
+    false
+}
+
 pub fn install_function_table_callback(base: u64, end: u64, cb: usize, ctx: u64) {
     let f: FuncTableCallback = unsafe { core::mem::transmute(cb) };
     CALLBACKS.lock().unwrap().push((base, end, f, ctx));
+    rebuild_snapshot();
 }
 
 /// Register the main image (or a fitted DLL) and scan its `.pdata` section.
 pub fn register_pe_tables(base: u64, size: u64) {
+    register_pe_tables_inner(base, size);
+    rebuild_snapshot();
+}
+fn register_pe_tables_inner(base: u64, size: u64) {
     {
         let mut g = MODULES.lock().unwrap();
         if !g.iter().any(|m| m.base == base) {
@@ -164,6 +237,8 @@ fn set_table(base: u64, count: u32, table: *const RuntimeFunction) {
         // image; use a generous window bounded by the table's own entries.
         g.push(ModuleRange { base, code_size: 0x4000_0000, table: table as u64, count });
     }
+    drop(g);
+    rebuild_snapshot();
 }
 /// True if `pc` lies in a PE module (static image or callback-registered JIT
 /// code range), i.e. has Windows unwind metadata the CLR stack walker can use.
@@ -551,12 +626,21 @@ pub extern "win64" fn crt_rtl_lookup_function_entry(pc: u64, image_base_out: *mu
 }
 
 #[no_mangle]
-pub extern "win64" fn crt_rtl_add_function_table(base: u64, count: u32, table: *const RuntimeFunction) -> u8 {
+pub extern "win64" fn crt_rtl_add_function_table(table: *const RuntimeFunction, count: u32, base: u64) -> u8 {
+    // BOOLEAN RtlAddFunctionTable(PRUNTIME_FUNCTION FunctionTable,
+    //                             DWORD EntryCount, DWORD64 BaseAddress)
+    if table.is_null() || count == 0 || base == 0 { return 0; }
     register_function_table(base, count, table);
     1
 }
 #[no_mangle]
-pub extern "win64" fn crt_rtl_delete_function_table(_table: *const RuntimeFunction) -> u8 { 1 }
+pub extern "win64" fn crt_rtl_delete_function_table(table: *const RuntimeFunction) -> u8 {
+    // BOOLEAN RtlDeleteFunctionTable(PRUNTIME_FUNCTION FunctionTable)
+    if table.is_null() { return 0; }
+    let mut g = MODULES.lock().unwrap();
+    g.retain(|m| m.table != table as u64);
+    1
+}
 
 // ---- RaiseException dispatch ------------------------------------------------
 //

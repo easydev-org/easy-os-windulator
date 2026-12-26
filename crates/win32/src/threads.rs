@@ -204,7 +204,7 @@ extern "C" fn find_guest_frame(ctx: *mut c_void, arg: *mut c_void) -> i32 {
         let ip = _Unwind_GetIP(ctx) as u64;
         let st = &mut *(arg as *mut WalkState);
         let cfa = _Unwind_GetCFA(ctx) as u64;
-        if ip != 0 && crate::seh::is_pe_code(ip) {
+        if ip != 0 && crate::seh::is_pe_code_async(ip) {
             st.guest = read_frame_regs(ctx, ip, _Unwind_GetGR(ctx, 7) as u64);
             return URC_NORMAL_STOP;
         }
@@ -217,7 +217,7 @@ extern "C" fn find_guest_frame(ctx: *mut c_void, arg: *mut c_void) -> i32 {
         // inside SysV host code and may already have been clobbered).
         if cfa >= 16 {
             let ret = *((cfa - 8) as *const u64);
-            if ret != 0 && crate::seh::is_pe_code(ret) {
+            if ret != 0 && crate::seh::is_pe_code_async(ret) {
                 st.guest = read_frame_regs(ctx, ip, cfa);
                 st.guest.rip = ret;
                 st.guest.rsp = cfa;
@@ -298,10 +298,10 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
     //    snapshot captured by the entry trampoline of the blocking API;
     //  - fall back to unwrapping the host frames with the DWARF unwinder.
     let mut synthetic = false;
-    if !crate::seh::is_pe_code(sig_rip) {
+    if !crate::seh::is_pe_code_async(sig_rip) {
         synthetic = true;
         let prev = unsafe { *ctl.guest.get() };
-        if prev.rip != 0 && crate::seh::is_pe_code(prev.rip) {
+        if prev.rip != 0 && crate::seh::is_pe_code_async(prev.rip) {
             unsafe {
                 let ctx = &mut *ctl.ctx.get();
                 ctx.rip = prev.rip;
@@ -400,6 +400,36 @@ pub fn install() {
         restorer: 0,
     };
     unsafe { sigaction(SIGUSR1, &act, core::ptr::null_mut()); }
+}
+
+/// Capture the target thread's register state without suspending it (the
+/// signal handler captures and returns immediately when suspend_count == 0).
+/// Used by GetThreadContext on a live cooperative thread that CoreCLR did not
+/// OS-suspend (Windows reports its current registers).
+pub fn capture_now(ctl: &ThreadCtl) -> bool {
+    if ctl.finished.load(Ordering::SeqCst) { return false; }
+    // Already suspended with a captured context: use it.
+    if ctl.suspend_count.load(Ordering::SeqCst) > 0 && ctl.has_ctx.load(Ordering::SeqCst) {
+        return true;
+    }
+    let my = ctl.req.fetch_add(1, Ordering::SeqCst) + 1;
+    ctl.has_ctx.store(false, Ordering::SeqCst);
+    let tid = ctl.tid.load(Ordering::SeqCst);
+    if tid == 0 { return false; }
+    unsafe {
+        let pid = syscall(SYS_GETPID);
+        syscall(SYS_TGKILL, pid, tid as i64, SIGUSR1 as i64);
+    }
+    let start = std::time::Instant::now();
+    while ctl.ack.load(Ordering::SeqCst) != my {
+        if start.elapsed() > std::time::Duration::from_millis(500) { break; }
+        let cur = ctl.ack.load(Ordering::SeqCst);
+        if cur == my { break; }
+        unsafe {
+            syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAIT, cur, 200_000u64, core::ptr::null::<u32>(), 0u32);
+        }
+    }
+    ctl.has_ctx.load(Ordering::SeqCst)
 }
 
 /// Suspend `ctl`'s thread (returns the previous suspend count, like Win32).
