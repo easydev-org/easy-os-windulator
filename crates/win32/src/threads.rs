@@ -54,6 +54,12 @@ pub struct ThreadCtl {
     /// used to wake both the suspend waiter and the parked handler.
     ack: AtomicU32,
     pub has_ctx: AtomicBool,
+    /// True when the reported context was synthesized from the PE caller of a
+    /// host blocking API (thread was blocked inside host code) rather than
+    /// captured at a real PE instruction.  Such a context is valid for stack
+    /// walking but must not be used to redirect/resume the thread (restoring
+    /// it would skip the blocking call).
+    synthetic: AtomicBool,
     ctx: core::cell::UnsafeCell<Context>,
 }
 unsafe impl Sync for ThreadCtl {}
@@ -70,6 +76,7 @@ impl ThreadCtl {
             req: AtomicU32::new(0),
             ack: AtomicU32::new(0),
             has_ctx: AtomicBool::new(false),
+            synthetic: AtomicBool::new(false),
             ctx: core::cell::UnsafeCell::new(unsafe { core::mem::zeroed() }),
         }
     }
@@ -156,7 +163,7 @@ pub fn copy_ctx(ctl: &ThreadCtl, out: *mut c_void) -> bool {
         // CONTEXT_EXCEPTION_REPORTING to be set (and no ACTIVE bits), otherwise
         // it refuses to redirect and GC suspension spins forever.
         let req = (out as *const Context).read().context_flags;
-        if req & 0x4000_0000 != 0 {
+        if req & 0x4000_0000 != 0 && !ctl.synthetic.load(Ordering::SeqCst) {
             ctx.context_flags = (ctx.context_flags & !0x1800_0000) | 0x8000_0000;
         }
         core::ptr::copy_nonoverlapping(&ctx as *const Context as *const u8, out as *mut u8, core::mem::size_of::<Context>());
@@ -290,7 +297,9 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
     //  - otherwise the thread was blocked in host code: use the PE caller
     //    snapshot captured by the entry trampoline of the blocking API;
     //  - fall back to unwrapping the host frames with the DWARF unwinder.
+    let mut synthetic = false;
     if !crate::seh::is_pe_code(sig_rip) {
+        synthetic = true;
         let prev = unsafe { *ctl.guest.get() };
         if prev.rip != 0 && crate::seh::is_pe_code(prev.rip) {
             unsafe {
@@ -317,6 +326,7 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
             }
         }
     }
+    ctl.synthetic.store(synthetic, Ordering::SeqCst);
     ctl.ucontext.store(uctx as u64, Ordering::SeqCst);
     ctl.has_ctx.store(true, Ordering::SeqCst);
     // Acknowledge this suspend request and wake the suspend() waiter.
@@ -365,6 +375,7 @@ pub fn set_ctx(ctl: &ThreadCtl, inp: *const c_void) -> bool {
         }
         // If the new context is in guest (PE) code, the redirection replaced
         // the host-side frame; keep guest snapshot consistent.
+        ctl.synthetic.store(false, Ordering::SeqCst);
         let g = &mut *ctl.guest.get();
         // Replace the snapshot entirely: CoreCLR redirects RIP to a stub that
         // continues on the same stack, and a later GetThreadContext must see

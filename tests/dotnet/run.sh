@@ -95,6 +95,46 @@ arr=123'
   [ "$cout" = "$cexp" ] || ok=0
 fi
 
+# Extra ability probes: async/await (needs TimerQueue: QueryUnbiasedInterruptTime,
+# NtQuerySystemInformation leap-second, CreateEventEx), reflection, serialization
+# primitives, and GC pressure (many GC.Collect + Task.Run rounds).
+run_dll() {
+  dll="$1"; label="$2"; expected="$3"
+  [ -f "$dll" ] || return 0
+  tdir="$(mktemp -d)"
+  cp -a "$(dirname "$APP")/." "$tdir/"
+  cp "$dll" "$tdir/hello.dll"
+  rm -f "$tdir/hello.pdb"
+  out="$(RUN "$tdir/hello.exe" 2>/dev/null | tr -d '\r' || true)"
+  rm -rf "$tdir"
+  printf '%s\n' "$out" | sed "s/^/dotnet-$label: /"
+  [ "$out" = "$expected" ] || ok=0
+}
+run_dll "$HERE/async.dll" async 'before
+awaited=42
+task=7
+done'
+run_dll "$HERE/reflection.dll" reflection 'prop=Name
+methods=6
+name=refl
+asm=System.Private.CoreLib
+enum=Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday
+generic=True'
+run_dll "$HERE/serialization.dll" serialization 'b=42,hello,3.5
+json={"a":1,"b":"x"}
+sb=x1True'
+P="$HERE/gcpressure.dll"
+if [ -f "$P" ]; then
+  tdir="$(mktemp -d)"
+  cp -a "$(dirname "$APP")/." "$tdir/"
+  cp "$P" "$tdir/hello.dll"
+  rm -f "$tdir/hello.pdb"
+  out="$(RUN "$tdir/hello.exe" 2>/dev/null | tr -d '\r' || true)"
+  rm -rf "$tdir"
+  printf '%s\n' "$out" | sed 's/^/dotnet-gcpressure: /'
+  printf '%s\n' "$out" | grep -q '^gcp ok count=1000$' || ok=0
+fi
+
 if [ "$ok" -eq 1 ]; then
   echo "DOTNET_E2E_PASS"
 else

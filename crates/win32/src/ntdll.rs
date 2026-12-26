@@ -640,6 +640,30 @@ pub extern "win64" fn crt_rtl_get_current_peb() -> *mut c_void {
     p as *mut c_void
 }
 
+extern "win64" fn crt_nt_query_system_information(class: u32, info: *mut c_void, length: u32, ret_len: *mut u32) -> u32 {
+    // CoreCLR queries SystemLeapSecondInformation (206) at DateTime init and
+    // SystemKernelDebuggerInformation (35) during startup.
+    match class {
+        206 => { // SystemLeapSecondInformation { BOOLEAN Enabled; ULONG Flags; }
+            if length < 8 { if !ret_len.is_null() { unsafe { *ret_len = 8; } } return 0xc000_0004; }
+            if !info.is_null() {
+                unsafe { core::ptr::write_bytes(info as *mut u8, 0, 8); }
+            }
+            if !ret_len.is_null() { unsafe { *ret_len = 8; } }
+            0
+        }
+        35 => { // SystemKernelDebuggerInformation
+            if length < 2 { if !ret_len.is_null() { unsafe { *ret_len = 2; } } return 0xc000_0004; }
+            if !info.is_null() {
+                unsafe { let p = info as *mut u8; *p = 0; *p.add(1) = 1; } // debugger off, enabled allowed
+            }
+            if !ret_len.is_null() { unsafe { *ret_len = 2; } }
+            0
+        }
+        _ => 0xc000_0003, // STATUS_NOT_IMPLEMENTED
+    }
+}
+
 pub fn symbol_table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
         ("NtCreateFile", crt_nt_create_file as usize),
@@ -655,6 +679,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtQueryInformationProcess", crt_nt_query_information_process as usize),
         ("NtQueryInformationThread", crt_nt_query_information_thread as usize),
         ("NtQuerySystemTime", crt_nt_query_system_time as usize),
+        ("NtQuerySystemInformation", crt_nt_query_system_information as usize),
         ("NtQueryPerformanceCounter", crt_nt_query_performance_counter as usize),
         ("NtDelayExecution", crt_nt_delay_execution as usize),
         ("NtYieldExecution", crt_nt_yield_execution as usize),

@@ -602,6 +602,16 @@ extern "win64" fn k32_get_tick_count64() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
+extern "win64" fn k32_query_unbiased_interrupt_time(out: *mut u64) -> BOOL {
+    // 100ns units since boot.  SystemTime-based monotonic value is sufficient
+    // for CoreCLR's TimerQueue tick source.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 / 100)
+        .unwrap_or(0);
+    if !out.is_null() { unsafe { *out = now; } }
+    TRUE
+}
 extern "win64" fn k32_get_system_times(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> BOOL {
     // FILETIME values in 100ns units.  Return plausible monotonic-ish values;
     // CoreCLR's PortableThreadPool GateThread only samples deltas.
@@ -1189,6 +1199,20 @@ fn create_event_common(attr: *mut c_void, manual: BOOL, initial: BOOL, name: Opt
 extern "win64" fn k32_create_event_a(attr: *mut c_void, manual: BOOL, initial: BOOL, name: LPCSTR) -> HANDLE {
     let n = if name.is_null() { None } else { Some(unsafe { cstr_to_string(name) }) };
     create_event_common(attr, manual, initial, n)
+}
+extern "win64" fn k32_create_event_ex_w(attr: *mut c_void, name: LPCWSTR, flags: DWORD, _access: DWORD) -> HANDLE {
+    // CreateEventExW(attr, name, flags, access): EVENT_CREATE_* flags.
+    // flags: 2 = manual reset, 4 = initial state.
+    let manual = (flags & 2) != 0;
+    let initial = (flags & 4) != 0;
+    let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
+    create_event_common(attr, if manual { 1 } else { 0 }, if initial { 1 } else { 0 }, n)
+}
+extern "win64" fn k32_create_event_ex_a(attr: *mut c_void, name: LPCSTR, flags: DWORD, access: DWORD) -> HANDLE {
+    if name.is_null() { return k32_create_event_ex_w(attr, core::ptr::null(), flags, access); }
+    let n = unsafe { cstr_to_string(name) };
+    let w: Vec<u16> = n.encode_utf16().chain(core::iter::once(0)).collect();
+    k32_create_event_ex_w(attr, w.as_ptr(), flags, access)
 }
 extern "win64" fn k32_create_event_w(attr: *mut c_void, manual: BOOL, initial: BOOL, name: LPCWSTR) -> HANDLE {
     let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
@@ -3027,6 +3051,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("QueryPerformanceFrequency", k32_query_performance_frequency as usize),
         ("GetTickCount64", k32_get_tick_count64 as usize),
         ("GetSystemTimes", k32_get_system_times as usize),
+        ("QueryUnbiasedInterruptTime", k32_query_unbiased_interrupt_time as usize),
         ("GetSystemTimeAsFileTime", k32_get_system_time_as_file_time as usize),
         ("GetConsoleMode", k32_get_console_mode as usize),
         ("SetConsoleMode", k32_set_console_mode as usize),
@@ -3061,6 +3086,8 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("InterlockedPopEntrySList", k32_interlocked_pop_entry_slist as usize),
         ("CreateEventA", k32_create_event_a as usize),
         ("CreateEventW", k32_create_event_w as usize),
+        ("CreateEventExW", k32_create_event_ex_w as usize),
+        ("CreateEventExA", k32_create_event_ex_a as usize),
         ("CreateIoCompletionPort", k32_create_io_completion_port as usize),
         ("PostQueuedCompletionStatus", k32_post_queued_completion_status as usize),
         ("GetQueuedCompletionStatus", k32_get_queued_completion_status_tramp as usize),
