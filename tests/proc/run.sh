@@ -84,8 +84,46 @@ int main(int argc, char **argv) {
 }
 C
 
+cat > "$OUT/run7z.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    char cmd[2048]; cmd[0] = 0;
+    for (int i = 1; i < argc; i++) {
+        if (i > 1) strcat(cmd, " ");
+        int q = strchr(argv[i], ' ') != NULL;
+        if (q) strcat(cmd, "\"");
+        strcat(cmd, argv[i]);
+        if (q) strcat(cmd, "\"");
+    }
+    HANDLE rd, wr;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return 1;
+    SetHandleInformation(wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    STARTUPINFOA si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = wr; si.hStdError = wr;
+    PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 1;
+    CloseHandle(wr);
+    DWORD wr2 = WaitForSingleObject(pi.hProcess, 30000);
+    char buf[8192]; DWORD got = 0, total = 0;
+    while (ReadFile(rd, buf + total, (DWORD)(sizeof(buf) - 1 - total), &got, NULL) && got > 0) {
+        total += got; if (total >= sizeof(buf) - 1) break;
+    }
+    buf[total] = 0;
+    DWORD code = 999; GetExitCodeProcess(pi.hProcess, &code);
+    printf("wait=%lu exit=%lu bytes=%lu\n", (unsigned long)wr2, (unsigned long)code, (unsigned long)total);
+    printf("%s\n", buf);
+    return 0;
+}
+C
 "$CC" -O1 "$OUT/child.c" -o "$OUT/child.exe"
 "$CC" -O1 "$OUT/parent.c" -o "$OUT/parent.exe"
+"$CC" -O1 "$OUT/run7z.c" -o "$OUT/run7z.exe"
 ( cd "$ROOT" && /usr/bin/cargo build --release --offline 2>&1 | grep -E '^error' -A6 | head -20 || true )
 RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
@@ -115,6 +153,28 @@ if [ -f "$BB_EXE" ]; then
   # parent observed the wait and the real child exit code.
   echo "$bbout" | grep -q '^wait=0$' || ok=0
   echo "$bbout" | grep -q 'childout=exit=127' || ok=0
+fi
+
+# Real L2 child: parent runs 7z.exe (MSVC, loads 7z.dll, uses MSVC C++ EH)
+# through CreateProcessA with stdout/stderr on a pipe and verifies extraction.
+SZ7_EXE="${SZ7_EXE:-/tmp/x64ex/7z.exe}"
+SZ7_LIB="${SZ7_LIB:-/tmp/x64ex}"
+if [ -f "$SZ7_EXE" ] && [ -f "$SZ7_LIB/7z.dll" ] && [ -x "$OUT/run7z.exe" ]; then
+  work="$(mktemp -d /tmp/windulator_m7_7z.XXXXXX)"
+  printf 'hello 7zip\n' > "$work/a.txt"
+  printf 'second line\n' > "$work/b.txt"
+  ( cd "$work" && 7z a test.7z a.txt b.txt >/dev/null 2>&1 )
+  mkdir -p "$work/out"
+  zout="$(cd "$work" && WINDULATOR_LIBPATH="$SZ7_LIB" "$RT" "$OUT/run7z.exe" "$SZ7_EXE" x test.7z -oout -y 2>/dev/null || true)"
+  echo "7z-child: $(echo "$zout" | grep -E 'wait=|Everything is Ok' | tr '\n' ' ')"
+  echo "$zout" | grep -q '^wait=0 exit=0' || ok=0
+  echo "$zout" | grep -q 'Everything is Ok' || ok=0
+  if [ "$(cat "$work/out/a.txt" 2>/dev/null)" = "hello 7zip" ] && [ "$(cat "$work/out/b.txt" 2>/dev/null)" = "second line" ]; then
+    echo "7z-child extract: ok"
+  else
+    echo "7z-child extract FAILED"; ok=0
+  fi
+  rm -rf "$work"
 fi
 
 if [ "$ok" -eq 1 ]; then echo "PHASE_M7_PROC_PASS"; else echo "PHASE_M7_PROC_FAIL"; exit 1; fi
