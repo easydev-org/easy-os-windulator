@@ -267,6 +267,10 @@ pub extern "win64" fn wh_crack_url(url: *const u16, _flags: u32, _escaped: u32, 
             }
             if w.len() > cap { return false; }
             if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); }
+            // NUL-terminate when the caller's buffer has room (real WinHTTP
+            // copies the component without a terminator, but callers commonly
+            // treat it as a C string; terminating is safe and deterministic).
+            if w.len() < cap { *buf.add(w.len()) = 0; }
             *(p.add(len_off) as *mut u32) = w.len() as u32;
             true
         };
