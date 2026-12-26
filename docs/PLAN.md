@@ -375,9 +375,10 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       GC reserve), initializes the thread pool (named events via
       `CreateEventW`/`OpenEventW`), loads `System.Private.CoreLib.dll`
       (`\\?\` extended paths) and reaches managed-assembly loading. The
-      current blocker is a fault in CoreCLR's executable-memory commit path
-      (`VirtualAlloc(MEM_COMMIT, PAGE_EXECUTE_READ)` over an already-mapped
-      page). Not yet a working E2E test.
+      current blocker is a CoreCLR fault in the managed-assembly/locale
+      initialization path (`GetLocaleInfoEx`/`GetUserDefaultLocaleName`
+      callers) shortly after `System.Private.CoreLib.dll` is mapped. Not yet a
+      working E2E test.
 - [ ] Full common controls (list-view/tree-view rendering, real toolbar
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).
