@@ -169,6 +169,11 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 | M4 — registry, token, crypto, shell32/COM/winhttp | done (host) | registry persistence (`$WINDULATOR_REGISTRY`), advapi32 token/crypto/security (CryptAcquireContextA/CryptGenRandom/OpenProcessToken/GetUserNameA), BCrypt SHA-256, shell32/shlwapi/ole32/version/winhttp tables, `tests/registry` |
 | M5 — win32k + user32/gdi32/comctl32/comdlg32 | done (host, headless) | `crates/win32/src/win32k.rs`: window classes, top-level/child windows, message queue GetMessage/PeekMessage/Send/Post, timers/menus/clipboard, GDI DCs + software rasterizer + 8x8 font, BitBlt/StretchBlt, PPM framebuffer + synthetic input script; `tests/gui` button click/menu/timer/paint, PPM frame verified (text/rect/button rendered) |
 | M6 — shell/desktop components + easyos bridge | done (host shell + easyos ring-3 desktop guest + host/easyos byte-for-byte matrix) | `crates/desktop`: .lnk parser/writer, .wapp bundles, file associations, known folders, `C:\\Windows` layout, Start Menu, `windesktop` shell/tools (desktop renderer, explorer/regedit/taskmgr/services/settings/dialogs), shared no_std manifest; `advapi32` SCM (services); `comdlg32` Open/Save dialog; `tests/desktop`, `tests/services`, `tests/easyos` (QEMU/KVM ring-3 `windesktop_guest` manifest matches host byte-for-byte: EASYOS_WINDESKTOP_MATRIX_PASS) |
+| M8 — hardware exceptions, ntdll, resources, TLS, mappings, OVERLAPPED | done (host) | host signal→NT status (`tests/exceptions`), real ntdll `Nt*`/`Rtl*` (`tests/ntdll`), PE `.rsrc` + `LoadString/LoadIcon/LoadBitmap` and PE TLS callbacks + `__declspec(thread)` (`tests/rsrc_tls`), real file mappings + OVERLAPPED positioned I/O (`tests/mapping`) |
+| M9 — UCRT/C++ runtime breadth | done (host) | converters `_strtoi64/_itoa_s/_itow_s`, secure `_s` strings, env/cwd/access/stat/find, path split/make, ctype/math, C++ runtime helpers, CRT locale init before guest entry; `tests/ucrt` |
+| M10 — networking & COM | done (host) | real WinHTTP client over host sockets (`tests/winhttp`), real COM runtime with class-object registry + `IUnknown`/`IClassFactory` + `CoTaskMem*`/GUID (`tests/com`) |
+| M11 — win32k/GDI/fonts/controls | done (host, headless) | pure-Rust TrueType parser/rasterizer used by GDI text, real bitmap/DIB objects + `SelectObject` pixel sync + `GetDIBits` + `BitBlt` ROPs; `tests/gdi` |
+| M12 — shell layer | done (host) | real shell32/shlwapi/version (`PathCombine/PathFileExists/PathRemoveFileSpec/PathCanonicalize/...`, `SHGetKnownFolderPath/SHGetFolderPathW/SHCreateDirectoryExW/SHFileOperationW/ShellExecuteExW/CommandLineToArgvW`, `GetFileVersionInfoW/VerQueryValueW` reading RT_VERSION); `tests/shell` |
 
 ## M7 — process model & Host abstraction (in progress)
 
@@ -224,3 +229,74 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 - [x] OVERLAPPED I/O: positioned ReadFile/WriteFile (`pread`/`pwrite`),
       completion event signalling, `GetOverlappedResult` (status/bytes/wait),
       `CancelIoEx`; covered in `tests/mapping`.
+
+## M9 — UCRT & C++ runtime breadth (done for host)
+
+- [x] Integer/wide conversions: `_strtoi64/_strtoui64/_atoi64/_wcstoi64/
+      _wcstoui64/_wtoi/_wtol/_wtoi64/wcstol/wcstoul/wcstoll/wcstoull/wcstod/
+      _wtof`, `_itoa_s/_ltoa_s/_ultoa_s/_i64toa_s/_ui64toa_s` and wide forms.
+- [x] Secure string functions: `strcpy_s/strcat_s/strncat_s/strnlen_s/
+      memcpy_s/memmove_s/memset_s/wcscat_s/wcsncat_s/wcsnlen_s` (+ underscore
+      aliases), wide string/memory helpers (`wmemcpy/wmemset/wcscspn/...`).
+- [x] Environment/cwd/fs: `getenv_s/_dupenv_s/_wgetenv_s/_wdupenv_s/_wgetenv/
+      _putenv_s/_wputenv_s/_getcwd/_wgetcwd/_access/_waccess/_chmod/_wfullpath/
+      _wstat64/_stat64i32/_fstat64i32/_wfindfirst64i32/_findfirst64`.
+- [x] Path split/make (`_splitpath_s/_makepath_s` + wide), ctype/math helpers
+      (`islower/isprint/ispunct/iscntrl/isgraph/isblank/iswalpha/iswdigit/
+      iswspace/towlower/towupper/_isctype/_isnan/_finite/_controlfp_s`),
+      CRT error/abort helpers, `__std_exception_copy/destroy/terminate`,
+      `__current_exception(_context)`, `__uncaught_exceptions`, `_Xlength_error`,
+      `_Xout_of_range`, `_fopen_s/_wfopen_s`, `_strdate_s/_strtime_s`,
+      locale helpers, `_sprintf_s/_snprintf_s` varargs trampolines.
+- [x] CRT `init()` (locale tables, argv/env) runs before guest code including
+      TLS callbacks.
+- [x] `tests/ucrt` E2E.
+
+## M10 — networking & COM (done for host)
+
+- [x] Real WinHTTP client over host TCP (`crates/win32/src/winhttp.rs`):
+      `WinHttpOpen/Connect/OpenRequest/AddRequestHeaders/SendRequest/WriteData/
+      ReceiveResponse/ReadData/QueryHeaders/QueryDataAvailable/SetOption/
+      CloseHandle/CrackUrl`; HTTP status/headers/body, POST bodies, chunked
+      decoding, 404 handling.
+- [x] Real COM runtime (`crates/win32/src/com.rs`): `CoInitialize(Ex)/
+      CoUninitialize`, `CoRegisterClassObject/CoRevokeClassObject/
+      CoGetClassObject/CoCreateInstance`, `IClassFactory` creation,
+      `IUnknown` QueryInterface/AddRef/Release, `CoTaskMemAlloc/Free/Realloc`,
+      `CLSIDFromString/IIDFromString/StringFromGUID2/CoCreateGuid`.
+- [x] `tests/winhttp` (loopback HTTP server) and `tests/com` E2E.
+
+## M11 — win32k / GDI / fonts / controls (done for host)
+
+- [x] Pure-Rust TrueType parser/rasterizer (`crates/win32/src/font.rs`):
+      sfnt table parsing, cmap formats 4/12, simple + composite `glyf`
+      outlines, quadratic curve flattening, 4x supersampled coverage,
+      system font discovery (`WINDULATOR_FONT`, DejaVu/Liberation/FreeSans).
+- [x] GDI text (`TextOutW`, `DrawTextW`, `GetTextExtentPoint32W`) uses the
+      TrueType rasterizer with the built-in 8x8 font as fallback.
+- [x] Real GDI bitmap objects: `CreateCompatibleBitmap`, `CreateBitmap`,
+      `CreateDIBSection` (writable 32bpp pixel buffer, top-down/bottom-up),
+      `SelectObject` pixel sync to/from the DC, `GetDIBits` readback,
+      `BitBlt` SRCCOPY/SRCINVERT/WHITENESS/BLACKNESS, `StretchBlt`, and
+      user32 `FillRect`/`GetDIBits` aliases.
+- [x] `tests/gdi` E2E.
+
+## M12 — shell layer (done for host)
+
+- [x] Real `shlwapi` (`crates/win32/src/shell.rs`): `PathCombineW/A`,
+      `PathFileExistsW/A`, `PathIsDirectoryW`, `PathRemoveFileSpecW/A`,
+      `PathFindFileNameW`, `PathFindExtensionW`, `PathRenameExtensionW`,
+      `PathAddBackslashW`, `PathRemoveBackslashW`, `PathCanonicalizeW`,
+      `PathAppendW`, `PathIsRelativeA/W`, `PathStripToRootW`, `PathStripPathW`,
+      `CharLowerW/A`, `CharUpperW/A`, `StrStrIW`, `StrCmpIW`, `StrCmpNIW`.
+- [x] Real `shell32`: `SHGetFolderPathW`, `SHGetSpecialFolderPathW`,
+      `SHGetKnownFolderPath`, `ShellExecuteExW`, `ShellExecuteW/A`,
+      `SHCreateDirectoryExW`, `SHFileOperationW` (FO_COPY/MOVE/DELETE/RENAME
+      over the host filesystem), `CommandLineToArgvW`, `IsUserAnAdmin`.
+- [x] Real `version.dll`: `GetFileVersionInfoSizeW/A`, `GetFileVersionInfoW/A`,
+      `VerQueryValueW/A` parsing the PE `RT_VERSION` resource
+      (`VS_FIXEDFILEINFO` root + `StringFileInfo`/`VarFileInfo` blocks,
+      tolerant of tightly packed children).
+- [x] `tests/shell` E2E (path helpers, known folders, SHFileOperation,
+      CommandLineToArgvW, VS_VERSION_INFO readback, ShellExecuteW launching a
+      real PE child).
