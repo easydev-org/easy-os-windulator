@@ -2671,81 +2671,16 @@ extern "win64" fn k32_resume_thread(h: HANDLE) -> DWORD {
     let ctl = if v == PSEUDO_CURRENT_THREAD { ensure_current_thread_ctl().0 } else { match thread_ctl(v) { Some(c) => c, None => { set_last_error(6); return 0xffff_ffff; } } };
     windulator_win32::threads::resume(&ctl)
 }
-// GetThreadContext trampoline.  Windows reports the live registers when the
-// target is the calling thread; CoreCLR's GC thread walks its own stack that
-// way.  A naked entry trampoline snapshots the PE caller's exact register
-// state (RIP = return address, RSP = caller's RSP) and passes it to the Rust
-// implementation, which returns that snapshot for the calling thread and
-// uses the suspension context for any other thread.
-core::arch::global_asm!(
-    ".text",
-    ".globl k32_get_thread_context_tramp",
-    ".type k32_get_thread_context_tramp, @function",
-    "k32_get_thread_context_tramp:",
-    "sub rsp, 0xa8",
-    "mov [rsp + 0x20], rcx",
-    "mov [rsp + 0x28], rdx",
-    "mov [rsp + 0x30], r8",
-    "mov [rsp + 0x38], r9",
-    "mov [rsp + 0x40], rbx",
-    "mov [rsp + 0x48], rbp",
-    "mov [rsp + 0x50], rsi",
-    "mov [rsp + 0x58], rdi",
-    "mov [rsp + 0x60], r12",
-    "mov [rsp + 0x68], r13",
-    "mov [rsp + 0x70], r14",
-    "mov [rsp + 0x78], r15",
-    "mov rax, [rsp + 0xa8]",
-    "mov [rsp + 0x80], rax",
-    "lea rax, [rsp + 0xb0]",
-    "mov [rsp + 0x88], rax",
-    "mov rcx, [rsp + 0x20]",
-    "mov rdx, [rsp + 0x28]",
-    "lea r8, [rsp + 0x40]",
-    "call {real}",
-    "add rsp, 0xa8",
-    "ret",
-    real = sym k32_get_thread_context_impl,
-);
-extern "C" { fn k32_get_thread_context_tramp(); }
-#[inline(never)]
-extern "win64" fn k32_get_thread_context_impl(h: HANDLE, ctx: *mut c_void, rec: *const u64) -> BOOL {
+extern "win64" fn k32_get_thread_context_impl(h: HANDLE, ctx: *mut c_void) -> BOOL {
     if ctx.is_null() { set_last_error(87); return FALSE; }
     let v = h as u64;
     let ctl = if v == PSEUDO_CURRENT_THREAD { ensure_current_thread_ctl().0 } else { match thread_ctl(v) { Some(c) => c, None => { set_last_error(6); return FALSE; } } };
     if ctl.finished.load(Ordering::SeqCst) { set_last_error(6); return FALSE; }
-    let ok = if ctl.tid.load(Ordering::SeqCst) == current_tid() {
-        // Fill CONTEXT from the trampoline's snapshot of the PE caller.
-        unsafe {
-            let c = ctx as *mut windulator_win32::seh::Context;
-            core::ptr::write_bytes(c as *mut u8, 0, core::mem::size_of::<windulator_win32::seh::Context>());
-            (*c).context_flags = windulator_win32::seh::CONTEXT_FULL;
-            (*c).mx_csr = 0x1f80;
-            let fx = (c as *mut u8).add(0x100);
-            *(fx as *mut u16) = 0x037f;
-            *(fx.add(24) as *mut u32) = 0x1f80;
-            (*c).rbx = *rec.add(0);
-            (*c).rbp = *rec.add(1);
-            (*c).rsi = *rec.add(2);
-            (*c).rdi = *rec.add(3);
-            (*c).r12 = *rec.add(4);
-            (*c).r13 = *rec.add(5);
-            (*c).r14 = *rec.add(6);
-            (*c).r15 = *rec.add(7);
-            (*c).rip = *rec.add(8);
-            (*c).rsp = *rec.add(9);
-            // Volatile registers at the call site are not preserved by the
-            // call into this API; leave them zero except rcx (h) / rdx (ctx).
-            (*c).rcx = v;
-            (*c).rdx = ctx as u64;
-        }
-        true
-    } else {
-        // CoreCLR may query a cooperative thread that is not OS-suspended;
-        // request a capture from it so its stack roots are walked.
-        windulator_win32::threads::capture_now(&ctl);
-        windulator_win32::threads::copy_ctx(&ctl, ctx)
-    };
+    // CoreCLR may query a cooperative thread that is not OS-suspended; request
+    // an on-demand capture so its stack roots are walked.  For a thread that
+    // is already suspended, copy_ctx returns the captured context directly.
+    windulator_win32::threads::capture_now(&ctl);
+    let ok = windulator_win32::threads::copy_ctx(&ctl, ctx);
     if std::env::var_os("WINDULATOR_THREAD_DEBUG").is_some() { eprintln!("[k32] GetThreadContext h={:#x} tid={} -> {}", v, ctl.tid.load(Ordering::SeqCst), ok); }
     if ok { TRUE } else { set_last_error(5); FALSE }
 }
@@ -3333,7 +3268,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("SuspendThread", k32_suspend_thread as usize),
         ("ResumeThread", k32_resume_thread as usize),
         ("OpenProcess", k32_open_process as usize),
-        ("GetThreadContext", k32_get_thread_context_tramp as usize),
+        ("GetThreadContext", k32_get_thread_context_impl as usize),
         ("SetThreadContext", k32_set_thread_context as usize),
         ("CreateThread", k32_create_thread as usize),
         ("ExitThread", k32_exit_thread as usize),
