@@ -1293,6 +1293,8 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("HeapCreate", k32_heap_create as usize),
         ("HeapDestroy", k32_heap_destroy as usize),
         ("GetLocaleInfoEx", k32_get_locale_info_ex as usize),
+        ("GetCalendarInfoEx", k32_get_calendar_info_ex as usize),
+        ("EnumCalendarInfoExEx", k32_enum_calendar_info_ex_ex as usize),
         ("GetLocaleInfoA", k32_get_locale_info_a as usize),
         ("GetLocaleInfoW", k32_get_locale_info_a as usize),
         ("GetSystemDefaultLCID", k32_get_system_default_lcid as usize),
@@ -1505,33 +1507,194 @@ extern "win64" fn k32_heap_create(_opts: u32, _init: usize, _max: usize) -> HAND
 extern "win64" fn k32_heap_destroy(_h: HANDLE) -> BOOL { TRUE }
 extern "win64" fn k32_get_locale_info_ex(_name: LPCWSTR, ty: u32, buf: *mut u16, cch: i32) -> i32 {
     // LOCALE_* constants used by .NET / CoreCLR globalization
-    let val: &str = match ty {
-        0x5c /* LOCALE_SNAME */ | 0x02 /* LOCALE_SLANGUAGE */ => "en-US",
+    let raw = ty & !0x2000_0000; // strip LOCALE_RETURN_NUMBER
+    let is_num = ty & 0x2000_0000 != 0;
+    let val: &str = match raw {
+        0x01 /* LOCALE_ILANGUAGE */ => "0409",
+        0x02 /* LOCALE_SLANGUAGE */ => "English (United States)",
+        0x03 /* LOCALE_SABBREVLANGNAME */ => "ENU",
+        0x04 /* LOCALE_SNATIVELANGNAME */ => "English",
+        0x05 /* LOCALE_ICOUNTRY */ => "1",
+        0x06 /* LOCALE_SCOUNTRY */ => "United States",
+        0x07 /* LOCALE_SABBREVCTRYNAME */ => "USA",
+        0x08 /* LOCALE_SNATIVECTRYNAME */ => "United States",
+        0x09 /* LOCALE_IDEFAULTLANGUAGE */ => "0409",
+        0x0a /* LOCALE_IDEFAULTCOUNTRY */ => "1",
+        0x0b /* LOCALE_IDEFAULTCODEPAGE */ => "437",
+        0x0c /* LOCALE_SLIST */ => ",",
+        0x0d /* LOCALE_IMEASURE */ => "0",
+        0x0e /* LOCALE_SDECIMAL */ => ".",
+        0x0f /* LOCALE_STHOUSAND */ => ",",
+        0x10 /* LOCALE_SGROUPING */ => "3;0",
+        0x11 /* LOCALE_IDIGITS */ => "2",
+        0x12 /* LOCALE_ILZERO */ => "1",
+        0x13 /* LOCALE_SNATIVEDIGITS */ => "0123456789",
+        0x14 /* LOCALE_SCURRENCY */ => "$",
+        0x15 /* LOCALE_SINTLSYMBOL */ => "USD",
+        0x16 /* LOCALE_SMONDTHOUS */ => ",",
+        0x17 /* LOCALE_SMONTDECIMAL */ => ".",
+        0x18 /* LOCALE_SMONGROUPING */ => "3;0",
+        0x19 /* LOCALE_ICURRENCY */ => "0",
+        0x1a /* LOCALE_INEGCURR */ => "0",
+        0x1d /* LOCALE_SDATE */ => "/",
+        0x1e /* LOCALE_STIME */ => ":",
+        0x1f /* LOCALE_SSHORTDATE */ => "M/d/yyyy",
+        0x20 /* LOCALE_SLONGDATE */ => "dddd, MMMM d, yyyy",
+        0x21 /* LOCALE_IDATE */ => "0",
+        0x22 /* LOCALE_ILDATE */ => "0",
+        0x23 /* LOCALE_ITIME */ => "0",
+        0x24 /* LOCALE_ICENTURY */ => "1",
+        0x25 /* LOCALE_ITLZERO */ => "1",
+        0x26 /* LOCALE_IDAYLZERO */ => "1",
+        0x27 /* LOCALE_IMONLZERO */ => "1",
+        0x28 /* LOCALE_S1159 */ => "AM",
+        0x29 /* LOCALE_S2359 */ => "PM",
+        0x2a /* LOCALE_SDAYNAME1 */ => "Monday",
+        0x2b /* LOCALE_SDAYNAME2 */ => "Tuesday",
+        0x2c /* LOCALE_SDAYNAME3 */ => "Wednesday",
+        0x2d /* LOCALE_SDAYNAME4 */ => "Thursday",
+        0x2e /* LOCALE_SDAYNAME5 */ => "Friday",
+        0x2f /* LOCALE_SDAYNAME6 */ => "Saturday",
+        0x30 /* LOCALE_SDAYNAME7 */ => "Sunday",
+        0x31 /* LOCALE_SABBREVDAYNAME1 */ => "Mon",
+        0x32 /* LOCALE_SABBREVDAYNAME2 */ => "Tue",
+        0x33 /* LOCALE_SABBREVDAYNAME3 */ => "Wed",
+        0x34 /* LOCALE_SABBREVDAYNAME4 */ => "Thu",
+        0x35 /* LOCALE_SABBREVDAYNAME5 */ => "Fri",
+        0x36 /* LOCALE_SABBREVDAYNAME6 */ => "Sat",
+        0x37 /* LOCALE_SABBREVDAYNAME7 */ => "Sun",
+        0x38 /* LOCALE_SMONTHNAME1 */ => "January",
+        0x39 /* LOCALE_SMONTHNAME2 */ => "February",
+        0x3a /* LOCALE_SMONTHNAME3 */ => "March",
+        0x3b /* LOCALE_SMONTHNAME4 */ => "April",
+        0x3c /* LOCALE_SMONTHNAME5 */ => "May",
+        0x3d /* LOCALE_SMONTHNAME6 */ => "June",
+        0x3e /* LOCALE_SMONTHNAME7 */ => "July",
+        0x3f /* LOCALE_SMONTHNAME8 */ => "August",
+        0x40 /* LOCALE_SMONTHNAME9 */ => "September",
+        0x41 /* LOCALE_SMONTHNAME10 */ => "October",
+        0x42 /* LOCALE_SMONTHNAME11 */ => "November",
+        0x43 /* LOCALE_SMONTHNAME12 */ => "December",
+        0x44 /* LOCALE_SABBREVMONTHNAME1 */ => "Jan",
+        0x45 /* LOCALE_SABBREVMONTHNAME2 */ => "Feb",
+        0x46 /* LOCALE_SABBREVMONTHNAME3 */ => "Mar",
+        0x47 /* LOCALE_SABBREVMONTHNAME4 */ => "Apr",
+        0x48 /* LOCALE_SABBREVMONTHNAME5 */ => "May",
+        0x49 /* LOCALE_SABBREVMONTHNAME6 */ => "Jun",
+        0x4a /* LOCALE_SABBREVMONTHNAME7 */ => "Jul",
+        0x4b /* LOCALE_SABBREVMONTHNAME8 */ => "Aug",
+        0x4c /* LOCALE_SABBREVMONTHNAME9 */ => "Sep",
+        0x4d /* LOCALE_SABBREVMONTHNAME10 */ => "Oct",
+        0x4e /* LOCALE_SABBREVMONTHNAME11 */ => "Nov",
+        0x4f /* LOCALE_SABBREVMONTHNAME12 */ => "Dec",
+        0x50 /* LOCALE_SPOSITIVESIGN */ => "+",
+        0x51 /* LOCALE_SNEGATIVESIGN */ => "-",
+        0x52 /* LOCALE_IPOSSIGNPOSN */ => "1",
+        0x53 /* LOCALE_INEGSIGNPOSN */ => "1",
+        0x54 /* LOCALE_IPOSSYMPRECEDES */ => "1",
+        0x55 /* LOCALE_IPOSSEPBYSPACE */ => "0",
+        0x56 /* LOCALE_INEGSYMPRECEDES */ => "1",
+        0x57 /* LOCALE_INEGSEPBYSPACE */ => "0",
         0x59 /* LOCALE_SISO639LANGNAME */ => "en",
         0x5a /* LOCALE_SISO3166CTRYNAME */ => "US",
-        0x0e /* LOCALE_SLIST */ => ",",
-        0x0d /* LOCALE_SDECIMAL */ => ".",
-        0x0f /* LOCALE_SGROUPING */ => "3;0",
-        0x10 /* LOCALE_IDIGITS */ => "2",
-        0x11 /* LOCALE_ILZERO */ => "1",
-        0x12 /* LOCALE_SNATIVEDIGITS */ => "0123456789",
-        0x14 /* LOCALE_SCURRENCY */ => "$",
-        0x16 /* LOCALE_IDIGITSUBSTITUTION */ => "1",
+        0x5c /* LOCALE_SNAME */ => "en-US",
+        0x71 /* LOCALE_INEUTRAL */ => "0",
+        0x7d /* LOCALE_ICONSTRUCTEDLOCALE */ => "0",
+        0x1001 /* LOCALE_SENGLANGUAGE */ => "English",
+        0x1002 /* LOCALE_SENGCOUNTRY */ => "United States",
+        0x1003 /* LOCALE_STIMEFORMAT */ => "h:mm:ss tt",
         0x1004 /* LOCALE_IDEFAULTANSICODEPAGE */ => "1252",
-        0x1003 /* LOCALE_IDEFAULTCODEPAGE */ => "437",
-        0x1a /* LOCALE_SDATE */ => "/",
-        0x1d /* LOCALE_STIME */ => ":",
-        0x1f /* LOCALE_STHOUSAND */ => ",",
-        0x23 /* LOCALE_SINTLSYMBOL */ => "USD",
-        0x28 /* LOCALE_ICURRDIGITS */ => "2",
-        0x0a /* LOCALE_IDEFAULTLANGUAGE */ => "en-US",
+        0x1006 /* LOCALE_SYEARMONTH */ => "MMMM yyyy",
+        0x1009 /* LOCALE_ICALENDARTYPE */ => "1",
+        0x100b /* LOCALE_IOPTIONALCALENDAR */ => "0",
+        0x100c /* LOCALE_IFIRSTDAYOFWEEK */ => "6",
+        0x100d /* LOCALE_IFIRSTWEEKOFYEAR */ => "0",
+        0x1011 /* LOCALE_IDEFAULTMACCODEPAGE */ => "10000",
+        0x1014 /* LOCALE_IDIGITSUBSTITUTION */ => "1",
+        0x1017 /* LOCALE_ITIMEMARKPOSN */ => "0",
+        0x1018 /* LOCALE_ICONSTRUCTEDLOCALE */ => "0",
         _ => "1",
     };
+    if is_num {
+        // LOCALE_RETURN_NUMBER: write a 32-bit integer (not NUL-terminated)
+        let n: u32 = val.parse().unwrap_or(0);
+        if !buf.is_null() && cch >= 2 {
+            unsafe { *(buf as *mut u32) = n; }
+            return 2;
+        }
+        return 2;
+    }
     let w: Vec<u16> = val.encode_utf16().chain(core::iter::once(0)).collect();
     if buf.is_null() || cch == 0 { return w.len() as i32; }
     let n = w.len().min(cch as usize);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); }
     n as i32
+}
+extern "win64" fn k32_get_calendar_info_ex(
+    _locale: LPCWSTR, calendar: u32, _reserved: *mut c_void, ty: u32,
+    buf: *mut u16, cch: i32, value: *mut i32,
+) -> i32 {
+    // CAL_* constants (with CAL_RETURN_NUMBER=0x20000000 / CAL_RETURN_GENITIVE_NAMES=0x10000000).
+    let raw = ty & !0x3000_0000;
+    let is_num = ty & 0x2000_0000 != 0;
+    // Text values for Gregorian (calendar id 1).  Unknown calendars fall back
+    // to Gregorian strings; numbers are shared.
+    let s: &str = match raw {
+        0x02 /* CAL_SCALNAME */ => "Gregorian (United States)",
+        0x38 /* CAL_SMONTHDAY */ => "MMMM d",
+        0x04 /* CAL_SERASTRING */ => "A.D.",
+        0x39 /* CAL_SABBREVERASTRING */ => "AD",
+        0x05 /* CAL_SSHORTDATE */ => "M/d/yyyy",
+        0x06 /* CAL_SLONGDATE */ => "dddd, MMMM d, yyyy",
+        0x2f /* CAL_SYEARMONTH */ => "MMMM yyyy",
+        _ => "",
+    };
+    let num: i32 = match raw {
+        0x01 /* CAL_ICALINTVALUE */ => 1,
+        0x30 /* CAL_ITWODIGITYEARMAX */ => 2029,
+        _ => 0,
+    };
+    if is_num {
+        if !value.is_null() { unsafe { *value = num; } }
+        return 1;
+    }
+    // Day names CAL_SDAYNAME1..7 (0x0a..0x10) and abbrev (0x11..0x17),
+    // month names CAL_SMONTHNAME1..13 (0x15..0x21) and abbrev (0x22..0x2e),
+    // shortest day names CAL_SSHORTESTDAYNAME1..7 (0x31..0x37).
+    let day_full = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    let day_abbr = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let mon_full = ["January", "February", "March", "April", "May", "June", "July",
+                    "August", "September", "October", "November", "December", ""];
+    let mon_abbr = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
+                    "Sep", "Oct", "Nov", "Dec", ""];
+    let text: &str = if raw >= 0x0a && raw <= 0x10 {
+        day_full[(raw - 0x0a) as usize]
+    } else if raw >= 0x11 && raw <= 0x17 {
+        day_abbr[(raw - 0x11) as usize]
+    } else if raw >= 0x15 && raw <= 0x21 {
+        mon_full[(raw - 0x15) as usize]
+    } else if raw >= 0x22 && raw <= 0x2e {
+        mon_abbr[(raw - 0x22) as usize]
+    } else if raw >= 0x31 && raw <= 0x37 {
+        &day_abbr[(raw - 0x31) as usize][..2]
+    } else { s };
+    let w: Vec<u16> = text.encode_utf16().chain(core::iter::once(0)).collect();
+    if buf.is_null() || cch == 0 { return w.len() as i32; }
+    let n = w.len().min(cch as usize);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); }
+    n as i32
+}
+extern "win64" fn k32_enum_calendar_info_ex_ex(
+    cb: usize, _locale: LPCWSTR, calendar: u32, _reserved: LPCWSTR, ty: u32, lparam: *mut c_void,
+) -> BOOL {
+    if cb == 0 { return FALSE; }
+    // One callback invocation is enough for every CAL_* string we expose.
+    let mut buf = [0u16; 80];
+    let n = k32_get_calendar_info_ex(_locale, calendar, core::ptr::null_mut(), ty, buf.as_mut_ptr(), 80, core::ptr::null_mut());
+    if n <= 0 { return FALSE; }
+    let f: extern "win64" fn(*mut u16, u32, *mut c_void, *mut c_void) -> i32 = unsafe { core::mem::transmute(cb) };
+    let rc = f(buf.as_mut_ptr(), calendar, core::ptr::null_mut(), lparam);
+    if rc == 0 { FALSE } else { TRUE }
 }
 extern "win64" fn k32_get_locale_info_a(_locale: u32, _ty: u32, buf: *mut u8, cch: i32) -> i32 {
     if !buf.is_null() && cch > 0 { unsafe { for i in 0..cch as usize { *buf.add(i) = 0; } *buf = b'1'; } }

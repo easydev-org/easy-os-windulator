@@ -2115,12 +2115,44 @@ extern "C" {
 }
 const SYS_ARCH_PRCTL: i64 = 158;
 const ARCH_SET_GS: i64 = 0x1001;
+extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_getattr_np(thread: usize, attr: *mut u8) -> i32;
+    fn pthread_attr_getstack(attr: *const u8, stackaddr: *mut *mut u8, stacksize: *mut usize) -> i32;
+    fn pthread_attr_destroy(attr: *mut u8) -> i32;
+    fn gettid() -> i32;
+}
 pub fn install_teb_thread() -> u64 {
     unsafe {
         let teb = libc_mmap(core::ptr::null_mut(), 0x2000, 3, 0x22, -1, 0);
         if teb == !0usize as *mut u8 || teb.is_null() { return 0; }
         let peb = teb.add(0x1000);
+        // TEB.NtTib: StackBase@0x08 (high address), StackLimit@0x10.
+        // CoreCLR relies on these for stack-overflow / GC stack bounds.
+        let mut stack_base = 0u64;
+        let mut stack_limit = 0u64;
+        #[repr(C)] struct Attr([u8; 128]);
+        let mut attr = Attr([0u8; 128]);
+        if pthread_getattr_np(pthread_self(), attr.0.as_mut_ptr()) == 0 {
+            let mut addr: *mut u8 = core::ptr::null_mut();
+            let mut size: usize = 0;
+            if pthread_attr_getstack(attr.0.as_ptr(), &mut addr, &mut size) == 0 && size > 0 {
+                stack_limit = addr as u64;
+                stack_base = addr as u64 + size as u64;
+            }
+            pthread_attr_destroy(attr.0.as_mut_ptr());
+        }
+        if stack_base == 0 {
+            let sp: u64;
+            core::arch::asm!("mov {}, rsp", out(reg) sp);
+            stack_base = (sp + 0xfff) & !0xfff;
+            stack_limit = stack_base.saturating_sub(0x100000);
+        }
+        *(teb.add(0x08) as *mut u64) = stack_base;
+        *(teb.add(0x10) as *mut u64) = stack_limit;
         *(teb.add(0x30) as *mut u64) = teb as u64;
+        *(teb.add(0x40) as *mut u64) = std::process::id() as u64;
+        *(teb.add(0x48) as *mut u64) = gettid() as u64;
         *(teb.add(0x60) as *mut u64) = peb as u64;
         *(peb.add(0x10) as *mut u64) = 0x140000000;
         syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as usize);
@@ -2136,7 +2168,7 @@ pub fn install_teb_thread() -> u64 {
 // live.
 #[repr(C)]
 struct CrtThreadArg { func: usize, arg: *mut c_void }
-extern "C" { fn pthread_exit(ret: *mut c_void) -> !; fn gettid() -> i32; }
+extern "C" { fn pthread_exit(ret: *mut c_void) -> !; }
 // Per-host-thread state: the Win32 thread handle we are running as.
 thread_local! {
     static CURRENT_THREAD_HANDLE: RefCell<u64> = const { RefCell::new(0) };
@@ -2923,6 +2955,10 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("InterlockedPopEntrySList", k32_interlocked_pop_entry_slist as usize),
         ("CreateEventA", k32_create_event_a as usize),
         ("CreateEventW", k32_create_event_w as usize),
+        ("CreateIoCompletionPort", k32_create_io_completion_port as usize),
+        ("PostQueuedCompletionStatus", k32_post_queued_completion_status as usize),
+        ("GetQueuedCompletionStatus", k32_get_queued_completion_status as usize),
+        ("GetQueuedCompletionStatusEx", k32_get_queued_completion_status_ex as usize),
         ("OpenEventA", k32_open_event_a as usize),
         ("OpenEventW", k32_open_event_w as usize),
         ("SetEvent", k32_set_event as usize),
@@ -3143,6 +3179,103 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         }
     }
     v
+}
+
+
+// ---- I/O completion ports (needed by CoreCLR PortableThreadPool) ------------
+#[derive(Clone, Copy)]
+struct IocpPacket { key: u64, ov: u64, status: u64, bytes: u32 }
+struct IocpState { queue: std::collections::VecDeque<IocpPacket>, port: u64 }
+static IOCP: std::sync::OnceLock<(std::sync::Mutex<IocpState>, std::sync::Condvar)> = std::sync::OnceLock::new();
+fn iocp() -> &'static (std::sync::Mutex<IocpState>, std::sync::Condvar) {
+    IOCP.get_or_init(|| (std::sync::Mutex::new(IocpState { queue: std::collections::VecDeque::new(), port: 0 }), std::sync::Condvar::new()))
+}
+static IOCP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5000);
+extern "win64" fn k32_create_io_completion_port(file: HANDLE, existing: *mut c_void, key: usize, _threads: u32) -> HANDLE {
+    let (m, _) = iocp();
+    let mut st = m.lock().unwrap();
+    if !existing.is_null() {
+        // Associate a handle with the existing port.
+        register_handle(file as u64, HandleKind::File, false);
+        return existing as HANDLE;
+    }
+    let id = IOCP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if st.port == 0 { st.port = id; }
+    let _ = key;
+    register_handle(id, HandleKind::Sync, false);
+    id as HANDLE
+}
+extern "win64" fn k32_post_queued_completion_status(port: HANDLE, bytes: u32, key: usize, ov: *mut c_void) -> BOOL {
+    let (m, cv) = iocp();
+    let mut st = m.lock().unwrap();
+    let _ = port;
+    st.queue.push_back(IocpPacket { key: key as u64, ov: ov as u64, status: 0, bytes });
+    cv.notify_all();
+    TRUE
+}
+fn iocp_pop(timeout_ms: u32) -> Option<IocpPacket> {
+    let (m, cv) = iocp();
+    let mut st = m.lock().unwrap();
+    let deadline = if timeout_ms == 0xffff_ffff || timeout_ms == 0xffff_fffe {
+        None
+    } else {
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64))
+    };
+    loop {
+        if let Some(p) = st.queue.pop_front() { return Some(p); }
+        match deadline {
+            None => { st = cv.wait(st).unwrap(); }
+            Some(dl) => {
+                let now = std::time::Instant::now();
+                if now >= dl { return None; }
+                let (g, res) = cv.wait_timeout(st, dl - now).unwrap();
+                st = g;
+                if res.timed_out() && st.queue.is_empty() { return None; }
+            }
+        }
+    }
+}
+extern "win64" fn k32_get_queued_completion_status(port: HANDLE, bytes: *mut u32, key: *mut usize, ov: *mut *mut c_void, timeout: u32) -> BOOL {
+    let _ = port;
+    match iocp_pop(timeout) {
+        Some(p) => {
+            unsafe {
+                if !bytes.is_null() { *bytes = p.bytes; }
+                if !key.is_null() { *key = p.key as usize; }
+                if !ov.is_null() { *ov = p.ov as *mut c_void; }
+            }
+            TRUE
+        }
+        None => { set_last_error(258); FALSE }
+    }
+}
+extern "win64" fn k32_get_queued_completion_status_ex(port: HANDLE, entries: *mut u8, count: u32, removed: *mut u32, timeout: u32, _alertable: BOOL) -> BOOL {
+    let _ = port;
+    if entries.is_null() || count == 0 { set_last_error(87); return FALSE; }
+    let first = match iocp_pop(timeout) {
+        Some(p) => p,
+        None => { set_last_error(258); return FALSE; }
+    };
+    let mut n = 0u32;
+    let mut cur = Some(first);
+    while let Some(p) = cur {
+        if n >= count { break; }
+        // OVERLAPPED_ENTRY: key@0, overlapped@8, internal@16, bytes@24, size 32.
+        let e = unsafe { entries.add(n as usize * 32) };
+        unsafe {
+            *(e as *mut u64) = p.key;
+            *(e.add(8) as *mut u64) = p.ov;
+            *(e.add(16) as *mut u64) = p.status;
+            *(e.add(24) as *mut u32) = p.bytes;
+        }
+        n += 1;
+        if n < count {
+            let (m, _) = iocp();
+            cur = m.lock().unwrap().queue.pop_front();
+        } else { cur = None; }
+    }
+    if !removed.is_null() { unsafe { *removed = n; } }
+    TRUE
 }
 
 pub fn symbol_table() -> HashMap<String, u64> {
