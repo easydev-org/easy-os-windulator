@@ -3,7 +3,7 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 pass=0; fail=0; skip=0
-for t in hello/run.sh crt/run.sh cpp/run.sh seh/run.sh dll/run.sh gui/run.sh registry/run.sh desktop/run.sh services/run.sh proc/run.sh exceptions/run.sh rsrc_tls/run.sh mapping/run.sh easyos/run.sh easyos/run_windinserver.sh l2/run.sh; do
+for t in hello/run.sh crt/run.sh cpp/run.sh seh/run.sh dll/run.sh gui/run.sh registry/run.sh desktop/run.sh services/run.sh proc/run.sh exceptions/run.sh rsrc_tls/run.sh mapping/run.sh ntdll/run.sh easyos/run.sh easyos/run_windinserver.sh l2/run.sh; do
   out="$("$HERE/$t" 2>/dev/null | tail -1)"
   printf '%-24s %s\n' "$t" "$out"
   case "$out" in

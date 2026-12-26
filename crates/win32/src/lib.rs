@@ -15,6 +15,7 @@ pub mod win32k;
 pub mod scm;
 pub mod rsrc;
 pub mod tls;
+pub mod ntdll;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }
@@ -1360,7 +1361,9 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     }
     dlls.insert("oleaut32.dll".into(), ole);
     // ntdll.dll (our windulator-ntdll surface): Rtl* + SEH/TLS.
-    dlls.insert("ntdll.dll".into(), seh::symbol_table());
+    let mut nt = seh::symbol_table();
+    for (k, v) in ntdll::symbol_table() { nt.entry(k).or_insert(v); }
+    dlls.insert("ntdll.dll".into(), nt);
     dlls.insert("wldap32.dll".into(), table(vec![
         ("ber_free", wldap_noop as usize), ("ldap_bind_s", wldap_noop as usize),
         ("ldap_err2string", wldap_err2string as usize), ("ldap_first_attribute", wldap_noop as usize),

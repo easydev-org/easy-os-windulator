@@ -200,8 +200,16 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 - [x] `RtlRaiseException` exported alongside `RaiseException`.
 - [x] `tests/exceptions` covers real CPU faults caught by `__try/__except`,
       filters inspecting ExceptionRecord params, and vectored continue.
-- [ ] Full ntdll surface (NtCreateFile/NtReadFile/NtAllocateVirtualMemory/...,
-      RtlInitUnicodeString, RtlNtStatusToDosError).
+- [x] Real ntdll surface (`crates/win32/src/ntdll.rs`): NtCreateFile/NtOpenFile/
+      NtReadFile/NtWriteFile/NtClose/NtQueryInformationFile/NtSetInformationFile,
+      NtAllocateVirtualMemory/NtFreeVirtualMemory/NtProtectVirtualMemory,
+      NtQueryInformationProcess/Thread, NtQuerySystemTime/NtQueryPerformanceCounter,
+      NtDelayExecution/NtYieldExecution, NtTerminateProcess,
+      RtlInitUnicodeString/RtlInitAnsiString/RtlAnsiStringToUnicodeString/
+      RtlUnicodeStringToAnsiString/RtlFreeUnicodeString/RtlNtStatusToDosError/
+      RtlGetVersion/RtlZeroMemory/RtlCopyMemory/RtlMoveMemory/RtlEqualMemory/
+      RtlCompareMemory/RtlCaptureStackBackTrace/NtCurrentTeb/RtlGetCurrentPeb;
+      `tests/ntdll`.
 - [x] PE `.rsrc` resource directory parser (`crates/win32/src/rsrc.rs`):
       FindResourceA/W/Ex, LoadResource, LockResource, SizeofResource,
       LoadStringA/W, LoadIconA/W, LoadCursorA/W, LoadBitmapA/W, LoadMenuA/W,
