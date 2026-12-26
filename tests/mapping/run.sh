@@ -59,6 +59,25 @@ int main(int argc, char **argv) {
     UnmapViewOfFile(a1);
     CloseHandle(anon2);
     CloseHandle(anon);
+
+    // OVERLAPPED: positioned write/read without moving the file pointer,
+    // completion event signalled, GetOverlappedResult reports byte count.
+    f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+    ov.Offset = 4; ov.hEvent = ev;
+    DWORD wr = 0;
+    BOOL okw = WriteFile(f, "WXYZ", 4, &wr, &ov);
+    DWORD got = 0;
+    BOOL okr = GetOverlappedResult(f, &ov, &got, TRUE);
+    printf("ovw=%d bytes=%lu ev=%lu\n", okw, (unsigned long)got, (unsigned long)WaitForSingleObject(ev, 1000));
+    memset(&ov, 0, sizeof(ov)); ov.Offset = 0; ov.hEvent = ev;
+    char rbuf[32] = {0}; DWORD rd = 0;
+    BOOL okr2 = ReadFile(f, rbuf, 16, &rd, &ov);
+    BOOL okr3 = GetOverlappedResult(f, &ov, &rd, TRUE);
+    printf("ovr=%d res=%d content=%.16s\n", okr2, okr3, rbuf);
+    CloseHandle(ev);
+    CloseHandle(f);
     return 0;
 }
 C
@@ -82,5 +101,7 @@ echo "$out" | grep -q '^file=X123456789abcdeZ$' || ok=0
 echo "$out" | grep -q '^anon=1$' || ok=0
 echo "$out" | grep -q '^anon2=1 sees=shared-page$' || ok=0
 echo "$out" | grep -q '^anon1 sees=Shared-page$' || ok=0
+echo "$out" | grep -q '^ovw=1 bytes=4 ev=0$' || ok=0
+echo "$out" | grep -q '^ovr=1 res=1 content=X123WXYZ89abcdeZ$' || ok=0
 rm -rf "$work"
 if [ "$ok" -eq 1 ]; then echo "PHASE_M8_MAPPING_PASS"; else echo "PHASE_M8_MAPPING_FAIL"; exit 1; fi

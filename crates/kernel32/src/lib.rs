@@ -36,12 +36,27 @@ extern "win64" fn k32_get_std_handle(n_std_handle: DWORD) -> HANDLE {
     }
 }
 
+/// OVERLAPPED (x64): Internal@0, InternalHigh@8, Offset@16, OffsetHigh@20,
+/// hEvent@24.
+unsafe fn overlapped_offset(ov: *mut c_void) -> i64 {
+    let p = ov as *const u8;
+    let lo = *(p.add(16) as *const u32) as u64;
+    let hi = *(p.add(20) as *const u32) as u64;
+    ((hi << 32) | lo) as i64
+}
+unsafe fn overlapped_complete(ov: *mut c_void, bytes: u32, ok: bool) {
+    let p = ov as *mut u8;
+    *(p as *mut u64) = if ok { 0 } else { 0xC000_0001 }; // STATUS_SUCCESS / UNSUCCESSFUL
+    *(p.add(8) as *mut u64) = bytes as u64;
+    let ev = *(p.add(24) as *const u64) as HANDLE;
+    if !ev.is_null() { k32_set_event(ev); }
+}
 extern "win64" fn k32_write_file(
     h_file: HANDLE,
     lp_buffer: LPCVOID,
     n_number_of_bytes_to_write: DWORD,
     lp_number_of_bytes_written: *mut DWORD,
-    _lp_overlapped: *mut c_void,
+    lp_overlapped: *mut c_void,
 ) -> BOOL {
     if lp_buffer.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -50,6 +65,17 @@ extern "win64" fn k32_write_file(
     let data = unsafe { core::slice::from_raw_parts(lp_buffer as *const u8, n_number_of_bytes_to_write as usize) };
     let hval = h_file as usize;
     use std::io::Write;
+    if !lp_overlapped.is_null() {
+        if let Some(fd) = file_fd(h_file) {
+            extern "C" { fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize; }
+            let off = unsafe { overlapped_offset(lp_overlapped) };
+            let r = unsafe { pwrite(fd, data.as_ptr(), data.len(), off) };
+            let ok = r >= 0;
+            unsafe { overlapped_complete(lp_overlapped, if ok { r as u32 } else { 0 }, ok); }
+            if !lp_number_of_bytes_written.is_null() { unsafe { *lp_number_of_bytes_written = if ok { r as u32 } else { 0 }; } }
+            return if ok { TRUE } else { set_last_error(5); FALSE };
+        }
+    }
     // STD handles are 0x100+fd; opened files are 0x10000+fd. Writing to a
     // non-std handle goes through the fd table (handle_write_file).
     let ok = if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&(hval as u64)) {
@@ -618,12 +644,22 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
     TRUE
 }
 extern "win64" fn k32_set_handle_information(h: HANDLE, _mask: DWORD, _flags: DWORD) -> BOOL { let _ = h; TRUE }
-extern "win64" fn k32_get_overlapped_result(h: HANDLE, _ov: *mut c_void, transferred: *mut DWORD, _wait: BOOL) -> BOOL {
+extern "win64" fn k32_get_overlapped_result(h: HANDLE, ov: *mut c_void, transferred: *mut DWORD, wait: BOOL) -> BOOL {
     let _ = h;
-    if !transferred.is_null() { unsafe { *transferred = 0; } }
+    if ov.is_null() { set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    unsafe {
+        let p = ov as *const u8;
+        let evh = *(p.add(24) as *const u64) as HANDLE;
+        if wait != 0 && !evh.is_null() { k32_wait_for_single_object(evh, 0xffffffff); }
+        let status = *(p as *const u64);
+        let bytes = *(p.add(8) as *const u64);
+        if !transferred.is_null() { *transferred = bytes as DWORD; }
+        if status != 0 { set_last_error(5); return FALSE; }
+    }
     TRUE
 }
 extern "win64" fn k32_cancel_io(_h: HANDLE, _ov: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_cancel_io_ex(h: HANDLE, _ov: *mut c_void) -> BOOL { let _ = h; TRUE }
 
 // virtual memory
 extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWORD, protect: DWORD) -> LPVOID {
@@ -697,9 +733,19 @@ fn file_fd(h: HANDLE) -> Option<i32> {
     if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) { return Some((v - STD_HANDLE_TAG) as i32); }
     unsafe { FILES.as_ref().and_then(|m| m.get(&v).copied()) }
 }
-extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWORD, _ov: *mut c_void) -> BOOL {
+extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWORD, ov: *mut c_void) -> BOOL {
     if buf.is_null() { return FALSE; }
     let fd = match file_fd(h) { Some(f) => f, None => { set_last_error(6); return FALSE; } };
+    if !ov.is_null() {
+        extern "C" { fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize; }
+        let off = unsafe { overlapped_offset(ov) };
+        let r = unsafe { pread(fd, buf as *mut u8, n as usize, off) };
+        let ok = r >= 0;
+        unsafe { overlapped_complete(ov, if ok { r as u32 } else { 0 }, ok); }
+        if !read.is_null() { unsafe { *read = if ok { r as u32 } else { 0 }; } }
+        if !ok { set_last_error(2); return FALSE; }
+        return TRUE;
+    }
     let r = unsafe { libc_read(fd, buf as *mut u8, n as usize) };
     if r < 0 { set_last_error(2); return FALSE; }
     if !read.is_null() { unsafe { *read = r as DWORD; } }
@@ -1884,6 +1930,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("SetHandleInformation", k32_set_handle_information as usize),
         ("GetOverlappedResult", k32_get_overlapped_result as usize),
         ("CancelIo", k32_cancel_io as usize),
+        ("CancelIoEx", k32_cancel_io_ex as usize),
         ("VirtualAlloc", k32_virtual_alloc as usize),
         ("VirtualFree", k32_virtual_free as usize),
         ("GetSystemInfo", k32_get_system_info as usize),

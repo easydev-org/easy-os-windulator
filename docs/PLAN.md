@@ -213,4 +213,6 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       `MapViewOfFile`, `MapViewOfFileEx`, `UnmapViewOfFile` (file-backed
       MAP_SHARED write-through, named anonymous shared mappings, pagefile
       backing); `tests/mapping`.
-- [ ] OVERLAPPED I/O (positioned ReadFile/WriteFile, GetOverlappedResult).
+- [x] OVERLAPPED I/O: positioned ReadFile/WriteFile (`pread`/`pwrite`),
+      completion event signalling, `GetOverlappedResult` (status/bytes/wait),
+      `CancelIoEx`; covered in `tests/mapping`.
