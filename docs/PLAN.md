@@ -377,7 +377,17 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       kernel32/advapi32 breadth (`GetUserPreferredUILanguages`,
       `GetSystemTimePreciseAsFileTime`, `GetTempPath2W`,
       `GetCurrentPackageId`, `EventSetInformation`, `RoInitialize`,
-      `GetLocaleInfoEx` locale values).
+      `GetLocaleInfoEx` locale values).  Managed exception dispatch works:
+      real 8-arg `RtlVirtualUnwind` with `EstablisherFrame` output,
+      `RtlLookupFunctionEntry` `ImageBase` out param, JIT code-heap
+      personality at `base+0` (zero handler RVA in dynamic tables), real
+      `RtlUnwind` thunk starting from the throw-site context, `CONTEXT`
+      16-byte alignment for `fxrstor`, `LocateXStateFeature` NULL when no
+      XSTATE, and resuming the frame walk at the owning guest frame when a
+      rethrow/nested throw escapes a handler invoked on the host stack.
+      `tests/dotnet/run.sh` additionally swaps in `tests/dotnet/throwtest.il`
+      (prebuilt `throwtest.dll`) covering recursion, loops, nested
+      try/finally + catch, rethrow, throw-inside-catch and filter clauses.
 - [ ] Full common controls (list-view/tree-view rendering, real toolbar
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).

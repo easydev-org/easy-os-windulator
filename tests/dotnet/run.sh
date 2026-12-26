@@ -38,6 +38,33 @@ out3="$(RUN "$APP" 2>/dev/null | tr -d '\r' || true)"
 echo "$out3" | grep -q '^squares=1,4,9,16,25$' || ok=0
 echo "$out3" | grep -q '^args=$' || ok=0
 
+# Managed exception dispatch: swap the app assembly for a hand-written IL
+# test (tests/dotnet/throwtest.il) exercising recursion, loops, nested
+# try/finally + catch, rethrow, throw-inside-catch and filter clauses.
+THROW_DLL="$HERE/throwtest.dll"
+if [ -f "$THROW_DLL" ]; then
+  TDIR="$(mktemp -d)"
+  cp -a "$(dirname "$APP")/." "$TDIR/"
+  cp "$THROW_DLL" "$TDIR/hello.dll"
+  rm -f "$TDIR/hello.pdb"
+  tout="$(RUN "$TDIR/hello.exe" x y 2>/dev/null | tr -d '\r' || true)"
+  rm -rf "$TDIR"
+  printf '%s\n' "$tout" | sed 's/^/dotnet-throw: /'
+  expected='fib10=55
+sum=385
+finally
+catch=boom
+innercatch
+outercatch=one
+innercatch2
+outercatch2=two
+filter
+filtercatch
+argc=2
+after'
+  [ "$tout" = "$expected" ] || ok=0
+fi
+
 if [ "$ok" -eq 1 ]; then
   echo "DOTNET_E2E_PASS"
 else

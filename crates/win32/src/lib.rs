@@ -1341,7 +1341,7 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("K32GetProcessMemoryInfo", k32_k32_get_process_memory_info as usize),
         ("RaiseFailFastException", k32_raise_fail_fast_exception as usize),
         ("RtlRestoreContext", k32_rtl_restore_context as usize),
-        ("RtlUnwind", k32_rtl_unwind as usize),
+        ("RtlUnwind", seh::crt_rtl_unwind as usize),
         ("RtlInstallFunctionTableCallback", k32_rtl_install_function_table_callback as usize),
         ("WerRegisterRuntimeExceptionModule", k32_wer_register_runtime_exception_module as usize),
     ] { m.insert(n.to_string(), a as u64); }
@@ -1593,9 +1593,11 @@ extern "win64" fn k32_set_thread_group_affinity(_h: HANDLE, _g: *const u8) -> BO
 extern "win64" fn k32_get_thread_ideal_processor_ex(_h: HANDLE, _out: *mut u8) -> BOOL { if !_out.is_null() { unsafe { *(_out as *mut u32) = 0; } } TRUE }
 extern "win64" fn k32_set_thread_ideal_processor_ex(_h: HANDLE, _out: *mut u8) -> BOOL { if !_out.is_null() { unsafe { *(_out as *mut u32) = 0; } } TRUE }
 extern "win64" fn k32_get_enabled_xstate_features() -> u64 { 0 }
-extern "win64" fn k32_locate_xstate_feature(_mask: u64, feature: u32, _off: *mut u32) -> *mut c_void {
-    let _ = (feature, _off);
-    if _mask == 0 { core::ptr::null_mut() } else { 0x1000 as *mut c_void }
+extern "win64" fn k32_locate_xstate_feature(_mask: u64, _feature: u32, _off: *mut u32) -> *mut c_void {
+    // With no XSTATE features enabled (GetEnabledXStateFeatures => 0) there is
+    // no per-feature area in the CONTEXT; callers must handle NULL.
+    let _ = _off;
+    core::ptr::null_mut()
 }
 extern "win64" fn k32_initialize_context(_ctx: *mut c_void, _flags: u32, mask: u64, _out: *mut u64) -> BOOL {
     if !_out.is_null() { unsafe { *_out = mask; } }

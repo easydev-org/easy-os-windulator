@@ -31,7 +31,7 @@ pub const CONTEXT_FULL: u32 = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATI
 /// Win64 `CONTEXT` (1232 bytes).  Field offsets match WinNT.h x64:
 /// Rax=0x78, Rcx=0x80, Rdx=0x88, Rbx=0x90, Rsp=0x98, Rbp=0xa0, Rsi=0xa8,
 /// Rdi=0xb0, R8=0xb8 ... R15=0xf0, Rip=0xf8.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct Context {
     pub p1_home: u64, pub p2_home: u64, pub p3_home: u64, pub p4_home: u64,
@@ -453,9 +453,12 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         (*ctx).rsp += 8;
         (*ctx).rip = ret;
         if let Some(hrva) = ui.handler {
-            // A zero handler RVA (JIT emits EHANDLER with an empty handler
-            // slot) means there is no handler for this frame.
-            if hrva != 0 {
+            // For dynamic function tables (RtlInstallFunctionTableCallback) the
+            // code-heap personality routine sits at base+0, so a zero handler
+            // RVA is a valid handler there.  For static images a zero RVA in an
+            // EHANDLER/UHANDLER record is also treated as "no handler".
+            let is_dynamic = module_table(control_pc).map(|(_, _, c)| c == 0).unwrap_or(false);
+            if hrva != 0 || is_dynamic {
                 // HandlerData is the address of the field following the handler
                 // RVA inside the mapped image (already absolute).
                 if !handler_data.is_null() { *handler_data = ui.handler_data as *mut c_void; }
@@ -706,9 +709,11 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                 let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void, core::ptr::null_mut(), core::ptr::null_mut());
                 if h != 0 {
                     let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, 0, (&cur as *const Context) as u64, h as u64, handler_data as u64, 0, 0, 0];
-                    if debug { eprintln!("[seh] handler {h:#x} base={base:#x} rva={:#x} frame={frame:#x} ercode={:#x} erinfo1={:#x} erinfo2={:#x}", h.wrapping_sub(base as usize), er.code, er.info[1], er.info[2]); }
+                    if debug { eprintln!("[seh] handler {h:#x} base={base:#x} rva={:#x} frame={frame:#x} ercode={:#x} erflags={:#x} erinfo1={:#x} erinfo2={:#x}", h.wrapping_sub(base as usize), er.code, er.flags, er.info[1], er.info[2]); }
                     LAST_HANDLER_CTX.with(|c| *c.borrow_mut() = Some((frame, cur)));
+                    HANDLER_FRAMES.with(|c| c.borrow_mut().push(cur));
                     let rc = call_win64_handler(h, &er as *const ExceptionRecord as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
+                    HANDLER_FRAMES.with(|c| { c.borrow_mut().pop(); });
                     if debug { eprintln!("[seh] handler returned {rc}"); }
                     // EXCEPTION_DISPOSITION: ExceptionContinueExecution == 0,
                     // ExceptionContinueSearch == 1.
@@ -734,6 +739,11 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                     }
                 }
                 if maybe_resume_consolidate(&mut cur, pc) { pc = cur.rip; continue; }
+                if let Some(hc) = host_frame_resume(&cur) {
+                    cur = hc;
+                    pc = cur.rip;
+                    continue;
+                }
                 let ret = *(cur.rsp as *const u64);
                 cur.rsp += 8;
                 cur.rip = ret;
@@ -796,7 +806,9 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                 let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void, core::ptr::null_mut(), core::ptr::null_mut());
                 if h != 0 {
                     let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, 0, (&cur as *const Context) as u64, h as u64, handler_data as u64, 0, 0, 0];
+                    HANDLER_FRAMES.with(|c| c.borrow_mut().push(cur));
                     let rc = call_win64_handler(h, &er as *const ExceptionRecord as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
+                    HANDLER_FRAMES.with(|c| { c.borrow_mut().pop(); });
                     if rc == 0 { restore_context(&cur); }
                 }
                 pc = next.rip;
@@ -817,6 +829,11 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                     }
                 }
                 if maybe_resume_consolidate(&mut cur, pc) { pc = cur.rip; continue; }
+                if let Some(hc) = host_frame_resume(&cur) {
+                    cur = hc;
+                    pc = cur.rip;
+                    continue;
+                }
                 let ret = *(cur.rsp as *const u64);
                 cur.rsp += 8;
                 cur.rip = ret;
@@ -833,6 +850,10 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
 /// trampoline: moves the context pointer into rdi first.
 #[inline(never)]
 unsafe fn restore_context(ctx: &Context) -> ! {
+    HANDLER_FRAMES.with(|h| {
+        let mut g = h.borrow_mut();
+        g.retain(|c| c.rsp > ctx.rsp);
+    });
     let p = ctx as *const Context;
     core::arch::asm!(
         "mov rdi, {p}",
@@ -872,6 +893,44 @@ pub struct UnwindArgs {
     pub context: u64, pub table: u64,
     pub rip: u64, pub rsp: u64, pub rbx: u64, pub rbp: u64, pub rsi: u64, pub rdi: u64,
     pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64,
+}
+
+/// RtlUnwind(EndFrame, TargetIp, ExceptionRecord, ReturnValue): legacy
+/// wrapper around RtlUnwindEx with a context captured at the caller.  CoreCLR's
+/// ClrUnwindEx uses it to start the unwind pass from the personality routine.
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn crt_rtl_unwind(
+    _end_frame: *mut c_void,
+    _target_ip: *mut c_void,
+    _rec: *mut c_void,
+    _retval: u64,
+) -> ! {
+    core::arch::naked_asm!(
+        "mov rax, [rsp]",
+        "lea r10, [rsp + 8]",
+        "sub rsp, 0xa8",
+        "mov [rsp + 0x00], rcx",
+        "mov [rsp + 0x08], rdx",
+        "mov [rsp + 0x10], r8",
+        "mov [rsp + 0x18], r9",
+        "mov qword ptr [rsp + 0x20], 0",
+        "mov qword ptr [rsp + 0x28], 0",
+        "mov [rsp + 0x30], rax",
+        "mov [rsp + 0x38], r10",
+        "mov [rsp + 0x40], rbx",
+        "mov [rsp + 0x48], rbp",
+        "mov [rsp + 0x50], rsi",
+        "mov [rsp + 0x58], rdi",
+        "mov [rsp + 0x60], r12",
+        "mov [rsp + 0x68], r13",
+        "mov [rsp + 0x70], r14",
+        "mov [rsp + 0x78], r15",
+        "mov rcx, rsp",
+        "call {inner}",
+        "ud2",
+        inner = sym rtl_unwind_inner,
+    );
 }
 
 #[no_mangle]
@@ -959,6 +1018,17 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
             cur = *c;
             cur.context_flags = CONTEXT_FULL;
         }
+    } else if (*er).flags & 2 != 0 {
+        // RtlUnwind/RtlUnwindEx invoked without an explicit context (e.g. from
+        // a personality routine during exception dispatch): unwind the
+        // throwing program's frame chain (captured at RaiseException), not the
+        // dispatcher's own stack (which is host Rust code without metadata).
+        ORIG_EXC.with(|c| {
+            if let Some((oc, _)) = *c.borrow() {
+                cur = oc;
+                cur.context_flags = CONTEXT_FULL;
+            }
+        });
     }
 
     let mut guard = 0u32;
@@ -983,6 +1053,12 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
                     }
                 }
             }
+            // If we are unwinding out of a handler/funclet invoked on the
+            // host stack, resume the walk at the owning guest frame context.
+            if let Some(hc) = host_frame_resume(&cur) {
+                cur = hc;
+                continue;
+            }
             // Leaf frame: pop return address.
             let ret = *(cur.rsp as *const u64);
             cur.rsp += 8;
@@ -998,7 +1074,9 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
             if end_frame != 0 && frame == end_frame { (*er).flags |= 0x20; } // EXCEPTION_TARGET_UNWIND
             let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, target_ip, (&cur as *const Context) as u64, h as u64, hdata as u64, args.table, 0, 0];
             if debug { eprintln!("[seh] unwind pc={pc:#x} frame={frame:#x} handler={h:#x} flags={:#x}", (*er).flags); }
+            HANDLER_FRAMES.with(|c| c.borrow_mut().push(cur));
             let rc = call_win64_handler(h, er as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
+            HANDLER_FRAMES.with(|c| { c.borrow_mut().pop(); });
             if debug { eprintln!("[seh] unwind handler returned {rc}"); }
         }
         if end_frame != 0 && frame == end_frame {
@@ -1042,6 +1120,28 @@ thread_local! {
     // phase).  Used by RtlUnwindEx when unwinding out of a consolidate catch
     // funclet to resume at the target frame.
     static LAST_HANDLER_CTX: std::cell::RefCell<Option<(u64, Context)>> = const { std::cell::RefCell::new(None) };
+    // Guest frame contexts whose personality routines are currently being
+    // invoked on the host (Rust) stack.  If a new exception is raised inside
+    // such a handler/funclet (e.g. `rethrow` or a nested throw in a catch
+    // block), unwinding eventually reaches host frames with no PE metadata;
+    // we then resume the walk at the owning guest frame context, matching how
+    // the Windows dispatcher would climb back through the native helper
+    // frames to the parent managed frame.
+    static HANDLER_FRAMES: std::cell::RefCell<Vec<Context>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Return the guest frame context to resume at when the current stack walk
+/// hits host (non-module) frames while a guest handler is active.
+unsafe fn host_frame_resume(cur: &Context) -> Option<Context> {
+    HANDLER_FRAMES.with(|h| {
+        let g = h.borrow();
+        for c in g.iter().rev() {
+            if c.rsp > cur.rsp && c.rip != 0 {
+                return Some(*c);
+            }
+        }
+        None
+    })
 }
 static TLS_SLOTS: OnceLock<Mutex<HashMap<std::thread::ThreadId, Vec<u64>>>> = OnceLock::new();
 static TLS_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1704,6 +1804,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("RtlCaptureContext", crt_rtl_capture_context as usize),
         ("RtlVirtualUnwind", crt_rtl_virtual_unwind as usize),
         ("RtlUnwindEx", crt_rtl_unwind_ex as usize),
+        ("RtlUnwind", crt_rtl_unwind as usize),
         ("RtlAddFunctionTable", crt_rtl_add_function_table as usize),
         ("RtlDeleteFunctionTable", crt_rtl_delete_function_table as usize),
         ("RtlAddVectoredExceptionHandler", crt_rtl_add_vectored_exception_handler as usize),
