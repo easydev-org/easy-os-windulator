@@ -16,6 +16,7 @@ pub mod scm;
 pub mod rsrc;
 pub mod tls;
 pub mod ntdll;
+pub mod winhttp;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }
@@ -1334,11 +1335,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("CoCreateInstance", ole_co_create_instance as usize),
     ]));
     dlls.insert("version.dll".into(), table(vec![("GetFileVersionInfoSizeW", version_get_file_version_info_size_w as usize)]));
-    dlls.insert("winhttp.dll".into(), table(vec![
-        ("WinHttpOpen", winhttp_open as usize), ("WinHttpConnect", winhttp_connect as usize),
-        ("WinHttpOpenRequest", winhttp_open_request as usize), ("WinHttpSendRequest", winhttp_send_request as usize),
-        ("WinHttpReceiveResponse", winhttp_receive_response as usize), ("WinHttpCloseHandle", winhttp_close_handle as usize),
-    ]));
+    dlls.insert("winhttp.dll".into(), winhttp::table());
     dlls.insert("shcore.dll".into(), table(vec![]));
     let mut ole = table(vec![
         ("SysAllocString", ole_sys_alloc_string as usize),
