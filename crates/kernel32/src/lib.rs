@@ -1202,10 +1202,10 @@ extern "win64" fn k32_create_event_a(attr: *mut c_void, manual: BOOL, initial: B
     create_event_common(attr, manual, initial, n)
 }
 extern "win64" fn k32_create_event_ex_w(attr: *mut c_void, name: LPCWSTR, flags: DWORD, _access: DWORD) -> HANDLE {
-    // CreateEventExW(attr, name, flags, access): EVENT_CREATE_* flags.
-    // flags: 2 = manual reset, 4 = initial state.
-    let manual = (flags & 2) != 0;
-    let initial = (flags & 4) != 0;
+    // CreateEventExW(attr, name, flags, access):
+    // CREATE_EVENT_MANUAL_RESET = 0x1, CREATE_EVENT_INITIAL_SET = 0x2.
+    let manual = (flags & 0x1) != 0;
+    let initial = (flags & 0x2) != 0;
     let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
     create_event_common(attr, if manual { 1 } else { 0 }, if initial { 1 } else { 0 }, n)
 }
