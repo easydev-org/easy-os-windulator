@@ -1,0 +1,275 @@
+//! Minimal real COM runtime (ole32): apartment init state, a class-object
+//! registry (`CoRegisterClassObject` / `CoGetClassObject` /
+//! `CoCreateInstance`), task allocator (`CoTaskMem*`), GUID conversion and
+//! `CoCreateGuid`.
+//!
+//! A class factory is a COM object whose vtable has QueryInterface/AddRef/
+//! Release/CreateInstance at slots 0..3 (IClassFactory).  `CoCreateInstance`
+//! looks the CLSID up in the registry, calls `CreateInstance(NULL, riid, ppv)`
+//! and returns whatever interface pointer the factory produced.  Test/user code
+//! can register its own factory; a few built-in classes are also provided
+//! (see `builtin_classes`).
+
+use core::ffi::c_void;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Guid { pub d1: u32, pub d2: u16, pub d3: u16, pub d4: [u8; 8] }
+
+impl Guid {
+    pub fn from_bytes(b: &[u8]) -> Guid {
+        Guid {
+            d1: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            d2: u16::from_le_bytes([b[4], b[5]]),
+            d3: u16::from_le_bytes([b[6], b[7]]),
+            d4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+        }
+    }
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&self.d1.to_le_bytes());
+        b[4..6].copy_from_slice(&self.d2.to_le_bytes());
+        b[6..8].copy_from_slice(&self.d3.to_le_bytes());
+        b[8..16].copy_from_slice(&self.d4);
+        b
+    }
+    pub fn to_string_braced(&self) -> String {
+        format!("{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            self.d1, self.d2, self.d3, self.d4[0], self.d4[1], self.d4[2], self.d4[3],
+            self.d4[4], self.d4[5], self.d4[6], self.d4[7])
+    }
+    pub fn parse(s: &str) -> Option<Guid> {
+        let t = s.trim().trim_start_matches('{').trim_end_matches('}');
+        let parts: Vec<&str> = t.split('-').collect();
+        if parts.len() != 5 { return None; }
+        let d1 = u32::from_str_radix(parts[0], 16).ok()?;
+        let d2 = u16::from_str_radix(parts[1], 16).ok()?;
+        let d3 = u16::from_str_radix(parts[2], 16).ok()?;
+        if parts[3].len() != 4 || parts[4].len() != 12 { return None; }
+        let b34 = u16::from_str_radix(parts[3], 16).ok()?;
+        let b4: Vec<u8> = (0..6).map(|i| u8::from_str_radix(&parts[4][i * 2..i * 2 + 2], 16).ok()).collect::<Option<Vec<u8>>>()?;
+        Some(Guid { d1, d2, d3, d4: [b34.to_be_bytes()[0], b34.to_be_bytes()[1], b4[0], b4[1], b4[2], b4[3], b4[4], b4[5]] })
+    }
+}
+
+pub const IID_IUNKNOWN: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+pub const IID_ICLASSFACTORY: Guid = Guid { d1: 1, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+
+/// One registration from CoRegisterClassObject.
+#[derive(Clone)]
+struct Reg { clsid: Guid, factory: usize, cookie: u32, ctx: u32, flags: u32 }
+static REGISTRY: OnceLock<Mutex<Vec<Reg>>> = OnceLock::new();
+static COOKIE: AtomicU32 = AtomicU32::new(0x1000);
+static APT: AtomicU32 = AtomicU32::new(0);
+fn registry() -> &'static Mutex<Vec<Reg>> { REGISTRY.get_or_init(|| Mutex::new(Vec::new())) }
+
+/// A built-in in-proc COM class: a tiny object implementing IUnknown plus an
+/// interface we define, used for testing / simple shell needs.
+#[repr(C)]
+struct BuiltinObject { vtable: *const usize, refs: AtomicU32, name: String }
+unsafe impl Send for BuiltinObject {}
+unsafe impl Sync for BuiltinObject {}
+
+// A minimal IUnknown-compatible vtable for builtin objects (built at runtime
+// because function-pointer casts are not const-evaluable).
+fn builtin_vtbl() -> *const usize {
+    static VT: OnceLock<usize> = OnceLock::new();
+    *VT.get_or_init(|| {
+        let v = Box::leak(Box::new([
+            bi_query_interface as usize,
+            bi_add_ref as usize,
+            bi_release as usize,
+        ]));
+        v.as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn bi_query_interface(this: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return 0x8000_4003u32 as i32; }
+    let obj = unsafe { &*(this as *const BuiltinObject) };
+    let want = if riid.is_null() { IID_IUNKNOWN } else { unsafe { *riid } };
+    if want == IID_IUNKNOWN || want == IID_ICLASSFACTORY {
+        bi_add_ref(this);
+        unsafe { *out = this; }
+        0
+    } else {
+        unsafe { *out = core::ptr::null_mut(); }
+        0x8000_4002u32 as i32 // E_NOINTERFACE
+    }
+}
+extern "win64" fn bi_add_ref(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const BuiltinObject) };
+    obj.refs.fetch_add(1, Ordering::SeqCst) + 1
+}
+extern "win64" fn bi_release(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const BuiltinObject) };
+    let prev = obj.refs.fetch_sub(1, Ordering::SeqCst);
+    if prev == 1 {
+        // Do not free: builtin objects are intentionally leaked (process-lifetime).
+    }
+    prev - 1
+}
+
+pub extern "win64" fn co_initialize_ex(_reserved: *mut c_void, coinit: u32) -> i32 {
+    let _ = coinit;
+    APT.fetch_add(1, Ordering::SeqCst);
+    0 // S_OK
+}
+pub extern "win64" fn co_initialize(_reserved: *mut c_void) -> i32 { co_initialize_ex(_reserved, 2) }
+pub extern "win64" fn co_uninitialize() { APT.fetch_sub(1, Ordering::SeqCst); }
+pub extern "win64" fn co_register_class_object(clsid: *const Guid, factory: *mut c_void, ctx: u32, flags: u32, cookie: *mut u32) -> i32 {
+    if clsid.is_null() || factory.is_null() { return 0x8000_4003u32 as i32; }
+    let g = unsafe { *clsid };
+    let c = COOKIE.fetch_add(1, Ordering::SeqCst);
+    registry().lock().unwrap().push(Reg { clsid: g, factory: factory as usize, cookie: c, ctx, flags });
+    if !cookie.is_null() { unsafe { *cookie = c; } }
+    0
+}
+pub extern "win64" fn co_revoke_class_object(cookie: u32) -> i32 {
+    registry().lock().unwrap().retain(|r| r.cookie != cookie);
+    0
+}
+/// Call IClassFactory::CreateInstance(factory, outer, riid, ppv) at vtable[3].
+pub extern "win64" fn co_get_class_object(clsid: *const Guid, ctx: u32, _reserved: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if clsid.is_null() || ppv.is_null() { return 0x8000_4003u32 as i32; }
+    let g = unsafe { *clsid };
+    let reg = {
+        let r = registry().lock().unwrap();
+        r.iter().rev().find(|r| r.clsid == g && (ctx == 0x17 /* CLSCTX_ALL */ || ctx == 0 || (r.ctx & ctx) != 0)).cloned()
+    };
+    let Some(reg) = reg else {
+        unsafe { *ppv = core::ptr::null_mut(); }
+        return 0x8004_0154u32 as i32; // REGDB_E_CLASSNOTREG
+    };
+    let factory = reg.factory;
+    // CoGetClassObject returns the class factory itself, QueryInterface'd to
+    // the requested IID (usually IID_IClassFactory or IID_IUnknown).
+    let vt = unsafe { *(factory as *const *const usize) };
+    if vt.is_null() { return 0x8000_4003u32 as i32; }
+    let qi: extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*vt) };
+    let want = if riid.is_null() { &IID_ICLASSFACTORY as *const Guid } else { riid };
+    qi(factory as *mut c_void, want, ppv)
+}
+pub extern "win64" fn co_create_instance(clsid: *const Guid, outer: *mut c_void, ctx: u32, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if clsid.is_null() || ppv.is_null() { return 0x8000_4003u32 as i32; }
+    let g = unsafe { *clsid };
+    // Built-in class?  (CLSID {00000000-0000-0000-0000-000000000001} -> named object)
+    let reg = {
+        let r = registry().lock().unwrap();
+        r.iter().rev().find(|r| r.clsid == g).map(|r| r.factory)
+    };
+    let Some(factory) = reg else {
+        if g.d1 == 0 && g.d2 == 0 && g.d3 == 0 && g.d4[0..7] == [0, 0, 0, 0, 0, 0, 0] && g.d4[7] == 1 {
+            // Built-in test object.
+            let obj = Box::into_raw(Box::new(BuiltinObject { vtable: builtin_vtbl(), refs: AtomicU32::new(1), name: "windulator.builtin".into() }));
+            let vt = unsafe { *((obj as *mut c_void) as *const *const usize) };
+            let qi: extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*vt) };
+            let hr = qi(obj as *mut c_void, riid, ppv);
+            // The initial reference is owned by the caller; release our temp ref.
+            return hr;
+        }
+        unsafe { *ppv = core::ptr::null_mut(); }
+        return 0x8004_0154u32 as i32;
+    };
+    // Builtin factory objects are also supported if registered.
+    let _ = outer;
+    let vt = unsafe { *(factory as *const *const usize) };
+    if vt.is_null() { return 0x8000_4003u32 as i32; }
+    let create: extern "win64" fn(*mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*vt.add(3)) };
+    create(factory as *mut c_void, outer, riid, ppv)
+}
+
+pub extern "win64" fn co_task_mem_alloc(cb: usize) -> *mut c_void {
+    // Store the total size in a 16-byte header for CoTaskMemFree.
+    let total = cb.max(1) + 16;
+    let base = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(total, 16).unwrap()) };
+    if base.is_null() { return core::ptr::null_mut(); }
+    unsafe { *(base as *mut usize) = total; }
+    unsafe { base.add(16) as *mut c_void }
+}
+pub extern "win64" fn co_task_mem_free(pv: *mut c_void) {
+    if pv.is_null() { return; }
+    unsafe {
+        let base = (pv as *mut u8).sub(16);
+        let size = *(base as *const usize);
+        std::alloc::dealloc(base, std::alloc::Layout::from_size_align(size.max(1), 16).unwrap());
+    }
+}
+pub extern "win64" fn co_task_mem_realloc(pv: *mut c_void, cb: usize) -> *mut c_void {
+    let newp = co_task_mem_alloc(cb);
+    if !pv.is_null() && !newp.is_null() {
+        unsafe {
+            let base = (pv as *mut u8).sub(16);
+            let old = *(base as *const usize);
+            let n = old.saturating_sub(16).min(cb);
+            core::ptr::copy_nonoverlapping(pv as *const u8, newp as *mut u8, n);
+        }
+        co_task_mem_free(pv);
+    }
+    newp
+}
+
+pub extern "win64" fn co_create_guid(out: *mut Guid) -> i32 {
+    if out.is_null() { return 0x8000_4003u32 as i32; }
+    let mut b = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| { use std::io::Read; f.read_exact(&mut b) }).is_err() {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        let p = std::process::id() as u64;
+        b[..8].copy_from_slice(&t.to_le_bytes());
+        b[8..16].copy_from_slice(&p.to_le_bytes());
+    }
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant
+    unsafe { *out = Guid::from_bytes(&b); }
+    0
+}
+pub extern "win64" fn co_clsid_from_string(s: *const u16, out: *mut Guid) -> i32 {
+    if s.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    let mut n = 0usize;
+    unsafe { while *s.add(n) != 0 { n += 1; } }
+    let text = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(s, n) });
+    match Guid::parse(&text) {
+        Some(g) => { unsafe { *out = g; } 0 }
+        None => 0x8007_0057u32 as i32, // CO_E_CLASSSTRING
+    }
+}
+pub extern "win64" fn co_string_from_guid2(guid: *const Guid, buf: *mut u16, len: i32) -> i32 {
+    if guid.is_null() || buf.is_null() || len <= 0 { return 0; }
+    let s = unsafe { (*guid).to_string_braced() };
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if w.len() + 1 > len as usize { return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+    (w.len() + 1) as i32
+}
+pub extern "win64" fn co_get_malloc(_out: *mut *mut c_void) -> i32 { 0x8000_4005u32 as i32 }
+pub extern "win64" fn co_initialize_security(_a: *mut c_void, _b: u32, _c: *mut c_void, _d: u32, _e: *mut c_void, _f: u32, _g: *mut c_void) -> i32 { 0 }
+pub extern "win64" fn co_free_unused_libraries(_a: *mut c_void) {}
+pub extern "win64" fn co_release_unused_libraries() {}
+
+pub fn table() -> HashMap<String, u64> {
+    let entries: Vec<(&str, usize)> = vec![
+        ("CoInitialize", co_initialize as usize),
+        ("CoInitializeEx", co_initialize_ex as usize),
+        ("CoUninitialize", co_uninitialize as usize),
+        ("CoRegisterClassObject", co_register_class_object as usize),
+        ("CoRevokeClassObject", co_revoke_class_object as usize),
+        ("CoGetClassObject", co_get_class_object as usize),
+        ("CoCreateInstance", co_create_instance as usize),
+        ("CoCreateInstanceEx", co_create_instance as usize),
+        ("CoTaskMemAlloc", co_task_mem_alloc as usize),
+        ("CoTaskMemFree", co_task_mem_free as usize),
+        ("CoTaskMemRealloc", co_task_mem_realloc as usize),
+        ("CoCreateGuid", co_create_guid as usize),
+        ("CLSIDFromString", co_clsid_from_string as usize),
+        ("IIDFromString", co_clsid_from_string as usize),
+        ("StringFromGUID2", co_string_from_guid2 as usize),
+        ("CoInitializeSecurity", co_initialize_security as usize),
+        ("CoFreeUnusedLibraries", co_free_unused_libraries as usize),
+        ("CoReleaseUnusedLibraries", co_release_unused_libraries as usize),
+        ("CoGetMalloc", co_get_malloc as usize),
+    ];
+    entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
+}

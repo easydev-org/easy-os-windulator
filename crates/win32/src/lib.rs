@@ -17,6 +17,7 @@ pub mod rsrc;
 pub mod tls;
 pub mod ntdll;
 pub mod winhttp;
+pub mod com;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }
@@ -1330,10 +1331,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("PathRemoveFileSpecW", shlw_path_remove_file_spec_w as usize), ("CharLowerW", shlw_char_lower_w as usize),
         ("PathIsRelativeA", shlw_path_is_relative_a as usize),
     ]));
-    dlls.insert("ole32.dll".into(), table(vec![
-        ("CoInitializeEx", ole_co_initialize_ex as usize), ("CoUninitialize", ole_co_uninitialize as usize),
-        ("CoCreateInstance", ole_co_create_instance as usize),
-    ]));
+    dlls.insert("ole32.dll".into(), com::table());
     dlls.insert("version.dll".into(), table(vec![("GetFileVersionInfoSizeW", version_get_file_version_info_size_w as usize)]));
     dlls.insert("winhttp.dll".into(), winhttp::table());
     dlls.insert("shcore.dll".into(), table(vec![]));

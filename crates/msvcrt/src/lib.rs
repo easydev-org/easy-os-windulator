@@ -154,9 +154,9 @@ extern "win64" fn crt_malloc(n: SIZE_T) -> *mut u8 {
     let p = unsafe { malloc(sz + 32) };
     if p.is_null() { return p; }
     unsafe {
-        *(p as *mut u64) = MALL_MAGIC;
-        *(p.add(8) as *mut u64) = sz as u64;
-        *(p.add(16 + sz) as *mut u64) = MALL_MAGIC;
+        core::ptr::write_unaligned(p as *mut u64, MALL_MAGIC);
+        core::ptr::write_unaligned(p.add(8) as *mut u64, sz as u64);
+        core::ptr::write_unaligned(p.add(16 + sz) as *mut u64, MALL_MAGIC);
         if mtrace_on() { eprintln!("[mall] malloc({n}) = {:p}", p.add(16)); }
         p.add(16)
     }
@@ -164,7 +164,7 @@ extern "win64" fn crt_malloc(n: SIZE_T) -> *mut u8 {
 extern "win64" fn crt_calloc(n: SIZE_T, sz: SIZE_T) -> *mut u8 { let total = n.saturating_mul(if sz == 0 { 1 } else { sz }); let p = crt_malloc(total); if !p.is_null() { unsafe { core::ptr::write_bytes(p, 0, total); } } p }
 extern "win64" fn crt_realloc(p: *mut u8, n: SIZE_T) -> *mut u8 {
     if p.is_null() { return crt_malloc(n); }
-    let old = unsafe { *((p.sub(8)) as *const u64) as usize };
+    let old = unsafe { core::ptr::read_unaligned(p.sub(8) as *const u64) as usize };
     let q = crt_malloc(n);
     if !q.is_null() { unsafe { core::ptr::copy_nonoverlapping(p, q, old.min(n as usize)); } crt_free(p); }
     if mtrace_on() { eprintln!("[mall] realloc({p:p},{n}) = {q:p}"); }
@@ -177,8 +177,8 @@ extern "win64" fn crt_free(p: *mut u8) {
     unsafe {
         let h = p.sub(16);
         if mall_chk() {
-            let magic = *(h as *const u64); let sz = *(h.add(1) as *const u64) as usize;
-            let tail = *(p.add(sz) as *const u64);
+            let magic = core::ptr::read_unaligned(h as *const u64); let sz = core::ptr::read_unaligned(h.add(1) as *const u64) as usize;
+            let tail = core::ptr::read_unaligned(p.add(sz) as *const u64);
             if magic != MALL_MAGIC || tail != MALL_MAGIC {
                 eprintln!("[mcheck] HEAP CORRUPTION at free({p:p}): magic={magic:#x} sz={sz} tail={tail:#x}");
                 std::process::abort();
