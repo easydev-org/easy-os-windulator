@@ -233,9 +233,18 @@ fn set_table(base: u64, count: u32, table: *const RuntimeFunction) {
     if let Some(m) = g.iter_mut().find(|m| m.base == base) {
         m.table = table as u64; m.count = count;
     } else {
-        // Images registered only via pdata (e.g. DLLs): code range is the
-        // image; use a generous window bounded by the table's own entries.
-        g.push(ModuleRange { base, code_size: 0x4000_0000, table: table as u64, count });
+        // Image registered via RtlAddFunctionTable without a prior loader
+        // registration: bound the range by the table's own max EndAddress so
+        // it cannot shadow other modules mapped nearby.
+        let mut max_end = 0u32;
+        if count > 0 && !table.is_null() {
+            for i in 0..count as usize {
+                let e = unsafe { *table.add(i) };
+                if e.end > max_end { max_end = e.end; }
+            }
+        }
+        let code_size = if max_end > 0 { max_end as u64 + 0x1000 } else { 0x4000_0000 };
+        g.push(ModuleRange { base, code_size, table: table as u64, count });
     }
     drop(g);
     rebuild_snapshot();
