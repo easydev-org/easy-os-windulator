@@ -125,7 +125,11 @@ http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
 PY
 ( cd "$WWW" && timeout 20 python3 server.py "$PORT" >/dev/null 2>&1 ) &
 srv=$!
-sleep 0.6
+# Wait for the server to accept connections (avoid a startup race).
+for _ in $(seq 1 50); do
+  (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && { exec 3>&-; break; }
+  sleep 0.1
+done
 set +e
 out="$("$RT" "$OUT/http.exe" 127.0.0.1 "$PORT" 2>/dev/null)"; rc=$?
 set -e
