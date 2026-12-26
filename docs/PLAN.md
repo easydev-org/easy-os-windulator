@@ -397,6 +397,17 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       `Task.Run`/`ThreadPool` need real I/O completion ports
       (`CreateIoCompletionPort`/`GetQueuedCompletionStatus(Ex)`/
       `PostQueuedCompletionStatus`) and per-thread TEB stack bounds.
+      `GC.Collect` after `Task.Run` needs real cross-thread suspension:
+      signal-based `SuspendThread`/`ResumeThread` with ucontext register
+      capture, `GetThreadContext`/`SetThreadContext` (including
+      `CONTEXT_EXCEPTION_REPORTING` so CoreCLR redirects threads at GC
+      suspension and guest-frame recovery through libgcc's DWARF unwinder),
+      plus `InitializeContext`/`InitializeContext2` buffer-size semantics
+      used by CoreCLR's OS-context allocation. `RtlVirtualUnwind` must leave
+      pre-filled `KNONVOLATILE_CONTEXT_POINTERS` slots intact (only
+      overwriting saved registers) or the GC turns register roots into NULL
+      and fails fast with `0x80131506`. This compat program is included as
+      `tests/dotnet/compat.dll` and checked by `tests/dotnet/run.sh`.
 - [ ] Full common controls (list-view/tree-view rendering, real toolbar
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).

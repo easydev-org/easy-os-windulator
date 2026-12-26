@@ -65,6 +65,36 @@ after'
   [ "$tout" = "$expected" ] || ok=0
 fi
 
+# Managed compatibility breadth: swap in a C# app (tests/dotnet/compat.dll,
+# built with mcs) exercising custom/inner exceptions, using/IDisposable,
+# generics, iterators, lambdas, List/Dictionary/LINQ, StringBuilder, DateTime
+# formatting, Thread, Task.Run (PortableThreadPool/IOCP), GC.Collect after
+# Task, string.Format and Array.Sort.
+COMPAT_DLL="$HERE/compat.dll"
+if [ -f "$COMPAT_DLL" ]; then
+  CDIR="$(mktemp -d)"
+  cp -a "$(dirname "$APP")/." "$CDIR/"
+  cp "$COMPAT_DLL" "$CDIR/hello.dll"
+  rm -f "$CDIR/hello.pdb"
+  cout="$(RUN "$CDIR/hello.exe" 2>/dev/null | tr -d '\r' || true)"
+  rm -rf "$CDIR"
+  printf '%s\n' "$cout" | sed 's/^/dotnet-compat: /'
+  cexp='myex=outer type=MyEx
+inner=in
+in using
+disposed
+gen=0,1,4,9,16
+swap=ba
+lambda=21
+thread=42
+task=42
+gc ok
+x 5 3.14
+hash=Int32
+arr=123'
+  [ "$cout" = "$cexp" ] || ok=0
+fi
+
 if [ "$ok" -eq 1 ]; then
   echo "DOTNET_E2E_PASS"
 else
