@@ -1243,6 +1243,44 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("FindFirstChangeNotificationW", k32_find_first_change_notification_w as usize),
         ("FindCloseChangeNotification", k32_find_close_change_notification as usize),
         ("UnhandledExceptionFilter", k32_unhandled_exception_filter as usize),
+        ("IsDebuggerPresent", k32_is_debugger_present as usize),
+        ("EncodePointer", k32_encode_pointer as usize),
+        ("DecodePointer", k32_decode_pointer as usize),
+        ("InitializeSListHead", k32_initialize_slist_head as usize),
+        ("RtlPcToFileHeader", k32_rtl_pc_to_file_header as usize),
+        ("SwitchToThread", k32_switch_to_thread as usize),
+        ("SetThreadStackGuarantee", k32_set_thread_stack_guarantee as usize),
+        ("GetEnvironmentStringsW", k32_get_environment_strings_w as usize),
+        ("FreeEnvironmentStringsW", k32_free_environment_strings_w as usize),
+        ("GetEnvironmentStrings", k32_get_environment_strings_a as usize),
+        ("GetEnvironmentStringsA", k32_get_environment_strings_a as usize),
+        ("FreeEnvironmentStringsA", k32_free_environment_strings_a as usize),
+        ("CompareStringW", k32_compare_string_w as usize),
+        ("CompareStringEx", k32_compare_string_w as usize),
+        ("CompareStringOrdinal", k32_compare_string_ordinal as usize),
+        ("LCMapStringW", k32_lcmap_string_w as usize),
+        ("LCMapStringEx", k32_lcmap_string_w as usize),
+        ("GetStringTypeW", k32_get_string_type_w as usize),
+        ("GetOEMCP", k32_get_oem_cp as usize),
+        ("GetComputerNameExW", k32_get_computer_name_ex_w as usize),
+        ("GetComputerNameExA", k32_get_computer_name_ex_a as usize),
+        ("FindFirstFileExW", k32_find_first_file_ex_w as usize),
+        ("FindFirstFileExA", k32_find_first_file_ex_w as usize),
+        ("GetModuleHandleExW", k32_get_module_handle_ex_w as usize),
+        ("GetModuleHandleExA", k32_get_module_handle_ex_w as usize),
+        ("GetFinalPathNameByHandleW", k32_get_final_path_name_by_handle_w as usize),
+        ("WriteFileEx", k32_write_file_ex as usize),
+        ("ReadFileEx", k32_read_file_ex as usize),
+        ("SetFileInformationByHandle", k32_set_file_information_by_handle as usize),
+        ("CreateNamedPipeW", k32_create_named_pipe_w as usize),
+        ("InitializeProcThreadAttributeList", k32_initialize_proc_thread_attribute_list as usize),
+        ("UpdateProcThreadAttribute", k32_update_proc_thread_attribute as usize),
+        ("DeleteProcThreadAttributeList", k32_delete_proc_thread_attribute_list as usize),
+        ("WaitOnAddress", k32_wait_on_address as usize),
+        ("WakeByAddressAll", k32_wake_by_address_all as usize),
+        ("WakeByAddressSingle", k32_wake_by_address_single as usize),
+        ("ProcessPrng", k32_process_prng as usize),
+        ("GetUserProfileDirectoryW", k32_get_user_profile_directory_w as usize),
     ] { m.insert(n.to_string(), a as u64); }
     m
 }
@@ -1370,6 +1408,184 @@ extern "win64" fn k32_process32_first(_snap: HANDLE, entry: *mut u8) -> BOOL {
 }
 extern "win64" fn k32_process32_next(_snap: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_set_console_title_w(_title: LPCWSTR) -> BOOL { TRUE }
+
+// ---- M14: modern app breadth (ripgrep / Rust MSVC runtime) ----------------
+extern "win64" fn k32_is_debugger_present() -> BOOL { FALSE }
+extern "win64" fn k32_encode_pointer(p: *const c_void) -> *mut c_void { p as *mut c_void }
+extern "win64" fn k32_decode_pointer(p: *const c_void) -> *mut c_void { p as *mut c_void }
+extern "win64" fn k32_initialize_slist_head(_h: *mut c_void) { if !_h.is_null() { unsafe { *( _h as *mut u64) = 0; } } }
+extern "win64" fn k32_rtl_pc_to_file_header(pc: u64, base: *mut u64) -> u64 {
+    if let Some(m) = crate::dllmgr::find_module_by_addr(pc) {
+        if !base.is_null() { unsafe { *base = m.base; } }
+        return pc;
+    }
+    0
+}
+extern "win64" fn k32_switch_to_thread() -> BOOL { std::thread::yield_now(); TRUE }
+extern "win64" fn k32_set_thread_stack_guarantee(_h: HANDLE, _size: usize) -> BOOL { TRUE }
+extern "win64" fn k32_get_environment_strings_w() -> *mut u16 {
+    // Build a double-NUL-terminated UTF-16 environment block and leak it.
+    let mut w: Vec<u16> = Vec::new();
+    for (k, v) in std::env::vars() {
+        let s = format!("{k}={v}");
+        w.extend(s.encode_utf16());
+        w.push(0);
+    }
+    w.push(0);
+    let p = w.as_ptr() as *mut u16;
+    core::mem::forget(w);
+    p
+}
+extern "win64" fn k32_free_environment_strings_w(_p: *mut u16) -> BOOL { TRUE }
+extern "win64" fn k32_free_environment_strings_a(_p: *mut u8) -> BOOL { TRUE }
+extern "win64" fn k32_get_environment_strings_a() -> *mut u8 {
+    let mut b: Vec<u8> = Vec::new();
+    for (k, v) in std::env::vars() {
+        b.extend(format!("{k}={v}").into_bytes());
+        b.push(0);
+    }
+    b.push(0);
+    let p = b.as_ptr() as *mut u8;
+    core::mem::forget(b);
+    p
+}
+extern "win64" fn k32_compare_string_w(_locale: u32, flags: u32, a: *const u16, alen: i32, b: *const u16, blen: i32) -> i32 {
+    let sa = if alen < 0 { unsafe { wstr(a) } } else { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(a, alen as usize) }) };
+    let sb = if blen < 0 { unsafe { wstr(b) } } else { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(b, blen as usize) }) };
+    let (x, y) = if flags & 1 != 0 /* NORM_IGNORECASE */ { (sa.to_lowercase(), sb.to_lowercase()) } else { (sa, sb) };
+    match x.cmp(&y) { std::cmp::Ordering::Less => -1, std::cmp::Ordering::Equal => 0, std::cmp::Ordering::Greater => 1 }
+}
+extern "win64" fn k32_compare_string_ordinal(a: *const u16, alen: i32, b: *const u16, blen: i32, ignore_case: BOOL) -> i32 {
+    let sa = if alen < 0 { unsafe { wstr(a) } } else { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(a, alen as usize) }) };
+    let sb = if blen < 0 { unsafe { wstr(b) } } else { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(b, blen as usize) }) };
+    let (x, y) = if ignore_case != 0 { (sa.to_lowercase(), sb.to_lowercase()) } else { (sa, sb) };
+    match x.cmp(&y) { std::cmp::Ordering::Less => -1, std::cmp::Ordering::Equal => 0, std::cmp::Ordering::Greater => 1 }
+}
+extern "win64" fn k32_lcmap_string_w(_locale: u32, flags: u32, src: *const u16, srclen: i32, dst: *mut u16, dstlen: i32, _ver: *mut u32, _res: *mut u8) -> i32 {
+    let s = if srclen < 0 { unsafe { wstr(src) } } else { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(src, srclen as usize) }) };
+    let out: String = match flags & 0xff {
+        0x100 | 0x200 | 0x300 => s.to_lowercase(), // LCMAP_LOWERCASE / LINGUISTIC
+        0x200 | 0x400 => s.to_uppercase(),
+        0x200 => s.to_uppercase(),                  // LCMAP_UPPERCASE
+        _ => s.to_uppercase(),
+    };
+    let w: Vec<u16> = out.encode_utf16().collect();
+    if dst.is_null() || dstlen == 0 { return w.len() as i32; }
+    let n = w.len().min(dstlen as usize);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, n); }
+    n as i32
+}
+extern "win64" fn k32_get_string_type_w(_locale: u32, _flags: u32, src: *const u16, cch: i32, out: *mut u16) -> BOOL {
+    let s = if cch < 0 { unsafe { wstr(src) } } else { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(src, cch as usize) }) };
+    let n = s.encode_utf16().count();
+    if !out.is_null() {
+        for i in 0..n {
+            let ch = s.encode_utf16().nth(i).unwrap_or(0);
+            let c = char::from_u32(ch as u32).unwrap_or('\0');
+            let mut t = 0u16;
+            if c.is_uppercase() { t |= 1; }
+            if c.is_lowercase() { t |= 2; }
+            if c.is_ascii_digit() { t |= 4; }
+            if c.is_whitespace() { t |= 8; }
+            if c.is_ascii_punctuation() { t |= 0x10; }
+            if c.is_ascii_hexdigit() { t |= 0x80; }
+            unsafe { *out.add(i) = t; }
+        }
+    }
+    TRUE
+}
+extern "win64" fn k32_get_oem_cp() -> UINT { 437 }
+extern "win64" fn k32_get_computer_name_ex_w(_fmt: i32, buf: LPWSTR, size: *mut u32) -> BOOL {
+    let n = "windulator";
+    let w: Vec<u16> = n.encode_utf16().collect();
+    if size.is_null() { return FALSE; }
+    let cap = unsafe { *size } as usize;
+    unsafe { *size = (w.len() + 1) as u32; }
+    if buf.is_null() || cap < w.len() + 1 { return FALSE; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+    TRUE
+}
+extern "win64" fn k32_get_computer_name_ex_a(_fmt: i32, buf: LPSTR, size: *mut u32) -> BOOL {
+    let n = "windulator";
+    if size.is_null() { return FALSE; }
+    let cap = unsafe { *size } as usize;
+    unsafe { *size = (n.len() + 1) as u32; }
+    if buf.is_null() || cap < n.len() + 1 { return FALSE; }
+    unsafe { core::ptr::copy_nonoverlapping(n.as_ptr(), buf, n.len()); *buf.add(n.len()) = 0; }
+    TRUE
+}
+extern "win64" fn k32_find_first_file_ex_w(name: LPCWSTR, _info: i32, data: *mut u8, _flags: u32) -> HANDLE {
+    // Fallback: FindFirstFileExW shares FindFirstFileW's FIND_DATA layout here.
+    extern "C" { fn __windulator_find_first_file_w(name: *const u16, data: *mut u8) -> *mut c_void; }
+    unsafe { __windulator_find_first_file_w(name, data) }
+}
+extern "win64" fn k32_get_module_handle_ex_w(flags: u32, name: LPCWSTR, out: *mut u64) -> BOOL {
+    if out.is_null() { return FALSE; }
+    if flags & 4 != 0 /* FROM_ADDRESS */ {
+        if let Some(m) = crate::dllmgr::find_module_by_addr(name as u64) { unsafe { *out = m.base; } return TRUE; }
+        unsafe { *out = 0; }
+        return FALSE;
+    }
+    let n = unsafe { wstr(name) };
+    let base = if n.is_empty() { crate::dllmgr::main_base() } else {
+        crate::dllmgr::find_module(&n.to_ascii_lowercase()).map(|m| m.base)
+            .or_else(|| crate::dllmgr::find_module(&format!("{}.dll", n.to_ascii_lowercase())).map(|m| m.base))
+            .unwrap_or(0)
+    };
+    unsafe { *out = base; }
+    if base != 0 { TRUE } else { FALSE }
+}
+extern "win64" fn k32_get_final_path_name_by_handle_w(h: HANDLE, buf: LPWSTR, size: DWORD, _flags: DWORD) -> DWORD {
+    let _ = h;
+    if buf.is_null() || size == 0 { return 0; }
+    let s = "C:\\Users\\user\\Documents";
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let n = w.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as DWORD
+}
+extern "win64" fn k32_write_file_ex(h: HANDLE, buf: *const c_void, n: DWORD, _ov: *mut c_void, _cb: usize) -> BOOL {
+    // Use WriteFile from kernel32 via the resolved export table (avoid crate cycle).
+    extern "C" { fn __windulator_write_file(h: *mut c_void, buf: *const c_void, n: u32, w: *mut u32, ov: *mut c_void) -> i32; }
+    let mut w = 0u32;
+    unsafe { __windulator_write_file(h, buf, n, &mut w as *mut u32, core::ptr::null_mut()) }
+}
+extern "win64" fn k32_read_file_ex(h: HANDLE, buf: *mut c_void, n: DWORD, _ov: *mut c_void, _cb: usize) -> BOOL {
+    extern "C" { fn __windulator_read_file(h: *mut c_void, buf: *mut c_void, n: u32, r: *mut u32, ov: *mut c_void) -> i32; }
+    let mut r = 0u32;
+    unsafe { __windulator_read_file(h, buf, n, &mut r as *mut u32, core::ptr::null_mut()) }
+}
+extern "win64" fn k32_set_file_information_by_handle(_h: HANDLE, _cls: i32, _info: *mut c_void, _len: DWORD) -> BOOL { TRUE }
+extern "win64" fn k32_create_named_pipe_w(_name: LPCWSTR, _open: DWORD, _pmode: DWORD, _max: DWORD, _out: DWORD, _in: DWORD, _timeout: DWORD, _sa: *mut c_void) -> HANDLE { 0x7000 as HANDLE }
+extern "win64" fn k32_initialize_proc_thread_attribute_list(_list: *mut c_void, _count: u32, _flags: u32, size: *mut usize) -> BOOL {
+    if !size.is_null() { unsafe { *size = 0x40 + 0x30 * _count as usize; } }
+    TRUE
+}
+extern "win64" fn k32_update_proc_thread_attribute(_list: *mut c_void, _flags: u32, _attr: usize, _val: *mut c_void, _size: usize, _prev: *mut c_void, _retsize: *mut usize) -> BOOL { TRUE }
+extern "win64" fn k32_delete_proc_thread_attribute_list(_list: *mut c_void) {}
+extern "win64" fn k32_wait_on_address(_addr: *mut c_void, _val: *mut c_void, _size: usize, _timeout: u32) -> BOOL { TRUE }
+extern "win64" fn k32_wake_by_address_all(_addr: *mut c_void) {}
+extern "win64" fn k32_wake_by_address_single(_addr: *mut c_void) {}
+extern "win64" fn k32_process_prng(buf: *mut u8, len: usize) -> BOOL {
+    if buf.is_null() { return FALSE; }
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len) }).is_ok() { return TRUE; }
+    }
+    for i in 0..len { unsafe { *buf.add(i) = (i as u8).wrapping_mul(37).wrapping_add(11); } }
+    TRUE
+}
+extern "win64" fn k32_get_user_profile_directory_w(_tok: usize, buf: LPWSTR, size: *mut u32) -> BOOL {
+    let n = "C:\\Users\\user";
+    let w: Vec<u16> = n.encode_utf16().collect();
+    if size.is_null() { return FALSE; }
+    let cap = unsafe { *size } as usize;
+    unsafe { *size = (w.len() + 1) as u32; }
+    if buf.is_null() || cap < w.len() + 1 { return FALSE; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+    TRUE
+}
+
 extern "win64" fn k32_get_windows_directory_w(buf: LPWSTR, size: UINT) -> UINT {
     let w: Vec<u16> = "C:\\Windows".encode_utf16().collect();
     if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as UINT; }
@@ -1464,9 +1680,31 @@ extern "win64" fn k32_get_process_times(_p: HANDLE, c: *mut u64, e: *mut u64, k:
     TRUE
 }
 extern "win64" fn k32_get_large_page_minimum() -> usize { 0 }
-extern "win64" fn k32_get_file_information_by_handle(_h: HANDLE, info: *mut u8) -> BOOL {
+extern "win64" fn k32_get_file_information_by_handle(h: HANDLE, info: *mut u8) -> BOOL {
     if info.is_null() { return FALSE; }
-    unsafe { for i in 0..52 { *info.add(i) = 0; } *(info as *mut u32) = 0x80; }
+    // BY_HANDLE_FILE_INFORMATION (52 bytes): dwFileAttributes@0, ftCreationTime@4,
+    // ftLastAccessTime@12, ftLastWriteTime@20, dwVolumeSerialNumber@28,
+    // nFileSizeHigh@32, nFileSizeLow@36, nNumberOfLinks@40, nFileIndexHigh@44,
+    // nFileIndexLow@48.
+    extern "C" { fn __windulator_handle_fstat(h: *mut c_void, attrs: *mut u32, size: *mut u64, ino: *mut u64, dev: *mut u64, atime: *mut i64, mtime: *mut i64, ctime: *mut i64) -> i32; }
+    let (mut attrs, mut size, mut ino, mut dev, mut at, mut mt, mut ct) = (0x80u32, 0u64, 0u64, 0u64, 0i64, 0i64, 0i64);
+    if unsafe { __windulator_handle_fstat(h, &mut attrs, &mut size, &mut ino, &mut dev, &mut at, &mut mt, &mut ct) } != 0 {
+        return FALSE;
+    }
+    unsafe {
+        for i in 0..52 { *info.add(i) = 0; }
+        *(info as *mut u32) = attrs;
+        let ft = |secs: i64| ((secs + 11644473600) as u64).wrapping_mul(10_000_000);
+        *(info.add(4) as *mut u64) = ft(ct);
+        *(info.add(12) as *mut u64) = ft(at);
+        *(info.add(20) as *mut u64) = ft(mt);
+        *(info.add(28) as *mut u32) = (dev as u32) ^ 0x5749_4e44;
+        *(info.add(32) as *mut u32) = (size >> 32) as u32;
+        *(info.add(36) as *mut u32) = size as u32;
+        *(info.add(40) as *mut u32) = 1;
+        *(info.add(44) as *mut u32) = (ino >> 32) as u32;
+        *(info.add(48) as *mut u32) = ino as u32;
+    }
     TRUE
 }
 extern "win64" fn k32_get_disk_free_space_w(_root: LPCWSTR, spc: *mut u32, bps: *mut u32, free: *mut u32, total: *mut u32) -> BOOL {
@@ -1623,6 +1861,8 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("getnameinfo", wsa_getnameinfo as usize),
         ("gethostbyaddr", wsa_gethostbyaddr as usize),
     ]));
+    dlls.insert("bcryptprimitives.dll".into(), table(vec![("ProcessPrng", k32_process_prng as usize)]));
+    dlls.insert("userenv.dll".into(), table(vec![("GetUserProfileDirectoryW", k32_get_user_profile_directory_w as usize)]));
     dlls.insert("bcrypt.dll".into(), table(vec![
         ("BCryptGenRandom", bcrypt_gen_random as usize),
         ("BCryptOpenAlgorithmProvider", bcrypt_open_algorithm_provider as usize),

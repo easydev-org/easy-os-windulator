@@ -206,6 +206,27 @@ pub unsafe extern "win64" fn crt_nt_read_file(
     byte_offset: *mut i64, key: *mut u32,
 ) -> u32 {
     let _ = (event, apc_routine, apc_context, key);
+    if (0x100..=0x102).contains(&(handle as usize)) {
+        use std::io::Read;
+        let fd = handle as usize - 0x100;
+        let dst = core::slice::from_raw_parts_mut(buffer as *mut u8, length as usize);
+        let r = if fd == 0 { std::io::stdin().read(dst) } else { Ok(0) };
+        match r {
+            Ok(n) => { if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = n; } STATUS_SUCCESS }
+            Err(_) => STATUS_INVALID_HANDLE,
+        }
+    } else if !files().lock().unwrap().contains_key(&(handle as usize)) {
+        // Handle created by kernel32 (CreateFileW): delegate through the
+        // kernel32 C bridge so NtReadFile works on normal Win32 handles.
+        extern "C" { fn __windulator_nt_read(h: *mut c_void, buf: *mut c_void, n: u32, out: *mut u32, off: i64) -> i32; }
+        let mut got = 0u32;
+        let off = if byte_offset.is_null() { -1 } else { *byte_offset };
+        let ok = unsafe { __windulator_nt_read(handle, buffer, length, &mut got as *mut u32, off) };
+        if ok == 0 { return ntstatus_from_errno(host_errno()); }
+        if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = got as usize; }
+        if got == 0 && !byte_offset.is_null() { return 0x8000_0003; }
+        STATUS_SUCCESS
+    } else {
     let mut g = files().lock().unwrap();
     let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
     use std::io::{Read, Seek, SeekFrom};
@@ -227,6 +248,7 @@ pub unsafe extern "win64" fn crt_nt_read_file(
             st
         }
     }
+    }
 }
 
 #[no_mangle]
@@ -236,6 +258,24 @@ pub unsafe extern "win64" fn crt_nt_write_file(
     byte_offset: *mut i64, key: *mut u32,
 ) -> u32 {
     let _ = (event, apc_routine, apc_context, key);
+    if (0x100..=0x102).contains(&(handle as usize)) {
+        use std::io::Write;
+        let fd = handle as usize - 0x100;
+        let src = core::slice::from_raw_parts(buffer as *const u8, length as usize);
+        let r = if fd == 2 { std::io::stderr().write(src) } else { std::io::stdout().write(src) };
+        match r {
+            Ok(n) => { if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = n; } STATUS_SUCCESS }
+            Err(_) => STATUS_INVALID_HANDLE,
+        }
+    } else if !files().lock().unwrap().contains_key(&(handle as usize)) {
+        extern "C" { fn __windulator_nt_write(h: *mut c_void, buf: *const c_void, n: u32, out: *mut u32, off: i64) -> i32; }
+        let mut got = 0u32;
+        let off = if byte_offset.is_null() { -1 } else { *byte_offset };
+        let ok = unsafe { __windulator_nt_write(handle, buffer, length, &mut got as *mut u32, off) };
+        if ok == 0 { return ntstatus_from_errno(host_errno()); }
+        if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = got as usize; }
+        STATUS_SUCCESS
+    } else {
     let mut g = files().lock().unwrap();
     let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
     use std::io::{Seek, SeekFrom, Write};
@@ -255,6 +295,7 @@ pub unsafe extern "win64" fn crt_nt_write_file(
             if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
             st
         }
+    }
     }
 }
 
