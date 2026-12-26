@@ -2082,7 +2082,6 @@ extern "win64" fn k32_exit_thread(code: DWORD) -> ! {
 extern "win64" fn k32_create_toolhelp32_snapshot(_flags: DWORD, _pid: DWORD) -> HANDLE { new_sync(5) }
 extern "win64" fn k32_module32_first(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_module32_next(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
-extern "win64" fn k32_rtl_virtual_unwind(_handler: *mut c_void, _image: u64, _pc: u64, _func: *mut u8, _ctx: *mut c_void, _ctxptrs: *mut c_void) -> *mut c_void { core::ptr::null_mut() }
 extern "win64" fn k32_get_current_directory_a(buf: LPSTR, size: DWORD) -> DWORD {
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
     let b = cwd.as_bytes();
@@ -3086,7 +3085,6 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("CreateToolhelp32Snapshot", k32_create_toolhelp32_snapshot as usize),
         ("Module32First", k32_module32_first as usize),
         ("Module32Next", k32_module32_next as usize),
-        ("RtlVirtualUnwind", k32_rtl_virtual_unwind as usize),
         ("GetCurrentDirectoryA", k32_get_current_directory_a as usize),
         ("GetCurrentDirectoryW", k32_get_current_directory_w as usize),
         ("SetCurrentDirectoryA", k32_set_current_directory_a as usize),

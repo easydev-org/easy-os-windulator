@@ -171,9 +171,7 @@ fn module_table(pc: u64) -> Option<(u64, *const RuntimeFunction, u32)> {
         if pc >= base && pc < end {
             // Ask the runtime for the function entry covering this PC.
             let rf = unsafe { cb(pc, ctx as *mut c_void) };
-            if !rf.is_null() {
-                return Some((base, rf, 0));
-            }
+            if !rf.is_null() { return Some((base, rf, 0)); }
         }
     }
     None
@@ -421,7 +419,10 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
     function_entry: *mut RuntimeFunction,
     context: *mut Context,
     handler_data: *mut *mut c_void,
+    establisher_frame: *mut u64,
+    context_pointers: *mut c_void,
 ) -> usize {
+    let _ = context_pointers;
     if context.is_null() { return 0; }
     let ctx = &mut *context;
     let rf = if !function_entry.is_null() {
@@ -443,17 +444,26 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
     let rva = control_pc.wrapping_sub(base) as u32;
     if let Some(ui) = parse_unwind_info(base, entry.unwind) {
         let in_prolog = rva < ui.prolog_size as u32;
+        // EstablisherFrame is the frame's RSP after the prolog (the value at
+        // which the return address sits), which is ctx.rsp once unwind codes
+        // have been applied but before popping the return address.
         apply_unwind_codes(&ui, ctx, if in_prolog { Some(rva as u8) } else { None });
+        if !establisher_frame.is_null() { *establisher_frame = (*ctx).rsp; }
         let ret = *((*ctx).rsp as *const u64);
         (*ctx).rsp += 8;
         (*ctx).rip = ret;
         if let Some(hrva) = ui.handler {
-            // HandlerData is the address of the field following the handler
-            // RVA inside the mapped image (already absolute).
-            if !handler_data.is_null() { *handler_data = ui.handler_data as *mut c_void; }
-            return (base + hrva as u64) as usize;
+            // A zero handler RVA (JIT emits EHANDLER with an empty handler
+            // slot) means there is no handler for this frame.
+            if hrva != 0 {
+                // HandlerData is the address of the field following the handler
+                // RVA inside the mapped image (already absolute).
+                if !handler_data.is_null() { *handler_data = ui.handler_data as *mut c_void; }
+                return (base + hrva as u64) as usize;
+            }
         }
     } else {
+        if !establisher_frame.is_null() { *establisher_frame = (*ctx).rsp; }
         let ret = *((*ctx).rsp as *const u64);
         (*ctx).rsp += 8;
         (*ctx).rip = ret;
@@ -462,9 +472,13 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
 }
 
 #[no_mangle]
-pub extern "win64" fn crt_rtl_lookup_function_entry(pc: u64, _image_base: u64, _table: *mut RuntimeFunction) -> *mut RuntimeFunction {
+pub extern "win64" fn crt_rtl_lookup_function_entry(pc: u64, image_base_out: *mut u64, _table: *mut RuntimeFunction) -> *mut RuntimeFunction {
+    // RtlLookupFunctionEntry(ControlPc, ImageBase*, HistoryTable*): writes the
+    // module base to *ImageBase (CoreCLR passes it on to the personality so it
+    // can decompress/relocate handler data) and returns the entry pointer.
     match find_function_entry(pc) {
-        Some((base, e)) => {
+        Some((base, _e)) => {
+            if !image_base_out.is_null() { unsafe { *image_base_out = base; } }
             // Return pointer into the registered table.
             if let Some((_, table, count)) = module_table(pc) {
                 if count == 0 { return table as *mut RuntimeFunction; }
@@ -478,7 +492,6 @@ pub extern "win64" fn crt_rtl_lookup_function_entry(pc: u64, _image_base: u64, _
                     else { return unsafe { table.add(mid) as *mut RuntimeFunction }; }
                 }
             }
-            let _ = e;
             core::ptr::null_mut()
         }
         None => core::ptr::null_mut(),
@@ -690,7 +703,7 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                 let fe_ptr = find_function_entry_ptr(pc).map(|x| x.1 as *mut RuntimeFunction).unwrap_or(core::ptr::null_mut());
                 let mut handler_data: *mut c_void = core::ptr::null_mut();
                 let mut next = cur;
-                let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void);
+                let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void, core::ptr::null_mut(), core::ptr::null_mut());
                 if h != 0 {
                     let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, 0, (&cur as *const Context) as u64, h as u64, handler_data as u64, 0, 0, 0];
                     if debug { eprintln!("[seh] handler {h:#x} base={base:#x} rva={:#x} frame={frame:#x} ercode={:#x} erinfo1={:#x} erinfo2={:#x}", h.wrapping_sub(base as usize), er.code, er.info[1], er.info[2]); }
@@ -780,7 +793,7 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                 let fe_ptr = find_function_entry_ptr(pc).map(|x| x.1 as *mut RuntimeFunction).unwrap_or(core::ptr::null_mut());
                 let mut handler_data: *mut c_void = core::ptr::null_mut();
                 let mut next = cur;
-                let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void);
+                let h = crt_rtl_virtual_unwind(0, base, pc, fe_ptr, &mut next as *mut Context, &mut handler_data as *mut *mut c_void, core::ptr::null_mut(), core::ptr::null_mut());
                 if h != 0 {
                     let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, 0, (&cur as *const Context) as u64, h as u64, handler_data as u64, 0, 0, 0];
                     let rc = call_win64_handler(h, &er as *const ExceptionRecord as u64, frame, (&cur as *const Context) as *mut Context as u64, disp.as_mut_ptr() as u64);
@@ -980,7 +993,7 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
         let fe_ptr = find_function_entry_ptr(pc).map(|x| x.1 as *mut RuntimeFunction).unwrap_or(core::ptr::null_mut());
         let mut hdata: *mut c_void = core::ptr::null_mut();
         let mut next = cur;
-        let h = crt_rtl_virtual_unwind(1, base, pc, fe_ptr, &mut next as *mut Context, &mut hdata as *mut *mut c_void);
+        let h = crt_rtl_virtual_unwind(1, base, pc, fe_ptr, &mut next as *mut Context, &mut hdata as *mut *mut c_void, core::ptr::null_mut(), core::ptr::null_mut());
         if h != 0 {
             if end_frame != 0 && frame == end_frame { (*er).flags |= 0x20; } // EXCEPTION_TARGET_UNWIND
             let mut disp: [u64; 11] = [pc, base, fe_ptr as u64, frame, target_ip, (&cur as *const Context) as u64, h as u64, hdata as u64, args.table, 0, 0];
@@ -1495,7 +1508,7 @@ fn unwind_one_frame(c: &Context) -> Context {
     if let Some((base, _)) = find_function_entry(c.rip) {
         let fe_ptr = find_function_entry_ptr(c.rip).map(|x| x.1 as *mut RuntimeFunction).unwrap_or(core::ptr::null_mut());
         let mut hd: *mut c_void = core::ptr::null_mut();
-        let _ = unsafe { crt_rtl_virtual_unwind(0, base, c.rip, fe_ptr, &mut next as *mut Context, &mut hd as *mut *mut c_void) };
+        let _ = unsafe { crt_rtl_virtual_unwind(0, base, c.rip, fe_ptr, &mut next as *mut Context, &mut hd as *mut *mut c_void, core::ptr::null_mut(), core::ptr::null_mut()) };
     } else {
         let ret = unsafe { *(c.rsp as *const u64) };
         next.rsp += 8;
