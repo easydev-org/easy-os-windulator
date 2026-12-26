@@ -2467,8 +2467,43 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
     let mut b = s.into_bytes(); b.push(0);
     crt_stat64(b.as_ptr(), st)
 }
-#[no_mangle] pub extern "win64" fn crt_stat64i32(path: *const u8, st: *mut Stat64) -> i32 { crt_stat64(path, st) }
-#[no_mangle] pub extern "win64" fn crt_fstat64i32(fd: i32, st: *mut Stat64) -> i32 { crt_fstat64(fd, st) }
+/// _stat64i32 layout (48 bytes): st_size is a 32-bit value at offset 20;
+/// times follow at 24/32/40 (unlike _stat64's 56-byte layout).
+#[repr(C)]
+pub struct Stat64i32 {
+    pub st_dev: u32, pub st_ino: u16, pub st_mode: u16, pub st_nlink: i16, pub st_uid: i16, pub st_gid: i16,
+    pub st_rdev: u32, pub st_size: i32, pub st_atime: i64, pub st_mtime: i64, pub st_ctime: i64,
+}
+#[no_mangle] pub extern "win64" fn crt_stat64i32(path: *const u8, st: *mut Stat64i32) -> i32 {
+    if st.is_null() { return 22; }
+    let mut big: Stat64 = unsafe { core::mem::zeroed() };
+    let r = crt_stat64(path, &mut big);
+    if r == 0 {
+        unsafe {
+            *st = Stat64i32 {
+                st_dev: big.st_dev, st_ino: big.st_ino, st_mode: big.st_mode, st_nlink: big.st_nlink,
+                st_uid: big.st_uid, st_gid: big.st_gid, st_rdev: big.st_rdev, st_size: big.st_size as i32,
+                st_atime: big.st_atime, st_mtime: big.st_mtime, st_ctime: big.st_ctime,
+            };
+        }
+    }
+    r
+}
+#[no_mangle] pub extern "win64" fn crt_fstat64i32(fd: i32, st: *mut Stat64i32) -> i32 {
+    if st.is_null() { return 22; }
+    let mut big: Stat64 = unsafe { core::mem::zeroed() };
+    let r = crt_fstat64(fd, &mut big);
+    if r == 0 {
+        unsafe {
+            *st = Stat64i32 {
+                st_dev: big.st_dev, st_ino: big.st_ino, st_mode: big.st_mode, st_nlink: big.st_nlink,
+                st_uid: big.st_uid, st_gid: big.st_gid, st_rdev: big.st_rdev, st_size: big.st_size as i32,
+                st_atime: big.st_atime, st_mtime: big.st_mtime, st_ctime: big.st_ctime,
+            };
+        }
+    }
+    r
+}
 #[no_mangle] pub extern "win64" fn crt_wfindfirst64i32(spec: *const u16, out: *mut FindData64) -> isize {
     let s = wstr_to_string(spec);
     let mut b = s.into_bytes(); b.push(0);
