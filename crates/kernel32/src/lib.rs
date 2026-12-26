@@ -439,6 +439,9 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     }
     // Standard handles are not closable objects in this model.
     if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) { return TRUE; }
+    // Protected handles cannot be closed.
+    if v == 0 { set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    handle_meta().lock().unwrap().remove(&v);
     // File/pipe handles: close the underlying host fd.
     let fd = unsafe { FILES.as_mut().and_then(|m| m.remove(&v)) };
     if let Some(fd) = fd {
@@ -453,6 +456,10 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
             if let Some(n) = m.name { fmap_names().lock().unwrap().remove(&n); }
             return TRUE;
         }
+    }
+    // Job objects: drop the job state (processes keep running).
+    if let Ok(mut g) = jobs().lock() {
+        if g.remove(&v).is_some() { return TRUE; }
     }
     // Sync objects (events/mutexes/semaphores) are released by dropping state.
     unsafe {
@@ -485,6 +492,228 @@ extern "win64" fn k32_sleep_condition_variable_cs(cv: *mut c_void, cs: *mut c_vo
 extern "win64" fn k32_wake_condition_variable(_cv: *mut c_void) {}
 extern "win64" fn k32_wake_all_condition_variable(_cv: *mut c_void) {}
 
+// ---- M7: job objects --------------------------------------------------------
+// A job is a named or anonymous container of processes with basic limits and
+// termination: CreateJobObject, AssignProcessToJobObject, TerminateJobObject,
+// IsProcessInJob, Query/SetInformationJobObject, OpenJobObject.
+struct JobState {
+    name: Option<String>,
+    procs: Vec<u64>,       // process handles (ProcTable keys)
+    active_limit: u32,     // 0 = unlimited
+    exit_code: Option<u32>,
+}
+static JOBS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, JobState>>> = std::sync::OnceLock::new();
+static JOB_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7000_0000);
+fn jobs() -> &'static std::sync::Mutex<HashMap<u64, JobState>> {
+    JOBS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn create_job(name: Option<String>) -> HANDLE {
+    let h = JOB_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    jobs().lock().unwrap().insert(h, JobState { name, procs: Vec::new(), active_limit: 0, exit_code: None });
+    register_handle(h, HandleKind::Sync, false);
+    h as HANDLE
+}
+extern "win64" fn k32_create_job_object_a(sa: *mut c_void, name: LPCSTR) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { cstr_to_string(name) }) };
+    let h = create_job(n);
+    if unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
+    h
+}
+extern "win64" fn k32_create_job_object_w(sa: *mut c_void, name: LPCWSTR) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
+    let h = create_job(n);
+    if unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
+    h
+}
+extern "win64" fn k32_open_job_object_w(access: DWORD, inherit: BOOL, name: LPCWSTR) -> HANDLE {
+    let _ = access;
+    if name.is_null() { set_last_error(87); return core::ptr::null_mut(); }
+    let n = unsafe { wstr_to_string(name) };
+    let mut g = jobs().lock().unwrap();
+    for (&h, j) in g.iter() {
+        if j.name.as_deref() == Some(n.as_str()) {
+            if inherit != 0 { set_handle_inherit(h, true); }
+            return h as HANDLE;
+        }
+    }
+    set_last_error(2);
+    core::ptr::null_mut()
+}
+extern "win64" fn k32_assign_process_to_job(job: HANDLE, proc: HANDLE) -> BOOL {
+    let jv = job as u64;
+    let pv = proc as u64;
+    let pid = if pv == 0xffff_ffff_ffff_ffff { Some(std::process::id()) } else { proc_handle_pid(pv) };
+    if pid.is_none() { set_last_error(6); return FALSE; }
+    let mut g = jobs().lock().unwrap();
+    let Some(j) = g.get_mut(&jv) else { set_last_error(6); return FALSE; };
+    if j.exit_code.is_some() { set_last_error(5); return FALSE; }
+    if j.active_limit != 0 && j.procs.len() as u32 >= j.active_limit {
+        set_last_error(1816 /* ERROR_NOT_ENOUGH_QUOTA */);
+        return FALSE;
+    }
+    if !j.procs.contains(&pv) { j.procs.push(pv); }
+    TRUE
+}
+extern "win64" fn k32_terminate_job_object(job: HANDLE, code: UINT) -> BOOL {
+    let jv = job as u64;
+    let members: Vec<u64> = {
+        let mut g = jobs().lock().unwrap();
+        let Some(j) = g.get_mut(&jv) else { set_last_error(6); return FALSE; };
+        j.exit_code = Some(code);
+        j.procs.clone()
+    };
+    for pv in members {
+        if let Some(pid) = proc_handle_pid(pv) {
+            let mut g = procs().lock().unwrap();
+            if let Some(pe) = g.by_handle.get_mut(&pv) {
+                let _ = pe.child.kill();
+                let _ = pe.child.wait();
+                pe.exited = true;
+                pe.exit_code = Some(code);
+                g.by_pid.remove(&pid);
+            }
+        }
+    }
+    notify_waiters();
+    TRUE
+}
+extern "win64" fn k32_is_process_in_job(proc: HANDLE, job: HANDLE, result: *mut BOOL) -> BOOL {
+    if result.is_null() { return FALSE; }
+    let pv = proc as u64;
+    let jv = job as u64;
+    let g = jobs().lock().unwrap();
+    let inside = if job.is_null() {
+        // NULL job: is the process in *any* job?
+        g.values().any(|j| j.procs.contains(&pv) || (pv == 0xffff_ffff_ffff_ffff && j.procs.iter().any(|&h| proc_handle_pid(h) == Some(std::process::id()))))
+    } else {
+        g.get(&jv).map(|j| j.procs.contains(&pv) || (pv == 0xffff_ffff_ffff_ffff && j.procs.iter().any(|&h| proc_handle_pid(h) == Some(std::process::id())))).unwrap_or(false)
+    };
+    unsafe { *result = inside as BOOL; }
+    TRUE
+}
+extern "win64" fn k32_query_information_job_object(job: HANDLE, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> BOOL {
+    let jv = job as u64;
+    let g = jobs().lock().unwrap();
+    let Some(j) = g.get(&jv) else { set_last_error(6); return FALSE; };
+    let p = info as *mut u8;
+    match class {
+        1 => { // JobObjectBasicAccountingInformation (64 bytes)
+            if info.is_null() || len < 64 { set_last_error(122); return FALSE; }
+            unsafe {
+                for i in 0..64 { *p.add(i) = 0; }
+                *(p as *mut u32) = j.procs.len() as u32;        // TotalProcesses
+                *(p.add(4) as *mut u32) = j.procs.len() as u32; // ActiveProcesses
+                *(p.add(8) as *mut u32) = 0;                    // TotalTerminatedProcesses
+                *(p.add(16) as *mut u64) = 0;                   // TotalUserTime
+                *(p.add(24) as *mut u64) = 0;                   // TotalKernelTime
+                *(p.add(56) as *mut u32) = j.exit_code.unwrap_or(0);
+            }
+            if !ret.is_null() { unsafe { *ret = 64; } }
+            TRUE
+        }
+        2 => { // JobObjectBasicLimitInformation (64 bytes)
+            if info.is_null() || len < 64 { set_last_error(122); return FALSE; }
+            unsafe {
+                for i in 0..64 { *p.add(i) = 0; }
+                *(p as *mut u64) = 0;                       // PerProcessUserTimeLimit
+                *(p.add(8) as *mut u64) = 0;                // PerJobUserTimeLimit
+                *(p.add(16) as *mut u32) = j.active_limit;  // LimitFlags bit 0x8 = ACTIVE_PROCESS
+                *(p.add(16) as *mut u32) = if j.active_limit != 0 { 0x8 } else { 0 };
+                *(p.add(20) as *mut u32) = j.active_limit;  // ActiveProcessLimit
+            }
+            if !ret.is_null() { unsafe { *ret = 64; } }
+            TRUE
+        }
+        3 => { // JobObjectBasicProcessIdList
+            if info.is_null() || len < 8 { set_last_error(122); return FALSE; }
+            let max = unsafe { *(p.add(4) as *const u32) } as usize;
+            let pids: Vec<u32> = j.procs.iter().filter_map(|&h| proc_handle_pid(h)).collect();
+            unsafe {
+                *(p as *mut u32) = pids.len() as u32;
+                *(p.add(4) as *mut u32) = max as u32;
+                for (i, pid) in pids.iter().take(max).enumerate() { *(p.add(8 + i * 4) as *mut u32) = *pid; }
+            }
+            if !ret.is_null() { unsafe { *ret = (8 + max.min(pids.len()) * 4) as u32; } }
+            TRUE
+        }
+        _ => { set_last_error(87); FALSE }
+    }
+}
+extern "win64" fn k32_set_information_job_object(job: HANDLE, class: u32, info: *mut c_void, len: u32) -> BOOL {
+    let jv = job as u64;
+    let mut g = jobs().lock().unwrap();
+    let Some(j) = g.get_mut(&jv) else { set_last_error(6); return FALSE; };
+    if class == 2 && len >= 24 {
+        let p = info as *const u8;
+        let flags = unsafe { *(p.add(16) as *const u32) };
+        let limit = unsafe { *(p.add(20) as *const u32) };
+        j.active_limit = if flags & 0x8 != 0 { limit } else { 0 };
+        TRUE
+    } else if class == 9 { // JobObjectExtendedLimitInformation
+        TRUE
+    } else { set_last_error(87); FALSE }
+}
+extern "win64" fn k32_close_job(job: HANDLE) -> BOOL {
+    jobs().lock().unwrap().remove(&(job as u64));
+    TRUE
+}
+
+// ---- M7: handle metadata (inherit flag / kind) -----------------------------
+// Win32 HANDLEs have per-handle flags: HANDLE_FLAG_INHERIT (1) and
+// HANDLE_FLAG_PROTECT_FROM_CLOSE (2).  `SetHandleInformation` /
+// `GetHandleInformation` read and write them; `CreateProcess` with
+// bInheritHandles=TRUE passes every inheritable file/pipe handle (beyond the
+// three std handles) to the child.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HandleKind { File, Sync, Process, Fmap, Other }
+#[derive(Clone, Copy)]
+pub struct HandleMeta { pub inherit: bool, pub kind: HandleKind }
+static HANDLE_META: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, HandleMeta>>> = std::sync::OnceLock::new();
+fn handle_meta() -> &'static std::sync::Mutex<HashMap<u64, HandleMeta>> {
+    HANDLE_META.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+pub fn register_handle(h: u64, kind: HandleKind, inherit: bool) {
+    handle_meta().lock().unwrap().insert(h, HandleMeta { inherit, kind });
+}
+pub fn set_handle_inherit(h: u64, inherit: bool) {
+    let mut g = handle_meta().lock().unwrap();
+    let e = g.entry(h).or_insert(HandleMeta { inherit: false, kind: HandleKind::Other });
+    e.inherit = inherit;
+}
+pub fn handle_is_inheritable(h: u64) -> bool {
+    handle_meta().lock().unwrap().get(&h).map(|m| m.inherit).unwrap_or(false)
+}
+/// Inheritable file/pipe handles: (win32 handle, host fd).
+pub fn inheritable_files() -> Vec<(u64, i32)> {
+    let meta = handle_meta().lock().unwrap();
+    let mut out = Vec::new();
+    unsafe {
+        if let Some(f) = FILES.as_ref() {
+            for (&h, &fd) in f.iter() {
+                if meta.get(&h).map(|m| m.inherit).unwrap_or(false) { out.push((h, fd)); }
+            }
+        }
+    }
+    out
+}
+/// Child-side: import inherited handles from `$WINDULATOR_INHERITED_HANDLES`
+/// (`h1:fd1;h2:fd2`), so handles created inheritable in the parent keep
+/// working in the child process.
+pub fn import_inherited_handles() {
+    let Ok(spec) = std::env::var("WINDULATOR_INHERITED_HANDLES") else { return };
+    for item in spec.split(';').filter(|s| !s.is_empty()) {
+        if let Some((hs, fds)) = item.split_once(':') {
+            if let (Ok(h), Ok(fd)) = (hs.parse::<u64>(), fds.parse::<i32>()) {
+                unsafe {
+                    if FILES.is_none() { FILES = Some(Map2::new()); }
+                    FILES.as_mut().unwrap().insert(h, fd);
+                }
+                register_handle(h, HandleKind::File, true);
+            }
+        }
+    }
+}
+
 // ---- M7: wait notification hub ---------------------------------------------
 // A global generation counter + condvar.  SetEvent / thread-finish /
 // ReleaseSemaphore bump the generation and wake waiters; convar waits use a
@@ -499,14 +728,25 @@ fn notify_waiters() {
     *g = g.wrapping_add(1);
     hub.1.notify_all();
 }
-/// Sleep until either a waiter notification arrives or `timeout` elapses
-/// (bounded by 8 ms so poll-only objects such as process handles still make
-/// progress).
-fn wait_notified(timeout: std::time::Duration) {
+/// Sleep until either a waiter notification arrives or `timeout` elapses.
+/// When `poll` is true (a process handle is in the set and must be polled via
+/// try_wait) the wait is bounded to 8 ms; otherwise this is a true blocking
+/// wait woken by `notify_waiters` (SetEvent / thread finish / job terminate).
+fn wait_notified(timeout: std::time::Duration, poll: bool) {
     let hub = wait_hub();
-    let t = timeout.min(std::time::Duration::from_millis(8));
-    let g = hub.0.lock().unwrap();
-    let _ = hub.1.wait_timeout(g, t).unwrap();
+    let limit = if poll { timeout.min(std::time::Duration::from_millis(8)) } else { timeout };
+    let gen0 = *hub.0.lock().unwrap();
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let remain = match deadline.checked_duration_since(std::time::Instant::now()) {
+            Some(d) if !d.is_zero() => d,
+            _ => return,
+        };
+        let g = hub.0.lock().unwrap();
+        if *g != gen0 { return; }
+        let (g2, res) = hub.1.wait_timeout(g, remain).unwrap();
+        if *g2 != gen0 || res.timed_out() { return; }
+    }
 }
 
 // synchronization objects (events/mutexes/semaphores are ids)
@@ -517,18 +757,21 @@ fn new_sync(kind: u32) -> HANDLE {
         let id = SYNC_NEXT; SYNC_NEXT += 1;
         if SYNC_TYPES.is_none() { SYNC_TYPES = Some(Map2::new()); }
         SYNC_TYPES.as_mut().unwrap().insert(id, kind);
+        register_handle(id, HandleKind::Sync, false);
         id as HANDLE
     }
 }
 extern "win64" fn k32_create_event_a(attr: *mut c_void, manual: BOOL, initial: BOOL, name: LPCSTR) -> HANDLE {
-    let _ = (attr, name);
+    let _ = name;
     let h = new_sync(if manual != 0 { 11 } else { 1 });
+    if unsafe { sa_inherit(attr) } { set_handle_inherit(h as u64, true); }
     unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, initial != 0); }
     h
 }
 extern "win64" fn k32_create_event_w(attr: *mut c_void, manual: BOOL, initial: BOOL, name: LPCWSTR) -> HANDLE {
-    let _ = (attr, name);
+    let _ = name;
     let h = new_sync(if manual != 0 { 11 } else { 1 });
+    if unsafe { sa_inherit(attr) } { set_handle_inherit(h as u64, true); }
     unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, initial != 0); }
     h
 }
@@ -594,15 +837,16 @@ extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HA
             if wait_all == 0 && sig { return i as DWORD; }
         }
         if wait_all != 0 { if all { return 0; } } else if any { return first_idx.unwrap_or(0) as DWORD; }
+        let has_process = hs.iter().any(|&h| proc_handle_pid(h).is_some());
         let remain = match deadline {
             Some(d) => {
                 let now = std::time::Instant::now();
                 if now >= d { return 0x102; }
                 d - now
             }
-            None => std::time::Duration::from_millis(8),
+            None => std::time::Duration::from_secs(3600),
         };
-        wait_notified(remain);
+        wait_notified(remain, has_process);
     }
 }
 extern "win64" fn k32_wait_for_multiple_objects_ex(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD, _alert: BOOL, _apc: *mut DWORD) -> DWORD {
@@ -619,7 +863,7 @@ extern "win64" fn k32_get_exit_code_thread(h: HANDLE, code: *mut DWORD) -> BOOL 
     unsafe { *code = if done { 0 } else { 259 }; }
     TRUE
 }
-extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDLE, dst: *mut HANDLE, _access: DWORD, _inh: BOOL, _opts: DWORD) -> BOOL {
+extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDLE, dst: *mut HANDLE, _access: DWORD, inh: BOOL, _opts: DWORD) -> BOOL {
     if dst.is_null() { return FALSE; }
     let v = src as u64;
     // Duplicate file/pipe handles by duplicating the underlying fd.
@@ -628,22 +872,51 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         extern "C" { fn dup(fd: i32) -> i32; }
         let nfd = unsafe { dup(fd) };
         if nfd < 0 { set_last_error(8); return FALSE; }
+        let nh = nfd as u64 + 0x10000;
         unsafe {
             if FILES.is_none() { FILES = Some(Map2::new()); }
-            FILES.as_mut().unwrap().insert(nfd as u64 + 0x10000, nfd);
+            FILES.as_mut().unwrap().insert(nh, nfd);
         }
-        unsafe { *dst = (nfd as u64 + 0x10000) as HANDLE; }
+        register_handle(nh, HandleKind::File, inh != 0);
+        unsafe { *dst = nh as HANDLE; }
         return TRUE;
     }
-    // Process/thread handles: share the same table entry (refcount-free model).
+    // Process/thread/sync handles: share the same table entry (refcount-free
+    // model); the new handle value is the same, with its own inherit flag.
     if proc_handle_pid(v).is_some() {
+        register_handle(v, HandleKind::Process, inh != 0);
         unsafe { *dst = src; }
         return TRUE;
     }
+    let kind = unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&v)).map(|_| HandleKind::Sync).unwrap_or(HandleKind::Other) };
+    register_handle(v, kind, inh != 0);
     unsafe { *dst = src; }
     TRUE
 }
-extern "win64" fn k32_set_handle_information(h: HANDLE, _mask: DWORD, _flags: DWORD) -> BOOL { let _ = h; TRUE }
+extern "win64" fn k32_set_handle_information(h: HANDLE, mask: DWORD, flags: DWORD) -> BOOL {
+    let v = h as u64;
+    // Standard handles are always inheritable and cannot be changed here.
+    if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) { return TRUE; }
+    if mask & 1 != 0 { set_handle_inherit(v, flags & 1 != 0); }
+    let _ = mask;
+    TRUE
+}
+extern "win64" fn k32_get_handle_information(h: HANDLE, flags: *mut DWORD) -> BOOL {
+    if flags.is_null() { return FALSE; }
+    let v = h as u64;
+    if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) {
+        unsafe { *flags = 1; }
+        return TRUE;
+    }
+    let known = unsafe { FILES.as_ref().and_then(|m| m.get(&v)).is_some() }
+        || proc_handle_pid(v).is_some()
+        || unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&v)).is_some() }
+        || fmap_table().lock().map(|g| g.contains_key(&v)).unwrap_or(false);
+    if !known { set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    let inh = handle_is_inheritable(v) as u32;
+    unsafe { *flags = inh; }
+    TRUE
+}
 extern "win64" fn k32_get_overlapped_result(h: HANDLE, ov: *mut c_void, transferred: *mut DWORD, wait: BOOL) -> BOOL {
     let _ = h;
     if ov.is_null() { set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -695,15 +968,24 @@ extern "win64" fn k32_is_processor_feature_present(feature: DWORD) -> BOOL {
 /// Normalize a Windows path (backslashes -> slashes, drive letter stripped and
 /// rooted at the host root) for host file operations.
 fn kpath(p: &str) -> String { windulator_msvcrt::win_path(p) }
-extern "win64" fn k32_create_file_a(path: LPCSTR, access: DWORD, share: DWORD, _sa: *mut c_void, disp: DWORD, flags: DWORD, _tmpl: HANDLE) -> HANDLE {
+unsafe fn sa_inherit(sa: *const c_void) -> bool {
+    if sa.is_null() { return false; }
+    // SECURITY_ATTRIBUTES x64: nLength@0, lpSecurityDescriptor@8, bInheritHandle@16.
+    *(sa.add(16) as *const i32) != 0
+}
+extern "win64" fn k32_create_file_a(path: LPCSTR, access: DWORD, share: DWORD, sa: *mut c_void, disp: DWORD, flags: DWORD, _tmpl: HANDLE) -> HANDLE {
     let _ = (share, flags);
     let p = unsafe { cstr_to_string(path) };
-    open_win_file(&p, access, disp)
+    let h = open_win_file(&p, access, disp);
+    if !h.is_null() && unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
+    h
 }
-extern "win64" fn k32_create_file_w(path: LPCWSTR, access: DWORD, share: DWORD, _sa: *mut c_void, disp: DWORD, flags: DWORD, _tmpl: HANDLE) -> HANDLE {
+extern "win64" fn k32_create_file_w(path: LPCWSTR, access: DWORD, share: DWORD, sa: *mut c_void, disp: DWORD, flags: DWORD, _tmpl: HANDLE) -> HANDLE {
     let _ = (share, flags);
     let p = unsafe { wstr_to_string(path) };
-    open_win_file(&p, access, disp)
+    let h = open_win_file(&p, access, disp);
+    if !h.is_null() && unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
+    h
 }
 fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
     let p = windulator_msvcrt::win_path(p);
@@ -722,6 +1004,7 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
             use std::os::unix::io::IntoRawFd;
             let fd = f.into_raw_fd();
             unsafe { if FILES.is_none() { FILES = Some(Map2::new()); } FILES.as_mut().unwrap().insert(fd as u64 + 0x10000, fd); }
+            register_handle(fd as u64 + 0x10000, HandleKind::File, false);
             (fd as u64 + 0x10000) as HANDLE
         }
         Err(_) => { set_last_error(2); core::ptr::null_mut() }
@@ -903,6 +1186,7 @@ fn create_file_mapping_common(hfile: HANDLE, prot: DWORD, maxhi: DWORD, maxlo: D
     let shared = std::sync::Arc::new(MapBacking { anon: std::sync::Mutex::new(None) });
     let fmap = FileMap { fd, size, prot, name: name.clone(), shared };
     fmap_table().lock().unwrap().insert(h, fmap);
+    register_handle(h, HandleKind::Fmap, false);
     if let Some(n) = name { fmap_names().lock().unwrap().insert(n, h); }
     h as HANDLE
 }
@@ -1175,6 +1459,7 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
     let p = param as usize;
     let id_u = new_sync(4) as u64;
     let id = id_u;
+    register_handle(id, HandleKind::Sync, false);
     unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id as u64, ThreadState { finished: std::sync::atomic::AtomicBool::new(false), tid: 0 }); }
     let id_u: u64 = id_u;
     let h = std::thread::spawn(move || {
@@ -1442,6 +1727,7 @@ extern "win64" fn k32_set_file_pointer_ex(h: HANDLE, dist: i64, newpos: *mut i64
 extern "win64" fn k32_get_local_time(st: *mut SYSTEMTIME) { k32_get_system_time(st); }
 extern "win64" fn k32_get_native_system_info(si: *mut u8) { k32_get_system_info(si); }
 extern "win64" fn k32_get_startup_info_a(si: *mut u8) { if !si.is_null() { unsafe { for i in 0..104 { *si.add(i) = 0; } *(si as *mut u32) = 104; } } }
+pub fn import_inherited() { import_inherited_handles(); }
 extern "win64" fn k32_get_startup_info_w(si: *mut u8) {
     if si.is_null() { return; }
     unsafe {
@@ -1549,16 +1835,19 @@ extern "win64" fn k32_set_error_mode(_mode: UINT) -> UINT { 0 }
 extern "win64" fn k32_generate_console_ctrl_event(_ev: DWORD, _group: DWORD) -> BOOL { TRUE }
 extern "win64" fn k32_fill_console_output_character(_h: HANDLE, _ch: u16, _len: DWORD, _cell: *mut u32, _written: *mut DWORD) -> BOOL { TRUE }
 extern "win64" fn k32_fill_console_output_attribute(_h: HANDLE, _attr: u16, _len: DWORD, _cell: *mut u32, _written: *mut DWORD) -> BOOL { TRUE }
-extern "win64" fn k32_create_pipe(read: *mut HANDLE, write: *mut HANDLE, _sa: *mut c_void, _size: DWORD) -> BOOL {
+extern "win64" fn k32_create_pipe(read: *mut HANDLE, write: *mut HANDLE, sa: *mut c_void, _size: DWORD) -> BOOL {
     // Host pipe via libc pipe(2).
     extern "C" { fn pipe(fds: *mut i32) -> i32; }
     let mut fds = [0i32; 2];
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 { set_last_error(8); return FALSE; }
+    let inh = unsafe { sa_inherit(sa) };
     unsafe {
         if FILES.is_none() { FILES = Some(Map2::new()); }
         let f = FILES.as_mut().unwrap();
         let rh = fds[0] as u64 + 0x10000; let wh = fds[1] as u64 + 0x10000;
         f.insert(rh, fds[0]); f.insert(wh, fds[1]);
+        register_handle(rh, HandleKind::File, inh);
+        register_handle(wh, HandleKind::File, inh);
         if !read.is_null() { *read = rh as HANDLE; }
         if !write.is_null() { *write = wh as HANDLE; }
     }
@@ -1777,6 +2066,22 @@ fn create_process_common(
             if std::path::Path::new(&hp).is_dir() { cmd.current_dir(hp); }
         }
     }
+    // Extra handle inheritance: every inheritable file/pipe handle is passed
+    // to the child through `$WINDULATOR_INHERITED_HANDLES` (handle:fd pairs)
+    // with FD_CLOEXEC cleared so the fd survives exec.
+    if inherit != 0 {
+        let mut pairs = Vec::new();
+        for (h, fd) in inheritable_files() {
+            // Standard handles are inherited through stdio redirection below.
+            if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&h) { continue; }
+            extern "C" { fn fcntl(fd: i32, cmd: i32, ...) -> i32; }
+            unsafe { fcntl(fd, 2 /* F_SETFD */, 0 /* clear FD_CLOEXEC */); }
+            pairs.push(format!("{h}:{fd}"));
+        }
+        if !pairs.is_empty() {
+            cmd.env("WINDULATOR_INHERITED_HANDLES", pairs.join(";"));
+        }
+    }
     // Std handles: redirect when STARTF_USESTDHANDLES is set and the handle is
     // a real file/pipe (standard handles mean "inherit").
     let (hin, hout, herr) = startup_std_handles(si);
@@ -1928,6 +2233,16 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("WaitForMultipleObjects", k32_wait_for_multiple_objects as usize),
         ("DuplicateHandle", k32_duplicate_handle as usize),
         ("SetHandleInformation", k32_set_handle_information as usize),
+        ("GetHandleInformation", k32_get_handle_information as usize),
+        ("CreateJobObjectA", k32_create_job_object_a as usize),
+        ("CreateJobObjectW", k32_create_job_object_w as usize),
+        ("OpenJobObjectW", k32_open_job_object_w as usize),
+        ("AssignProcessToJobObject", k32_assign_process_to_job as usize),
+        ("TerminateJobObject", k32_terminate_job_object as usize),
+        ("IsProcessInJob", k32_is_process_in_job as usize),
+        ("QueryInformationJobObject", k32_query_information_job_object as usize),
+        ("SetInformationJobObject", k32_set_information_job_object as usize),
+        ("CloseJob", k32_close_job as usize),
         ("GetOverlappedResult", k32_get_overlapped_result as usize),
         ("CancelIo", k32_cancel_io as usize),
         ("CancelIoEx", k32_cancel_io_ex as usize),

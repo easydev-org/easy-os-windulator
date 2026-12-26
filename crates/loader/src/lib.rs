@@ -282,11 +282,123 @@ pub fn prot_for(ch: u32) -> i32 {
     if x { if r { 5 } else { 4 } } else if w { 3 } else if r { 1 } else { 0 }
 }
 
+// ---- Host abstraction --------------------------------------------------------
+//
+// `Host` is the backend contract used by the PE mapper: reserve/commit memory
+// at a virtual address, change page protections and resolve import symbols.
+// The base-linux backend (`LinuxHost`) maps anonymous pages with mmap/mprotect;
+// an easyos ring-3 server can supply a `Host` that maps Frames into a fresh
+// VSpace (see tests/easyos/windinserver.rs, which implements the same mapping
+// sequence directly with easyrt).  Keeping the mapper behind this trait lets
+// the loader run on both backends without touching the PE parsing code.
+
+pub trait Host {
+    /// Reserve `len` bytes at `preferred` (if free) or anywhere; returns the
+    /// base address, or null on failure.
+    fn alloc(&mut self, preferred: *mut u8, len: usize) -> *mut u8;
+    /// Change protection of `[addr, addr+len)`.
+    fn protect(&mut self, addr: *mut u8, len: usize, prot: i32);
+    /// Resolve an imported symbol (dll, name/ordinal) to an address.
+    fn resolve(&mut self, dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> Option<u64>;
+    /// Optional diagnostic stub for unresolved imports.
+    fn missing(&mut self, dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> u64 {
+        let _ = (dll, name, ordinal, by_ordinal);
+        0
+    }
+}
+
+/// Map an image through an explicit `Host` implementation.  This is the shared
+/// mapping path: copy headers/sections, apply base relocations, bind imports
+/// through `host.resolve`, then apply page protections.
+pub fn map_image_with<H: Host>(host: &mut H, file: &[u8], pe: &Pe) -> Result<MappedImage, String> {
+    let size = (pe.size_of_image as usize + 0xfff) & !0xfff;
+    let base = host.alloc(pe.image_base as *mut u8, size);
+    if base.is_null() || base == !0usize as *mut u8 { return Err("host alloc failed".into()); }
+    let base_addr = base as u64;
+    let relocated = base_addr != pe.image_base;
+    let slide = if relocated { base_addr.wrapping_sub(pe.image_base) } else { 0 };
+
+    let hdr = (pe.size_of_headers as usize).min(file.len());
+    unsafe { std::ptr::copy_nonoverlapping(file.as_ptr(), base, hdr); }
+    let mut protected: Vec<(u32, u32, i32)> = Vec::new();
+    for s in &pe.sections {
+        let vo = s.virtual_address as usize;
+        let raw = s.size_of_raw_data as usize;
+        let copy_len = raw.min(s.virtual_size as usize);
+        if raw > 0 && copy_len > 0 {
+            let src = s.pointer_to_raw_data as usize;
+            if src + copy_len <= file.len() && vo + copy_len <= size {
+                unsafe { std::ptr::copy_nonoverlapping(file.as_ptr().add(src), base.add(vo), copy_len); }
+            }
+        }
+        protected.push((s.virtual_address, s.virtual_size.max(s.size_of_raw_data), prot_for(s.characteristics)));
+    }
+    if slide != 0 {
+        if !pe.has_reloc_dir { return Err("image not at preferred base and has no relocations".into()); }
+        for r in &pe.relocs {
+            let off = rva_to_off(pe, r.rva).ok_or("bad reloc rva")?;
+            match r.typ {
+                3 => {
+                    if off + 8 > file.len() { continue; }
+                    let cur = rd64(file, off);
+                    let nv = cur.wrapping_add(slide);
+                    unsafe { *(base.add(r.rva as usize) as *mut u64) = nv; }
+                }
+                0 => {}
+                _ => {}
+            }
+        }
+    }
+    for lib in &pe.imports {
+        let dll = lib.name.to_lowercase();
+        for f in &lib.functions {
+            let addr = match host.resolve(&dll, f.name.as_deref(), f.ordinal, f.by_ordinal) {
+                Some(a) => a,
+                None => host.missing(&dll, f.name.as_deref(), f.ordinal, f.by_ordinal),
+            };
+            if (f.iat_rva as usize) + 8 > size { return Err("bad IAT rva".into()); }
+            unsafe { *(base.add(f.iat_rva as usize) as *mut u64) = addr; }
+        }
+    }
+    for (rva, len, prot) in protected {
+        let start = (rva as usize) & !0xfff;
+        let end = ((rva as usize) + (len as usize) + 0xfff) & !0xfff;
+        if end > size { continue; }
+        host.protect(unsafe { base.add(start) }, end - start, prot);
+    }
+    host.protect(base, pe.size_of_headers as usize, PROT_READ);
+    Ok(MappedImage { base: base_addr, size, entry: base_addr + pe.entry_rva as u64, pe: pe.clone() })
+}
+
 // ---- Linux host mapping (base-linux backend) ------------------------------
 
 extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+}
+
+/// base-linux `Host` implementation (anonymous mmap/mprotect).
+pub struct LinuxHost<R> {
+    pub resolve_fn: R,
+    pub stubs: bool,
+}
+impl<R: FnMut(&str, Option<&str>, u16, bool) -> Option<u64>> Host for LinuxHost<R> {
+    fn alloc(&mut self, preferred: *mut u8, len: usize) -> *mut u8 {
+        let mut base = unsafe { mmap(preferred, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) };
+        if base == !0usize as *mut u8 || base.is_null() {
+            base = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+        }
+        base
+    }
+    fn protect(&mut self, addr: *mut u8, len: usize, prot: i32) {
+        if !addr.is_null() && len > 0 { unsafe { mprotect(addr, len, prot); } }
+    }
+    fn resolve(&mut self, dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> Option<u64> {
+        (self.resolve_fn)(dll, name, ordinal, by_ordinal)
+    }
+    fn missing(&mut self, dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> u64 {
+        missing_stub(dll, name, ordinal, by_ordinal)
+    }
 }
 
 const PROT_READ: i32 = 1;
@@ -303,92 +415,10 @@ const MAP_FIXED_NOREPLACE: i32 = 0x100000;
 pub fn map_image(
     file: &[u8],
     pe: &Pe,
-    mut resolve: impl FnMut(&str, Option<&str>, u16, bool) -> Option<u64>,
+    resolve: impl FnMut(&str, Option<&str>, u16, bool) -> Option<u64>,
 ) -> Result<MappedImage, String> {
-    let size = (pe.size_of_image as usize + 0xfff) & !0xfff;
-    let preferred = pe.image_base as *mut u8;
-    let mut base = unsafe {
-        mmap(preferred, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0)
-    };
-    let mut relocated = false;
-    if base == !0usize as *mut u8 || base.is_null() {
-        base = unsafe { mmap(std::ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
-        if base == !0usize as *mut u8 || base.is_null() { return Err("mmap failed".into()); }
-        relocated = true;
-    }
-    let base_addr = base as u64;
-    let slide = if relocated { base_addr.wrapping_sub(pe.image_base) } else { 0 };
-
-    // Copy headers.
-    let hdr = (pe.size_of_headers as usize).min(file.len());
-    unsafe { std::ptr::copy_nonoverlapping(file.as_ptr(), base, hdr); }
-    // Copy sections.
-    let mut protected: Vec<(u32, u32, i32)> = Vec::new();
-    for s in &pe.sections {
-        let vo = s.virtual_address as usize;
-        let raw = s.size_of_raw_data as usize;
-        let copy_len = raw.min(s.virtual_size as usize);
-        if raw > 0 && copy_len > 0 {
-            let src = s.pointer_to_raw_data as usize;
-            if src + copy_len <= file.len() && vo + copy_len <= size {
-                unsafe { std::ptr::copy_nonoverlapping(file.as_ptr().add(src), base.add(vo), copy_len); }
-            }
-        }
-        protected.push((s.virtual_address, s.virtual_size.max(s.size_of_raw_data), prot_for(s.characteristics)));
-    }
-
-    // Base relocations when loaded away from the preferred base.
-    if slide != 0 {
-        if !pe.has_reloc_dir { return Err("image not at preferred base and has no relocations".into()); }
-        for r in &pe.relocs {
-            let off = rva_to_off(pe, r.rva).ok_or("bad reloc rva")?;
-            match r.typ {
-                3 => { // IMAGE_REL_BASED_DIR64
-                    if off + 8 > file.len() { continue; }
-                    let cur = rd64(file, off);
-                    let nv = cur.wrapping_add(slide);
-                    unsafe { *(base.add(r.rva as usize) as *mut u64) = nv; }
-                }
-                0 => { /* IMAGE_REL_BASED_ABSOLUTE: padding */ }
-                _ => { /* skip high/low relocs for now */ }
-            }
-        }
-    }
-
-    // Bind imports via the IAT (the IAT lives in a writable mapped section).
-    for lib in &pe.imports {
-        let dll = lib.name.to_lowercase();
-        for f in &lib.functions {
-            let addr = match resolve(&dll, f.name.as_deref(), f.ordinal, f.by_ordinal) {
-                Some(a) => a,
-                None => {
-                    // Unresolved imports must still be non-zero so a call fails
-                    // loudly rather than crashing in a data page; use a trap stub.
-                    missing_stub(&dll, f.name.as_deref(), f.ordinal, f.by_ordinal)
-                }
-            };
-            // The IAT lives in the mapped image at base + RVA (not the file offset).
-            if (f.iat_rva as usize) + 8 > size { return Err("bad IAT rva".into()); }
-            unsafe { *(base.add(f.iat_rva as usize) as *mut u64) = addr; }
-        }
-    }
-
-    // Apply final page protections.
-    for (rva, len, prot) in protected {
-        let start = (rva as usize) & !0xfff;
-        let end = ((rva as usize) + (len as usize) + 0xfff) & !0xfff;
-        if end > size { continue; }
-        unsafe { mprotect(base.add(start), end - start, prot); }
-    }
-    // Headers are read-only after mapping.
-    unsafe { mprotect(base, pe.size_of_headers as usize, PROT_READ); }
-
-    Ok(MappedImage {
-        base: base_addr,
-        size,
-        entry: base_addr + pe.entry_rva as u64,
-        pe: pe.clone(),
-    })
+    let mut host = LinuxHost { resolve_fn: resolve, stubs: true };
+    map_image_with(&mut host, file, pe)
 }
 
 /// A small trampoline written with an `int3` so unresolved imports trap with a

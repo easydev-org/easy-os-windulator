@@ -187,10 +187,10 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 - [x] `GetStartupInfoW` reports the current std handles; `tests/proc` (Win32
       parent spawns a child through a pipe, inherits env, reads output, exit
       code, `DuplicateHandle`; also launches BusyBox).
-- [ ] `Host` trait extraction (`base-linux` + `easyos` backends).
-- [ ] Full per-process handle table + inheritance flags (currently process-wide).
-- [ ] Blocking waits via futex/condvar instead of polling.
-- [ ] `CreateProcess` handle inheritance beyond std handles; job objects.
+- [x] `Host` trait extraction (`windulator_loader::Host` + `map_image_with`; base-linux `LinuxHost`, easyos server maps Frames directly).
+- [x] Handle metadata table: `SetHandleInformation`/`GetHandleInformation`, `SECURITY_ATTRIBUTES.bInheritHandle`, `DuplicateHandle` inherit flag, `CloseHandle` cleanup; `tests/handles`.
+- [x] Blocking waits: condvar + generation hub; pure sync/event/thread waits block until `SetEvent`/thread-finish wakes them, process handles poll (8 ms bound).
+- [x] `CreateProcess` inherits all inheritable file/pipe handles beyond the std handles (fd table + `$WINDULATOR_INHERITED_HANDLES`); Job objects (`CreateJobObjectA/W`, `OpenJobObjectW`, `AssignProcessToJobObject`, `TerminateJobObject`, `IsProcessInJob`, `Query/SetInformationJobObject`).
 
 ## M8 — hardware exceptions & ntdll surface (done for host)
 

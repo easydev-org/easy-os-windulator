@@ -426,6 +426,7 @@ fn main() {
     // Initialize the CRT locale tables (localeconv pointers) and argv/env
     // before any guest code (including TLS callbacks) can call into the CRT.
     windulator_msvcrt::init();
+    windulator_kernel32::import_inherited();
     // TLS callbacks run with DLL_PROCESS_ATTACH before the entry point.
     windulator_win32::tls::run_callbacks(1);
     // Call the PE entry point once with the Microsoft x64 ABI (as Windows does
