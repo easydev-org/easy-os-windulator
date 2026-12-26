@@ -850,12 +850,7 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
     // must unwind that program chain, not the dispatcher's own Rust stack
     // (which has no Windows unwind metadata).  When Context is supplied, start
     // from it; its Rip/Rsp may already have been updated by a prior phase.
-    if debug {
-        eprintln!("[unwind] call end_frame={end_frame:#x} target_ip={target_ip:#x} code={:#x} flags={:#x} params={}", (*er).code, (*er).flags, (*er).num_params);
-        if (*er).code == 0x8000_0029 {
-            for i in 0..((*er).num_params.min(12) as usize) { eprintln!("[unwind]   info[{i}]={:#x}", (*er).info[i]); }
-        }
-    }
+    if debug { eprintln!("[unwind] call end_frame={end_frame:#x} target_ip={target_ip:#x} code={:#x} flags={:#x}", (*er).code, (*er).flags); }
     let consolidate = (*er).code == 0x8000_0029; // STATUS_UNWIND_CONSOLIDATE
     if consolidate {
         // C++ personality found a catch and is unwinding from the original
@@ -880,7 +875,6 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
         guard += 1;
         if guard > 100_000 { break; }
         let pc = cur.rip;
-        if debug { eprintln!("[unwind] walk pc={pc:#x} rsp={:#x} frame_eq_end={}", cur.rsp, pc == target_ip); }
         if pc == 0 { break; }
         let frame = cur.rsp;
         let fe = find_function_entry(pc);
@@ -912,7 +906,6 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
         cur = next;
     }
     cur.rax = retval;
-    if debug { eprintln!("[unwind] loop done consolidate={consolidate} num_params={} info0={:#x} info1={:#x} info5={:#x}", (*er).num_params, (*er).info[0], (*er).info[1], (*er).info[5]); }
     // RtlRestoreContext semantics: for STATUS_UNWIND_CONSOLIDATE the handler
     // has already updated the context; run the consolidate callback on the
     // target frame and resume at the continuation address it returns.
