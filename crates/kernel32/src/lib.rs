@@ -849,6 +849,10 @@ extern "win64" fn k32_wait_for_multiple_objects(count: DWORD, handles: *const HA
         wait_notified(remain, has_process);
     }
 }
+#[no_mangle]
+pub extern "win64" fn k32_wait_handles_pub(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD {
+    k32_wait_for_multiple_objects(count, handles, wait_all, ms)
+}
 extern "win64" fn k32_wait_for_multiple_objects_ex(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD, _alert: BOOL, _apc: *mut DWORD) -> DWORD {
     k32_wait_for_multiple_objects(count, handles, wait_all, ms)
 }
@@ -2393,6 +2397,7 @@ extern "win64" fn k32_get_thread_id(h: HANDLE) -> DWORD {
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
     let _ = k32_dummy;
+    windulator_win32::win32k::set_wait_fn(k32_wait_handles_pub);
     let mut v = vec![
         ("GetStdHandle", k32_get_std_handle as usize),
         ("WriteFile", k32_write_file as usize),

@@ -89,6 +89,7 @@ fn ensure_args() {
         argv.push(core::ptr::null_mut());
         ARGV_STORE = argv;
         ARGV_PTR = ARGV_STORE.as_mut_ptr();
+        __argv = ARGV_PTR;
         ARGC = (ARGV_STORE.len() - 1) as i32;
         let mut envp: Vec<*mut i8> = std::env::vars().map(|(k, v)| leak_cstr(&format!("{k}={v}"))).collect();
         envp.push(core::ptr::null_mut());
@@ -2744,6 +2745,246 @@ extern "C" { fn crt_snprintf_s(); }
     rt_snprintf(buf, size, fmt, va)
 }
 
+
+// ---- M7/L2: msvcrt breadth needed by 7-Zip 24.09 / BusyBox ----------------
+
+// Data imports: __argv (the argv pointer), _timezone.
+#[no_mangle] pub static mut __argv: *mut *mut i8 = core::ptr::null_mut();
+#[no_mangle] pub static mut _timezone: i64 = 0;
+#[no_mangle] pub static mut _daylight: i32 = 0;
+#[no_mangle] pub static mut _tzname: [*const u8; 2] = [b"UTC\0".as_ptr(), b"UTC\0".as_ptr()];
+
+// Keep __argv in sync with ARGV_PTR once args are initialized.
+pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
+
+#[no_mangle] pub extern "win64" fn crt_creat(path: *const u8, pmode: i32) -> i32 {
+    let _ = pmode;
+    crt_open(path, 1 | 0x100 | 0x200, 0)
+}
+#[no_mangle] pub extern "win64" fn crt_ctime64(t: *const i64) -> *mut u8 {
+    static mut BUF: [u8; 32] = [0; 32];
+    let mut tm = Tm { tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 1, tm_mon: 0, tm_year: 70, tm_wday: 0, tm_yday: 0, tm_isdst: 0 };
+    let tv = if t.is_null() { crt_time64(core::ptr::null_mut()) } else { unsafe { *t } };
+    crt_gmtime64_s(&mut tm, &tv);
+    let s = format!("{} {} {:2} {:02}:{:02}:{:02} {}\n",
+        ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"].get(tm.tm_wday as usize).copied().unwrap_or("Sun"),
+        ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"].get(tm.tm_mon as usize).copied().unwrap_or("Jan"),
+        tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_year + 1900);
+    unsafe { let b = s.as_bytes(); let n = b.len().min(31); BUF[..n].copy_from_slice(&b[..n]); BUF[n] = 0; BUF.as_mut_ptr() }
+}
+#[no_mangle] pub extern "win64" fn crt_dup(fd: i32) -> i32 {
+    extern "C" { fn dup(fd: i32) -> i32; }
+    let r = unsafe { dup(fd) };
+    if r < 0 { unsafe { ERRNO = 9; } -1 } else { r }
+}
+#[no_mangle] pub extern "win64" fn crt_dup2(fd1: i32, fd2: i32) -> i32 {
+    extern "C" { fn dup2(a: i32, b: i32) -> i32; }
+    let r = unsafe { dup2(fd1, fd2) };
+    if r < 0 { unsafe { ERRNO = 9; } -1 } else { r }
+}
+#[no_mangle] pub extern "win64" fn crt_getche() -> i32 { crt_getch() }
+#[no_mangle] pub extern "win64" fn crt_mktemp(tmpl: *mut u8) -> *mut u8 {
+    if tmpl.is_null() { return core::ptr::null_mut(); }
+    let t = unsafe { read_cstr(tmpl) };
+    // Replace trailing "XXXXXX" with a pseudo-random alphanumeric suffix.
+    let bytes = t.as_bytes();
+    let mut out = t.clone();
+    let mut state = (std::process::id() as u64).wrapping_mul(6364136223846793005).wrapping_add(crate::crt_time64(core::ptr::null_mut()) as u64);
+    let chars = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let start = out.len().saturating_sub(6);
+    let mut o = out.into_bytes();
+    for i in start..bytes.len() {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        o[i] = chars[((state >> 33) % chars.len() as u64) as usize];
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(o.as_ptr(), tmpl, o.len());
+        *tmpl.add(o.len()) = 0;
+    }
+    tmpl
+}
+#[no_mangle] pub extern "win64" fn crt_pipe(fds: *mut i32, psize: u32, _textmode: i32) -> i32 {
+    let _ = psize;
+    extern "C" { fn pipe(f: *mut i32) -> i32; }
+    if fds.is_null() { unsafe { ERRNO = 22; } return -1; }
+    if unsafe { pipe(fds) } != 0 { unsafe { ERRNO = 24; } -1 } else { 0 }
+}
+#[no_mangle] pub extern "win64" fn crt_rmdir(path: *const u8) -> i32 {
+    let p = win_path(&unsafe { read_cstr(path) });
+    match std::fs::remove_dir(&p) { Ok(_) => 0, Err(_) => { unsafe { ERRNO = 2; } -1 } }
+}
+#[no_mangle] pub extern "win64" fn crt_setjmp(buf: *mut u64) -> i32 {
+    if buf.is_null() { return 0; }
+    // Minimal jmp_buf: save rbx, rbp, rsi, rdi, rsp, rip.
+    unsafe {
+        core::arch::asm!(
+            "mov [{b} + 0x00], rbx",
+            "mov [{b} + 0x08], rbp",
+            "mov [{b} + 0x10], rsi",
+            "mov [{b} + 0x18], rdi",
+            "lea rax, [rsp + 8]",
+            "mov [{b} + 0x20], rax",
+            "mov rax, [rsp]",
+            "mov [{b} + 0x28], rax",
+            b = in(reg) buf,
+            out("rax") _,
+        );
+    }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_spawnve(mode: i32, path: *const u8, argv: *const *const u8, _env: *const *const u8) -> isize {
+    // _spawnve(mode, path, argv, env): spawn via CreateProcess-equivalent host
+    // runner; mode: 0=WAIT, 1=NOWAIT, 2=NOWAIT+NOECHO, 4=OVERLAY.
+    let prog = unsafe { read_cstr(path) };
+    let host = win_path(&prog);
+    let mut args: Vec<String> = Vec::new();
+    if !argv.is_null() {
+        let mut i = 0usize;
+        loop {
+            let a = unsafe { *argv.add(i) };
+            if a.is_null() { break; }
+            args.push(unsafe { read_cstr(a) });
+            i += 1;
+        }
+    }
+    let rt = std::env::var("WINDULATOR_RT").unwrap_or_else(|_| "windulator-rt".into());
+    let mut cmd = std::process::Command::new(&rt);
+    cmd.arg(&host);
+    for a in args.iter().skip(1) { cmd.arg(a); }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if mode & 0xf == 0 { // P_WAIT
+                match child.wait() { Ok(st) => st.code().unwrap_or(1) as isize, Err(_) => -1 }
+            } else { child.id() as isize }
+        }
+        Err(_) => { unsafe { ERRNO = 2; } -1 }
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_telli64(fd: i32) -> i64 {
+    extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+    let r = unsafe { lseek(fd, 0, 1) };
+    if r < 0 { unsafe { ERRNO = 9; } -1 } else { r }
+}
+#[no_mangle] pub extern "win64" fn crt_umask(mask: i32) -> i32 {
+    static mut CUR: i32 = 0o22;
+    unsafe { let old = CUR; if mask >= 0 { CUR = mask; } old }
+}
+#[no_mangle] pub extern "win64" fn crt_clock() -> i64 {
+    // CLOCKS_PER_SEC = 1000 on Windows.
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static mut START: i64 = 0;
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    unsafe { if START == 0 { START = ms; } ms - START }
+}
+#[no_mangle] pub extern "win64" fn crt_setbuf(_stream: *mut c_void, _buf: *mut u8) {}
+#[no_mangle] pub extern "win64" fn crt_srand(seed: u32) { unsafe { RAND_STATE = seed; } }
+#[no_mangle] pub extern "win64" fn crt_sscanf(src: *const u8, fmt: *const u8, va: *const u64) -> i32 {
+    let input = unsafe { read_cstr(src) };
+    let f = unsafe { read_cstr(fmt) };
+    let mut vp = va;
+    let mut next = |vp: &mut *const u64| -> u64 { let v = unsafe { **vp }; *vp = unsafe { vp.add(1) }; v };
+    let mut count = 0i32;
+    let mut in_it = input.char_indices().peekable();
+    let mut fit = f.chars().peekable();
+    while let Some(fc) = fit.next() {
+        if fc == ' ' { while matches!(in_it.peek(), Some((_, c)) if c.is_whitespace()) { in_it.next(); } continue; }
+        if fc != '%' {
+            if in_it.peek().map(|&(_, c)| c) == Some(fc) { in_it.next(); } else { break; }
+            continue;
+        }
+        // Parse a conversion specifier.
+        let mut width = 0usize;
+        let mut suppress = false;
+        let mut conv = ' ';
+        while let Some(c) = fit.next() {
+            if c == '*' { suppress = true; }
+            else if c.is_ascii_digit() { width = width * 10 + (c as usize - '0' as usize); }
+            else if c == 'l' || c == 'h' || c == 'L' || c == 'z' || c == 'j' || c == 't' { continue; }
+            else { conv = c; break; }
+        }
+        if conv == ' ' { continue; }
+        while matches!(in_it.peek(), Some((_, c)) if c.is_whitespace()) { in_it.next(); }
+        let start = in_it.peek().map(|&(i, _)| i).unwrap_or(input.len());
+        let rest = &input[start..];
+        let take = match conv {
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+                let mut n = 0usize;
+                let b = rest.as_bytes();
+                let mut i = 0usize;
+                if i < b.len() && (b[i] == b'-' || b[i] == b'+') { i += 1; }
+                if conv == 'i' || conv == 'x' || conv == 'X' {
+                    if i + 1 < b.len() && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X') { i += 2; }
+                }
+                while i < b.len() && (width == 0 || i < width) {
+                    let c = b[i];
+                    let ok = match conv { 'd' | 'i' | 'u' => c.is_ascii_digit(), 'x' | 'X' => c.is_ascii_hexdigit(), 'o' => (b'0'..=b'7').contains(&c), _ => false };
+                    if !ok { break; }
+                    i += 1; n += 1;
+                }
+                i
+            }
+            's' => {
+                let b = rest.as_bytes();
+                let mut i = 0usize;
+                while i < b.len() && !b[i].is_ascii_whitespace() && (width == 0 || i < width) { i += 1; }
+                i
+            }
+            'c' => { if rest.is_empty() { 0 } else { 1 } }
+            'f' | 'e' | 'g' | 'E' | 'G' => {
+                let b = rest.as_bytes();
+                let mut i = 0usize;
+                if i < b.len() && (b[i] == b'-' || b[i] == b'+') { i += 1; }
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') { i += 1; }
+                if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+                    i += 1; if i < b.len() && (b[i] == b'-' || b[i] == b'+') { i += 1; }
+                    while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+                }
+                i
+            }
+            _ => 0,
+        };
+        if take == 0 { break; }
+        let tok = &rest[..take];
+        for _ in 0..take { in_it.next(); }
+        if suppress { continue; }
+        match conv {
+            'd' | 'i' => { let v = tok.parse::<i64>().unwrap_or(0); let p = next(&mut vp) as *mut i32; if !p.is_null() { unsafe { *p = v as i32; } } }
+            'u' | 'x' | 'X' | 'o' => {
+                let radix = match conv { 'x' | 'X' => 16, 'o' => 8, _ => 10 };
+                let t = tok.trim_start_matches("0x").trim_start_matches("0X");
+                let v = u64::from_str_radix(t, radix).unwrap_or(0);
+                let p = next(&mut vp) as *mut u32; if !p.is_null() { unsafe { *p = v as u32; } }
+            }
+            's' => { let p = next(&mut vp) as *mut u8; if !p.is_null() { unsafe { core::ptr::copy_nonoverlapping(tok.as_ptr(), p, tok.len()); *p.add(tok.len()) = 0; } } }
+            'c' => { let p = next(&mut vp) as *mut u8; if !p.is_null() { unsafe { *p = tok.as_bytes()[0]; } } }
+            'f' | 'e' | 'g' | 'E' | 'G' => { let v = tok.parse::<f64>().unwrap_or(0.0); let p = next(&mut vp) as *mut f64; if !p.is_null() { unsafe { *p = v; } } }
+            _ => {}
+        }
+        count += 1;
+    }
+    count
+}
+#[no_mangle] pub extern "win64" fn crt_strtok(s: *mut u8, delim: *const u8) -> *mut u8 {
+    static mut SAVE: *mut u8 = core::ptr::null_mut();
+    let d = unsafe { read_cstr(delim) };
+    let mut cur = if s.is_null() { unsafe { SAVE } } else { s };
+    if cur.is_null() { return core::ptr::null_mut(); }
+    unsafe {
+        // Skip leading delimiters.
+        while *cur != 0 && d.as_bytes().contains(&*cur) { cur = cur.add(1); }
+        if *cur == 0 { SAVE = core::ptr::null_mut(); return core::ptr::null_mut(); }
+        let start = cur;
+        while *cur != 0 && !d.as_bytes().contains(&*cur) { cur = cur.add(1); }
+        if *cur != 0 { *cur = 0; SAVE = cur.add(1); } else { SAVE = core::ptr::null_mut(); }
+        start
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_wcscpy(dst: *mut u16, src: *const u16) -> *mut u16 {
+    if dst.is_null() || src.is_null() { return dst; }
+    unsafe { let mut i = 0usize; loop { let c = *src.add(i); *dst.add(i) = c; if c == 0 { break; } i += 1; } }
+    dst
+}
+
 pub fn init() { init_locale(); ensure_args(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -2898,6 +3139,19 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("strspn", crt_strspn as usize),
         ("strpbrk", crt_strpbrk as usize),
         ("strnlen", crt_strnlen as usize),
+        ("__argv", core::ptr::addr_of_mut!(__argv) as usize),
+        ("_timezone", core::ptr::addr_of_mut!(_timezone) as usize),
+        ("_daylight", core::ptr::addr_of_mut!(_daylight) as usize),
+        ("_tzname", core::ptr::addr_of_mut!(_tzname) as usize),
+        ("_creat", crt_creat as usize), ("_ctime64", crt_ctime64 as usize),
+        ("_dup", crt_dup as usize), ("_dup2", crt_dup2 as usize),
+        ("_getche", crt_getche as usize), ("_mktemp", crt_mktemp as usize),
+        ("_pipe", crt_pipe as usize), ("_rmdir", crt_rmdir as usize),
+        ("_setjmp", crt_setjmp as usize), ("_spawnve", crt_spawnve as usize),
+        ("_telli64", crt_telli64 as usize), ("_umask", crt_umask as usize),
+        ("clock", crt_clock as usize), ("setbuf", crt_setbuf as usize),
+        ("srand", crt_srand as usize), ("sscanf", crt_sscanf as usize),
+        ("strtok", crt_strtok as usize), ("wcscpy", crt_wcscpy as usize),
         // M9 UCRT breadth
         ("_strtoi64", crt_strtoi64 as usize), ("_strtoui64", crt_strtoui64 as usize),
         ("_atoi64", crt_atoi64 as usize), ("_wcstoi64", crt_wcstoi64 as usize),

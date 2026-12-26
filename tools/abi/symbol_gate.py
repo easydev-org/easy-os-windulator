@@ -88,7 +88,12 @@ def pe_imports(path):
         if s.startswith("Name:"):
             cur = s.split(":", 1)[1].strip().lower()
         elif s.startswith("Symbol:") and cur:
-            out[cur].add(s.split("Symbol:", 1)[1].strip().split(" ")[0])
+            sym = s.split("Symbol:", 1)[1].strip().split(" ")[0]
+            # Ordinal imports are printed as "(N)" by llvm-readobj; our export
+            # tables use "#N".
+            if sym.startswith("(") and sym.endswith(")") and sym[1:-1].isdigit():
+                sym = "#" + sym[1:-1]
+            out[cur].add(sym)
     return out
 
 
@@ -133,9 +138,15 @@ def collect_l2_imports():
     imports = defaultdict(set)
     l2 = [p for p in os.environ.get("WINDULATOR_L2_BINARIES", "").split(os.pathsep)
           if p and os.path.isfile(p)]
-    default_curl = "/tmp/curl/curl-8.24.0_4-win64-mingw/bin/curl.exe"
-    if os.path.isfile(default_curl) and default_curl not in l2:
-        l2.append(default_curl)
+    for p in [
+        "/tmp/curl/curl-8.24.0_4-win64-mingw/bin/curl.exe",
+        "/tmp/curl/curl-8.24.0_4-win64-mingw/bin/trurl.exe",
+        "/tmp/jq.exe",
+        "/tmp/busybox64.exe",
+        "/tmp/x64ex/7z.exe",
+    ]:
+        if os.path.isfile(p) and p not in l2:
+            l2.append(p)
     for p in l2:
         for dll, syms in pe_imports(p).items():
             imports[map_dll(dll)].update(syms)

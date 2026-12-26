@@ -426,6 +426,60 @@ extern "win64" fn wsa_getaddrinfo(node: LPCSTR, service: LPCSTR, hints: *const A
     unsafe { *res = out; }
     0
 }
+extern "win64" fn wsa_inet_addr(cp: LPCSTR) -> u32 {
+    if cp.is_null() { return 0xffff_ffff; }
+    let s = unsafe { cstr(cp) };
+    match s.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => u32::from_le_bytes(ip.octets()),
+        Err(_) => 0xffff_ffff,
+    }
+}
+extern "win64" fn wsa_inet_ntoa(addr: u32) -> *const u8 {
+    static mut BUF: [u8; 32] = [0; 32];
+    let b = addr.to_le_bytes();
+    let s = format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+    unsafe { BUF[..s.len()].copy_from_slice(s.as_bytes()); BUF[s.len()] = 0; BUF.as_ptr() }
+}
+extern "win64" fn wsa_wsasocket_a(af: i32, ty: i32, proto: i32, _lp: *const c_void, _grp: u32, _flags: u32) -> SOCKET {
+    wsa_socket(af, ty, proto)
+}
+extern "win64" fn wsa_address_to_string_a(_fam: i32, _addr: *const u8, _len: i32, text: *mut u8, text_len: *mut u32, _lp: *mut c_void) -> i32 {
+    // Minimal: format a sockaddr_in as "a.b.c.d:port" or "a.b.c.d".
+    if text.is_null() || text_len.is_null() { return 10022; }
+    let s = "0.0.0.0:0";
+    let cap = unsafe { *text_len } as usize;
+    if s.len() + 1 > cap { unsafe { *text_len = (s.len() + 1) as u32; } return 122; }
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), text, s.len()); *text.add(s.len()) = 0; *text_len = s.len() as u32; }
+    0
+}
+extern "win64" fn wsa_getnameinfo(_sa: *const u8, _salen: i32, host: *mut u8, hostlen: u32, serv: *mut u8, servlen: u32, _flags: i32) -> i32 {
+    if !host.is_null() && hostlen > 0 { unsafe { *host = 0; } }
+    if !serv.is_null() && servlen > 0 { unsafe { *serv = 0; } }
+    0
+}
+#[repr(C)]
+struct HostEnt {
+    h_name: *mut u8, h_aliases: *mut *mut u8, h_addrtype: i16, h_length: i16, h_addr_list: *mut *mut u8,
+}
+extern "win64" fn wsa_gethostbyaddr(addr: *const u8, len: i32, typ: i32) -> *mut HostEnt {
+    let _ = (len, typ);
+    static mut NAME: [u8; 16] = *b"localhost\0\0\0\0\0\0\0";
+    static mut ADDR: [u8; 4] = [127, 0, 0, 1];
+    static mut ADDR_LIST: [*mut u8; 2] = [core::ptr::null_mut(); 2];
+    static mut ALIASES: [*mut u8; 1] = [core::ptr::null_mut()];
+    static mut ENT: HostEnt = HostEnt { h_name: core::ptr::null_mut(), h_aliases: core::ptr::null_mut(), h_addrtype: 2, h_length: 4, h_addr_list: core::ptr::null_mut() };
+    unsafe {
+        if !addr.is_null() { ADDR.copy_from_slice(core::slice::from_raw_parts(addr, 4)); }
+        ADDR_LIST[0] = ADDR.as_mut_ptr();
+        ADDR_LIST[1] = core::ptr::null_mut();
+        ENT.h_name = NAME.as_mut_ptr();
+        ENT.h_aliases = ALIASES.as_mut_ptr();
+        ENT.h_addrtype = 2;
+        ENT.h_length = 4;
+        ENT.h_addr_list = ADDR_LIST.as_mut_ptr();
+        core::ptr::addr_of_mut!(ENT)
+    }
+}
 extern "win64" fn wsa_freeaddrinfo(p: *mut AddrInfo) {
     unsafe {
         let mut cur = p;
@@ -1073,6 +1127,30 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("FindFirstStreamW", k32_find_first_stream_w as usize),
         ("FindNextStreamW", k32_find_next_stream_w as usize),
         ("GetLogicalDriveStringsW", k32_get_logical_drive_strings_w as usize),
+        ("SetFileAttributesA", k32_set_file_attributes_a as usize),
+        ("IsWow64Process", k32_is_wow64_process as usize),
+        ("IsValidCodePage", k32_is_valid_code_page as usize),
+        ("GetVersionExA", k32_get_version_ex_a as usize),
+        ("GetLogicalDrives", k32_get_logical_drives as usize),
+        ("GetNumberOfConsoleInputEvents", k32_get_number_of_console_input_events as usize),
+        ("PeekConsoleInputW", k32_peek_console_input_w as usize),
+        ("PeekConsoleInputA", k32_peek_console_input_a as usize),
+        ("SetConsoleOutputCP", k32_set_console_output_cp as usize),
+        ("SetConsoleScreenBufferSize", k32_set_console_screen_buffer_size as usize),
+        ("SetConsoleTextAttribute", k32_set_console_text_attribute as usize),
+        ("SetConsoleTitleA", k32_set_console_title_a as usize),
+        ("SetConsoleTitleW", k32_set_console_title_w as usize),
+        ("SetSystemTime", k32_set_system_time as usize),
+        ("UnlockFile", k32_unlock_file as usize),
+        ("GetVolumeInformationW", k32_get_volume_information_w as usize),
+        ("GetVolumeInformationA", k32_get_volume_information_a as usize),
+        ("GetVolumeNameForVolumeMountPointA", k32_get_volume_name_for_volume_mount_point_a as usize),
+        ("GetVolumePathNamesForVolumeNameA", k32_get_volume_path_names_for_volume_name_a as usize),
+        ("GetVolumePathNamesForVolumeNameW", k32_get_volume_path_names_for_volume_name_w as usize),
+        ("Process32First", k32_process32_first as usize),
+        ("Process32Next", k32_process32_next as usize),
+        ("Process32FirstW", k32_process32_first as usize),
+        ("Process32NextW", k32_process32_next as usize),
     ] { m.insert(n.to_string(), a as u64); }
     m
 }
@@ -1100,6 +1178,118 @@ extern "win64" fn k32_set_file_apis_to_ansi() {}
 extern "win64" fn k32_set_thread_affinity_mask(_h: HANDLE, _mask: usize) -> usize { 1 }
 extern "win64" fn k32_open_process2(_a: u32, _i: BOOL, _p: u32) -> HANDLE { 0xffffffffffffffffu64 as HANDLE }
 extern "win64" fn k32_set_file_attributes_w(_path: LPCWSTR, _attr: u32) -> BOOL { TRUE }
+extern "win64" fn k32_set_file_attributes_a(path: LPCSTR, attr: u32) -> BOOL {
+    let p = unsafe { cstr(path) };
+    let hp = windulator_desktop::host_path(&p);
+    let hp = if std::path::Path::new(&hp).exists() { hp } else { p.replace('\\', "/") };
+    match std::fs::metadata(&hp) {
+        Ok(m) => {
+            let mut perm = m.permissions();
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let mode = if attr & 1 != 0 { 0o444 } else { 0o644 }; perm.set_mode(mode); }
+            let _ = perm;
+            TRUE
+        }
+        Err(_) => { FALSE }
+    }
+}
+extern "win64" fn k32_is_wow64_process(proc: HANDLE, out: *mut BOOL) -> BOOL {
+    let _ = proc;
+    if out.is_null() { return FALSE; }
+    unsafe { *out = FALSE; }
+    TRUE
+}
+extern "win64" fn k32_is_valid_code_page(cp: UINT) -> BOOL {
+    if cp == 65001 || cp == 0 || cp == 1252 || cp == 437 || cp == 850 || cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 1200 || cp == 1201 || cp == 20127 || cp == 28591 || cp == 28599 || cp == 54936 || cp == 20866 || cp == 21866 || cp == 28592 || cp == 28595 || cp == 28597 || cp == 28605 || cp == 10000 || cp == 10006 || cp == 10007 || cp == 10029 || cp == 10079 || cp == 10081 || cp == 10082 || cp == 1250 || cp == 1251 || cp == 1253 || cp == 1254 || cp == 1255 || cp == 1256 || cp == 1257 || cp == 1258 || cp == 874 { TRUE } else { FALSE }
+}
+extern "win64" fn k32_get_version_ex_a(info: *mut u8) -> BOOL {
+    if info.is_null() { return FALSE; }
+    unsafe {
+        *(info.add(4) as *mut u32) = 10;
+        *(info.add(8) as *mut u32) = 0;
+        *(info.add(12) as *mut u32) = 19045;
+        *(info.add(16) as *mut u32) = 2;
+    }
+    TRUE
+}
+extern "win64" fn k32_get_logical_drives() -> DWORD { 0x4 /* C: */ }
+extern "win64" fn k32_get_number_of_console_input_events(_h: HANDLE, n: *mut DWORD) -> BOOL {
+    if !n.is_null() { unsafe { *n = 0; } }
+    TRUE
+}
+extern "win64" fn k32_peek_console_input_w(_h: HANDLE, _rec: *mut u8, _len: DWORD, read: *mut DWORD) -> BOOL {
+    if !read.is_null() { unsafe { *read = 0; } }
+    TRUE
+}
+extern "win64" fn k32_set_console_output_cp(cp: UINT) -> BOOL { if cp == 0 { TRUE } else { TRUE } }
+extern "win64" fn k32_set_console_screen_buffer_size(_h: HANDLE, _size: u32) -> BOOL { TRUE }
+extern "win64" fn k32_set_console_text_attribute(_h: HANDLE, _attr: u16) -> BOOL { TRUE }
+extern "win64" fn k32_set_console_title_a(_title: LPCSTR) -> BOOL { TRUE }
+extern "win64" fn k32_set_system_time(_st: *const c_void) -> BOOL { TRUE }
+extern "win64" fn k32_unlock_file(_h: HANDLE, _off: DWORD, _hi: DWORD, _lo: DWORD, _n: DWORD) -> BOOL { TRUE }
+extern "win64" fn k32_get_volume_information_w(_root: LPCWSTR, vol: LPWSTR, vsize: DWORD, serial: *mut DWORD, maxc: *mut DWORD, flags: *mut DWORD, fs: LPWSTR, fssize: DWORD) -> BOOL {
+    if !vol.is_null() && vsize > 0 { let w: Vec<u16> = "Windulator\0".encode_utf16().collect(); let n = w.len().min(vsize as usize); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), vol, n); } }
+    if !serial.is_null() { unsafe { *serial = 0x5749_4e44; } }
+    if !maxc.is_null() { unsafe { *maxc = 255; } }
+    if !flags.is_null() { unsafe { *flags = 0x0004_0000 | 0x0002_0000 | 0x0001_0000; } }
+    if !fs.is_null() && fssize > 0 { let w: Vec<u16> = "NTFS\0".encode_utf16().collect(); let n = w.len().min(fssize as usize); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), fs, n); } }
+    TRUE
+}
+extern "win64" fn k32_get_volume_information_a(root: LPCSTR, vol: LPSTR, vsize: DWORD, serial: *mut DWORD, maxc: *mut DWORD, flags: *mut DWORD, fs: LPSTR, fssize: DWORD) -> BOOL {
+    let _ = root;
+    if !vol.is_null() && vsize > 0 { let b = b"Windulator\0"; let n = b.len().min(vsize as usize); unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), vol, n); } }
+    if !serial.is_null() { unsafe { *serial = 0x5749_4e44; } }
+    if !maxc.is_null() { unsafe { *maxc = 255; } }
+    if !flags.is_null() { unsafe { *flags = 0x0004_0000 | 0x0002_0000 | 0x0001_0000; } }
+    if !fs.is_null() && fssize > 0 { let b = b"NTFS\0"; let n = b.len().min(fssize as usize); unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), fs, n); } }
+    TRUE
+}
+extern "win64" fn k32_get_volume_name_for_volume_mount_point_a(mp: LPCSTR, name: LPSTR, len: DWORD) -> BOOL {
+    let _ = mp;
+    if name.is_null() || len < 50 { return FALSE; }
+    let b = b"\\\\?\\Volume{57494e44-0000-0000-0000-000000000001}\\\0";
+    let n = b.len().min(len as usize);
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), name, n); }
+    TRUE
+}
+extern "win64" fn k32_get_volume_path_names_for_volume_name_a(_name: LPCSTR, path: LPSTR, len: DWORD, used: *mut DWORD) -> BOOL {
+    if path.is_null() || len < 4 { return FALSE; }
+    let b = b"C:\\\0\0";
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), path, 4); }
+    if !used.is_null() { unsafe { *used = 4; } }
+    TRUE
+}
+extern "win64" fn k32_process32_first(_snap: HANDLE, entry: *mut u8) -> BOOL {
+    // PROCESSENTRY32W x64: dwSize@0, cntUsage@4, th32ProcessID@8, th32DefaultHeapID@16,
+    // th32ModuleID@24, cntThreads@28, th32ParentProcessID@32, pcPriClassBase@36,
+    // dwFlags@40, szExeFile@44 (260 wchars).
+    if entry.is_null() { return FALSE; }
+    let pid = std::process::id();
+    let mut name: Vec<u16> = "windulator.exe".encode_utf16().collect();
+    name.push(0);
+    unsafe {
+        core::ptr::write_bytes(entry, 0, 44 + 260 * 2);
+        *(entry.add(8) as *mut u32) = pid;
+        *(entry.add(28) as *mut u32) = 1;
+        *(entry.add(32) as *mut u32) = 0;
+        core::ptr::copy_nonoverlapping(name.as_ptr(), entry.add(44) as *mut u16, name.len());
+    }
+    TRUE
+}
+extern "win64" fn k32_process32_next(_snap: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
+extern "win64" fn k32_set_console_title_w(_title: LPCWSTR) -> BOOL { TRUE }
+extern "win64" fn k32_peek_console_input_a(_h: HANDLE, _rec: *mut u8, _len: DWORD, read: *mut DWORD) -> BOOL {
+    if !read.is_null() { unsafe { *read = 0; } }
+    TRUE
+}
+extern "win64" fn k32_get_volume_path_names_for_volume_name_w(_name: LPCWSTR, path: LPWSTR, len: DWORD, used: *mut DWORD) -> BOOL {
+    if path.is_null() || len < 4 { return FALSE; }
+    let b: [u16; 4] = [b'C' as u16, b':' as u16, b'\\' as u16, 0];
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), path, 4); }
+    if !used.is_null() { unsafe { *used = 4; } }
+    TRUE
+}
+
 extern "win64" fn k32_remove_directory_w(_path: LPCWSTR) -> BOOL { TRUE }
 extern "win64" fn k32_open_file_mapping_w(_access: u32, _inh: BOOL, _name: LPCWSTR) -> HANDLE { core::ptr::null_mut() }
 extern "win64" fn k32_open_event_w(_access: u32, _inh: BOOL, _name: LPCWSTR) -> HANDLE { 0x2000 as HANDLE }
@@ -1268,6 +1458,12 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("freeaddrinfo", wsa_freeaddrinfo as usize), ("htonl", wsa_htonl as usize),
         ("htons", wsa_htons as usize), ("ntohl", wsa_ntohl as usize), ("ntohs", wsa_ntohs as usize),
         ("inet_pton", wsa_inet_pton as usize),
+        ("inet_addr", wsa_inet_addr as usize),
+        ("inet_ntoa", wsa_inet_ntoa as usize),
+        ("WSASocketA", wsa_wsasocket_a as usize),
+        ("WSAAddressToStringA", wsa_address_to_string_a as usize),
+        ("getnameinfo", wsa_getnameinfo as usize),
+        ("gethostbyaddr", wsa_gethostbyaddr as usize),
     ]));
     dlls.insert("bcrypt.dll".into(), table(vec![
         ("BCryptGenRandom", bcrypt_gen_random as usize),

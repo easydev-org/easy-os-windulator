@@ -22,6 +22,13 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 pub type HWND = *mut c_void;
+/// Hook installed by kernel32 so win32k's MsgWaitForMultipleObjects can wait on
+/// kernel32 synchronization objects without a crate dependency cycle.
+pub type WaitFn = extern "win64" fn(u32, *const HWND, i32, u32) -> u32;
+pub static WAIT_FN: OnceLock<Mutex<Option<WaitFn>>> = OnceLock::new();
+pub fn set_wait_fn(f: WaitFn) {
+    if let Some(m) = WAIT_FN.get() { *m.lock().unwrap() = Some(f); } else { let _ = WAIT_FN.set(Mutex::new(Some(f))); }
+}
 pub type HDC = *mut c_void;
 type POINT = (i32, i32);
 type RECT = (i32, i32, i32, i32);
@@ -911,6 +918,28 @@ extern "win64" fn u32_draw_text_w(_dc: HDC, _text: *const u16, _len: i32, _rc: *
 extern "win64" fn u32_get_dlg_item_text_a(_dlg: HWND, _id: i64, _buf: *mut u8, _max: i32) -> i32 { 0 }
 extern "win64" fn u32_post_thread_message(_tid: u32, _msg: u32, _w: u64, _l: i64) -> i32 { 1 }
 extern "win64" fn u32_send_message_timeout_w(_hwnd: HWND, _msg: u32, _w: u64, _l: i64, _flags: u32, _timeout: u32) -> i64 { 0 }
+extern "win64" fn u32_is_iconic(hwnd: HWND) -> i32 {
+    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| if w.visible { 0 } else { 1 }).unwrap_or(0)
+}
+/// MsgWaitForMultipleObjects(dwCount, pHandles, fWaitAll, dwMilliseconds, dwWakeMask):
+/// wait on sync handles; if the queue has a message, return WAIT_OBJECT_0 + count.
+extern "win64" fn u32_msg_wait_for_multiple_objects(count: u32, handles: *const c_void, wait_all: i32, ms: u32, _wake_mask: u32) -> u32 {
+    let deadline = if ms == 0xffff_ffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)) };
+    loop {
+        {
+            let g = k().lock().unwrap();
+            if !g.queue.is_empty() { return 0x40 + count; } // WAIT_OBJECT_0 + count (message)
+        }
+        // Simple poll: check Win32 sync objects through the kernel32 wait helper
+        // is not possible from this crate (dependency direction), so use a
+        // zero-timeout wait only when no handles were given.
+        if count == 0 { return 0x102; }
+        let r = WAIT_FN.get().and_then(|m| *m.lock().unwrap()).map(|f| f(count, handles as *const HWND, wait_all, 0)).unwrap_or(0x102);
+        if r != 0x102 { return r; }
+        if let Some(d) = deadline { if std::time::Instant::now() >= d { return 0x102; } }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
 
 // ---- GDI32 ----------------------------------------------------------------
 
@@ -1425,6 +1454,8 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetDIBits", gdi_get_dib_bits as usize),
         ("SetDIBits", gdi_get_dib_bits as usize),
         ("GetWindowDC", u32_get_dc as usize),
+        ("IsIconic", u32_is_iconic as usize),
+        ("MsgWaitForMultipleObjects", u32_msg_wait_for_multiple_objects as usize),
     ])
 }
 

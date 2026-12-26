@@ -40,6 +40,22 @@ else
   echo "SKIP curl (not present)"
 fi
 
+TRURL_EXE="${TRURL_EXE:-/tmp/curl/curl-8.24.0_4-win64-mingw/bin/trurl.exe}"
+if [ -f "$TRURL_EXE" ]; then
+  tv="$("$RT" "$TRURL_EXE" --version 2>/dev/null | head -1)"
+  echo "trurl version: $tv"
+  echo "$tv" | grep -q "^trurl version 0\." || ok=0
+  tj="$("$RT" "$TRURL_EXE" 'http://Example.COM:8080/path?q=1#frag' --json 2>/dev/null)"
+  echo "trurl json: $(echo "$tj" | grep -c '"host"') host field(s)"
+  echo "$tj" | grep -q '"host": "Example.COM"' || ok=0
+  echo "$tj" | grep -q '"path": "/path"' || ok=0
+  tr="$("$RT" "$TRURL_EXE" 'https://example.com/a/b' --set host=example.org --set path=/z 2>/dev/null)"
+  echo "trurl rewrite: $tr"
+  [ "$tr" = "https://example.org/z" ] || ok=0
+else
+  echo "SKIP trurl (not present)"
+fi
+
 if [ -f "$JQ_EXE" ]; then
   echo '{"a":1,"b":[2,3]}' > /tmp/windulator_l2_in.json
   jqv="$("$RT" "$JQ_EXE" --version 2>/dev/null | head -1)"

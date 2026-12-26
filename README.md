@@ -82,7 +82,7 @@ winhttp/run.sh           PHASE_M10_WINHTTP_PASS
 com/run.sh               PHASE_M10_COM_PASS
 easyos/run.sh            SKIP (host; EASYOS_WINDESKTOP_MATRIX_PASS in pod)
 easyos/run_windinserver.sh SKIP (host; EASYOS_WINDINSERVER_PASS in pod)
-l2/run.sh                L2_APPS_PASS         curl 8.24.0, jq 1.8.2 (MSVC), BusyBox 1.39, 7-Zip 24.09 (MSVC, i/t/l/x)
+l2/run.sh                L2_APPS_PASS         curl 8.24.0, trurl 0.16.2, jq 1.8.2 (MSVC), BusyBox 1.39, 7-Zip 24.09 (MSVC, i/t/l/x)
 summary: 21 passed, 2 skipped, 0 failed   (pod: 23 passed, 0 skipped, 0 failed)
 ```
 
