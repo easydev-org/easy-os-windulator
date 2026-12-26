@@ -126,7 +126,8 @@ pub fn register_pe_tables(base: u64, size: u64) {
         let coff = e_lfanew + 4;
         let nsec = *(b.add(coff + 2) as *const u16) as usize;
         let optsz = *(b.add(coff + 16) as *const u16) as usize;
-        let secs = coff + 20 + optsz;
+        let opt = coff + 20;
+        let secs = opt + optsz;
         for i in 0..nsec {
             let o = secs + i * 40;
             let name = core::slice::from_raw_parts(b.add(o), 8);
@@ -140,6 +141,16 @@ pub fn register_pe_tables(base: u64, size: u64) {
                 }
                 return;
             }
+        }
+        // Images without a .pdata section (e.g. ReadyToRun assemblies such as
+        // System.Private.CoreLib.dll) carry their exception table in the PE
+        // optional-header data directory 3 (IMAGE_DIRECTORY_ENTRY_EXCEPTION).
+        let magic = *(b.add(opt) as *const u16);
+        let dd = if magic == 0x20b { opt + 112 } else { opt + 96 };
+        let rva = *(b.add(dd + 3 * 8) as *const u32) as u64;
+        let size_exc = *(b.add(dd + 3 * 8 + 4) as *const u32) as u64;
+        if rva != 0 && size_exc >= 12 {
+            set_table(base, (size_exc / 12) as u32, (base + rva) as *const RuntimeFunction);
         }
     }
 }
@@ -167,7 +178,7 @@ fn module_table(pc: u64) -> Option<(u64, *const RuntimeFunction, u32)> {
     }
     drop(g);
     let cbs = CALLBACKS.lock().unwrap().clone();
-    for (base, end, cb, ctx) in cbs {
+    for (base, end, cb, ctx) in cbs.iter().copied() {
         if pc >= base && pc < end {
             // Ask the runtime for the function entry covering this PC.
             let rf = unsafe { cb(pc, ctx as *mut c_void) };
@@ -340,7 +351,7 @@ pub unsafe extern "win64" fn crt_rtl_capture_context(ctx: *mut Context) {
         "pop rax",
         "mov [rcx + 0x44], eax",
         "mov dword ptr [rcx + 0x30], 0x0010000f",
-        "mov dword ptr [rcx + 0x34], 0",
+        "fxsave [rcx + 0x100]",
         "ret",
     );
 }
@@ -652,11 +663,13 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
     }
     let mut ctx: Context = core::mem::zeroed();
     ctx.context_flags = CONTEXT_FULL;
+    init_context_fp(&mut ctx);
     ctx.rip = rip_v;
     ctx.rsp = rsp_v;
     ctx.rbx = sr.rbx; ctx.rbp = sr.rbp; ctx.rsi = sr.rsi; ctx.rdi = sr.rdi;
     ctx.r12 = sr.r12; ctx.r13 = sr.r13; ctx.r14 = sr.r14; ctx.r15 = sr.r15;
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    reset_stale_consolidate(rsp_v);
     ORIG_EXC.with(|c| *c.borrow_mut() = Some((ctx, er)));
 
     // Vectored exception handlers run first (before frame-based dispatch),
@@ -772,11 +785,13 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
     }
     let mut ctx: Context = core::mem::zeroed();
     ctx.context_flags = CONTEXT_FULL;
+    init_context_fp(&mut ctx);
     ctx.rip = r[0]; ctx.rsp = r[1];
     ctx.rbx = r[2]; ctx.rbp = r[3]; ctx.rsi = r[4]; ctx.rdi = r[5];
     ctx.r12 = r[6]; ctx.r13 = r[7]; ctx.r14 = r[8]; ctx.r15 = r[9];
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
     if debug { eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x}", ctx.rip, ctx.rsp); }
+    reset_stale_consolidate(ctx.rsp);
     ORIG_EXC.with(|c| *c.borrow_mut() = Some((ctx, er)));
     // Vectored handlers first, then frame dispatch.
     {
@@ -848,6 +863,22 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
 
 /// Restore a CONTEXT and resume execution at its Rip/Rsp.  Uses a SysV-ABI asm
 /// trampoline: moves the context pointer into rdi first.
+/// Default MXCSR (0x1f80): all SSE exceptions masked, round-to-nearest.  Our
+/// RaiseException trampoline synthesizes a CONTEXT without executing stmxcsr;
+/// restoring 0 into MXCSR would unmask all FP exceptions and make benign
+/// conversions (e.g. ICU cvttps2dq) trap with #XM.
+const DEFAULT_MXCSR: u32 = 0x1f80;
+
+/// Initialize the FP/SSE save area (FXSAVE layout at CONTEXT+0x100) of a
+/// synthesized context: MXCSR default, x87 control word 0x037f, all masks set.
+unsafe fn init_context_fp(ctx: &mut Context) {
+    ctx.mx_csr = DEFAULT_MXCSR;
+    let p = (ctx as *mut Context as *mut u8).add(0x100);
+    // FXSAVE: FCW at +0, MXCSR at +24.
+    *(p as *mut u16) = 0x037f;
+    *(p.add(24) as *mut u32) = DEFAULT_MXCSR;
+}
+
 #[inline(never)]
 unsafe fn restore_context(ctx: &Context) -> ! {
     HANDLER_FRAMES.with(|h| {
@@ -859,6 +890,7 @@ unsafe fn restore_context(ctx: &Context) -> ! {
         "mov rdi, {p}",
         "mov rsp, [rdi + 0x98]",
         "push qword ptr [rdi + 0xf8]",
+        "ldmxcsr dword ptr [rdi + 0x34]",
         "mov rax, [rdi + 0x78]",
         "mov rbx, [rdi + 0x90]",
         "mov rcx, [rdi + 0x80]",
@@ -1128,6 +1160,26 @@ thread_local! {
     // the Windows dispatcher would climb back through the native helper
     // frames to the parent managed frame.
     static HANDLER_FRAMES: std::cell::RefCell<Vec<Context>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A new exception raised from outside the consolidate catch funclet (its
+/// throw-site RSP is above the target frame) is unrelated to the previous
+/// C++ consolidated unwind, so drop that stale state.
+unsafe fn reset_stale_consolidate(throw_rsp: u64) {
+    if CONSOL_ACTIVE {
+        if let Some(tc) = CONSOL_TARGET_CTX {
+            if throw_rsp > tc.rsp {
+                CONSOL_ACTIVE = false;
+                CONSOL_TARGET_CTX = None;
+                CONSOL_DEPTH = 0;
+                CONSOL_RET_ADDR = 0;
+            }
+        } else {
+            CONSOL_ACTIVE = false;
+            CONSOL_DEPTH = 0;
+            CONSOL_RET_ADDR = 0;
+        }
+    }
 }
 
 /// Return the guest frame context to resume at when the current stack walk

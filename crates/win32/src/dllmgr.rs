@@ -455,6 +455,10 @@ pub fn load_library_as_data(name: &str) -> Option<ModuleInfo> {
     };
     manager().lock().unwrap().modules.push(info.clone());
     refresh_peb_ldr();
+    // CoreCLR loads managed assemblies with LOAD_LIBRARY_AS_DATAFILE but still
+    // executes ReadyToRun native code from them (e.g. System.Private.CoreLib),
+    // so their .pdata unwind tables must be registered for SEH.
+    crate::seh::register_pe_tables(img.base, img.size as u64);
     Some(info)
 }
 
