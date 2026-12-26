@@ -1166,11 +1166,15 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x100000, -1, 0) };
         if p == !0usize as *mut u8 {
             // Already mapped (e.g. a file view or a previous commit): committing
-            // again succeeds and leaves the existing protection unchanged.
+            // again succeeds.  For executable commits make the range RWX so the
+            // loader can both fill in and execute the committed code pages.
+            if (protect & 0xff) >= 0x10 { unsafe { mprotect(req as *mut u8, sz, 7); } }
             return req as LPVOID;
         }
-        // Newly mapped at a fixed address: page permissions follow the request.
-        if host_prot != 3 { unsafe { mprotect(p, sz, host_prot); } }
+        // Newly mapped at a fixed address: executable code pages are mapped
+        // RWX (CoreCLR commits them executable and then writes code into them).
+        let hostp = if (protect & 0xff) >= 0x10 { 7 } else { host_prot };
+        if hostp != 3 { unsafe { mprotect(p, sz, hostp); } }
         p as LPVOID
     } else {
         // No flags: plain Private mapping (Windows treats 0 as MEM_COMMIT).
