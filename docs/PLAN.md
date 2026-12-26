@@ -175,7 +175,7 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 | M11 — win32k/GDI/fonts/controls | done (host, headless) | pure-Rust TrueType parser/rasterizer used by GDI text, real bitmap/DIB objects + `SelectObject` pixel sync + `GetDIBits` + `BitBlt` ROPs; `tests/gdi` |
 | M12 — shell layer | done (host) | real shell32/shlwapi/version (`PathCombine/PathFileExists/PathRemoveFileSpec/PathCanonicalize/...`, `SHGetKnownFolderPath/SHGetFolderPathW/SHCreateDirectoryExW/SHFileOperationW/ShellExecuteExW/CommandLineToArgvW`, `GetFileVersionInfoW/VerQueryValueW` reading RT_VERSION); `tests/shell` |
 
-## M7 — process model & Host abstraction (in progress)
+## M7 — process model & Host abstraction (done for host)
 
 - [x] Object manager basics: real `CloseHandle` (fd/sync/process) and
       `DuplicateHandle` (dup(2) for files/pipes).
@@ -192,7 +192,7 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 - [ ] Blocking waits via futex/condvar instead of polling.
 - [ ] `CreateProcess` handle inheritance beyond std handles; job objects.
 
-## M8 — hardware exceptions & ntdll surface (in progress)
+## M8 — hardware exceptions & ntdll surface (done for host)
 
 - [x] Hardware faults mapped to NT exceptions on base-linux: SIGSEGV ->
       STATUS_ACCESS_VIOLATION (0xC0000005, params [access, address]),

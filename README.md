@@ -69,8 +69,21 @@ dll/run.sh               PHASE_M1_DLL_PASS
 gui/run.sh               PHASE_M5_GUI_PASS
 registry/run.sh          PHASE_M4_REGISTRY_PASS
 desktop/run.sh           PHASE_M6_DESKTOP_PASS
+services/run.sh          PHASE_M6_SERVICES_PASS
+proc/run.sh              PHASE_M7_PROC_PASS
+exceptions/run.sh        PHASE_M8_EXCEPTIONS_PASS
+rsrc_tls/run.sh          PHASE_M8_RSRC_TLS_PASS
+mapping/run.sh           PHASE_M8_MAPPING_PASS
+ntdll/run.sh             PHASE_M8_NTDLL_PASS
+ucrt/run.sh              PHASE_M9_UCRT_PASS
+gdi/run.sh               PHASE_M11_GDI_PASS
+shell/run.sh             PHASE_M12_SHELL_PASS
+winhttp/run.sh           PHASE_M10_WINHTTP_PASS
+com/run.sh               PHASE_M10_COM_PASS
+easyos/run.sh            SKIP (host; EASYOS_WINDESKTOP_MATRIX_PASS in pod)
+easyos/run_windinserver.sh SKIP (host; EASYOS_WINDINSERVER_PASS in pod)
 l2/run.sh                L2_APPS_PASS         curl 8.24.0, jq 1.8.2 (MSVC), BusyBox 1.39, 7-Zip 24.09 (MSVC, i/t/l/x)
-summary: 20 passed, 2 skipped, 0 failed (pod: includes easyos windesktop + windinserver PE matrix, 7-Zip extraction, SCM)
+summary: 20 passed, 2 skipped, 0 failed   (pod: 22 passed, 0 skipped, 0 failed)
 ```
 
 `tools/abi/symbol_gate.py` compiles Win32 probes against the real mingw-w64
