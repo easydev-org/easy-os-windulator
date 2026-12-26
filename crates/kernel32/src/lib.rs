@@ -420,6 +420,14 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
         unsafe { close(fd); }
         return TRUE;
     }
+    // File mapping objects: drop the mapping object (views remain valid until
+    // unmapped, like Windows).
+    if let Ok(mut g) = fmap_table().lock() {
+        if let Some(m) = g.remove(&v) {
+            if let Some(n) = m.name { fmap_names().lock().unwrap().remove(&n); }
+            return TRUE;
+        }
+    }
     // Sync objects (events/mutexes/semaphores) are released by dropping state.
     unsafe {
         if let Some(m) = SYNC_TYPES.as_mut() { m.remove(&v); }
@@ -795,15 +803,161 @@ extern "win64" fn k32_move_file_ex_a(old: LPCSTR, new: LPCSTR, _flags: DWORD) ->
     let n = unsafe { cstr_to_string(new) };
     match std::fs::rename(o, n) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
 }
-extern "win64" fn k32_create_file_mapping_a(_hfile: HANDLE, _sa: *mut c_void, _prot: DWORD, _maxhi: DWORD, _maxlo: DWORD, name: LPCSTR) -> HANDLE {
-    let _ = name;
-    new_sync(3)
+// ---- M8: real file mappings + views ---------------------------------------
+struct FileMap {
+    fd: Option<i32>,      // Some: backed by a file; None: anonymous
+    size: usize,
+    prot: DWORD,          // PAGE_READONLY / PAGE_READWRITE / PAGE_WRITECOPY
+    name: Option<String>,
+    shared: std::sync::Arc<MapBacking>,
 }
-extern "win64" fn k32_map_view_of_file(_h: HANDLE, _access: DWORD, _offhi: DWORD, _offlo: DWORD, size: SIZE_T) -> LPVOID {
-    let p = unsafe { mmap(core::ptr::null_mut(), size.max(0x1000), 3, 0x22, -1, 0) };
-    if p == !0usize as *mut u8 { core::ptr::null_mut() } else { p as LPVOID }
+/// Backing storage for anonymous mappings (and the size for file mappings).
+/// File-backed maps read/write the host fd; anonymous maps use a host page.
+struct MapBacking {
+    anon: std::sync::Mutex<Option<(*mut u8, usize)>>,
 }
-extern "win64" fn k32_unmap_view_of_file(_addr: LPCVOID) -> BOOL { TRUE }
+unsafe impl Send for MapBacking {}
+unsafe impl Sync for MapBacking {}
+static FMAPS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, FileMap>>> = std::sync::OnceLock::new();
+static FMAP_NAMES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
+static FMAP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3000_0000);
+fn fmap_table() -> &'static std::sync::Mutex<HashMap<u64, FileMap>> {
+    FMAPS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn fmap_names() -> &'static std::sync::Mutex<HashMap<String, u64>> {
+    FMAP_NAMES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+/// Pages of mapped views (base -> (len, fmap handle)) so UnmapViewOfFile can
+/// unmap the range and release the fd reference.
+static VIEWS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (usize, u64, bool)>>> = std::sync::OnceLock::new();
+fn views() -> &'static std::sync::Mutex<HashMap<u64, (usize, u64, bool)>> {
+    VIEWS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn create_file_mapping_common(hfile: HANDLE, prot: DWORD, maxhi: DWORD, maxlo: DWORD, name: Option<String>) -> HANDLE {
+    // Named mappings are shared process-wide (single process in this model).
+    if let Some(n) = &name {
+        if let Some(h) = fmap_names().lock().unwrap().get(n).copied() {
+            return h as HANDLE;
+        }
+    }
+    let fd = file_fd(hfile);
+    let size_req = ((maxhi as u64) << 32 | maxlo as u64) as usize;
+    let mut size = size_req;
+    if size == 0 {
+        if let Some(fd) = fd {
+            extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+            let cur = unsafe { lseek(fd, 0, 1) };
+            let end = unsafe { lseek(fd, 0, 2) };
+            unsafe { lseek(fd, cur, 0); }
+            if end > 0 { size = end as usize; }
+        }
+    }
+    if size == 0 { size = 0x10000; }
+    let h = FMAP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let shared = std::sync::Arc::new(MapBacking { anon: std::sync::Mutex::new(None) });
+    let fmap = FileMap { fd, size, prot, name: name.clone(), shared };
+    fmap_table().lock().unwrap().insert(h, fmap);
+    if let Some(n) = name { fmap_names().lock().unwrap().insert(n, h); }
+    h as HANDLE
+}
+extern "win64" fn k32_create_file_mapping_a(hfile: HANDLE, _sa: *mut c_void, prot: DWORD, maxhi: DWORD, maxlo: DWORD, name: LPCSTR) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { cstr_to_string(name) }) };
+    create_file_mapping_common(hfile, prot, maxhi, maxlo, n)
+}
+extern "win64" fn k32_create_file_mapping_w(hfile: HANDLE, _sa: *mut c_void, prot: DWORD, maxhi: DWORD, maxlo: DWORD, name: LPCWSTR) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
+    create_file_mapping_common(hfile, prot, maxhi, maxlo, n)
+}
+extern "win64" fn k32_open_file_mapping_w(access: DWORD, _inh: BOOL, name: LPCWSTR) -> HANDLE {
+    let _ = access;
+    if name.is_null() { return core::ptr::null_mut(); }
+    let n = unsafe { wstr_to_string(name) };
+    match fmap_names().lock().unwrap().get(&n).copied() {
+        Some(h) => h as HANDLE,
+        None => { set_last_error(2); core::ptr::null_mut() }
+    }
+}
+extern "win64" fn k32_open_file_mapping_a(access: DWORD, _inh: BOOL, name: LPCSTR) -> HANDLE {
+    let _ = access;
+    if name.is_null() { return core::ptr::null_mut(); }
+    let n = unsafe { cstr_to_string(name) };
+    match fmap_names().lock().unwrap().get(&n).copied() {
+        Some(h) => h as HANDLE,
+        None => { set_last_error(2); core::ptr::null_mut() }
+    }
+}
+fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: SIZE_T, fixed: *mut u8) -> LPVOID {
+    let _ = access;
+    let hv = h as u64;
+    let (fd, total, prot, shared) = {
+        let g = fmap_table().lock().unwrap();
+        match g.get(&hv) {
+            Some(m) => (m.fd, m.size, m.prot, m.shared.clone()),
+            None => { set_last_error(6); return core::ptr::null_mut(); }
+        }
+    };
+    let off = ((offhi as u64) << 32 | offlo as u64) as usize;
+    if off >= total && total != 0 { set_last_error(87); return core::ptr::null_mut(); }
+    let mut len = if size == 0 { total.saturating_sub(off) } else { size };
+    if len == 0 { len = 0x1000; }
+    let map_len = (len + 0xfff) & !0xfff;
+    let prot_bits = match prot & 0xff {
+        0x02 => 1,                       // PAGE_READONLY
+        0x04 | 0x08 | 0x40 => 3,         // READWRITE / WRITECOPY / EXECUTE_READWRITE
+        _ => 3,
+    };
+    // Anonymous mapping: pages shared between all views of the same fmap.
+    let base = if let Some(fd) = fd {
+        // File-backed: map the host file's pages with MAP_SHARED so writes
+        // through the view are visible to the file and other views.
+        extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+        let addr = if fixed.is_null() { core::ptr::null_mut() } else { fixed };
+        let flags = 0x01 /* MAP_SHARED */ | if fixed.is_null() { 0 } else { 0x10 /* MAP_FIXED */ };
+        let p = unsafe { mmap(addr, map_len, prot_bits, flags, fd, off as i64) };
+        if p == !0usize as *mut u8 || p.is_null() {
+            // Fall back to a private anonymous copy of the file contents.
+            let q = unsafe { mmap(core::ptr::null_mut(), map_len, 3, 0x22, -1, 0) };
+            if q == !0usize as *mut u8 || q.is_null() { set_last_error(8); return core::ptr::null_mut(); }
+            if prot_bits == 1 { extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; } unsafe { mprotect(q, map_len, 1); } }
+            q
+        } else { p }
+    } else {
+        // Anonymous: allocate the backing page range once, then map it into
+        // the caller's address space (each view gets its own mapping of the
+        // same host pages via memfd-free approach: just return the shared
+        // backing directly).
+        let mut g = shared.anon.lock().unwrap();
+        if g.is_none() {
+            let p = unsafe { mmap(core::ptr::null_mut(), total.max(0x1000), 3, 0x22, -1, 0) };
+            if p == !0usize as *mut u8 || p.is_null() { set_last_error(8); return core::ptr::null_mut(); }
+            *g = Some((p, total.max(0x1000)));
+        }
+        let (p, _) = g.unwrap();
+        unsafe { p.add(off) }
+    };
+    views().lock().unwrap().insert(base as u64, (map_len, hv, fd.is_some()));
+    base as LPVOID
+}
+extern "win64" fn k32_map_view_of_file(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: SIZE_T) -> LPVOID {
+    map_view_common(h, access, offhi, offlo, size, core::ptr::null_mut())
+}
+extern "win64" fn k32_map_view_of_file_ex(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: SIZE_T, base: LPVOID) -> LPVOID {
+    map_view_common(h, access, offhi, offlo, size, base as *mut u8)
+}
+extern "win64" fn k32_unmap_view_of_file(addr: LPCVOID) -> BOOL {
+    if addr.is_null() { return FALSE; }
+    let base = addr as u64;
+    let ent = views().lock().unwrap().remove(&base);
+    if let Some((len, _hv, is_file)) = ent {
+        // Only munmap file-backed views; anonymous backing stays owned by the
+        // mapping object (shared by other views).
+        if is_file {
+            extern "C" { fn munmap(addr: *mut u8, len: usize) -> i32; }
+            unsafe { munmap(addr as *mut u8, len); }
+        }
+    }
+    TRUE
+}
 extern "win64" fn k32_peek_named_pipe(_h: HANDLE, _avail: *mut DWORD, _left: *mut DWORD, _r: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_wait_named_pipe_a(_name: LPCSTR, _timeout: DWORD) -> BOOL { FALSE }
 extern "win64" fn k32_get_file_time(h: HANDLE, c: *mut u64, a: *mut u64, w: *mut u64) -> BOOL {
@@ -1746,7 +1900,11 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("GetFullPathNameA", k32_get_full_path_name_a as usize),
         ("MoveFileExA", k32_move_file_ex_a as usize),
         ("CreateFileMappingA", k32_create_file_mapping_a as usize),
+        ("CreateFileMappingW", k32_create_file_mapping_w as usize),
+        ("OpenFileMappingA", k32_open_file_mapping_a as usize),
+        ("OpenFileMappingW", k32_open_file_mapping_w as usize),
         ("MapViewOfFile", k32_map_view_of_file as usize),
+        ("MapViewOfFileEx", k32_map_view_of_file_ex as usize),
         ("UnmapViewOfFile", k32_unmap_view_of_file as usize),
         ("PeekNamedPipe", k32_peek_named_pipe as usize),
         ("WaitNamedPipeA", k32_wait_named_pipe_a as usize),

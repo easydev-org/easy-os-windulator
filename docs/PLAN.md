@@ -209,4 +209,8 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 - [x] PE TLS directory (`crates/win32/src/tls.rs`): TLS image registration,
       `_tls_index`, TLS callbacks at process attach/detach and thread
       attach, per-thread TLS block at TEB+0x58 (`__declspec(thread)`).
-- [ ] CreateFileMapping/MapViewOfFile real backings, OVERLAPPED I/O.
+- [x] Real file mappings: `CreateFileMappingA/W`, `OpenFileMappingA/W`,
+      `MapViewOfFile`, `MapViewOfFileEx`, `UnmapViewOfFile` (file-backed
+      MAP_SHARED write-through, named anonymous shared mappings, pagefile
+      backing); `tests/mapping`.
+- [ ] OVERLAPPED I/O (positioned ReadFile/WriteFile, GetOverlappedResult).
