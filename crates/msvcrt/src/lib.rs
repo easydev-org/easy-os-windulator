@@ -1991,6 +1991,759 @@ static mut RAND_STATE: u32 = 1;
     match std::fs::rename(x, y) { Ok(_) => 0, Err(_) => -1 }
 }
 
+
+// ---- M9: UCRT breadth (converters, _s functions, wide strings, fs, env) -----
+
+#[inline]
+unsafe fn wcopy_out(src: &str, dst: *mut u16, cap: usize) -> usize {
+    let w: Vec<u16> = src.encode_utf16().collect();
+    let n = w.len().min(cap.saturating_sub(1));
+    if cap > 0 {
+        if n > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, n); }
+        *dst.add(n) = 0;
+    }
+    n
+}
+#[inline]
+unsafe fn ccopy_out(src: &str, dst: *mut u8, cap: usize) -> usize {
+    let b = src.as_bytes();
+    let n = b.len().min(cap.saturating_sub(1));
+    if cap > 0 {
+        if n > 0 { core::ptr::copy_nonoverlapping(b.as_ptr(), dst, n); }
+        *dst.add(n) = 0;
+    }
+    n
+}
+
+// ---- integer/float conversions --------------------------------------------
+fn parse_radix(s: &str, base: i32) -> (u64, bool, usize) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && (b[i] as char).is_ascii_whitespace() { i += 1; }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') { neg = b[i] == b'-'; i += 1; }
+    let mut radix = base as u32;
+    if radix == 0 {
+        if i + 1 < b.len() && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X') { radix = 16; i += 2; }
+        else if i < b.len() && b[i] == b'0' { radix = 8; }
+        else { radix = 10; }
+    } else if radix == 16 && i + 1 < b.len() && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X') { i += 2; }
+    if radix < 2 || radix > 36 { radix = 10; }
+    let start = i;
+    let mut val: u64 = 0;
+    while i < b.len() {
+        let c = b[i];
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u32,
+            b'a'..=b'z' => (c - b'a' + 10) as u32,
+            b'A'..=b'Z' => (c - b'A' + 10) as u32,
+            _ => break,
+        };
+        if d >= radix { break; }
+        val = val.wrapping_mul(radix as u64).wrapping_add(d as u64);
+        i += 1;
+    }
+    if i == start { return (0, false, 0); }
+    (if neg { (val as i64).wrapping_neg() as u64 } else { val }, true, i)
+}
+#[no_mangle] pub extern "win64" fn crt_strtoi64(s: *const u8, e: *mut *mut u8, base: i32) -> i64 {
+    let t = unsafe { read_cstr(s) };
+    let (v, ok, used) = parse_radix(&t, base);
+    if !e.is_null() { unsafe { *e = if ok { s.add(used) as *mut u8 } else { s as *mut u8 }; } }
+    v as i64
+}
+#[no_mangle] pub extern "win64" fn crt_strtoui64(s: *const u8, e: *mut *mut u8, base: i32) -> u64 { crt_strtoi64(s, e, base) as u64 }
+#[no_mangle] pub extern "win64" fn crt_atoi64(s: *const u8) -> i64 { crt_strtoi64(s, core::ptr::null_mut(), 10) }
+#[no_mangle] pub extern "win64" fn crt_wcstoi64(s: *const u16, e: *mut *mut u16, base: i32) -> i64 {
+    let t = wstr_to_string(s);
+    let (v, ok, used) = parse_radix(&t, base);
+    if !e.is_null() { unsafe { *e = if ok { s.add(used) as *mut u16 } else { s as *mut u16 }; } }
+    v as i64
+}
+#[no_mangle] pub extern "win64" fn crt_wcstoui64(s: *const u16, e: *mut *mut u16, base: i32) -> u64 { crt_wcstoi64(s, e, base) as u64 }
+#[no_mangle] pub extern "win64" fn crt_wtoi(s: *const u16) -> i32 { crt_wcstoi64(s, core::ptr::null_mut(), 10) as i32 }
+#[no_mangle] pub extern "win64" fn crt_wtol(s: *const u16) -> i64 { crt_wcstoi64(s, core::ptr::null_mut(), 10) }
+#[no_mangle] pub extern "win64" fn crt_wtoi64(s: *const u16) -> i64 { crt_wcstoi64(s, core::ptr::null_mut(), 10) }
+#[no_mangle] pub extern "win64" fn crt_wcstol(s: *const u16, e: *mut *mut u16, base: i32) -> i64 { crt_wcstoi64(s, e, base) }
+#[no_mangle] pub extern "win64" fn crt_wcstoul(s: *const u16, e: *mut *mut u16, base: i32) -> u64 { crt_wcstoi64(s, e, base) as u64 }
+#[no_mangle] pub extern "win64" fn crt_wcstoll(s: *const u16, e: *mut *mut u16, base: i32) -> i64 { crt_wcstoi64(s, e, base) }
+#[no_mangle] pub extern "win64" fn crt_wcstoull(s: *const u16, e: *mut *mut u16, base: i32) -> u64 { crt_wcstoi64(s, e, base) as u64 }
+#[no_mangle] pub extern "win64" fn crt_wcstod(s: *const u16, e: *mut *mut u16) -> f64 {
+    let t = wstr_to_string(s);
+    let v = t.trim().parse::<f64>().unwrap_or(0.0);
+    if !e.is_null() { unsafe { *e = s as *mut u16; } }
+    v
+}
+#[no_mangle] pub extern "win64" fn crt_wtof(s: *const u16) -> f64 { crt_wcstod(s, core::ptr::null_mut()) }
+
+fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
+    if radix < 2 || radix > 36 { return String::new(); }
+    if v == 0 { return "0".into(); }
+    let digits = if upper { b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" } else { b"0123456789abcdefghijklmnopqrstuvwxyz" };
+    let mut out = Vec::new();
+    while v > 0 { out.push(digits[(v % radix as u64) as usize]); v /= radix as u64; }
+    if neg { out.push(b'-'); }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+#[no_mangle] pub extern "win64" fn crt_itoa_s(val: i32, buf: *mut u8, size: usize, radix: i32) -> i32 {
+    let neg = val < 0 && radix == 10;
+    let s = itoa_radix((val as i64).unsigned_abs(), neg, radix as u32, false);
+    if s.len() + 1 > size { unsafe { if size > 0 { *buf = 0; } } return 34; }
+    unsafe { ccopy_out(&s, buf, size); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_itoa(val: i32, buf: *mut u8, radix: i32) -> *mut u8 {
+    let neg = val < 0 && radix == 10;
+    let s = itoa_radix((val as i64).unsigned_abs(), neg, radix as u32, false);
+    unsafe { ccopy_out(&s, buf, s.len() + 1); }
+    buf
+}
+#[no_mangle] pub extern "win64" fn crt_ltoa_s(val: i64, buf: *mut u8, size: usize, radix: i32) -> i32 {
+    let neg = val < 0 && radix == 10;
+    let s = itoa_radix(val.unsigned_abs(), neg, radix as u32, false);
+    if s.len() + 1 > size { unsafe { if size > 0 { *buf = 0; } } return 34; }
+    unsafe { ccopy_out(&s, buf, size); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_ltoa(val: i64, buf: *mut u8, radix: i32) -> *mut u8 { crt_itoa(val as i32, buf, radix) }
+#[no_mangle] pub extern "win64" fn crt_ultoa_s(val: u32, buf: *mut u8, size: usize, radix: i32) -> i32 { crt_ltoa_s(val as i64, buf, size, radix) }
+#[no_mangle] pub extern "win64" fn crt_ultoa(val: u32, buf: *mut u8, radix: i32) -> *mut u8 { crt_itoa(val as i32, buf, radix) }
+#[no_mangle] pub extern "win64" fn crt_i64toa_s(val: i64, buf: *mut u8, size: usize, radix: i32) -> i32 { crt_ltoa_s(val, buf, size, radix) }
+#[no_mangle] pub extern "win64" fn crt_i64toa(val: i64, buf: *mut u8, radix: i32) -> *mut u8 { crt_itoa(val as i32, buf, radix) }
+#[no_mangle] pub extern "win64" fn crt_ui64toa_s(val: u64, buf: *mut u8, size: usize, radix: i32) -> i32 {
+    let s = itoa_radix(val, false, radix as u32, false);
+    if s.len() + 1 > size { unsafe { if size > 0 { *buf = 0; } } return 34; }
+    unsafe { ccopy_out(&s, buf, size); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_ui64toa(val: u64, buf: *mut u8, radix: i32) -> *mut u8 {
+    let s = itoa_radix(val, false, radix as u32, false);
+    unsafe { ccopy_out(&s, buf, s.len() + 1); }
+    buf
+}
+#[no_mangle] pub extern "win64" fn crt_itow_s(val: i32, buf: *mut u16, size: usize, radix: i32) -> i32 {
+    let neg = val < 0 && radix == 10;
+    let s = itoa_radix((val as i64).unsigned_abs(), neg, radix as u32, false);
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if w.len() + 1 > size { unsafe { if size > 0 { *buf = 0; } } return 34; }
+    unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); } *buf.add(w.len()) = 0; }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_itow(val: i32, buf: *mut u16, radix: i32) -> *mut u16 {
+    let neg = val < 0 && radix == 10;
+    let s = itoa_radix((val as i64).unsigned_abs(), neg, radix as u32, false);
+    let w: Vec<u16> = s.encode_utf16().collect();
+    unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); } *buf.add(w.len()) = 0; }
+    buf
+}
+#[no_mangle] pub extern "win64" fn crt_ltow_s(val: i64, buf: *mut u16, size: usize, radix: i32) -> i32 { crt_itow_s(val as i32, buf, size, radix) }
+#[no_mangle] pub extern "win64" fn crt_ltow(val: i64, buf: *mut u16, radix: i32) -> *mut u16 { crt_itow(val as i32, buf, radix) }
+#[no_mangle] pub extern "win64" fn crt_ultow_s(val: u32, buf: *mut u16, size: usize, radix: i32) -> i32 { crt_itow_s(val as i32, buf, size, radix) }
+#[no_mangle] pub extern "win64" fn crt_ultow(val: u32, buf: *mut u16, radix: i32) -> *mut u16 { crt_itow(val as i32, buf, radix) }
+#[no_mangle] pub extern "win64" fn crt_i64tow_s(val: i64, buf: *mut u16, size: usize, radix: i32) -> i32 { crt_itow_s(val as i32, buf, size, radix) }
+#[no_mangle] pub extern "win64" fn crt_i64tow(val: i64, buf: *mut u16, radix: i32) -> *mut u16 { crt_itow(val as i32, buf, radix) }
+#[no_mangle] pub extern "win64" fn crt_ui64tow_s(val: u64, buf: *mut u16, size: usize, radix: i32) -> i32 {
+    let s = itoa_radix(val, false, radix as u32, false);
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if w.len() + 1 > size { unsafe { if size > 0 { *buf = 0; } } return 34; }
+    unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); } *buf.add(w.len()) = 0; }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_ui64tow(val: u64, buf: *mut u16, radix: i32) -> *mut u16 {
+    let s = itoa_radix(val, false, radix as u32, false);
+    let w: Vec<u16> = s.encode_utf16().collect();
+    unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); } *buf.add(w.len()) = 0; }
+    buf
+}
+
+// ---- safe string functions -------------------------------------------------
+#[no_mangle] pub extern "win64" fn crt_strcpy_s(dst: *mut u8, dsize: usize, src: *const u8) -> i32 {
+    if dst.is_null() || dsize == 0 { return 22; }
+    let s = unsafe { read_cstr(src) };
+    if s.len() + 1 > dsize { unsafe { *dst = 0; } return 34; }
+    unsafe { ccopy_out(&s, dst, dsize); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_strcat_s(dst: *mut u8, dsize: usize, src: *const u8) -> i32 {
+    if dst.is_null() || dsize == 0 { return 22; }
+    let d = unsafe { read_cstr(dst) };
+    let s = unsafe { read_cstr(src) };
+    if d.len() + s.len() + 1 > dsize { unsafe { *dst = 0; } return 34; }
+    unsafe { ccopy_out(&(d + &s), dst, dsize); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_strncat_s(dst: *mut u8, dsize: usize, src: *const u8, n: usize) -> i32 {
+    if dst.is_null() || dsize == 0 { return 22; }
+    let d = unsafe { read_cstr(dst) };
+    let s = unsafe { read_cstr(src) };
+    let take = if n == usize::MAX { s.len() } else { n.min(s.len()) };
+    if d.len() + take + 1 > dsize { unsafe { *dst = 0; } return 34; }
+    unsafe { ccopy_out(&(d + &s[..take]), dst, dsize); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_strnlen_s(s: *const u8, n: usize) -> usize {
+    if s.is_null() { return 0; }
+    unsafe { let mut i = 0usize; while i < n && *s.add(i) != 0 { i += 1; } i }
+}
+#[no_mangle] pub extern "win64" fn crt_memcpy_s(dst: *mut u8, dsize: usize, src: *const u8, n: usize) -> i32 {
+    if n > dsize { return 34; }
+    if n > 0 && (dst.is_null() || src.is_null()) { return 22; }
+    if n > 0 { unsafe { core::ptr::copy_nonoverlapping(src, dst, n); } }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_memmove_s(dst: *mut u8, dsize: usize, src: *const u8, n: usize) -> i32 {
+    if n > dsize { return 34; }
+    if n > 0 && (dst.is_null() || src.is_null()) { return 22; }
+    if n > 0 { unsafe { core::ptr::copy(src, dst, n); } }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_memset_s(dst: *mut u8, dsize: usize, val: i32, n: usize) -> i32 {
+    if n > dsize { return 34; }
+    if n > 0 && !dst.is_null() { unsafe { core::ptr::write_bytes(dst, val as u8, n); } }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wcscat_s(dst: *mut u16, dsize: usize, src: *const u16) -> i32 {
+    if dst.is_null() || dsize == 0 { return 22; }
+    let d = wstr_to_string(dst);
+    let s = wstr_to_string(src);
+    let combined = d + &s;
+    let w: Vec<u16> = combined.encode_utf16().collect();
+    if w.len() + 1 > dsize { unsafe { *dst = 0; } return 34; }
+    unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len()); } *dst.add(w.len()) = 0; }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wcsncat_s(dst: *mut u16, dsize: usize, src: *const u16, n: usize) -> i32 {
+    if dst.is_null() || dsize == 0 { return 22; }
+    let d = wstr_to_string(dst);
+    let s = wstr_to_string(src);
+    let chars: Vec<u16> = s.encode_utf16().collect();
+    let take = if n == usize::MAX { chars.len() } else { n.min(chars.len()) };
+    let tail = String::from_utf16_lossy(&chars[..take]);
+    let combined = d + &tail;
+    let w: Vec<u16> = combined.encode_utf16().collect();
+    if w.len() + 1 > dsize { unsafe { *dst = 0; } return 34; }
+    unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len()); } *dst.add(w.len()) = 0; }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wcsnlen_s(s: *const u16, n: usize) -> usize { crt_wcsnlen(s, n) }
+#[no_mangle] pub extern "win64" fn crt_wcsdup(s: *const u16) -> *mut u16 {
+    if s.is_null() { return core::ptr::null_mut(); }
+    let n = unsafe { crt_wcslen(s) } + 1;
+    let p = crt_malloc(n * 2) as *mut u16;
+    unsafe { core::ptr::copy_nonoverlapping(s, p, n); }
+    p
+}
+#[no_mangle] pub extern "win64" fn crt_wcsncpy(dst: *mut u16, src: *const u16, n: usize) -> *mut u16 {
+    unsafe {
+        let mut i = 0usize;
+        while i < n && *src.add(i) != 0 { *dst.add(i) = *src.add(i); i += 1; }
+        while i < n { *dst.add(i) = 0; i += 1; }
+    }
+    dst
+}
+#[no_mangle] pub extern "win64" fn crt_wcsncat(dst: *mut u16, src: *const u16, n: usize) -> *mut u16 {
+    unsafe {
+        let dlen = crt_wcslen(dst);
+        let mut i = 0usize;
+        while i < n && *src.add(i) != 0 { *dst.add(dlen + i) = *src.add(i); i += 1; }
+        *dst.add(dlen + i) = 0;
+    }
+    dst
+}
+#[no_mangle] pub extern "win64" fn crt_wcsnicmp(a: *const u16, b: *const u16, n: usize) -> i32 {
+    unsafe {
+        for i in 0..n {
+            let x = *a.add(i) as i32; let y = *b.add(i) as i32;
+            let lx = if x >= 65 && x <= 90 { x + 32 } else { x };
+            let ly = if y >= 65 && y <= 90 { y + 32 } else { y };
+            if lx != ly { return lx - ly; }
+            if x == 0 { return 0; }
+        }
+        0
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_memicmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    unsafe {
+        for i in 0..n {
+            let x = *a.add(i) as i32; let y = *b.add(i) as i32;
+            let lx = if x >= 65 && x <= 90 { x + 32 } else { x };
+            let ly = if y >= 65 && y <= 90 { y + 32 } else { y };
+            if lx != ly { return lx - ly; }
+        }
+        0
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_strlwr(s: *mut u8) -> *mut u8 {
+    unsafe { let mut i = 0usize; while *s.add(i) != 0 { let c = *s.add(i); if c >= b'A' && c <= b'Z' { *s.add(i) = c + 32; } i += 1; } }
+    s
+}
+#[no_mangle] pub extern "win64" fn crt_strupr(s: *mut u8) -> *mut u8 {
+    unsafe { let mut i = 0usize; while *s.add(i) != 0 { let c = *s.add(i); if c >= b'a' && c <= b'z' { *s.add(i) = c - 32; } i += 1; } }
+    s
+}
+#[no_mangle] pub extern "win64" fn crt_wcslwr(s: *mut u16) -> *mut u16 {
+    unsafe { let mut i = 0usize; while *s.add(i) != 0 { let c = *s.add(i); if c >= 65 && c <= 90 { *s.add(i) = c + 32; } i += 1; } }
+    s
+}
+#[no_mangle] pub extern "win64" fn crt_wcsupr(s: *mut u16) -> *mut u16 {
+    unsafe { let mut i = 0usize; while *s.add(i) != 0 { let c = *s.add(i); if c >= 97 && c <= 122 { *s.add(i) = c - 32; } i += 1; } }
+    s
+}
+#[no_mangle] pub extern "win64" fn crt_strrev(s: *mut u8) -> *mut u8 {
+    unsafe { let n = strlen(s); for i in 0..n / 2 { let t = *s.add(i); *s.add(i) = *s.add(n - 1 - i); *s.add(n - 1 - i) = t; } }
+    s
+}
+#[no_mangle] pub extern "win64" fn crt_wcsrev(s: *mut u16) -> *mut u16 {
+    unsafe { let n = crt_wcslen(s); for i in 0..n / 2 { let t = *s.add(i); *s.add(i) = *s.add(n - 1 - i); *s.add(n - 1 - i) = t; } }
+    s
+}
+#[no_mangle] pub extern "win64" fn crt_wcscspn(s: *const u16, rej: *const u16) -> usize {
+    unsafe { let mut i = 0usize; while *s.add(i) != 0 { let c = *s.add(i); let mut j = 0usize; while *rej.add(j) != 0 { if *rej.add(j) == c { return i; } j += 1; } i += 1; } i }
+}
+#[no_mangle] pub extern "win64" fn crt_wcsspn(s: *const u16, acc: *const u16) -> usize {
+    unsafe { let mut i = 0usize; while *s.add(i) != 0 { let c = *s.add(i); let mut j = 0usize; let mut found = false; while *acc.add(j) != 0 { if *acc.add(j) == c { found = true; break; } j += 1; } if !found { return i; } i += 1; } i }
+}
+#[no_mangle] pub extern "win64" fn crt_wcspbrk(s: *const u16, acc: *const u16) -> *const u16 {
+    unsafe { let mut i = 0usize; while *s.add(i) != 0 { let c = *s.add(i); let mut j = 0usize; while *acc.add(j) != 0 { if *acc.add(j) == c { return s.add(i); } j += 1; } i += 1; } core::ptr::null() }
+}
+#[no_mangle] pub extern "win64" fn crt_wmemcpy(d: *mut u16, s: *const u16, n: usize) -> *mut u16 { unsafe { core::ptr::copy_nonoverlapping(s, d, n); } d }
+#[no_mangle] pub extern "win64" fn crt_wmemmove(d: *mut u16, s: *const u16, n: usize) -> *mut u16 { unsafe { core::ptr::copy(s, d, n); } d }
+#[no_mangle] pub extern "win64" fn crt_wmemset(d: *mut u16, c: u16, n: usize) -> *mut u16 { unsafe { for i in 0..n { *d.add(i) = c; } } d }
+#[no_mangle] pub extern "win64" fn crt_wmemcmp(a: *const u16, b: *const u16, n: usize) -> i32 { unsafe { for i in 0..n { let x = *a.add(i); let y = *b.add(i); if x != y { return x as i32 - y as i32; } } 0 } }
+#[no_mangle] pub extern "win64" fn crt_wmemchr(s: *const u16, c: u16, n: usize) -> *const u16 { unsafe { for i in 0..n { if *s.add(i) == c { return s.add(i); } } core::ptr::null() } }
+#[no_mangle] pub extern "win64" fn crt_strcoll(a: *const u8, b: *const u8) -> i32 { crt_strcmp(a, b) }
+#[no_mangle] pub extern "win64" fn crt_strxfrm(dst: *mut u8, src: *const u8, n: usize) -> usize {
+    unsafe { let len = strlen(src); if !dst.is_null() && n > 0 { let c = len.min(n - 1); core::ptr::copy_nonoverlapping(src, dst, c); *dst.add(c) = 0; } len }
+}
+
+// ---- environment / cwd / access -------------------------------------------
+#[no_mangle] pub extern "win64" fn crt_getenv_s(out_len: *mut usize, buf: *mut u8, size: usize, name: *const u8) -> i32 {
+    let key = unsafe { read_cstr(name) };
+    match std::env::var(&key) {
+        Ok(v) => {
+            if !out_len.is_null() { unsafe { *out_len = v.len() + 1; } }
+            if buf.is_null() || size == 0 { return 0; }
+            if v.len() + 1 > size { unsafe { *buf = 0; } return 34; }
+            unsafe { ccopy_out(&v, buf, size); }
+            0
+        }
+        Err(_) => { if !out_len.is_null() { unsafe { *out_len = 0; } } if !buf.is_null() && size > 0 { unsafe { *buf = 0; } } 0 }
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_dupenv_s(out: *mut *mut u8, out_len: *mut usize, name: *const u8) -> i32 {
+    let key = unsafe { read_cstr(name) };
+    match std::env::var(&key) {
+        Ok(v) => {
+            let p = crt_malloc(v.len() + 1);
+            unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len()); *p.add(v.len()) = 0; }
+            if !out.is_null() { unsafe { *out = p; } }
+            if !out_len.is_null() { unsafe { *out_len = v.len(); } }
+            0
+        }
+        Err(_) => { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } if !out_len.is_null() { unsafe { *out_len = 0; } } 0 }
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_wgetenv_s(out_len: *mut usize, buf: *mut u16, size: usize, name: *const u16) -> i32 {
+    let key = wstr_to_string(name);
+    match std::env::var(&key) {
+        Ok(v) => {
+            if !out_len.is_null() { unsafe { *out_len = v.chars().count() + 1; } }
+            if buf.is_null() || size == 0 { return 0; }
+            let w: Vec<u16> = v.encode_utf16().collect();
+            if w.len() + 1 > size { unsafe { *buf = 0; } return 34; }
+            unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); } *buf.add(w.len()) = 0; }
+            0
+        }
+        Err(_) => { if !out_len.is_null() { unsafe { *out_len = 0; } } if !buf.is_null() && size > 0 { unsafe { *buf = 0; } } 0 }
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_wdupenv_s(out: *mut *mut u16, out_len: *mut usize, name: *const u16) -> i32 {
+    let key = wstr_to_string(name);
+    match std::env::var(&key) {
+        Ok(v) => {
+            let w: Vec<u16> = v.encode_utf16().collect();
+            let p = crt_malloc((w.len() + 1) * 2) as *mut u16;
+            unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); } *p.add(w.len()) = 0; }
+            if !out.is_null() { unsafe { *out = p; } }
+            if !out_len.is_null() { unsafe { *out_len = w.len(); } }
+            0
+        }
+        Err(_) => { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } if !out_len.is_null() { unsafe { *out_len = 0; } } 0 }
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_wgetenv(name: *const u16) -> *const u16 {
+    let key = wstr_to_string(name);
+    match std::env::var(&key) {
+        Ok(v) => {
+            let mut w: Vec<u16> = v.encode_utf16().collect();
+            w.push(0);
+            let p = w.as_ptr();
+            core::mem::forget(w);
+            p
+        }
+        Err(_) => core::ptr::null(),
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_putenv_s(name: *const u8, value: *const u8) -> i32 {
+    let k = unsafe { read_cstr(name) };
+    let v = unsafe { read_cstr(value) };
+    if v.is_empty() { std::env::remove_var(&k); } else { std::env::set_var(&k, &v); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wputenv_s(name: *const u16, value: *const u16) -> i32 {
+    let k = wstr_to_string(name);
+    let v = wstr_to_string(value);
+    if v.is_empty() { std::env::remove_var(&k); } else { std::env::set_var(&k, &v); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wputenv(s: *const u16) -> i32 {
+    let t = wstr_to_string(s);
+    if let Some((k, v)) = t.split_once('=') { std::env::set_var(k, v); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_getcwd(buf: *mut u8, max: usize) -> *mut u8 {
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
+    if buf.is_null() {
+        let p = crt_malloc(cwd.len() + 1);
+        unsafe { core::ptr::copy_nonoverlapping(cwd.as_ptr(), p, cwd.len()); *p.add(cwd.len()) = 0; }
+        return p;
+    }
+    unsafe { ccopy_out(&cwd, buf, max); }
+    buf
+}
+#[no_mangle] pub extern "win64" fn crt_wgetcwd(buf: *mut u16, max: usize) -> *mut u16 {
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
+    if buf.is_null() {
+        let w: Vec<u16> = cwd.encode_utf16().chain(Some(0)).collect();
+        let p = w.as_ptr();
+        core::mem::forget(w);
+        return p as *mut u16;
+    }
+    unsafe { wcopy_out(&cwd, buf, max); }
+    buf
+}
+#[no_mangle] pub extern "win64" fn crt_access(path: *const u8, mode: i32) -> i32 {
+    let p = win_path(&unsafe { read_cstr(path) });
+    match std::fs::metadata(&p) {
+        Ok(m) => {
+            if mode & 2 != 0 && m.permissions().readonly() { unsafe { ERRNO = 13; } return -1; }
+            0
+        }
+        Err(_) => { unsafe { ERRNO = 2; } -1 }
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_waccess(path: *const u16, mode: i32) -> i32 {
+    let s = wstr_to_string(path);
+    let mut b = s.into_bytes(); b.push(0);
+    crt_access(b.as_ptr(), mode)
+}
+#[no_mangle] pub extern "win64" fn crt_chmod(path: *const u8, mode: i32) -> i32 {
+    let p = win_path(&unsafe { read_cstr(path) });
+    match std::fs::metadata(&p) {
+        Ok(m) => {
+            let mut perm = m.permissions();
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; perm.set_mode(mode as u32 & 0o777); }
+            let _ = perm;
+            0
+        }
+        Err(_) => -1,
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_wfullpath(buf: *mut u16, path: *const u16, max: usize) -> *mut u16 {
+    let s = wstr_to_string(path);
+    let p = win_path(&s);
+    let abs = match std::fs::canonicalize(&p) {
+        Ok(c) => c.to_string_lossy().into_owned(),
+        Err(_) => if p.starts_with('/') { p } else { format!("{}/{}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| ".".into()), p) },
+    };
+    unsafe { wcopy_out(&abs, buf, max); }
+    buf
+}
+#[no_mangle] pub extern "win64" fn crt_wstat64(path: *const u16, st: *mut Stat64) -> i32 {
+    let s = wstr_to_string(path);
+    let mut b = s.into_bytes(); b.push(0);
+    crt_stat64(b.as_ptr(), st)
+}
+#[no_mangle] pub extern "win64" fn crt_stat64i32(path: *const u8, st: *mut Stat64) -> i32 { crt_stat64(path, st) }
+#[no_mangle] pub extern "win64" fn crt_fstat64i32(fd: i32, st: *mut Stat64) -> i32 { crt_fstat64(fd, st) }
+#[no_mangle] pub extern "win64" fn crt_wfindfirst64i32(spec: *const u16, out: *mut FindData64) -> isize {
+    let s = wstr_to_string(spec);
+    let mut b = s.into_bytes(); b.push(0);
+    crt_findfirst64i32(b.as_ptr(), out)
+}
+#[no_mangle] pub extern "win64" fn crt_wfindnext64i32(h: isize, out: *mut FindData64) -> i32 { crt_findnext64i32(h, out) }
+#[no_mangle] pub extern "win64" fn crt_findfirst64(spec: *const u8, out: *mut FindData64) -> isize { crt_findfirst64i32(spec, out) }
+#[no_mangle] pub extern "win64" fn crt_findnext64(h: isize, out: *mut FindData64) -> i32 { crt_findnext64i32(h, out) }
+
+// ---- errno -----------------------------------------------------------------
+#[no_mangle] pub extern "win64" fn crt_get_errno(out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = ERRNO; } } 0 }
+#[no_mangle] pub extern "win64" fn crt_set_errno(e: i32) -> i32 { unsafe { ERRNO = e; } 0 }
+#[no_mangle] pub extern "win64" fn crt_get_doserrno(out: *mut u32) -> i32 { if !out.is_null() { unsafe { *out = DOSERRNO; } } 0 }
+#[no_mangle] pub extern "win64" fn crt_set_doserrno(e: u32) -> i32 { unsafe { DOSERRNO = e; } 0 }
+
+// ---- path split/make -------------------------------------------------------
+#[no_mangle] pub extern "win64" fn crt_splitpath_s(path: *const u8, drv: *mut u8, dn: usize, dir: *mut u8, dirn: usize, fnm: *mut u8, fnmn: usize, ext: *mut u8, extn: usize) -> i32 {
+    let p = unsafe { read_cstr(path) };
+    let (d, rest) = if p.len() >= 2 && p.as_bytes()[1] == b':' { (&p[..2], &p[2..]) } else { ("", p.as_str()) };
+    let (dirp, file) = match rest.rfind(['\\', '/']) { Some(i) => (&rest[..=i], &rest[i + 1..]), None => ("", rest) };
+    let (stem, ex) = match file.rfind('.') { Some(i) => (&file[..i], &file[i..]), None => (file, "") };
+    unsafe {
+        if !drv.is_null() { ccopy_out(d, drv, dn); }
+        if !dir.is_null() { ccopy_out(dirp, dir, dirn); }
+        if !fnm.is_null() { ccopy_out(stem, fnm, fnmn); }
+        if !ext.is_null() { ccopy_out(ex, ext, extn); }
+    }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_splitpath(path: *const u8, drv: *mut u8, dir: *mut u8, fnm: *mut u8, ext: *mut u8) {
+    crt_splitpath_s(path, drv, 4, dir, 256, fnm, 256, ext, 256);
+}
+#[no_mangle] pub extern "win64" fn crt_makepath_s(buf: *mut u8, size: usize, drv: *const u8, dir: *const u8, fnm: *const u8, ext: *const u8) -> i32 {
+    let mut s = String::new();
+    unsafe { if !drv.is_null() { s.push_str(&read_cstr(drv)); } if !dir.is_null() { s.push_str(&read_cstr(dir)); } if !fnm.is_null() { s.push_str(&read_cstr(fnm)); } if !ext.is_null() { s.push_str(&read_cstr(ext)); } }
+    if s.len() + 1 > size { unsafe { if size > 0 { *buf = 0; } } return 34; }
+    unsafe { ccopy_out(&s, buf, size); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_makepath(buf: *mut u8, drv: *const u8, dir: *const u8, fnm: *const u8, ext: *const u8) { crt_makepath_s(buf, 1024, drv, dir, fnm, ext); }
+#[no_mangle] pub extern "win64" fn crt_wsplitpath_s(path: *const u16, drv: *mut u16, dn: usize, dir: *mut u16, dirn: usize, fnm: *mut u16, fnmn: usize, ext: *mut u16, extn: usize) -> i32 {
+    let p = wstr_to_string(path);
+    let mut b = p.into_bytes(); b.push(0);
+    let mut d = [0u8; 8]; let mut di = [0u8; 512]; let mut f = [0u8; 512]; let mut e = [0u8; 64];
+    crt_splitpath_s(b.as_ptr(), d.as_mut_ptr(), d.len(), di.as_mut_ptr(), di.len(), f.as_mut_ptr(), f.len(), e.as_mut_ptr(), e.len());
+    let ds = unsafe { read_cstr(d.as_ptr()) }; let dis = unsafe { read_cstr(di.as_ptr()) };
+    let fs = unsafe { read_cstr(f.as_ptr()) }; let es = unsafe { read_cstr(e.as_ptr()) };
+    unsafe {
+        if !drv.is_null() { wcopy_out(&ds, drv, dn); }
+        if !dir.is_null() { wcopy_out(&dis, dir, dirn); }
+        if !fnm.is_null() { wcopy_out(&fs, fnm, fnmn); }
+        if !ext.is_null() { wcopy_out(&es, ext, extn); }
+    }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wsplitpath(path: *const u16, drv: *mut u16, dir: *mut u16, fnm: *mut u16, ext: *mut u16) {
+    crt_wsplitpath_s(path, drv, 4, dir, 256, fnm, 256, ext, 256);
+}
+#[no_mangle] pub extern "win64" fn crt_wmakepath_s(buf: *mut u16, size: usize, drv: *const u16, dir: *const u16, fnm: *const u16, ext: *const u16) -> i32 {
+    let mut s = String::new();
+    unsafe {
+        if !drv.is_null() { s.push_str(&wstr_to_string(drv)); }
+        if !dir.is_null() { s.push_str(&wstr_to_string(dir)); }
+        if !fnm.is_null() { s.push_str(&wstr_to_string(fnm)); }
+        if !ext.is_null() { s.push_str(&wstr_to_string(ext)); }
+    }
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if w.len() + 1 > size { unsafe { if size > 0 { *buf = 0; } } return 34; }
+    unsafe { if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); } *buf.add(w.len()) = 0; }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wmakepath(buf: *mut u16, drv: *const u16, dir: *const u16, fnm: *const u16, ext: *const u16) { crt_wmakepath_s(buf, 1024, drv, dir, fnm, ext); }
+
+// ---- ctype / math / misc ---------------------------------------------------
+#[no_mangle] pub extern "win64" fn crt_islower(c: i32) -> i32 { if c >= 97 && c <= 122 { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_isprint(c: i32) -> i32 { if c >= 32 && c < 127 { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_ispunct(c: i32) -> i32 { if (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_iscntrl(c: i32) -> i32 { if (c >= 0 && c < 32) || c == 127 { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_isgraph(c: i32) -> i32 { if c > 32 && c < 127 { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_isblank(c: i32) -> i32 { if c == 32 || c == 9 { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_iswalpha(c: u32) -> i32 { char::from_u32(c).map(|ch| ch.is_alphabetic() as i32).unwrap_or(0) }
+#[no_mangle] pub extern "win64" fn crt_iswdigit(c: u32) -> i32 { if c >= 48 && c <= 57 { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_iswspace(c: u32) -> i32 { char::from_u32(c).map(|ch| ch.is_whitespace() as i32).unwrap_or(0) }
+#[no_mangle] pub extern "win64" fn crt_towlower(c: u32) -> u32 { char::from_u32(c).map(|ch| ch.to_lowercase().next().unwrap_or(ch) as u32).unwrap_or(c) }
+#[no_mangle] pub extern "win64" fn crt_towupper(c: u32) -> u32 { char::from_u32(c).map(|ch| ch.to_uppercase().next().unwrap_or(ch) as u32).unwrap_or(c) }
+#[no_mangle] pub extern "win64" fn crt_isctype(c: i32, mask: i32) -> i32 {
+    let mut r = 0;
+    if mask & 1 != 0 && crt_isupper(c) != 0 { r = 1; }
+    if mask & 2 != 0 && crt_islower(c) != 0 { r = 1; }
+    if mask & 4 != 0 && crt_isdigit(c) != 0 { r = 1; }
+    if mask & 8 != 0 && crt_isspace(c) != 0 { r = 1; }
+    r
+}
+#[no_mangle] pub extern "win64" fn crt_isnan(x: f64) -> i32 { if x.is_nan() { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_finite(x: f64) -> i32 { if x.is_finite() { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_controlfp_s(cur: *mut u32, new: u32, mask: u32) -> i32 {
+    if !cur.is_null() { unsafe { *cur = 0x9001f; } }
+    let _ = (new, mask);
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_set_abort_behavior(_flags: u32, _mask: u32) -> u32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_set_new_handler(_h: usize) -> usize { 0 }
+#[no_mangle] pub extern "win64" fn crt_query_new_handler() -> usize { 0 }
+#[no_mangle] pub extern "win64" fn crt_callnewh(_size: usize) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_invalid_parameter_noinfo() {}
+#[no_mangle] pub extern "win64" fn crt_invalid_parameter_noinfo_noreturn() -> ! { std::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_invoke_watson(_expr: *const u16, _func: *const u16, _file: *const u16, _line: u32, _reserved: usize) -> ! { std::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_crt_set_report_mode(_t: i32, _m: i32) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_crt_dbg_report(_t: i32, _rt: i32, _msg: *const u8) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_set_error_mode(_m: i32) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_get_pgmptr() -> *mut *mut u8 { core::ptr::addr_of_mut!(PGM_PTR) }
+#[no_mangle] pub extern "win64" fn crt_get_wpgmptr() -> *mut *mut u16 { core::ptr::addr_of_mut!(WPGM_PTR) }
+static mut PGM_PTR: *mut u8 = core::ptr::null_mut();
+static mut WPGM_PTR: *mut u16 = core::ptr::null_mut();
+#[no_mangle] pub extern "win64" fn crt_get_wide_winmain_command_line() -> *mut u16 { core::ptr::null_mut() }
+
+// C++ runtime helpers imported from vcruntime140 by MSVC binaries.
+#[repr(C)] pub struct StdException { pub what: *const u8, pub data: *const u8, pub name: *const u8, pub dest: *mut u8, pub dofree: bool, pub dofree_2: bool }
+#[no_mangle] pub extern "win64" fn crt_std_exception_copy(src: *const StdException, dst: *mut StdException) -> i32 {
+    if src.is_null() || dst.is_null() { return 0; }
+    unsafe {
+        let s = &*src;
+        *dst = StdException { what: s.what, data: s.data, name: s.name, dest: core::ptr::null_mut(), dofree: false, dofree_2: false };
+        if !s.data.is_null() {
+            let n = strlen(s.data) + 1;
+            let p = crt_malloc(n);
+            memcpy(p, s.data, n);
+            (*dst).data = p;
+            (*dst).dofree = true;
+        }
+        if !s.name.is_null() {
+            let n = strlen(s.name) + 1;
+            let p = crt_malloc(n);
+            memcpy(p, s.name, n);
+            (*dst).name = p;
+            (*dst).dofree_2 = true;
+        }
+    }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_std_exception_destroy(e: *mut StdException) {
+    if e.is_null() { return; }
+    unsafe {
+        if (*e).dofree && !(*e).data.is_null() { crt_free((*e).data as *mut u8); }
+        if (*e).dofree_2 && !(*e).name.is_null() { crt_free((*e).name as *mut u8); }
+        (*e).data = core::ptr::null(); (*e).name = core::ptr::null();
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_std_terminate() -> ! { std::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_current_exception() -> *mut c_void { core::ptr::null_mut() }
+#[no_mangle] pub extern "win64" fn crt_current_exception_context() -> *mut c_void { core::ptr::null_mut() }
+#[no_mangle] pub extern "win64" fn crt_uncaught_exceptions() -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_Xlength_error(_msg: *const u8) -> ! { std::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_Xout_of_range(_msg: *const u8) -> ! { std::process::abort() }
+
+// ---- stdio _s variants + wide printf --------------------------------------
+#[no_mangle] pub extern "win64" fn crt_fopen_s(out: *mut *mut c_void, name: *const u8, mode: *const u8) -> i32 {
+    let f = crt_fopen(name, mode);
+    if out.is_null() { return 22; }
+    unsafe { *out = f; }
+    if f.is_null() { 2 } else { 0 }
+}
+#[no_mangle] pub extern "win64" fn crt_wfopen_s(out: *mut *mut c_void, name: *const u16, mode: *const u16) -> i32 {
+    let n = wstr_to_string(name);
+    let m = wstr_to_string(mode);
+    let mut nb = n.into_bytes(); nb.push(0);
+    let mut mb = m.into_bytes(); mb.push(0);
+    crt_fopen_s(out, nb.as_ptr(), mb.as_ptr())
+}
+#[no_mangle] pub extern "win64" fn crt_wfreopen_s(out: *mut *mut c_void, name: *const u16, mode: *const u16, _stream: *mut c_void) -> i32 { crt_wfopen_s(out, name, mode) }
+#[no_mangle] pub extern "win64" fn crt_time32(out: *mut i32) -> i32 {
+    let t = crt_time64(core::ptr::null_mut());
+    if !out.is_null() { unsafe { *out = t as i32; } }
+    t as i32
+}
+#[no_mangle] pub extern "win64" fn crt_gmtime32_s(out: *mut Tm, t: *const i32) -> i32 {
+    if t.is_null() { return 22; }
+    let t64 = unsafe { *t } as i64;
+    crt_gmtime64_s(out, &t64)
+}
+#[no_mangle] pub extern "win64" fn crt_localtime32_s(out: *mut Tm, t: *const i32) -> i32 {
+    if t.is_null() { return 22; }
+    let t64 = unsafe { *t } as i64;
+    crt_localtime64_s(out, &t64)
+}
+#[no_mangle] pub extern "win64" fn crt_strdate_s(buf: *mut u8, size: usize) -> i32 {
+    let t = crt_time64(core::ptr::null_mut());
+    let mut tm = Tm { tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0, tm_wday: 0, tm_yday: 0, tm_isdst: 0 };
+    crt_gmtime64_s(&mut tm, &t);
+    let s = format!("{:02}/{:02}/{:02}", tm.tm_mon + 1, tm.tm_mday, (tm.tm_year + 1900) % 100);
+    unsafe { ccopy_out(&s, buf, size); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_strtime_s(buf: *mut u8, size: usize) -> i32 {
+    let t = crt_time64(core::ptr::null_mut());
+    let mut tm = Tm { tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0, tm_wday: 0, tm_yday: 0, tm_isdst: 0 };
+    crt_gmtime64_s(&mut tm, &t);
+    let s = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    unsafe { ccopy_out(&s, buf, size); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wstrdate_s(buf: *mut u16, size: usize) -> i32 {
+    let mut b = [0u8; 32];
+    crt_strdate_s(b.as_mut_ptr(), b.len());
+    let s = unsafe { read_cstr(b.as_ptr()) };
+    unsafe { wcopy_out(&s, buf, size); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wstrtime_s(buf: *mut u16, size: usize) -> i32 {
+    let mut b = [0u8; 32];
+    crt_strtime_s(b.as_mut_ptr(), b.len());
+    let s = unsafe { read_cstr(b.as_ptr()) };
+    unsafe { wcopy_out(&s, buf, size); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_open_osfhandle(osf: isize, _flags: i32) -> i32 { osf as i32 }
+
+// locale helpers
+#[no_mangle] pub extern "win64" fn crt_create_locale(_name: *const u8) -> *mut c_void { 1usize as *mut c_void }
+#[no_mangle] pub extern "win64" fn crt_free_locale(_l: *mut c_void) {}
+#[no_mangle] pub extern "win64" fn crt_get_current_locale() -> *mut c_void { 1usize as *mut c_void }
+#[no_mangle] pub extern "win64" fn crt_lock_locales() {}
+#[no_mangle] pub extern "win64" fn crt_unlock_locales() {}
+#[no_mangle] pub extern "win64" fn crt_strtod_l(s: *const u8, e: *mut *mut u8, _l: *mut c_void) -> f64 { crt_strtod(s, e) }
+#[no_mangle] pub extern "win64" fn crt_strtol_l(s: *const u8, e: *mut *mut u8, b: i32, _l: *mut c_void) -> i64 { crt_strtoi64(s, e, b) }
+#[no_mangle] pub extern "win64" fn crt_wcstod_l(s: *const u16, e: *mut *mut u16, _l: *mut c_void) -> f64 { crt_wcstod(s, e) }
+#[no_mangle] pub extern "win64" fn crt_wcstol_l(s: *const u16, e: *mut *mut u16, b: i32, _l: *mut c_void) -> i64 { crt_wcstoi64(s, e, b) }
+#[no_mangle] pub extern "win64" fn crt_stricmp_l(a: *const u8, b: *const u8, _l: *mut c_void) -> i32 { crt_stricmp(a, b) }
+#[no_mangle] pub extern "win64" fn crt_strnicmp_l(a: *const u8, b: *const u8, n: usize, _l: *mut c_void) -> i32 { crt_strnicmp(a, b, n) }
+#[no_mangle] pub extern "win64" fn crt_wcsicmp_l(a: *const u16, b: *const u16, _l: *mut c_void) -> i32 { crt_wcsicmp(a, b) }
+#[no_mangle] pub extern "win64" fn crt_wcsnicmp_l(a: *const u16, b: *const u16, n: usize, _l: *mut c_void) -> i32 { crt_wcsnicmp(a, b, n) }
+
+// Variadic _sprintf_s/_snprintf_s wrappers route through the existing Win64
+// varargs trampolines.
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".globl crt_sprintf_s",
+    "crt_sprintf_s:",
+    "mov [rsp+8], rcx",
+    "mov [rsp+16], rdx",
+    "mov [rsp+24], r8",
+    "mov [rsp+32], r9",
+    "sub rsp, 0x28",
+    "mov rcx, [rsp+0x30]",
+    "mov rdx, [rsp+0x38]",
+    "lea r8, [rsp+0x40]",
+    "call crt_sprintf_s_impl",
+    "add rsp, 0x28",
+    "ret",
+);
+extern "C" { fn crt_sprintf_s(); }
+#[no_mangle] extern "win64" fn crt_sprintf_s_impl(buf: *mut u8, fmt: *const u8, va: *const u64) -> i32 {
+    rt_snprintf(buf, usize::MAX, fmt, va)
+}
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".globl crt_snprintf_s",
+    "crt_snprintf_s:",
+    "mov [rsp+8], rcx",
+    "mov [rsp+16], rdx",
+    "mov [rsp+24], r8",
+    "mov [rsp+32], r9",
+    "sub rsp, 0x28",
+    "mov rcx, [rsp+0x30]",
+    "mov rdx, [rsp+0x38]",
+    "mov r8, [rsp+0x40]",
+    "lea r9, [rsp+0x48]",
+    "call crt_snprintf_s_impl",
+    "add rsp, 0x28",
+    "ret",
+);
+extern "C" { fn crt_snprintf_s(); }
+#[no_mangle] extern "win64" fn crt_snprintf_s_impl(buf: *mut u8, size: usize, _count: usize, fmt: *const u8, va: *const u64) -> i32 {
+    rt_snprintf(buf, size, fmt, va)
+}
+
 pub fn init() { init_locale(); ensure_args(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
@@ -2145,6 +2898,95 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("strspn", crt_strspn as usize),
         ("strpbrk", crt_strpbrk as usize),
         ("strnlen", crt_strnlen as usize),
+        // M9 UCRT breadth
+        ("_strtoi64", crt_strtoi64 as usize), ("_strtoui64", crt_strtoui64 as usize),
+        ("_atoi64", crt_atoi64 as usize), ("_wcstoi64", crt_wcstoi64 as usize),
+        ("_wcstoui64", crt_wcstoui64 as usize), ("_wtoi", crt_wtoi as usize),
+        ("_wtol", crt_wtol as usize), ("_wtoi64", crt_wtoi64 as usize),
+        ("wcstol", crt_wcstol as usize), ("wcstoul", crt_wcstoul as usize),
+        ("wcstoll", crt_wcstoll as usize), ("wcstoull", crt_wcstoull as usize),
+        ("wcstod", crt_wcstod as usize), ("_wtof", crt_wtof as usize),
+        ("_itoa_s", crt_itoa_s as usize), ("_itoa", crt_itoa as usize),
+        ("_ltoa_s", crt_ltoa_s as usize), ("_ltoa", crt_ltoa as usize),
+        ("_ultoa_s", crt_ultoa_s as usize), ("_ultoa", crt_ultoa as usize),
+        ("_i64toa_s", crt_i64toa_s as usize), ("_i64toa", crt_i64toa as usize),
+        ("_ui64toa_s", crt_ui64toa_s as usize), ("_ui64toa", crt_ui64toa as usize),
+        ("_itow_s", crt_itow_s as usize), ("_itow", crt_itow as usize),
+        ("_ltow_s", crt_ltow_s as usize), ("_ltow", crt_ltow as usize),
+        ("_ultow_s", crt_ultow_s as usize), ("_ultow", crt_ultow as usize),
+        ("_i64tow_s", crt_i64tow_s as usize), ("_i64tow", crt_i64tow as usize),
+        ("_ui64tow_s", crt_ui64tow_s as usize), ("_ui64tow", crt_ui64tow as usize),
+        ("_strcpy_s", crt_strcpy_s as usize), ("strcpy_s", crt_strcpy_s as usize),
+        ("strcat_s", crt_strcat_s as usize), ("strncat_s", crt_strncat_s as usize),
+        ("strnlen_s", crt_strnlen_s as usize), ("memcpy_s", crt_memcpy_s as usize),
+        ("memmove_s", crt_memmove_s as usize), ("memset_s", crt_memset_s as usize),
+        ("wcscat_s", crt_wcscat_s as usize), ("wcsncat_s", crt_wcsncat_s as usize),
+        ("wcsnlen_s", crt_wcsnlen_s as usize), ("_strcat_s", crt_strcat_s as usize),
+        ("_strncat_s", crt_strncat_s as usize), ("_strnlen_s", crt_strnlen_s as usize),
+        ("_memcpy_s", crt_memcpy_s as usize), ("_memmove_s", crt_memmove_s as usize),
+        ("_memset_s", crt_memset_s as usize), ("_wcscat_s", crt_wcscat_s as usize),
+        ("_wcsncat_s", crt_wcsncat_s as usize), ("_wcsnlen_s", crt_wcsnlen_s as usize),
+        ("_wcsdup", crt_wcsdup as usize), ("_wcsncpy", crt_wcsncpy as usize),
+        ("_wcsncat", crt_wcsncat as usize), ("_wcsnicmp", crt_wcsnicmp as usize),
+        ("_memicmp", crt_memicmp as usize), ("_strlwr", crt_strlwr as usize),
+        ("_strupr", crt_strupr as usize), ("_wcslwr", crt_wcslwr as usize),
+        ("_wcsupr", crt_wcsupr as usize), ("_strrev", crt_strrev as usize),
+        ("_wcsrev", crt_wcsrev as usize), ("wcscspn", crt_wcscspn as usize),
+        ("wcsspn", crt_wcsspn as usize), ("wcspbrk", crt_wcspbrk as usize),
+        ("wmemcpy", crt_wmemcpy as usize), ("wmemmove", crt_wmemmove as usize),
+        ("wmemset", crt_wmemset as usize), ("wmemcmp", crt_wmemcmp as usize),
+        ("wmemchr", crt_wmemchr as usize), ("strcoll", crt_strcoll as usize),
+        ("strxfrm", crt_strxfrm as usize),
+        ("getenv_s", crt_getenv_s as usize), ("_dupenv_s", crt_dupenv_s as usize),
+        ("_wgetenv_s", crt_wgetenv_s as usize), ("_wdupenv_s", crt_wdupenv_s as usize),
+        ("_wgetenv", crt_wgetenv as usize), ("_putenv_s", crt_putenv_s as usize),
+        ("_wputenv_s", crt_wputenv_s as usize), ("_wputenv", crt_wputenv as usize),
+        ("_getcwd", crt_getcwd as usize), ("_wgetcwd", crt_wgetcwd as usize),
+        ("_access", crt_access as usize), ("_waccess", crt_waccess as usize),
+        ("_chmod", crt_chmod as usize), ("_wfullpath", crt_wfullpath as usize),
+        ("_wstat64", crt_wstat64 as usize), ("_stat64i32", crt_stat64i32 as usize),
+        ("_fstat64i32", crt_fstat64i32 as usize),
+        ("_wfindfirst64i32", crt_wfindfirst64i32 as usize), ("_wfindnext64i32", crt_wfindnext64i32 as usize),
+        ("_findfirst64", crt_findfirst64 as usize), ("_findnext64", crt_findnext64 as usize),
+        ("_get_errno", crt_get_errno as usize), ("_set_errno", crt_set_errno as usize),
+        ("_get_doserrno", crt_get_doserrno as usize), ("_set_doserrno", crt_set_doserrno as usize),
+        ("_splitpath_s", crt_splitpath_s as usize), ("_splitpath", crt_splitpath as usize),
+        ("_makepath_s", crt_makepath_s as usize), ("_makepath", crt_makepath as usize),
+        ("_wsplitpath_s", crt_wsplitpath_s as usize), ("_wsplitpath", crt_wsplitpath as usize),
+        ("_wmakepath_s", crt_wmakepath_s as usize), ("_wmakepath", crt_wmakepath as usize),
+        ("islower", crt_islower as usize), ("isprint", crt_isprint as usize),
+        ("ispunct", crt_ispunct as usize), ("iscntrl", crt_iscntrl as usize),
+        ("isgraph", crt_isgraph as usize), ("isblank", crt_isblank as usize),
+        ("iswalpha", crt_iswalpha as usize), ("iswdigit", crt_iswdigit as usize),
+        ("iswspace", crt_iswspace as usize), ("towlower", crt_towlower as usize),
+        ("towupper", crt_towupper as usize), ("_isctype", crt_isctype as usize),
+        ("_isnan", crt_isnan as usize), ("_finite", crt_finite as usize),
+        ("_controlfp_s", crt_controlfp_s as usize), ("_set_abort_behavior", crt_set_abort_behavior as usize),
+        ("_set_new_handler", crt_set_new_handler as usize), ("_query_new_handler", crt_query_new_handler as usize),
+        ("_callnewh", crt_callnewh as usize), ("_invalid_parameter_noinfo", crt_invalid_parameter_noinfo as usize),
+        ("_invalid_parameter_noinfo_noreturn", crt_invalid_parameter_noinfo_noreturn as usize),
+        ("_invoke_watson", crt_invoke_watson as usize), ("_CrtSetReportMode", crt_crt_set_report_mode as usize),
+        ("_CrtDbgReport", crt_crt_dbg_report as usize), ("_set_error_mode", crt_set_error_mode as usize),
+        ("_get_pgmptr", crt_get_pgmptr as usize), ("_get_wpgmptr", crt_get_wpgmptr as usize),
+        ("_get_wide_winmain_command_line", crt_get_wide_winmain_command_line as usize),
+        ("__std_exception_copy", crt_std_exception_copy as usize), ("__std_exception_destroy", crt_std_exception_destroy as usize),
+        ("__std_terminate", crt_std_terminate as usize), ("__current_exception", crt_current_exception as usize),
+        ("__current_exception_context", crt_current_exception_context as usize), ("__uncaught_exceptions", crt_uncaught_exceptions as usize),
+        ("_Xlength_error", crt_Xlength_error as usize), ("_Xout_of_range", crt_Xout_of_range as usize),
+        ("_fopen_s", crt_fopen_s as usize), ("_wfopen_s", crt_wfopen_s as usize),
+        ("_wfreopen_s", crt_wfreopen_s as usize), ("_time32", crt_time32 as usize),
+        ("_gmtime32_s", crt_gmtime32_s as usize), ("_localtime32_s", crt_localtime32_s as usize),
+        ("_strdate_s", crt_strdate_s as usize), ("_strtime_s", crt_strtime_s as usize),
+        ("_wstrdate_s", crt_wstrdate_s as usize), ("_wstrtime_s", crt_wstrtime_s as usize),
+        ("_open_osfhandle", crt_open_osfhandle as usize),
+        ("_create_locale", crt_create_locale as usize), ("_free_locale", crt_free_locale as usize),
+        ("_get_current_locale", crt_get_current_locale as usize), ("_lock_locales", crt_lock_locales as usize),
+        ("_unlock_locales", crt_unlock_locales as usize), ("_strtod_l", crt_strtod_l as usize),
+        ("_strtol_l", crt_strtol_l as usize), ("_wcstod_l", crt_wcstod_l as usize),
+        ("_wcstol_l", crt_wcstol_l as usize), ("_stricmp_l", crt_stricmp_l as usize),
+        ("_strnicmp_l", crt_strnicmp_l as usize), ("_wcsicmp_l", crt_wcsicmp_l as usize),
+        ("_wcsnicmp_l", crt_wcsnicmp_l as usize),
+        ("_sprintf_s", crt_sprintf_s as usize), ("_snprintf_s", crt_snprintf_s as usize),
         ("strncpy_s", crt_strncpy_s as usize),
         ("wcscpy_s", crt_wcscpy_s as usize),
         ("wcsncpy_s", crt_wcsncpy_s as usize),

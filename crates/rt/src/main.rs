@@ -423,6 +423,9 @@ fn main() {
     let pp = build_process_parameters(img.base, &args[1..]);
     unsafe { *(teb.peb_addr as *mut u64).add(0x20 / 8) = pp; }
 
+    // Initialize the CRT locale tables (localeconv pointers) and argv/env
+    // before any guest code (including TLS callbacks) can call into the CRT.
+    windulator_msvcrt::init();
     // TLS callbacks run with DLL_PROCESS_ATTACH before the entry point.
     windulator_win32::tls::run_callbacks(1);
     // Call the PE entry point once with the Microsoft x64 ABI (as Windows does
