@@ -852,6 +852,77 @@ extern "win64" fn adv_reg_set_value_ex_w(key: usize, name: LPCWSTR, _res: u32, t
     0
 }
 extern "win64" fn adv_reg_close_key(key: usize) -> i32 { reg_keys().lock().unwrap().remove(&key); 0 }
+extern "win64" fn adv_reg_delete_value_w(key: usize, name: LPCWSTR) -> i32 {
+    let nm = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
+    let mut g = reg_keys().lock().unwrap();
+    if let Some(k) = g.get_mut(&key) {
+        if k.values.remove(&nm).is_some() { 0 } else { 2 }
+    } else { 6 }
+}
+extern "win64" fn adv_reg_delete_value_a(key: usize, name: LPCSTR) -> i32 {
+    let s = if name.is_null() { String::new() } else { unsafe { cstr(name) } };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    adv_reg_delete_value_w(key, w.as_ptr())
+}
+extern "win64" fn adv_reg_delete_key_w(root: usize, sub: LPCWSTR, _view: u32) -> i32 {
+    let path = unsafe { wstr(sub) };
+    let full = reg_full_path(root, &path);
+    reg_load();
+    let mut g = reg_keys().lock().unwrap();
+    let before = g.len();
+    g.retain(|_, k| k.path != full && !k.path.starts_with(&format!("{full}\\")));
+    if g.len() != before { 0 } else { 2 }
+}
+extern "win64" fn adv_reg_delete_key_ex_w(root: usize, sub: LPCWSTR, _view: u32, _reserved: u32) -> i32 { adv_reg_delete_key_w(root, sub, 0) }
+extern "win64" fn adv_reg_delete_key_a(root: usize, sub: LPCSTR) -> i32 {
+    let s = unsafe { cstr(sub) };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    adv_reg_delete_key_w(root, w.as_ptr(), 0)
+}
+extern "win64" fn adv_reg_enum_key_ex_w(key: usize, index: u32, name: LPWSTR, cch: *mut u32, _cls: *mut u16, _ctime: *mut u64, _reserved: *mut u32) -> i32 {
+    let full = { let g = reg_keys().lock().unwrap(); g.get(&key).map(|k| k.path.clone()).unwrap_or_default() };
+    if full.is_empty() { return 6; }
+    let prefix = format!("{full}\\");
+    let mut children: Vec<String> = {
+        let g = reg_keys().lock().unwrap();
+        g.values().filter_map(|k| {
+            if let Some(rest) = k.path.strip_prefix(&prefix) {
+                if !rest.contains('\\') { Some(rest.to_string()) } else { None }
+            } else { None }
+        }).collect()
+    };
+    children.sort();
+    children.dedup();
+    let Some(nm) = children.get(index as usize) else { return 259 /* ERROR_NO_MORE_ITEMS */; };
+    let w: Vec<u16> = nm.encode_utf16().collect();
+    let cap = if cch.is_null() { 0 } else { unsafe { *cch } } as usize;
+    if name.is_null() || cap == 0 { if !cch.is_null() { unsafe { *cch = (w.len() + 1) as u32; } } return 122; }
+    let n = w.len().min(cap - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), name, n); *name.add(n) = 0; if !cch.is_null() { *cch = n as u32; } }
+    0
+}
+extern "win64" fn adv_get_user_name_w(buf: LPWSTR, len: *mut u32) -> i32 {
+    let s = "user";
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if !len.is_null() { unsafe { *len = (w.len() + 1) as u32; } }
+    if !buf.is_null() {
+        let cap = if len.is_null() { 0 } else { unsafe { *len } } as usize;
+        if cap > w.len() { unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; } }
+    }
+    1
+}
+extern "win64" fn adv_lookup_account_name_w(_sys: LPCWSTR, name: LPCWSTR, _sid: *mut u8, _sidlen: *mut u32, _dom: LPWSTR, _domlen: *mut u32, _use: *mut u32) -> BOOL {
+    // Report the requested account name as a well-known SID (minimal).
+    let _ = name;
+    FALSE
+}
+extern "win64" fn adv_lsa_open_policy(_sys: LPCWSTR, _attrs: u32, _access: u32, out: *mut usize) -> i32 {
+    if !out.is_null() { unsafe { *out = 0x8800; } }
+    0
+}
+extern "win64" fn adv_lsa_close(_h: usize) -> i32 { 0 }
+extern "win64" fn adv_lsa_add_account_rights(_h: usize, _sid: *const c_void, _rights: *const c_void, _count: u32) -> i32 { 0 }
+
 extern "win64" fn adv_reg_query_value_w(key: usize, name: LPCWSTR, _res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
     adv_reg_query_value_ex_w(key, name, core::ptr::null_mut(), typ, data, len)
 }
@@ -925,6 +996,10 @@ fn reg_save() {
         }
     }
     let _ = std::fs::write(path, out);
+}
+fn reg_full_path(root: usize, sub: &str) -> String {
+    let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
+    if sub.is_empty() { prefix.to_string() } else { format!("{prefix}\\{sub}") }
 }
 fn reg_open_path(root: usize, sub: &str) -> usize {
     reg_load();
@@ -1151,6 +1226,23 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("Process32Next", k32_process32_next as usize),
         ("Process32FirstW", k32_process32_first as usize),
         ("Process32NextW", k32_process32_next as usize),
+        ("lstrlenW", k32_lstrlen_w as usize),
+        ("GlobalSize", k32_global_size as usize),
+        ("GetUserDefaultLangID", k32_get_user_default_lang_id as usize),
+        ("GetSystemDefaultLangID", k32_get_system_default_lang_id as usize),
+        ("SetPriorityClass", k32_set_priority_class as usize),
+        ("GetPriorityClass", k32_get_priority_class as usize),
+        ("CopyFileExW", k32_copy_file_ex_w as usize),
+        ("ExpandEnvironmentStringsW", k32_expand_environment_strings_w as usize),
+        ("FindNextChangeNotification", k32_find_next_change_notification as usize),
+        ("GetCompressedFileSizeW", k32_get_compressed_file_size_w as usize),
+        ("GetWindowsDirectoryW", k32_get_windows_directory_w as usize),
+        ("GetDriveTypeW", k32_get_drive_type_w as usize),
+        ("GlobalLock", k32_global_lock as usize),
+        ("GlobalUnlock", k32_global_unlock as usize),
+        ("FindFirstChangeNotificationW", k32_find_first_change_notification_w as usize),
+        ("FindCloseChangeNotification", k32_find_close_change_notification as usize),
+        ("UnhandledExceptionFilter", k32_unhandled_exception_filter as usize),
     ] { m.insert(n.to_string(), a as u64); }
     m
 }
@@ -1278,6 +1370,72 @@ extern "win64" fn k32_process32_first(_snap: HANDLE, entry: *mut u8) -> BOOL {
 }
 extern "win64" fn k32_process32_next(_snap: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_set_console_title_w(_title: LPCWSTR) -> BOOL { TRUE }
+extern "win64" fn k32_get_windows_directory_w(buf: LPWSTR, size: UINT) -> UINT {
+    let w: Vec<u16> = "C:\\Windows".encode_utf16().collect();
+    if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as UINT; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+    w.len() as UINT
+}
+extern "win64" fn k32_get_drive_type_w(_root: LPCWSTR) -> UINT { 3 /* DRIVE_FIXED */ }
+extern "win64" fn k32_global_lock(h: u64) -> u64 { h }
+extern "win64" fn k32_global_unlock(_h: u64) -> BOOL { TRUE }
+extern "win64" fn k32_find_first_change_notification_w(_path: LPCWSTR, _watch: BOOL, _filter: DWORD) -> HANDLE { 0x9999 as HANDLE }
+extern "win64" fn k32_find_close_change_notification(_h: HANDLE) -> BOOL { TRUE }
+extern "win64" fn k32_unhandled_exception_filter(_ep: *mut c_void) -> i32 { 0 /* EXCEPTION_CONTINUE_SEARCH */ }
+
+extern "win64" fn k32_lstrlen_w(s: LPCWSTR) -> i32 {
+    if s.is_null() { return 0; }
+    let mut n = 0i32;
+    unsafe { while *s.add(n as usize) != 0 { n += 1; } }
+    n
+}
+extern "win64" fn k32_global_size(h: u64) -> usize {
+    // HGLOBAL in this runtime is a pointer returned by HeapAlloc; size unknown,
+    // report a conservative nonzero value for GlobalSize checks.
+    if h == 0 { 0 } else { 4096 }
+}
+extern "win64" fn k32_get_user_default_lang_id() -> u16 { 0x0409 }
+extern "win64" fn k32_get_system_default_lang_id() -> u16 { 0x0409 }
+extern "win64" fn k32_set_priority_class(_proc: HANDLE, _class: u32) -> BOOL { TRUE }
+extern "win64" fn k32_get_priority_class(_proc: HANDLE) -> u32 { 0x20 /* NORMAL_PRIORITY_CLASS */ }
+extern "win64" fn k32_copy_file_ex_w(src: LPCWSTR, dst: LPCWSTR, _p: u64, _a: *mut u32, _b: *mut u32, _flags: u32, _cancel: *mut c_void, _cb: u64, _p1: *mut c_void, _p2: *mut c_void) -> BOOL {
+    let s = unsafe { wstr(src) }; let d = unsafe { wstr(dst) };
+    let hs = windulator_desktop::host_path(&s); let hd = windulator_desktop::host_path(&d);
+    let (hs, hd) = if std::path::Path::new(&hs).exists() { (hs, hd) } else { (s.replace('\\', "/"), d.replace('\\', "/")) };
+    match std::fs::copy(&hs, &hd) { Ok(_) => TRUE, Err(_) => FALSE }
+}
+extern "win64" fn k32_expand_environment_strings_w(src: LPCWSTR, dst: LPWSTR, size: DWORD) -> DWORD {
+    let s = unsafe { wstr(src) };
+    // Expand %VAR% references from the host environment.
+    let mut out = String::new();
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        if let Some(j) = after.find('%') {
+            let name = &after[..j];
+            if let Ok(v) = std::env::var(name) { out.push_str(&v); } else { out.push('%'); out.push_str(name); out.push('%'); }
+            rest = &after[j + 1..];
+        } else { out.push('%'); rest = after; }
+    }
+    out.push_str(rest);
+    let w: Vec<u16> = out.encode_utf16().collect();
+    if dst.is_null() || size == 0 { return (w.len() + 1) as DWORD; }
+    let n = w.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, n); *dst.add(n) = 0; }
+    (n + 1) as DWORD
+}
+extern "win64" fn k32_find_next_change_notification(_h: HANDLE) -> BOOL { FALSE }
+extern "win64" fn k32_get_compressed_file_size_w(path: LPCWSTR, hi: *mut DWORD) -> DWORD {
+    let s = unsafe { wstr(path) };
+    let hs = windulator_desktop::host_path(&s);
+    let hs = if std::path::Path::new(&hs).exists() { hs } else { s.replace('\\', "/") };
+    match std::fs::metadata(&hs) {
+        Ok(m) => { let sz = m.len(); if !hi.is_null() { unsafe { *hi = (sz >> 32) as DWORD; } } (sz & 0xffff_ffff) as DWORD }
+        Err(_) => 0xffff_ffff,
+    }
+}
+
 extern "win64" fn k32_peek_console_input_a(_h: HANDLE, _rec: *mut u8, _len: DWORD, read: *mut DWORD) -> BOOL {
     if !read.is_null() { unsafe { *read = 0; } }
     TRUE
@@ -1516,10 +1674,22 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("GetFileSecurityW", adv_get_file_security_w as usize),
         ("SetFileSecurityW", adv_set_file_security_w as usize),
         ("AdjustTokenPrivileges", adv_adjust_token_privileges as usize),
+        ("GetUserNameW", adv_get_user_name_w as usize),
+        ("RegDeleteValueW", adv_reg_delete_value_w as usize),
+        ("RegDeleteValueA", adv_reg_delete_value_a as usize),
+        ("RegDeleteKeyW", adv_reg_delete_key_w as usize),
+        ("RegDeleteKeyA", adv_reg_delete_key_a as usize),
+        ("RegDeleteKeyExW", adv_reg_delete_key_ex_w as usize),
+        ("RegEnumKeyExW", adv_reg_enum_key_ex_w as usize),
+        ("LookupAccountNameW", adv_lookup_account_name_w as usize),
+        ("LsaOpenPolicy", adv_lsa_open_policy as usize),
+        ("LsaClose", adv_lsa_close as usize),
+        ("LsaAddAccountRights", adv_lsa_add_account_rights as usize),
     ]);
     for (k, v) in scm::table() { adv.insert(k, v); }
     dlls.insert("advapi32.dll".into(), adv);
     dlls.insert("shell32.dll".into(), shell::shell32_table());
+    let _ = 0;
     dlls.insert("shlwapi.dll".into(), shell::shlwapi_table());
     dlls.insert("ole32.dll".into(), com::table());
     dlls.insert("version.dll".into(), shell::version_table());

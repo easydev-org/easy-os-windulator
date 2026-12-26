@@ -2985,7 +2985,20 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
     dst
 }
 
-pub fn init() { init_locale(); ensure_args(); }
+
+// ---- L2 extras: _acmdln / _purecall ---------------------------------------
+#[no_mangle] pub static mut _acmdln: *mut i8 = core::ptr::null_mut();
+#[no_mangle] pub extern "win64" fn crt_purecall() -> ! { std::process::abort() }
+pub fn sync_acmdln() {
+    unsafe {
+        if _acmdln.is_null() {
+            let line = std::env::args().skip(1).map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a }).collect::<Vec<_>>().join(" ");
+            _acmdln = leak_cstr(&line);
+        }
+    }
+}
+
+pub fn init() { init_locale(); ensure_args(); sync_acmdln(); }
 
 pub fn export_table() -> Vec<(&'static str, usize)> {
     vec![
@@ -3140,6 +3153,8 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("strpbrk", crt_strpbrk as usize),
         ("strnlen", crt_strnlen as usize),
         ("__argv", core::ptr::addr_of_mut!(__argv) as usize),
+        ("_acmdln", core::ptr::addr_of_mut!(_acmdln) as usize),
+        ("_purecall", crt_purecall as usize),
         ("_timezone", core::ptr::addr_of_mut!(_timezone) as usize),
         ("_daylight", core::ptr::addr_of_mut!(_daylight) as usize),
         ("_tzname", core::ptr::addr_of_mut!(_tzname) as usize),

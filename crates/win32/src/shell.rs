@@ -470,10 +470,10 @@ pub extern "win64" fn shell_shgetknownfolderpath(id: *const u8, _flags: u32, _to
     let dir = windulator_desktop::known_folder(name);
     let _ = std::fs::create_dir_all(&dir);
     let s = dir.to_string_lossy().replace('/', "\\");
-    let mut w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
-    let p = w.as_mut_ptr();
-    core::mem::forget(w);
-    unsafe { *path = p; }
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    let p = unsafe { crate::seh_bridge::crt_malloc(w.len() * 2) } as *mut u16;
+    if p.is_null() { return 0x8007_000Eu32 as i32; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); *path = p; }
     0
 }
 pub extern "win64" fn shell_shcreatedirectory_ex_w(_h: usize, path: *const u16, _sa: *mut c_void) -> i32 {
@@ -819,6 +819,13 @@ pub fn shell32_table() -> HashMap<String, u64> {
         ("CommandLineToArgvW", shell_command_line_to_argv_w as usize),
         ("ExtractIconW", shell_extract_icon_w as usize),
         ("SHGetFileInfoW", shell_get_file_info_w as usize),
+        ("ExtractIconExW", shell_extract_icon_ex_w as usize),
+        ("SHBrowseForFolderW", shell_browse_for_folder_w as usize),
+        ("SHChangeNotify", shell_change_notify as usize),
+        ("SHGetDesktopFolder", shell_get_desktop_folder as usize),
+        ("SHGetSpecialFolderLocation", shell_get_special_folder_location as usize),
+        ("SHGetPathFromIDListW", shell_get_path_from_id_list_w as usize),
+        ("SHGetPathFromIDListA", shell_get_path_from_id_list_w as usize),
         // shlwapi functions that mingw's shell32 import library also exports.
         ("StrStrIW", shlw_strstr_i_w as usize),
         ("StrCmpIW", shlw_str_cmp_i_w as usize),
@@ -833,10 +840,63 @@ pub fn shell32_table() -> HashMap<String, u64> {
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
-pub extern "win64" fn shell_extract_icon_w(_file: *const u16, _index: i32) -> usize { 0 }
-pub extern "win64" fn shell_get_file_info_w(_path: *const u16, _flags: u32, info: *mut u8, _cb: u32, _flags2: u32) -> usize {
-    if !info.is_null() && _cb >= 0x40 { unsafe { core::ptr::write_bytes(info, 0, _cb as usize); } }
+pub extern "win64" fn shell_extract_icon_ex_w(_file: *const u16, _index: i32, large: *mut u64, small: *mut u64, _count: *mut u32) -> u32 {
+    if !large.is_null() { unsafe { *large = 0x7001; } }
+    if !small.is_null() { unsafe { *small = 0x7002; } }
+    if !_count.is_null() { unsafe { *_count = 1; } }
+    1
+}
+pub extern "win64" fn shell_browse_for_folder_w(_bi: *mut u8) -> u64 {
+    // No interactive shell: cancel.
     0
+}
+pub extern "win64" fn shell_change_notify(_event: u32, _item1: u64, _item2: u64, _flags: u32) {}
+pub extern "win64" fn shell_get_desktop_folder(_out: *mut *mut c_void) -> i32 {
+    if !_out.is_null() { unsafe { *_out = 0x8100 as *mut c_void; } }
+    0
+}
+pub extern "win64" fn shell_get_special_folder_location(_hwnd: u64, _csidl: i32, pidl: *mut *mut c_void) -> i32 {
+    if pidl.is_null() { return 0x8007_0057u32 as i32; }
+    // Return a fake PIDL (pointer to a NUL-terminated UTF-16 path) so callers
+    // that only pass it back to SHGetPathFromIDListW succeed.
+    let dir = known_dir_windows_path(csidl_to_known(_csidl));
+    let w: Vec<u16> = dir.encode_utf16().chain(Some(0)).collect();
+    let p = unsafe { crate::seh_bridge::crt_malloc(w.len() * 2) } as *mut u16;
+    if p.is_null() { return 0x8007_000Eu32 as i32; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); *pidl = p as *mut c_void; }
+    0
+}
+pub extern "win64" fn shell_get_path_from_id_list_w(pidl: *const c_void, path: *mut u16) -> i32 {
+    if pidl.is_null() || path.is_null() { return 0; }
+    // PIDL is our fake NUL-terminated UTF-16 path.
+    let p = pidl as *const u16;
+    let mut n = 0usize;
+    unsafe { while n < 260 && *p.add(n) != 0 { n += 1; } }
+    unsafe { core::ptr::copy_nonoverlapping(p, path, n); *path.add(n) = 0; }
+    1
+}
+pub extern "win64" fn shell_extract_icon_w(_file: *const u16, _index: i32) -> usize { 0 }
+/// SHFILEINFOW x64: hIcon@0, iIcon@8, dwAttributes@12, szDisplayName@16[260],
+/// szTypeName@536[80].  Returns nonzero on success; fills attributes/name.
+pub extern "win64" fn shell_get_file_info_w(path: *const u16, flags: u32, info: *mut u8, cb: u32, _flags2: u32) -> usize {
+    if info.is_null() || cb < 0x40 { return 0; }
+    unsafe { core::ptr::write_bytes(info, 0, cb as usize); }
+    let p = unsafe { wstr(path) };
+    let host = windulator_desktop::host_path(&p);
+    let hp = if std::path::Path::new(&host).exists() { host } else { p.replace('\\', "/") };
+    let (attr, name): (u32, String) = match std::fs::metadata(&hp) {
+        Ok(m) => (if m.is_dir() { 0x10 } else { 0x80 }, p.rsplit(['\\', '/']).next().unwrap_or(&p).to_string()),
+        Err(_) => (0xffff_ffff, p.clone()),
+    };
+    unsafe {
+        *(info.add(8) as *mut i32) = 0;       // iIcon
+        *(info.add(12) as *mut u32) = attr;   // dwAttributes
+        let w: Vec<u16> = name.encode_utf16().collect();
+        let n = w.len().min(259);
+        core::ptr::copy_nonoverlapping(w.as_ptr(), info.add(16) as *mut u16, n);
+    }
+    let _ = flags;
+    1
 }
 
 pub fn shlwapi_table() -> HashMap<String, u64> {

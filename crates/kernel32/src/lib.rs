@@ -1730,14 +1730,26 @@ extern "win64" fn k32_set_file_pointer_ex(h: HANDLE, dist: i64, newpos: *mut i64
 }
 extern "win64" fn k32_get_local_time(st: *mut SYSTEMTIME) { k32_get_system_time(st); }
 extern "win64" fn k32_get_native_system_info(si: *mut u8) { k32_get_system_info(si); }
-extern "win64" fn k32_get_startup_info_a(si: *mut u8) { if !si.is_null() { unsafe { for i in 0..104 { *si.add(i) = 0; } *(si as *mut u32) = 104; } } }
+extern "win64" fn k32_get_startup_info_a(si: *mut u8) {
+    if si.is_null() { return; }
+    unsafe {
+        for i in 0..104 { *si.add(i) = 0; }
+        *(si as *mut u32) = 104;
+        *(si.add(60) as *mut u32) = 0x100 | 0x1; // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+        *(si.add(64) as *mut u16) = 1;            // wShowWindow = SW_SHOWNORMAL
+        *(si.add(80) as *mut u64) = STD_HANDLE_TAG + 0;
+        *(si.add(88) as *mut u64) = STD_HANDLE_TAG + 1;
+        *(si.add(96) as *mut u64) = STD_HANDLE_TAG + 2;
+    }
+}
 pub fn import_inherited() { import_inherited_handles(); }
 extern "win64" fn k32_get_startup_info_w(si: *mut u8) {
     if si.is_null() { return; }
     unsafe {
         for i in 0..104 { *si.add(i) = 0; }
         *(si as *mut u32) = 104;
-        *(si.add(60) as *mut u32) = 0x100; // STARTF_USESTDHANDLES
+        *(si.add(60) as *mut u32) = 0x100 | 0x1; // STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+        *(si.add(64) as *mut u16) = 1;            // wShowWindow = SW_SHOWNORMAL
         *(si.add(80) as *mut u64) = STD_HANDLE_TAG + 0;
         *(si.add(88) as *mut u64) = STD_HANDLE_TAG + 1;
         *(si.add(96) as *mut u64) = STD_HANDLE_TAG + 2;

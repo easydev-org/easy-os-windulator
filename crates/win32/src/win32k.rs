@@ -54,7 +54,13 @@ struct Window {
     dc: Option<u64>,       // backing DC for this window's client area
     children: Vec<u64>,
     destroyed: bool,
+    enabled: bool,
+    userdata: u64,
+    dlg_id: i32,
 }
+#[derive(Clone)]
+struct MenuItem { id: u32, text: String, flags: u32, submenu: u64, state: u32, ftype: u32, data: u64 }
+struct ImageList { w: i32, h: i32, count: usize, flags: u32, icons: Vec<u64> }
 #[derive(Clone)]
 struct MsgEvent { hwnd: u64, msg: u32, wparam: u64, lparam: i64, time: u64, pt: POINT }
 
@@ -90,9 +96,15 @@ struct K {
     frame: Vec<u32>,
     frame_dirty: bool,
     frame_path: Option<String>,
-    menu_items: HashMap<u64, Vec<(u32, String)>>,
+    menu_items: HashMap<u64, Vec<MenuItem>>,
     next_menu: u64,
     clipboard: String,
+    clipboard_formats: HashMap<u32, Vec<u8>>,
+    clipboard_names: HashMap<String, u32>,
+    next_clipboard_fmt: u32,
+    image_lists: HashMap<u64, ImageList>,
+    next_image_list: u64,
+    monitors: Vec<(i32, i32, i32, i32)>,
     input_script: Vec<String>,
     input_pos: usize,
     last_error: u32,
@@ -116,6 +128,9 @@ impl K {
             frame: vec![0x000000u32; (SCREEN_W * SCREEN_H) as usize], frame_dirty: false,
             frame_path: std::env::var("WINDULATOR_FRAMEBUFFER").ok(),
             menu_items: HashMap::new(), next_menu: 0x5000, clipboard: String::new(),
+            clipboard_formats: HashMap::new(), clipboard_names: HashMap::new(), next_clipboard_fmt: 0xC000,
+            image_lists: HashMap::new(), next_image_list: 0x1000,
+            monitors: vec![(0, 0, SCREEN_W, SCREEN_H)],
             input_script: Vec::new(), input_pos: 0, last_error: 0, mouse_down: false,
             bitmaps: HashMap::new(), dialog_result: 0, dialog_done: false,
         };
@@ -182,6 +197,7 @@ impl K {
         if let Some(dc_h) = dc_h {
             let (cx, cy) = (rect.0 + ox, rect.1 + oy);
             let (w, h, px) = match self.dcs.get(&dc_h) { Some(d) => (d.w, d.h, d.px.clone()), None => (0, 0, vec![]) };
+            if w <= 0 || h <= 0 { return; }
             for y in 0..h {
                 let sy = cy + y;
                 if sy < 0 || sy >= SCREEN_H { continue; }
@@ -380,10 +396,12 @@ extern "win64" fn u32_register_class_w(cls: *const u8) -> u16 {
     1
 }
 extern "win64" fn u32_register_class_w_old(cls: *const u8) -> u16 {
-    // WNDCLASSW: style(4), lpfnWndProc@8, ... lpszClassName @ 0x48 on x64
+    // WNDCLASSW x64: style@0, lpfnWndProc@8, cbClsExtra@16, cbWndExtra@20,
+    // hInstance@24, hIcon@32, hCursor@40, hbrBackground@48, lpszMenuName@56,
+    // lpszClassName@64 (0x40), hIconSm@72.
     if cls.is_null() { return 0; }
     let proc = unsafe { *(cls.add(8) as *const u64) };
-    let name_p = unsafe { *(cls.add(0x48) as *const *const u16) };
+    let name_p = unsafe { *(cls.add(0x40) as *const *const u16) };
     let name = win64_wstr(name_p).to_ascii_lowercase();
     if name.is_empty() { return 0; }
     k().lock().unwrap().classes.insert(name, Class { name: win64_wstr(name_p), proc });
@@ -420,14 +438,26 @@ fn create_window_common(
     let mut g = k().lock().unwrap();
     let proc = g.class_proc(&cls_l);
     let hwnd = g.next_hwnd; g.next_hwnd += 0x10;
+    // CW_USEDEFAULT (0x80000000) on a top-level window: pick a cascade position
+    // and default size (Windows default: 800x600-ish, cascaded by window count).
+    let (x, y, w, h) = if parent == 0 && (x == i32::MIN || y == i32::MIN) {
+        let n = g.order.len() as i32;
+        let dx = 80 + (n % 8) * 24;
+        let dy = 60 + (n % 8) * 24;
+        let ww = if w == i32::MIN || w <= 0 { 720 } else { w };
+        let hh = if h == i32::MIN || h <= 0 { 480 } else { h };
+        (dx, dy, ww, hh)
+    } else {
+        let ww = if w <= 0 || w == i32::MIN { 100 } else { w };
+        let hh = if h <= 0 || h == i32::MIN { 30 } else { h };
+        (x, y, ww, hh)
+    };
     // Child coordinates are relative to the parent's client area.
     let (ax, ay) = if parent != 0 {
         let p = g.windows.get(&parent).map(|w| (w.client.0, w.client.1)).unwrap_or((0, 0));
         (p.0 + x, p.1 + y)
     } else { (x, y) };
-    let (cw, ch) = if cls_l == "button" || cls_l == "edit" || cls_l == "static" {
-        (w.max(1), h.max(1))
-    } else { (w.max(1), h.max(1)) };
+    let (cw, ch) = (w.max(1), h.max(1));
     let (b, p, f) = g.default_pen_brush();
     let dc = g.new_dc(cw, ch, hwnd);
     if let Some(d) = g.dcs.get_mut(&dc) { d.sel_brush = b; d.sel_pen = p; d.sel_font = f; d.bk_color = 0x00ffffff; }
@@ -435,8 +465,9 @@ fn create_window_common(
         hwnd, class: cls_l.clone(), title: title.to_string(),
         rect: (ax, ay, ax + cw, ay + ch), client: (ax, ay, ax + cw, ay + ch),
         parent, visible: style & 0x1000_0000 != 0, /* WS_VISIBLE */
-        style, proc, id: (menu as u32) & 0xffff, menu,
+        style, proc, id: (menu as u32) & 0x7fff_ffff, menu,
         dc: Some(dc), children: Vec::new(), destroyed: false,
+        enabled: true, userdata: 0, dlg_id: (menu as u32 & 0xffff) as i32,
     };
     g.windows.insert(hwnd, win);
     if parent != 0 {
@@ -759,6 +790,9 @@ extern "win64" fn u32_set_window_pos(hwnd: HWND, _after: HWND, x: i32, y: i32, c
             let dw = cx - (w.rect.2 - w.rect.0); let dh = cy - (w.rect.3 - w.rect.1);
             w.rect.2 += dw; w.rect.3 += dh; w.client.2 += dw; w.client.3 += dh;
         }
+        // SWP_SHOWWINDOW (0x40) / SWP_HIDEWINDOW (0x80).
+        if flags & 0x40 != 0 { w.visible = true; }
+        if flags & 0x80 != 0 { w.visible = false; }
     }
     g.composite();
     1
@@ -866,30 +900,577 @@ extern "win64" fn u32_get_dlg_item_text_w(dlg: HWND, id: i64, buf: *mut u16, max
     if h.is_null() { return 0; }
     u32_get_window_text_w(h, buf, max)
 }
-extern "win64" fn u32_open_clipboard(_hwnd: HWND) -> i32 { 1 }
-extern "win64" fn u32_empty_clipboard() -> i32 { k().lock().unwrap().clipboard.clear(); 1 }
-extern "win64" fn u32_close_clipboard() -> i32 { 1 }
-extern "win64" fn u32_get_clipboard_data(_fmt: u32) -> u64 { 0 }
-extern "win64" fn u32_set_clipboard_data(_fmt: u32, _mem: u64) -> u64 { 0 }
-extern "win64" fn u32_open_clipboard2(_hwnd: HWND) -> i32 { 1 }
-extern "win64" fn u32_create_menu() -> u64 { let mut g = k().lock().unwrap(); let h = g.next_menu; g.next_menu += 1; g.menu_items.insert(h, Vec::new()); h }
+extern "win64" fn u32_create_menu() -> u64 {
+    let mut g = k().lock().unwrap();
+    let h = g.next_menu; g.next_menu += 1;
+    g.menu_items.insert(h, Vec::new());
+    h
+}
 extern "win64" fn u32_create_popup_menu() -> u64 { u32_create_menu() }
+fn menu_item_from_flags(flags: u32, id: u64, text: String, submenu: u64) -> MenuItem {
+    // MF_* flags: POPUP 0x10, CHECKED 0x8, GRAYED 0x1, DISABLED 0x2, CHECKED 0x8,
+    // SEPARATOR 0x800, OWNERDRAW 0x100, STRING 0x0.
+    let mut ftype = 0u32;
+    if flags & 0x10 != 0 { ftype |= 0x10; }         // MFT_OWNERDRAW-ish marker for submenu
+    if flags & 0x800 != 0 { ftype |= 0x800; }       // MFT_SEPARATOR
+    let mut state = 0u32;
+    if flags & 0x8 != 0 { state |= 0x8; }           // MFS_CHECKED
+    if flags & 0x3 != 0 { state |= 0x3; }           // MFS_GRAYED/DISABLED
+    if flags & 0x4 != 0 { state |= 0x4; }           // MFS_HILITE
+    MenuItem { id: id as u32, text, flags, submenu, state, ftype, data: 0 }
+}
 extern "win64" fn u32_append_menu_w(menu: u64, flags: u32, id: u64, item: *const u16) -> i32 {
     let s = win64_wstr(item);
     let mut g = k().lock().unwrap();
-    g.menu_items.entry(menu).or_default().push((id as u32, s));
-    let _ = flags; 1
+    let it = menu_item_from_flags(flags, id, s, 0);
+    g.menu_items.entry(menu).or_default().push(it);
+    1
 }
 extern "win64" fn u32_append_menu_a(menu: u64, flags: u32, id: u64, item: *const u8) -> i32 {
     let s = win64_cstr(item);
     let mut g = k().lock().unwrap();
-    g.menu_items.entry(menu).or_default().push((id as u32, s));
-    let _ = flags; 1
+    let it = menu_item_from_flags(flags, id, s, 0);
+    g.menu_items.entry(menu).or_default().push(it);
+    1
 }
-extern "win64" fn u32_destroy_menu(_menu: u64) -> i32 { 1 }
-extern "win64" fn u32_set_menu(hwnd: HWND, menu: u64) -> i32 { if let Some(w) = k().lock().unwrap().windows.get_mut(&(hwnd as u64)) { w.menu = menu; } 1 }
-extern "win64" fn u32_get_menu(hwnd: HWND) -> u64 { k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.menu).unwrap_or(0) }
+extern "win64" fn u32_insert_menu_w(menu: u64, pos: u32, flags: u32, id: u64, item: *const u16) -> i32 {
+    let s = win64_wstr(item);
+    let mut g = k().lock().unwrap();
+    let it = menu_item_from_flags(flags, id, s, 0);
+    let v = g.menu_items.entry(menu).or_default();
+    let i = (pos as usize).min(v.len());
+    v.insert(i, it);
+    1
+}
+extern "win64" fn u32_insert_menu_a(menu: u64, pos: u32, flags: u32, id: u64, item: *const u8) -> i32 {
+    let s = win64_cstr(item);
+    let mut g = k().lock().unwrap();
+    let it = menu_item_from_flags(flags, id, s, 0);
+    let v = g.menu_items.entry(menu).or_default();
+    let i = (pos as usize).min(v.len());
+    v.insert(i, it);
+    1
+}
+extern "win64" fn u32_append_menu_item_w(menu: u64, flags: u32, id: u64, item: *const u16) -> i32 { u32_append_menu_w(menu, flags, id, item) }
+extern "win64" fn u32_destroy_menu(menu: u64) -> i32 { k().lock().unwrap().menu_items.remove(&menu); 1 }
+extern "win64" fn u32_set_menu(hwnd: HWND, menu: u64) -> i32 {
+    if let Some(w) = k().lock().unwrap().windows.get_mut(&(hwnd as u64)) { w.menu = menu; }
+    1
+}
+extern "win64" fn u32_get_menu(hwnd: HWND) -> u64 {
+    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.menu).unwrap_or(0)
+}
+extern "win64" fn u32_get_system_menu(hwnd: HWND, _revert: i32) -> u64 { u32_get_menu(hwnd) }
+extern "win64" fn u32_get_sub_menu(menu: u64, pos: i32) -> u64 {
+    k().lock().unwrap().menu_items.get(&menu).and_then(|v| v.get(pos.max(0) as usize)).map(|m| m.submenu).unwrap_or(0)
+}
+extern "win64" fn u32_track_popup_menu_ex(menu: u64, flags: u32, x: i32, y: i32, hwnd: HWND, rc: *const c_void) -> i32 {
+    u32_track_popup_menu(menu, flags, x, y, hwnd, rc)
+}
+extern "win64" fn u32_call_window_proc_w(prev: u64, hwnd: HWND, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    if prev == 0 { return def_window_proc_inner(hwnd as u64, msg, wparam, lparam); }
+    let f: extern "win64" fn(u64, u32, u64, i64) -> i64 = unsafe { core::mem::transmute(prev) };
+    f(hwnd as u64, msg, wparam, lparam)
+}
+extern "win64" fn u32_call_window_proc_a(prev: u64, hwnd: HWND, msg: u32, wparam: u64, lparam: i64) -> i64 { u32_call_window_proc_w(prev, hwnd, msg, wparam, lparam) }
+extern "win64" fn u32_get_class_info_w(_inst: u64, name: *const u16, wc: *mut u8) -> i32 {
+    if wc.is_null() { return 0; }
+    let cls = win64_wstr(name).to_ascii_lowercase();
+    let g = k().lock().unwrap();
+    let Some(c) = g.classes.get(&cls) else { return 0; };
+    unsafe {
+        // WNDCLASSW x64: style@0, lpfnWndProc@8, cbClsExtra@16, cbWndExtra@20,
+        // hInstance@24, hIcon@32, hCursor@40, hbrBackground@48, lpszMenuName@56,
+        // lpszClassName@64.
+        *(wc.add(8) as *mut u64) = c.proc;
+    }
+    1
+}
+extern "win64" fn u32_get_capture() -> HWND { k().lock().unwrap().capture as HWND }
+extern "win64" fn u32_get_key_state(vk: i32) -> i16 {
+    let _ = vk;
+    0
+}
+extern "win64" fn u32_is_zoomed(hwnd: HWND) -> i32 {
+    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| (w.style & 0x0100_0000 != 0) as i32).unwrap_or(0)
+}
+extern "win64" fn u32_load_accelerators_w(_inst: u64, _name: *const u16) -> u64 {
+    0x9001
+}
+extern "win64" fn u32_send_dlg_item_message_w(dlg: HWND, id: i64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    let h = u32_get_dlg_item(dlg, id);
+    if h.is_null() { return 0; }
+    send_message_inner(h as u64, msg, wparam, lparam)
+}
+extern "win64" fn u32_send_dlg_item_message_a(dlg: HWND, id: i64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    u32_send_dlg_item_message_w(dlg, id, msg, wparam, lparam)
+}
+extern "win64" fn u32_check_dlg_button(dlg: HWND, id: i64, check: i32) -> i32 {
+    let h = u32_get_dlg_item(dlg, id);
+    if h.is_null() { return 0; }
+    let mut g = k().lock().unwrap();
+    if let Some(w) = g.windows.get_mut(&(h as u64)) { w.userdata = if check != 0 { 1 } else { 0 }; }
+    1
+}
+extern "win64" fn u32_is_dlg_button_checked(dlg: HWND, id: i64) -> i32 {
+    let h = u32_get_dlg_item(dlg, id);
+    if h.is_null() { return 0; }
+    let g = k().lock().unwrap();
+    g.windows.get(&(h as u64)).map(|w| if w.userdata != 0 { 1 } else { 0 }).unwrap_or(0)
+}
+extern "win64" fn u32_check_radio_button(dlg: HWND, first: i64, last: i64, check: i64) -> i32 {
+    for id in first..=last {
+        let h = u32_get_dlg_item(dlg, id);
+        if h.is_null() { continue; }
+        let mut g = k().lock().unwrap();
+        if let Some(w) = g.windows.get_mut(&(h as u64)) { w.userdata = if id == check { 1 } else { 0 }; }
+    }
+    1
+}
+/// WINDOWPLACEMENT (x64): length@0, flags@4, showCmd@8, ptMinPosition@12,
+/// ptMaxPosition@20, rcNormalPosition@28.
+extern "win64" fn u32_get_window_placement(hwnd: HWND, wp: *mut u8) -> i32 {
+    if wp.is_null() { return 0; }
+    let g = k().lock().unwrap();
+    let Some(w) = g.windows.get(&(hwnd as u64)) else { return 0; };
+    unsafe {
+        // showCmd: SW_SHOWNORMAL (1) when visible, SW_HIDE (0) otherwise.
+        *(wp.add(8) as *mut u32) = if w.visible { 1 } else { 0 };
+        *(wp.add(12) as *mut i32) = w.rect.0; *(wp.add(16) as *mut i32) = w.rect.1;
+        *(wp.add(20) as *mut i32) = w.rect.0; *(wp.add(24) as *mut i32) = w.rect.1;
+        *(wp.add(28) as *mut i32) = w.rect.0; *(wp.add(32) as *mut i32) = w.rect.1;
+        *(wp.add(36) as *mut i32) = w.rect.2; *(wp.add(40) as *mut i32) = w.rect.3;
+    }
+    1
+}
+extern "win64" fn u32_set_window_placement(hwnd: HWND, wp: *const u8) -> i32 {
+    if wp.is_null() { return 0; }
+    let (show_cmd, l, t, r, b) = unsafe { (
+        *(wp.add(8) as *const u32),
+        *(wp.add(28) as *const i32), *(wp.add(32) as *const i32),
+        *(wp.add(36) as *const i32), *(wp.add(40) as *const i32)) };
+    // showCmd: SW_HIDE=0, SW_SHOWNORMAL=1, SW_SHOWMINIMIZED=2, SW_SHOWMAXIMIZED=3.
+    let flags = if show_cmd == 0 { 0x80 } else { 0x40 };
+    u32_set_window_pos(hwnd, core::ptr::null_mut(), l, t, r - l, b - t, flags);
+    if show_cmd != 0 {
+        let mut g = k().lock().unwrap();
+        if let Some(w) = g.windows.get_mut(&(hwnd as u64)) { w.visible = true; }
+        g.composite();
+    }
+    1
+}
+
+extern "win64" fn u32_get_menu_item_count(menu: u64) -> i32 {
+    k().lock().unwrap().menu_items.get(&menu).map(|v| v.len() as i32).unwrap_or(-1)
+}
+/// MENUITEMINFOW x64 layout (80 bytes):
+/// cbSize@0, fMask@4, fType@8, fState@12, wID@16, hSubMenu@24,
+/// hbmpChecked@32, hbmpUnchecked@40, dwItemData@48, dwTypeData@56, cch@64, hbmpItem@72.
+const MIIM_STATE: u32 = 0x1;
+const MIIM_ID: u32 = 0x2;
+const MIIM_SUBMENU: u32 = 0x4;
+const MIIM_CHECKMARKS: u32 = 0x8;
+const MIIM_TYPE: u32 = 0x10;
+const MIIM_DATA: u32 = 0x20;
+const MIIM_STRING: u32 = 0x40;
+const MIIM_BITMAP: u32 = 0x80;
+const MIIM_FTYPE: u32 = 0x100;
+extern "win64" fn u32_get_menu_item_info_w(menu: u64, item: u32, bypos: i32, mii: *mut u8) -> i32 {
+    if mii.is_null() { return 0; }
+    let g = k().lock().unwrap();
+    let Some(items) = g.menu_items.get(&menu) else { return 0; };
+    let idx = if bypos != 0 { item as usize } else { items.iter().position(|m| m.id == item).unwrap_or(usize::MAX) };
+    let Some(m) = items.get(idx) else { return 0; };
+    unsafe {
+        let p = mii;
+        let mask = *(p as *const u32).add(1);
+        if mask & MIIM_FTYPE != 0 { *(p.add(8) as *mut u32) = m.ftype; }
+        if mask & MIIM_TYPE != 0 {
+            let ty = *(p.add(8) as *const u32);
+            // MIIM_TYPE with MFT_STRING requests the text.
+            if ty & 0x10 == 0 && ty & 0x800 == 0 {
+                let buf = *(p.add(56) as *const *mut u16);
+                let cch = *(p.add(64) as *const u32) as usize;
+                let w: Vec<u16> = m.text.encode_utf16().collect();
+                if !buf.is_null() && cch > 0 {
+                    let n = w.len().min(cch - 1);
+                    core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n);
+                    *buf.add(n) = 0;
+                }
+                *(p.add(64) as *mut u32) = w.len() as u32;
+            }
+        }
+        if mask & MIIM_STRING != 0 {
+            let buf = *(p.add(56) as *const *mut u16);
+            let cch = *(p.add(64) as *const u32) as usize;
+            let w: Vec<u16> = m.text.encode_utf16().collect();
+            if !buf.is_null() && cch > 0 {
+                let n = w.len().min(cch - 1);
+                core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n);
+                *buf.add(n) = 0;
+            }
+            *(p.add(64) as *mut u32) = w.len() as u32;
+        }
+        if mask & MIIM_STATE != 0 { *(p.add(12) as *mut u32) = m.state; }
+        if mask & MIIM_ID != 0 { *(p.add(16) as *mut u32) = m.id; }
+        if mask & MIIM_SUBMENU != 0 { *(p.add(24) as *mut u64) = m.submenu; }
+        if mask & MIIM_DATA != 0 { *(p.add(48) as *mut u64) = m.data; }
+    }
+    1
+}
+extern "win64" fn u32_set_menu_item_info_w(menu: u64, item: u32, bypos: i32, mii: *mut u8) -> i32 {
+    if mii.is_null() { return 0; }
+    let mut g = k().lock().unwrap();
+    let Some(items) = g.menu_items.get_mut(&menu) else { return 0; };
+    let idx = if bypos != 0 { item as usize } else { items.iter().position(|m| m.id == item).unwrap_or(usize::MAX) };
+    let Some(m) = items.get_mut(idx) else { return 0; };
+    unsafe {
+        let p = mii;
+        let mask = *(p as *const u32).add(1);
+        if mask & MIIM_FTYPE != 0 { m.ftype = *(p.add(8) as *const u32); }
+        if mask & MIIM_STATE != 0 { m.state = *(p.add(12) as *const u32); }
+        if mask & MIIM_ID != 0 { m.id = *(p.add(16) as *const u32); }
+        if mask & MIIM_SUBMENU != 0 { m.submenu = *(p.add(24) as *const u64); }
+        if mask & MIIM_DATA != 0 { m.data = *(p.add(48) as *const u64); }
+        if mask & (MIIM_STRING | MIIM_TYPE) != 0 {
+            let buf = *(p.add(56) as *const *const u16);
+            if !buf.is_null() {
+                let cch = *(p.add(64) as *const u32) as usize;
+                if cch > 0 {
+                    let sl = core::slice::from_raw_parts(buf, cch.min(1024));
+                    let end = sl.iter().position(|&c| c == 0).unwrap_or(sl.len());
+                    m.text = String::from_utf16_lossy(&sl[..end]);
+                }
+            }
+        }
+    }
+    1
+}
+extern "win64" fn u32_insert_menu_item_w(menu: u64, item: u32, bypos: i32, mii: *mut u8) -> i32 {
+    if mii.is_null() { return 0; }
+    let mut g = k().lock().unwrap();
+    let it = unsafe {
+        let p = mii;
+        let mask = *(p as *const u32).add(1);
+        let ftype = if mask & (MIIM_FTYPE | MIIM_TYPE) != 0 { *(p.add(8) as *const u32) } else { 0 };
+        let state = if mask & MIIM_STATE != 0 { *(p.add(12) as *const u32) } else { 0 };
+        let id = if mask & MIIM_ID != 0 { *(p.add(16) as *const u32) } else { 0 };
+        let sub = if mask & MIIM_SUBMENU != 0 { *(p.add(24) as *const u64) } else { 0 };
+        let data = if mask & MIIM_DATA != 0 { *(p.add(48) as *const u64) } else { 0 };
+        let mut text = String::new();
+        if mask & (MIIM_STRING | MIIM_TYPE) != 0 {
+            let buf = *(p.add(56) as *const *const u16);
+            if !buf.is_null() {
+                let cch = *(p.add(64) as *const u32) as usize;
+                if cch > 0 {
+                    let sl = core::slice::from_raw_parts(buf, cch.min(1024));
+                    let end = sl.iter().position(|&c| c == 0).unwrap_or(sl.len());
+                    text = String::from_utf16_lossy(&sl[..end]);
+                } else {
+                    let mut n = 0usize;
+                    while n < 1024 && *buf.add(n) != 0 { n += 1; }
+                    text = String::from_utf16_lossy(core::slice::from_raw_parts(buf, n));
+                }
+            }
+        }
+        MenuItem { id, text, flags: 0, submenu: sub, state, ftype, data }
+    };
+    let v = g.menu_items.entry(menu).or_default();
+    let pos = if bypos != 0 { (item as usize).min(v.len()) } else {
+        // Insert before the item with this command id (or append).
+        v.iter().position(|m| m.id == item).unwrap_or(v.len())
+    };
+    v.insert(pos, it);
+    1
+}
+extern "win64" fn u32_enable_menu_item(menu: u64, id: u32, enable: u32) -> u32 {
+    let mut g = k().lock().unwrap();
+    let Some(items) = g.menu_items.get_mut(&menu) else { return 0xffff_ffff; };
+    let mut prev = 0xffff_ffffu32;
+    for m in items.iter_mut() {
+        if m.id == id {
+            prev = m.state;
+            // MF_ENABLED=0, MF_GRAYED=1, MF_DISABLED=2
+            m.state = (m.state & !0x3) | (enable & 0x3);
+        }
+    }
+    prev
+}
+extern "win64" fn u32_check_menu_item(menu: u64, id: u32, check: u32) -> u32 {
+    let mut g = k().lock().unwrap();
+    let Some(items) = g.menu_items.get_mut(&menu) else { return 0xffff_ffff; };
+    let mut prev = 0xffff_ffffu32;
+    for m in items.iter_mut() {
+        if m.id == id {
+            prev = m.state;
+            // MF_CHECKED=8, MF_UNCHECKED=0, MF_BYCOMMAND=0
+            m.state = (m.state & !0x8) | (check & 0x8);
+        }
+    }
+    prev
+}
+extern "win64" fn u32_check_menu_radio_item(menu: u64, first: u32, last: u32, check: u32, _flags: u32) -> i32 {
+    let mut g = k().lock().unwrap();
+    if let Some(items) = g.menu_items.get_mut(&menu) {
+        for m in items.iter_mut() {
+            if m.id >= first && m.id <= last { m.state &= !0x8; }
+            if m.id == check { m.state |= 0x8; }
+        }
+    }
+    1
+}
+extern "win64" fn u32_remove_menu(menu: u64, item: u32, flags: u32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let Some(items) = g.menu_items.get_mut(&menu) else { return 0; };
+    let bypos = flags & 0x400 != 0;
+    if bypos { if (item as usize) < items.len() { items.remove(item as usize); } }
+    else if let Some(i) = items.iter().position(|m| m.id == item) { items.remove(i); }
+    1
+}
+extern "win64" fn u32_delete_menu(menu: u64, item: u32, flags: u32) -> i32 { u32_remove_menu(menu, item, flags) }
+extern "win64" fn u32_draw_menu_bar(_hwnd: HWND) -> i32 { 1 }
 extern "win64" fn u32_track_popup_menu(_menu: u64, _flags: u32, _x: i32, _y: i32, _hwnd: HWND, _rc: *const c_void) -> i32 { 0 }
+extern "win64" fn u32_get_parent(hwnd: HWND) -> HWND {
+    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.parent as HWND).unwrap_or(core::ptr::null_mut())
+}
+extern "win64" fn u32_set_parent(hwnd: HWND, parent: HWND) -> HWND {
+    let mut g = k().lock().unwrap();
+    let h = hwnd as u64;
+    let old = g.windows.get(&h).map(|w| w.parent).unwrap_or(0);
+    if let Some(w) = g.windows.get_mut(&h) { w.parent = parent as u64; }
+    if old != 0 { if let Some(p) = g.windows.get_mut(&old) { p.children.retain(|x| *x != h); } }
+    if !parent.is_null() { if let Some(p) = g.windows.get_mut(&(parent as u64)) { p.children.push(h); } }
+    old as HWND
+}
+extern "win64" fn u32_screen_to_client(hwnd: HWND, pt: *mut i32) -> i32 {
+    if pt.is_null() { return 0; }
+    let g = k().lock().unwrap();
+    if let Some(w) = g.windows.get(&(hwnd as u64)) {
+        unsafe { *pt -= w.client.0; *pt.add(1) -= w.client.1; }
+    }
+    1
+}
+extern "win64" fn u32_client_to_screen(hwnd: HWND, pt: *mut i32) -> i32 {
+    if pt.is_null() { return 0; }
+    let g = k().lock().unwrap();
+    if let Some(w) = g.windows.get(&(hwnd as u64)) {
+        unsafe { *pt += w.client.0; *pt.add(1) += w.client.1; }
+    }
+    1
+}
+extern "win64" fn u32_set_window_long_ptr_w(hwnd: HWND, index: i32, val: i64) -> i64 {
+    let mut g = k().lock().unwrap();
+    let Some(w) = g.windows.get_mut(&(hwnd as u64)) else { return 0; };
+    match index {
+        -21 => { let old = w.userdata as i64; w.userdata = val as u64; old }   // GWLP_USERDATA
+        -16 => { let old = w.proc as i64; w.proc = val as u64; old }           // GWLP_WNDPROC
+        -8 => { let old = w.id as i64; w.id = val as u32; old }                // GWLP_ID
+        -12 => { let old = w.dlg_id as i64; w.dlg_id = val as i32; old }
+        -20 => { let old = w.userdata as i64; w.userdata = val as u64; old }
+        _ => 0,
+    }
+}
+extern "win64" fn u32_get_window_long_ptr_w(hwnd: HWND, index: i32) -> i64 {
+    let g = k().lock().unwrap();
+    let Some(w) = g.windows.get(&(hwnd as u64)) else { return 0; };
+    match index {
+        -21 | -20 => w.userdata as i64,
+        -16 => w.proc as i64,
+        -8 => w.id as i64,
+        -12 => w.dlg_id as i64,
+        _ => 0,
+    }
+}
+extern "win64" fn u32_set_window_long_w(hwnd: HWND, index: i32, val: i32) -> i32 { u32_set_window_long_ptr_w(hwnd, index, val as i64) as i32 }
+extern "win64" fn u32_get_window_long_w(hwnd: HWND, index: i32) -> i32 { u32_get_window_long_ptr_w(hwnd, index) as i32 }
+extern "win64" fn u32_get_window_text_length_w(hwnd: HWND) -> i32 {
+    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.title.encode_utf16().count() as i32).unwrap_or(0)
+}
+extern "win64" fn u32_get_dialog_base_units() -> u32 {
+    // MAKELONG(horizontal base unit, vertical base unit) = (8, 16).
+    (8u32 & 0xffff) | (16u32 << 16)
+}
+extern "win64" fn u32_map_dialog_rect(_hwnd: HWND, rc: *mut i32) -> i32 {
+    if rc.is_null() { return 0; }
+    unsafe { *rc *= 2; *rc.add(1) *= 2; *rc.add(2) *= 2; *rc.add(3) *= 2; }
+    1
+}
+extern "win64" fn u32_is_window_enabled(hwnd: HWND) -> i32 {
+    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.enabled as i32).unwrap_or(0)
+}
+extern "win64" fn u32_is_window(hwnd: HWND) -> i32 {
+    k().lock().unwrap().windows.contains_key(&(hwnd as u64)) as i32
+}
+extern "win64" fn u32_get_cursor_pos(pt: *mut i32) -> i32 {
+    if pt.is_null() { return 0; }
+    let cur = k().lock().unwrap().cursor;
+    unsafe { *pt = cur.0; *pt.add(1) = cur.1; }
+    1
+}
+extern "win64" fn u32_set_cursor_pos(x: i32, y: i32) -> i32 {
+    k().lock().unwrap().cursor = (x, y);
+    1
+}
+extern "win64" fn u32_destroy_icon(_h: u64) -> i32 { 1 }
+extern "win64" fn u32_monitor_from_window(hwnd: HWND, _flags: u32) -> u64 {
+    let _ = hwnd;
+    // Return a fake monitor handle (the primary monitor id).
+    0x1001
+}
+/// MONITORINFO (x64): cbSize@0, rcMonitor@4 (16), rcWork@20 (16), dwFlags@36.
+extern "win64" fn u32_get_monitor_info_a(_hmon: u64, mi: *mut u8) -> i32 {
+    if mi.is_null() { return 0; }
+    let (ml, mt, mr, mb) = k().lock().unwrap().monitors.first().copied().unwrap_or((0, 0, SCREEN_W, SCREEN_H));
+    unsafe {
+        *(mi.add(4) as *mut i32) = ml; *(mi.add(8) as *mut i32) = mt;
+        *(mi.add(12) as *mut i32) = mr; *(mi.add(16) as *mut i32) = mb;
+        *(mi.add(20) as *mut i32) = ml; *(mi.add(24) as *mut i32) = mt;
+        *(mi.add(28) as *mut i32) = mr; *(mi.add(32) as *mut i32) = mb - 40; // leave taskbar space
+        *(mi.add(36) as *mut u32) = 1; // MONITORINFOF_PRIMARY
+    }
+    1
+}
+extern "win64" fn u32_enum_display_monitors(_hdc: HDC, _rc: *const i32, proc: u64, param: i64) -> i32 {
+    if proc != 0 {
+        let f: extern "win64" fn(u64, u64, *const i32, i64) -> i32 = unsafe { core::mem::transmute(proc) };
+        let rc = [0i32, 0, SCREEN_W, SCREEN_H];
+        let r = f(0x1001, 0, rc.as_ptr(), param);
+        if r == 0 { return 0; }
+    }
+    1
+}
+extern "win64" fn u32_map_virtual_key_w(code: u32, map_type: u32) -> u32 {
+    match map_type {
+        0 | 1 => code & 0xff,          // MAPVK_VK_TO_VSC / VSC_TO_VK
+        2 => code,                      // MAPVK_VK_TO_CHAR
+        _ => 0,
+    }
+}
+extern "win64" fn u32_window_from_point(pt: i64) -> HWND {
+    let x = (pt & 0xffff) as i32; let y = ((pt >> 16) & 0xffff) as i32;
+    let g = k().lock().unwrap();
+    for h in g.order.iter().rev() {
+        if let Some(w) = g.windows.get(h) {
+            if w.visible && x >= w.rect.0 && x < w.rect.2 && y >= w.rect.1 && y < w.rect.3 { return *h as HWND; }
+        }
+    }
+    core::ptr::null_mut()
+}
+extern "win64" fn u32_child_window_from_point_ex(hwnd: HWND, pt: i64, _flags: u32) -> HWND {
+    let x = (pt & 0xffff) as i32; let y = ((pt >> 16) & 0xffff) as i32;
+    let g = k().lock().unwrap();
+    if let Some(w) = g.windows.get(&(hwnd as u64)) {
+        for c in w.children.iter().rev() {
+            if let Some(cw) = g.windows.get(c) {
+                if x >= cw.client.0 && x < cw.client.2 && y >= cw.client.1 && y < cw.client.3 { return *c as HWND; }
+            }
+        }
+    }
+    core::ptr::null_mut()
+}
+extern "win64" fn u32_register_clipboard_format_w(name: *const u16) -> u32 {
+    let n = win64_wstr(name).to_ascii_lowercase();
+    let mut g = k().lock().unwrap();
+    if let Some(&id) = g.clipboard_names.get(&n) { return id; }
+    let id = g.next_clipboard_fmt; g.next_clipboard_fmt += 1;
+    g.clipboard_names.insert(n, id);
+    id
+}
+extern "win64" fn u32_open_clipboard(_hwnd: HWND) -> i32 { 1 }
+extern "win64" fn u32_empty_clipboard() -> i32 { let mut g = k().lock().unwrap(); g.clipboard.clear(); g.clipboard_formats.clear(); 1 }
+extern "win64" fn u32_close_clipboard() -> i32 { 1 }
+extern "win64" fn u32_get_clipboard_data(fmt: u32) -> u64 {
+    let g = k().lock().unwrap();
+    if fmt == 13 && !g.clipboard.is_empty() { // CF_UNICODETEXT
+        let mut w: Vec<u16> = g.clipboard.encode_utf16().collect();
+        w.push(0);
+        let p = w.as_ptr() as u64;
+        core::mem::forget(w);
+        return p;
+    }
+    g.clipboard_formats.get(&fmt).map(|v| v.as_ptr() as u64).unwrap_or(0)
+}
+extern "win64" fn u32_set_clipboard_data(fmt: u32, mem: u64) -> u64 {
+    if mem == 0 { return 0; }
+    if fmt == 13 {
+        // CF_UNICODETEXT: pointer to NUL-terminated UTF-16.
+        let p = mem as *const u16;
+        let mut n = 0usize;
+        unsafe { while n < 65536 && *p.add(n) != 0 { n += 1; } }
+        let s = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n) });
+        k().lock().unwrap().clipboard = s;
+    } else {
+        // Generic handle: treat as HGLOBAL pointer to bytes; copy up to 4 KiB.
+        let p = mem as *const u8;
+        let bytes = unsafe { core::slice::from_raw_parts(p, 64).to_vec() };
+        k().lock().unwrap().clipboard_formats.insert(fmt, bytes);
+    }
+    mem
+}
+extern "win64" fn u32_open_clipboard2(_hwnd: HWND) -> i32 { 1 }
+// ---- comctl32: image lists, toolbar, status bar, property sheet ------------
+extern "win64" fn comctl_image_list_create(cx: i32, cy: i32, flags: u32, _init: i32, _grow: i32) -> u64 {
+    let mut g = k().lock().unwrap();
+    let h = g.next_image_list; g.next_image_list += 1;
+    g.image_lists.insert(h, ImageList { w: cx.max(1), h: cy.max(1), count: 0, flags, icons: Vec::new() });
+    h
+}
+extern "win64" fn comctl_image_list_destroy(himl: u64) -> i32 {
+    k().lock().unwrap().image_lists.remove(&himl); 1
+}
+extern "win64" fn comctl_image_list_add_masked(himl: u64, _hbm: u64, _mask: u32) -> i32 {
+    let mut g = k().lock().unwrap();
+    if let Some(il) = g.image_lists.get_mut(&himl) { let idx = il.count as i32; il.count += 1; il.icons.push(0); idx } else { -1 }
+}
+extern "win64" fn comctl_image_list_replace_icon(himl: u64, index: i32, hicon: u64) -> i32 {
+    let mut g = k().lock().unwrap();
+    let Some(il) = g.image_lists.get_mut(&himl) else { return -1; };
+    if index < 0 { let i = il.count as i32; il.count += 1; il.icons.push(hicon); i }
+    else { let i = index as usize; if i >= il.icons.len() { il.icons.resize(i + 1, 0); il.count = il.count.max(i + 1); } il.icons[i] = hicon; index }
+}
+extern "win64" fn comctl_image_list_get_image_count(himl: u64) -> i32 {
+    k().lock().unwrap().image_lists.get(&himl).map(|il| il.count as i32).unwrap_or(0)
+}
+extern "win64" fn comctl_create_status_window_w(style: u32, text: *const u16, parent: HWND, id: i64) -> HWND {
+    let title = win64_wstr(text);
+    create_window_common(0, "msctls_statusbar32", "msctls_statusbar32".into(), &title, style | 0x4000_0000, 0, 0, 300, 22, parent as u64, id as u64, core::ptr::null_mut(), true)
+}
+/// CreateToolbarEx(hwnd, ws, wID, nBitmaps, hBMInst, wBMID, lpButtons, iNumButtons,
+/// dxButton, dyButton, dxBitmap, dyBitmap, uStructSize) -> HWND
+extern "win64" fn comctl_create_toolbar_ex(hwnd: u64, ws: u32, wid: u32, _n: u32, _inst: u64, _bmid: u64, _btns: *const u8, _num: i32, _dxb: i32, _dyb: i32, _dxbm: i32, _dybm: i32, _sz: u32) -> HWND {
+    let style = ws | 0x4000_0000 | 0x1000_0000;
+    let h = create_window_common(0, "toolbarwindow32", "toolbarwindow32".into(), "", style, 0, 0, 400, 28, hwnd, wid as u64, core::ptr::null_mut(), true);
+    let _ = h;
+    h
+}
+/// PropertySheetW(lpps): PROPSHEETHEADERW x64:
+/// dwSize@0, dwFlags@4, hwndParent@8, hInstance@16, hIcon@24, pszCaption@32,
+/// nPages@40, (union) nStartPage@44 / ppsp@48, pfnCallback@56, hbmWatermark@64,
+/// hplWatermark@72, hbmHeader@80.
+/// Each PROPSHEETPAGEW: dwSize@0, dwFlags@4, hInstance@8, union@16 (pszTemplate),
+/// pszTitle@24, pfnDlgProc@32, lParam@40, pfnCallback@48, pszHeaderTitle@56, ...
+extern "win64" fn comctl_property_sheet_w(psh: *mut u8) -> i32 {
+    if psh.is_null() { return -1; }
+    let p = psh;
+    unsafe {
+        let n_pages = *(p.add(40) as *const u32) as usize;
+        let ppsp = *(p.add(48) as *const *const *mut u8);
+        // PSWIZB_BACK etc. are flags; 0 means modal.
+        for i in 0..n_pages.min(32) {
+            let page = ppsp.add(i).read();
+            if page.is_null() { continue; }
+            let dlg_proc = *(page.add(32) as *const u64);
+            let lparam = *(page.add(40) as *const i64);
+            if dlg_proc != 0 {
+                let f: extern "win64" fn(u64, u32, u64, i64) -> i64 = core::mem::transmute(dlg_proc);
+                f(0, 0x0110 /* WM_INITDIALOG */, 0, lparam);
+                // Immediately confirm each page (headless: no user input).
+                f(0, 0x0111 /* WM_COMMAND */, 1 /* IDOK */, 0);
+            }
+        }
+    }
+    1 // IDOK
+}
 extern "win64" fn u32_set_windows_hook_ex_w(_id: i32, _proc: u64, _inst: u64, _thread: u32) -> u64 { 0x6000 }
 extern "win64" fn u32_unhook_windows_hook_ex(_hook: u64) -> i32 { 1 }
 extern "win64" fn u32_find_window_w(_cls: *const u16, _title: *const u16) -> HWND { core::ptr::null_mut() }
@@ -1456,6 +2037,73 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetWindowDC", u32_get_dc as usize),
         ("IsIconic", u32_is_iconic as usize),
         ("MsgWaitForMultipleObjects", u32_msg_wait_for_multiple_objects as usize),
+        ("GetParent", u32_get_parent as usize),
+        ("SetParent", u32_set_parent as usize),
+        ("ScreenToClient", u32_screen_to_client as usize),
+        ("ClientToScreen", u32_client_to_screen as usize),
+        ("SetWindowLongPtrW", u32_set_window_long_ptr_w as usize),
+        ("SetWindowLongPtrA", u32_set_window_long_ptr_w as usize),
+        ("GetWindowLongPtrW", u32_get_window_long_ptr_w as usize),
+        ("GetWindowLongPtrA", u32_get_window_long_ptr_w as usize),
+        ("SetWindowLongW", u32_set_window_long_w as usize),
+        ("SetWindowLongA", u32_set_window_long_w as usize),
+        ("GetWindowLongW", u32_get_window_long_w as usize),
+        ("GetWindowLongA", u32_get_window_long_w as usize),
+        ("GetWindowTextLengthW", u32_get_window_text_length_w as usize),
+        ("GetWindowTextLengthA", u32_get_window_text_length_w as usize),
+        ("GetDialogBaseUnits", u32_get_dialog_base_units as usize),
+        ("MapDialogRect", u32_map_dialog_rect as usize),
+        ("IsWindowEnabled", u32_is_window_enabled as usize),
+        ("IsWindow", u32_is_window as usize),
+        ("GetCursorPos", u32_get_cursor_pos as usize),
+        ("SetCursorPos", u32_set_cursor_pos as usize),
+        ("DestroyIcon", u32_destroy_icon as usize),
+        ("MonitorFromWindow", u32_monitor_from_window as usize),
+        ("MonitorFromPoint", u32_monitor_from_window as usize),
+        ("MonitorFromRect", u32_monitor_from_window as usize),
+        ("GetMonitorInfoA", u32_get_monitor_info_a as usize),
+        ("GetMonitorInfoW", u32_get_monitor_info_a as usize),
+        ("EnumDisplayMonitors", u32_enum_display_monitors as usize),
+        ("MapVirtualKeyW", u32_map_virtual_key_w as usize),
+        ("MapVirtualKeyA", u32_map_virtual_key_w as usize),
+        ("WindowFromPoint", u32_window_from_point as usize),
+        ("ChildWindowFromPointEx", u32_child_window_from_point_ex as usize),
+        ("RegisterClipboardFormatW", u32_register_clipboard_format_w as usize),
+        ("RegisterClipboardFormatA", u32_register_clipboard_format_w as usize),
+        ("GetMenuItemCount", u32_get_menu_item_count as usize),
+        ("GetMenuItemInfoW", u32_get_menu_item_info_w as usize),
+        ("GetMenuItemInfoA", u32_get_menu_item_info_w as usize),
+        ("SetMenuItemInfoW", u32_set_menu_item_info_w as usize),
+        ("SetMenuItemInfoA", u32_set_menu_item_info_w as usize),
+        ("InsertMenuItemW", u32_insert_menu_item_w as usize),
+        ("InsertMenuItemA", u32_insert_menu_item_w as usize),
+        ("InsertMenuW", u32_insert_menu_w as usize),
+        ("InsertMenuA", u32_insert_menu_a as usize),
+        ("AppendMenuItemW", u32_append_menu_item_w as usize),
+        ("EnableMenuItem", u32_enable_menu_item as usize),
+        ("CheckMenuItem", u32_check_menu_item as usize),
+        ("CheckMenuRadioItem", u32_check_menu_radio_item as usize),
+        ("RemoveMenu", u32_remove_menu as usize),
+        ("DeleteMenu", u32_delete_menu as usize),
+        ("DrawMenuBar", u32_draw_menu_bar as usize),
+        ("GetSystemMenu", u32_get_system_menu as usize),
+        ("GetSubMenu", u32_get_sub_menu as usize),
+        ("TrackPopupMenuEx", u32_track_popup_menu_ex as usize),
+        ("CallWindowProcW", u32_call_window_proc_w as usize),
+        ("CallWindowProcA", u32_call_window_proc_a as usize),
+        ("GetClassInfoW", u32_get_class_info_w as usize),
+        ("GetClassInfoA", u32_get_class_info_w as usize),
+        ("GetCapture", u32_get_capture as usize),
+        ("GetKeyState", u32_get_key_state as usize),
+        ("IsZoomed", u32_is_zoomed as usize),
+        ("LoadAcceleratorsW", u32_load_accelerators_w as usize),
+        ("SendDlgItemMessageW", u32_send_dlg_item_message_w as usize),
+        ("SendDlgItemMessageA", u32_send_dlg_item_message_a as usize),
+        ("CheckDlgButton", u32_check_dlg_button as usize),
+        ("IsDlgButtonChecked", u32_is_dlg_button_checked as usize),
+        ("CheckRadioButton", u32_check_radio_button as usize),
+        ("GetWindowPlacement", u32_get_window_placement as usize),
+        ("SetWindowPlacement", u32_set_window_placement as usize),
     ])
 }
 
@@ -1499,7 +2147,20 @@ pub fn gdi32_table() -> HashMap<String, u64> {
 }
 
 pub fn comctl32_table() -> HashMap<String, u64> {
-    t(vec![("InitCommonControlsEx", comctl_init_common_controls_ex as usize)])
+    t(vec![
+        ("InitCommonControlsEx", comctl_init_common_controls_ex as usize),
+        ("ImageList_Create", comctl_image_list_create as usize),
+        ("ImageList_Destroy", comctl_image_list_destroy as usize),
+        ("ImageList_AddMasked", comctl_image_list_add_masked as usize),
+        ("ImageList_ReplaceIcon", comctl_image_list_replace_icon as usize),
+        ("ImageList_GetImageCount", comctl_image_list_get_image_count as usize),
+        ("CreateStatusWindowW", comctl_create_status_window_w as usize),
+        ("CreateStatusWindowA", comctl_create_status_window_w as usize),
+        ("CreateToolbarEx", comctl_create_toolbar_ex as usize),
+        ("PropertySheetW", comctl_property_sheet_w as usize),
+        ("PropertySheetA", comctl_property_sheet_w as usize),
+        ("#17", comctl_init_common_controls_ex as usize),
+    ])
 }
 pub fn comdlg32_table() -> HashMap<String, u64> {
     t(vec![

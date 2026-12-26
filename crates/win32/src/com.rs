@@ -182,28 +182,37 @@ pub extern "win64" fn co_create_instance(clsid: *const Guid, outer: *mut c_void,
     create(factory as *mut c_void, outer, riid, ppv)
 }
 
+static TASK_ALLOCS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();
+fn task_allocs() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    TASK_ALLOCS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
 pub extern "win64" fn co_task_mem_alloc(cb: usize) -> *mut c_void {
-    // Store the total size in a 16-byte header for CoTaskMemFree.
-    let total = cb.max(1) + 16;
-    let base = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(total, 16).unwrap()) };
+    // Allocate through the CRT heap (same allocator the guest's own malloc/free
+    // uses) so pointers handed out here can be freed by either side.
+    let n = cb.max(1) + 16;
+    let base = unsafe { crate::seh_bridge::crt_malloc(n) };
     if base.is_null() { return core::ptr::null_mut(); }
-    unsafe { *(base as *mut usize) = total; }
-    unsafe { base.add(16) as *mut c_void }
+    unsafe {
+        core::ptr::write_unaligned(base as *mut usize, n);
+        core::ptr::write_bytes(base.add(16), 0, cb.max(1));
+        let out = base.add(16) as *mut c_void;
+        task_allocs().lock().unwrap().insert(out as usize);
+        out
+    }
 }
 pub extern "win64" fn co_task_mem_free(pv: *mut c_void) {
     if pv.is_null() { return; }
-    unsafe {
-        let base = (pv as *mut u8).sub(16);
-        let size = *(base as *const usize);
-        std::alloc::dealloc(base, std::alloc::Layout::from_size_align(size.max(1), 16).unwrap());
-    }
+    // Only free pointers this allocator handed out; foreign pointers (e.g.
+    // from a different allocator) are ignored rather than corrupting the heap.
+    if !task_allocs().lock().unwrap().remove(&(pv as usize)) { return; }
+    unsafe { crate::seh_bridge::crt_free((pv as *mut u8).sub(16)); }
 }
 pub extern "win64" fn co_task_mem_realloc(pv: *mut c_void, cb: usize) -> *mut c_void {
     let newp = co_task_mem_alloc(cb);
     if !pv.is_null() && !newp.is_null() {
         unsafe {
             let base = (pv as *mut u8).sub(16);
-            let old = *(base as *const usize);
+            let old = core::ptr::read_unaligned(base as *const usize);
             let n = old.saturating_sub(16).min(cb);
             core::ptr::copy_nonoverlapping(pv as *const u8, newp as *mut u8, n);
         }
@@ -249,8 +258,38 @@ pub extern "win64" fn co_initialize_security(_a: *mut c_void, _b: u32, _c: *mut 
 pub extern "win64" fn co_free_unused_libraries(_a: *mut c_void) {}
 pub extern "win64" fn co_release_unused_libraries() {}
 
+pub extern "win64" fn ole_initialize(_reserved: *mut c_void) -> i32 {
+    APT.fetch_add(1, Ordering::SeqCst);
+    0 // S_OK
+}
+pub extern "win64" fn ole_uninitialize() { APT.fetch_sub(1, Ordering::SeqCst); }
+pub extern "win64" fn ole_register_drag_drop(_hwnd: *mut c_void, _drop: *mut c_void) -> i32 { 0 }
+pub extern "win64" fn ole_revoke_drag_drop(_hwnd: *mut c_void) -> i32 { 0 }
+pub extern "win64" fn ole_do_drag_drop(_data: *mut c_void, _drop: *mut c_void, _effects: u32, _out: *mut u32) -> i32 {
+    // DRAGDROP_S_CANCEL: no user interaction in the headless backend.
+    0x0004_0101
+}
+/// ReleaseStgMedium(pmedium): free the union payload for HGLOBAL/TYMED_HGLOBAL.
+pub extern "win64" fn ole_release_stg_medium(medium: *mut u8) -> i32 {
+    if medium.is_null() { return 0; }
+    // STGMEDIUM x64: tymed@0 (u32), union@8 (u64), pUnkForRelease@16.
+    let ty = unsafe { *(medium as *const u32) };
+    let h = unsafe { *(medium.add(8) as *const u64) };
+    if h != 0 && (ty == 1 /* TYMED_HGLOBAL */ || ty == 2 /* TYMED_FILE */) {
+        unsafe { crate::seh_bridge::crt_free(h as *mut u8); }
+    }
+    unsafe { *(medium.add(8) as *mut u64) = 0; }
+    0
+}
+
 pub fn table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
+        ("OleInitialize", ole_initialize as usize),
+        ("OleUninitialize", ole_uninitialize as usize),
+        ("RegisterDragDrop", ole_register_drag_drop as usize),
+        ("RevokeDragDrop", ole_revoke_drag_drop as usize),
+        ("DoDragDrop", ole_do_drag_drop as usize),
+        ("ReleaseStgMedium", ole_release_stg_medium as usize),
         ("CoInitialize", co_initialize as usize),
         ("CoInitializeEx", co_initialize_ex as usize),
         ("CoUninitialize", co_uninitialize as usize),
