@@ -53,21 +53,39 @@ pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 pub const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 pub const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
 
-extern "C" {
-    #[link_name = "open"] fn sys_open(path: *const u8, flags: i32, mode: i32) -> i32;
-    #[link_name = "read"] fn sys_read(fd: i32, buf: *mut u8, n: usize) -> isize;
-    #[link_name = "write"] fn sys_write(fd: i32, buf: *const u8, n: usize) -> isize;
-    #[link_name = "close"] fn sys_close(fd: i32) -> i32;
-    #[link_name = "lseek"] fn sys_lseek(fd: i32, off: i64, whence: i32) -> i64;
-    fn __errno_location() -> *mut i32;
-    #[link_name = "mmap"] fn sys_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-    #[link_name = "munmap"] fn sys_munmap(addr: *mut u8, len: usize) -> i32;
-    #[link_name = "mprotect"] fn sys_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+// Raw x86_64 Linux syscalls for memory services (avoids redeclaring libc
+// runtime symbols like `mmap`, which newer rustc rejects).
+unsafe fn raw_syscall6(n: i64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    let ret: i64;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") n => ret,
+        in("rdi") a1, in("rsi") a2, in("rdx") a3,
+        in("r10") a4, in("r8") a5, in("r9") a6,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack),
+    );
+    ret
 }
-fn host_errno() -> i32 { unsafe { *__errno_location() } }
+const SYS_MMAP: i64 = 9;
+const SYS_MPROTECT: i64 = 10;
+const SYS_MUNMAP: i64 = 11;
+fn sys_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8 {
+    let r = unsafe { raw_syscall6(SYS_MMAP, addr as u64, len as u64, prot as u64, flags as u64, fd as i64 as u64, off as u64) };
+    if r < 0 && r > -4096 { !0usize as *mut u8 } else { r as *mut u8 }
+}
+fn sys_munmap(addr: *mut u8, len: usize) -> i32 {
+    let r = unsafe { raw_syscall6(SYS_MUNMAP, addr as u64, len as u64, 0, 0, 0, 0) };
+    if r < 0 { -1 } else { 0 }
+}
+fn sys_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 {
+    let r = unsafe { raw_syscall6(SYS_MPROTECT, addr as u64, len as u64, prot as u64, 0, 0, 0) };
+    if r < 0 { -1 } else { 0 }
+}
+fn host_errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }
 
-static NTDLL_FILES: OnceLock<Mutex<HashMap<usize, i32>>> = OnceLock::new();
-fn files() -> &'static Mutex<HashMap<usize, i32>> {
+static NTDLL_FILES: OnceLock<Mutex<HashMap<usize, std::fs::File>>> = OnceLock::new();
+fn files() -> &'static Mutex<HashMap<usize, std::fs::File>> {
     NTDLL_FILES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 static NTDLL_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000_0000);
@@ -139,15 +157,30 @@ pub unsafe extern "win64" fn crt_nt_create_file(
         5 => { flags |= 0o100 | 0o1000; }        // OVERWRITE_IF
         _ => {}
     }
-    let cpath = format!("{}\0", path);
-    let fd = sys_open(cpath.as_ptr(), flags, 0o644);
-    if fd < 0 {
-        let st = ntstatus_from_errno(host_errno());
-        if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
-        return st;
+    let _ = flags;
+    let disp = create_disposition & 0xff;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(read_access || disp == 1);
+    o.write(write_access || disp == 0 || disp == 4 || disp == 5);
+    match disp {
+        0 => { o.write(true).create(true).truncate(true); }      // SUPERSEDE
+        1 => {}                                                    // OPEN
+        2 => { o.write(true).create_new(true); }                  // CREATE
+        3 => { o.write(true).create(true); }                      // OPEN_IF
+        4 => { o.write(true).truncate(true); }                    // OVERWRITE
+        5 => { o.write(true).create(true).truncate(true); }       // OVERWRITE_IF
+        _ => {}
     }
+    let file = match o.open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            let st = ntstatus_from_errno(e.raw_os_error().unwrap_or(0));
+            if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
+            return st;
+        }
+    };
     let h = NTDLL_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    files().lock().unwrap().insert(h, fd);
+    files().lock().unwrap().insert(h, file);
     *file_handle = h as *mut c_void;
     if !io_status_block.is_null() {
         let created = disp == 0 || disp == 2 || disp == 5;
@@ -173,23 +206,27 @@ pub unsafe extern "win64" fn crt_nt_read_file(
     byte_offset: *mut i64, key: *mut u32,
 ) -> u32 {
     let _ = (event, apc_routine, apc_context, key);
-    let fd = match files().lock().unwrap().get(&(handle as usize)).copied() {
-        Some(f) => f,
-        None => return STATUS_INVALID_HANDLE,
-    };
-    if !byte_offset.is_null() {
-        let off = *byte_offset;
-        if off >= 0 { unsafe { sys_lseek(fd, off, 0); } }
+    let mut g = files().lock().unwrap();
+    let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
+    use std::io::{Read, Seek, SeekFrom};
+    if !byte_offset.is_null() && *byte_offset >= 0 {
+        if f.seek(SeekFrom::Start(*byte_offset as u64)).is_err() {
+            return ntstatus_from_errno(host_errno());
+        }
     }
-    let r = sys_read(fd, buffer as *mut u8, length as usize);
-    if r < 0 {
-        let st = ntstatus_from_errno(host_errno());
-        if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
-        return st;
+    let dst = core::slice::from_raw_parts_mut(buffer as *mut u8, length as usize);
+    match f.read(dst) {
+        Ok(r) => {
+            if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = r; }
+            if r == 0 && !byte_offset.is_null() { return 0x8000_0003 /* STATUS_END_OF_FILE */; }
+            STATUS_SUCCESS
+        }
+        Err(e) => {
+            let st = ntstatus_from_errno(e.raw_os_error().unwrap_or(0));
+            if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
+            st
+        }
     }
-    if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = r as usize; }
-    if r == 0 && !byte_offset.is_null() { return 0x8000_0003 /* STATUS_END_OF_FILE */; }
-    STATUS_SUCCESS
 }
 
 #[no_mangle]
@@ -199,26 +236,31 @@ pub unsafe extern "win64" fn crt_nt_write_file(
     byte_offset: *mut i64, key: *mut u32,
 ) -> u32 {
     let _ = (event, apc_routine, apc_context, key);
-    let fd = match files().lock().unwrap().get(&(handle as usize)).copied() {
-        Some(f) => f,
-        None => return STATUS_INVALID_HANDLE,
-    };
-    if !byte_offset.is_null() && *byte_offset >= 0 { unsafe { sys_lseek(fd, *byte_offset, 0); } }
-    let r = sys_write(fd, buffer as *const u8, length as usize);
-    if r < 0 {
-        let st = ntstatus_from_errno(host_errno());
-        if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
-        return st;
+    let mut g = files().lock().unwrap();
+    let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
+    use std::io::{Seek, SeekFrom, Write};
+    if !byte_offset.is_null() && *byte_offset >= 0 {
+        if f.seek(SeekFrom::Start(*byte_offset as u64)).is_err() {
+            return ntstatus_from_errno(host_errno());
+        }
     }
-    if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = r as usize; }
-    STATUS_SUCCESS
+    let src = core::slice::from_raw_parts(buffer as *const u8, length as usize);
+    match f.write(src) {
+        Ok(r) => {
+            if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = r; }
+            STATUS_SUCCESS
+        }
+        Err(e) => {
+            let st = ntstatus_from_errno(e.raw_os_error().unwrap_or(0));
+            if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
+            st
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
-    if let Some(fd) = files().lock().unwrap().remove(&(handle as usize)) {
-        sys_close(fd);
-    }
+    files().lock().unwrap().remove(&(handle as usize));
     STATUS_SUCCESS
 }
 
@@ -226,13 +268,12 @@ pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
 pub unsafe extern "win64" fn crt_nt_query_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
 ) -> u32 {
-    let fd = match files().lock().unwrap().get(&(handle as usize)).copied() {
-        Some(f) => f,
-        None => return STATUS_INVALID_HANDLE,
-    };
-    let cur = sys_lseek(fd, 0, 1);
-    let end = sys_lseek(fd, 0, 2);
-    sys_lseek(fd, cur, 0);
+    let mut g = files().lock().unwrap();
+    let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
+    use std::io::{Seek, SeekFrom};
+    let cur = f.stream_position().unwrap_or(0) as i64;
+    let end = f.seek(SeekFrom::End(0)).unwrap_or(0) as i64;
+    let _ = f.seek(SeekFrom::Start(cur as u64));
     if class == 5 /* FileStandardInformation */ {
         if length < 24 { return STATUS_INFO_LENGTH_MISMATCH; }
         let p = info as *mut u8;
@@ -256,12 +297,11 @@ pub unsafe extern "win64" fn crt_nt_query_information_file(
 pub unsafe extern "win64" fn crt_nt_set_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
 ) -> u32 {
-    let fd = match files().lock().unwrap().get(&(handle as usize)).copied() {
-        Some(f) => f,
-        None => return STATUS_INVALID_HANDLE,
-    };
+    let mut g = files().lock().unwrap();
+    let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
     if class == 14 && length >= 8 {
-        sys_lseek(fd, *(info as *const i64), 0);
+        use std::io::{Seek, SeekFrom};
+        let _ = f.seek(SeekFrom::Start(*(info as *const i64) as u64));
         if !iosb.is_null() { (*iosb).status = 0; (*iosb).information = 0; }
         return STATUS_SUCCESS;
     }
