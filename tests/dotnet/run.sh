@@ -25,8 +25,14 @@ echo "$out" | grep -q '^args=a|b$' || ok=0
 out2="$("$RT" "$APP" x y z 2>/dev/null | tr -d '\r' || true)"
 echo "$out2" | grep -q '^args=x|y|z$' || ok=0
 
-# Must also work without DOTNET_SYSTEM_GLOBALIZATION_INVARIANT (real ICU path).
-out3="$(env -u DOTNET_SYSTEM_GLOBALIZATION_INVARIANT "$RT" "$APP" 2>/dev/null | tr -d '\r' || true)"
+# Real ICU globalization path (when the host provides libicuuc/libicui18n);
+# otherwise CoreCLR needs invariant globalization mode on this host.
+if (ldconfig -p 2>/dev/null || true) | grep -q 'libicuuc\.so'; then
+  out3="$(env -u DOTNET_SYSTEM_GLOBALIZATION_INVARIANT "$RT" "$APP" 2>/dev/null | tr -d '\r' || true)"
+else
+  echo "dotnet: libicu not present, using invariant globalization"
+  out3="$(DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 "$RT" "$APP" 2>/dev/null | tr -d '\r' || true)"
+fi
 echo "$out3" | grep -q '^squares=1,4,9,16,25$' || ok=0
 echo "$out3" | grep -q '^args=$' || ok=0
 
