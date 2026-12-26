@@ -382,6 +382,8 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         (*ctx).rsp += 8;
         (*ctx).rip = ret;
         if let Some(hrva) = ui.handler {
+            // HandlerData is the address of the field following the handler
+            // RVA inside the mapped image (already absolute).
             if !handler_data.is_null() { *handler_data = ui.handler_data as *mut c_void; }
             return (base + hrva as u64) as usize;
         }
@@ -597,6 +599,14 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
         guard += 1;
         if guard > 100_000 { break; }
         if debug { eprintln!("[seh] raise pc={pc:#x} rsp={:#x}", cur.rsp); }
+        if unsafe { CONSOL_DEPTH > 0 && CONSOL_TARGET_CTX.is_some() } && find_function_entry(pc).is_none() {
+            if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
+                unsafe { CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
+                cur = tc;
+                pc = cur.rip;
+                continue;
+            }
+        }
         match find_function_entry(pc) {
             Some((base, _entry)) => {
                 let frame = cur.rsp;
@@ -620,6 +630,18 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
                 if pc == 0 { break; }
             }
             None => {
+                // Unwinding walked off a module (e.g. through our synthetic
+                // consolidate call frame with no unwind metadata): if we are
+                // inside a rethrow from a catch funclet, return to the
+                // consolidate target frame's context.
+                if unsafe { CONSOL_DEPTH > 0 && CONSOL_TARGET_CTX.is_some() } {
+                    if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
+                        unsafe { CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
+                        cur = tc;
+                        pc = cur.rip;
+                        continue;
+                    }
+                }
                 if maybe_resume_consolidate(&mut cur, pc) { pc = cur.rip; continue; }
                 let ret = *(cur.rsp as *const u64);
                 cur.rsp += 8;
@@ -691,6 +713,18 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                 if pc == 0 { break; }
             }
             None => {
+                // Unwinding walked off a module (e.g. through our synthetic
+                // consolidate call frame with no unwind metadata): if we are
+                // inside a rethrow from a catch funclet, return to the
+                // consolidate target frame's context.
+                if unsafe { CONSOL_DEPTH > 0 && CONSOL_TARGET_CTX.is_some() } {
+                    if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
+                        unsafe { CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
+                        cur = tc;
+                        pc = cur.rip;
+                        continue;
+                    }
+                }
                 if maybe_resume_consolidate(&mut cur, pc) { pc = cur.rip; continue; }
                 let ret = *(cur.rsp as *const u64);
                 cur.rsp += 8;
