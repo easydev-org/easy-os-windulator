@@ -54,15 +54,15 @@ pub const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 pub const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
 
 extern "C" {
-    fn open(path: *const u8, flags: i32, mode: i32) -> i32;
-    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
-    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
-    fn close(fd: i32) -> i32;
-    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+    #[link_name = "open"] fn sys_open(path: *const u8, flags: i32, mode: i32) -> i32;
+    #[link_name = "read"] fn sys_read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    #[link_name = "write"] fn sys_write(fd: i32, buf: *const u8, n: usize) -> isize;
+    #[link_name = "close"] fn sys_close(fd: i32) -> i32;
+    #[link_name = "lseek"] fn sys_lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn __errno_location() -> *mut i32;
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-    fn munmap(addr: *mut u8, len: usize) -> i32;
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    #[link_name = "mmap"] fn sys_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    #[link_name = "munmap"] fn sys_munmap(addr: *mut u8, len: usize) -> i32;
+    #[link_name = "mprotect"] fn sys_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
 }
 fn host_errno() -> i32 { unsafe { *__errno_location() } }
 
@@ -140,7 +140,7 @@ pub unsafe extern "win64" fn crt_nt_create_file(
         _ => {}
     }
     let cpath = format!("{}\0", path);
-    let fd = open(cpath.as_ptr(), flags, 0o644);
+    let fd = sys_open(cpath.as_ptr(), flags, 0o644);
     if fd < 0 {
         let st = ntstatus_from_errno(host_errno());
         if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
@@ -179,9 +179,9 @@ pub unsafe extern "win64" fn crt_nt_read_file(
     };
     if !byte_offset.is_null() {
         let off = *byte_offset;
-        if off >= 0 { unsafe { lseek(fd, off, 0); } }
+        if off >= 0 { unsafe { sys_lseek(fd, off, 0); } }
     }
-    let r = read(fd, buffer as *mut u8, length as usize);
+    let r = sys_read(fd, buffer as *mut u8, length as usize);
     if r < 0 {
         let st = ntstatus_from_errno(host_errno());
         if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
@@ -203,8 +203,8 @@ pub unsafe extern "win64" fn crt_nt_write_file(
         Some(f) => f,
         None => return STATUS_INVALID_HANDLE,
     };
-    if !byte_offset.is_null() && *byte_offset >= 0 { unsafe { lseek(fd, *byte_offset, 0); } }
-    let r = write(fd, buffer as *const u8, length as usize);
+    if !byte_offset.is_null() && *byte_offset >= 0 { unsafe { sys_lseek(fd, *byte_offset, 0); } }
+    let r = sys_write(fd, buffer as *const u8, length as usize);
     if r < 0 {
         let st = ntstatus_from_errno(host_errno());
         if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
@@ -217,7 +217,7 @@ pub unsafe extern "win64" fn crt_nt_write_file(
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
     if let Some(fd) = files().lock().unwrap().remove(&(handle as usize)) {
-        close(fd);
+        sys_close(fd);
     }
     STATUS_SUCCESS
 }
@@ -230,9 +230,9 @@ pub unsafe extern "win64" fn crt_nt_query_information_file(
         Some(f) => f,
         None => return STATUS_INVALID_HANDLE,
     };
-    let cur = lseek(fd, 0, 1);
-    let end = lseek(fd, 0, 2);
-    lseek(fd, cur, 0);
+    let cur = sys_lseek(fd, 0, 1);
+    let end = sys_lseek(fd, 0, 2);
+    sys_lseek(fd, cur, 0);
     if class == 5 /* FileStandardInformation */ {
         if length < 24 { return STATUS_INFO_LENGTH_MISMATCH; }
         let p = info as *mut u8;
@@ -261,7 +261,7 @@ pub unsafe extern "win64" fn crt_nt_set_information_file(
         None => return STATUS_INVALID_HANDLE,
     };
     if class == 14 && length >= 8 {
-        lseek(fd, *(info as *const i64), 0);
+        sys_lseek(fd, *(info as *const i64), 0);
         if !iosb.is_null() { (*iosb).status = 0; (*iosb).information = 0; }
         return STATUS_SUCCESS;
     }
@@ -277,7 +277,7 @@ pub unsafe extern "win64" fn crt_nt_allocate_virtual_memory(
     if base.is_null() || size.is_null() { return STATUS_INVALID_PARAMETER; }
     let len = (*size + 0xfff) & !0xfff;
     if len == 0 { return STATUS_INVALID_PARAMETER; }
-    let p = mmap(*base as *mut u8, len, 3, 0x22, -1, 0);
+    let p = sys_mmap(*base as *mut u8, len, 3, 0x22, -1, 0);
     if p == !0usize as *mut u8 || p.is_null() { return STATUS_NO_MEMORY; }
     *base = p as *mut c_void;
     *size = len;
@@ -291,7 +291,7 @@ pub unsafe extern "win64" fn crt_nt_free_virtual_memory(
     let _ = (process, free_type);
     if base.is_null() { return STATUS_INVALID_PARAMETER; }
     let len = if size.is_null() { 0 } else { (*size + 0xfff) & !0xfff };
-    let _ = munmap(*base as *mut u8, len.max(0x1000));
+    let _ = sys_munmap(*base as *mut u8, len.max(0x1000));
     STATUS_SUCCESS
 }
 #[no_mangle]
@@ -303,7 +303,7 @@ pub unsafe extern "win64" fn crt_nt_protect_virtual_memory(
     if base.is_null() || size.is_null() { return STATUS_INVALID_PARAMETER; }
     let prot = match new_protect & 0xff { 0x01 => 1, 0x02 => 1, 0x04 => 3, 0x10 => 5, 0x20 => 5, 0x40 => 7, _ => 3 };
     let len = (*size + 0xfff) & !0xfff;
-    mprotect(*base as *mut u8, len, prot);
+    sys_mprotect(*base as *mut u8, len, prot);
     if !old_protect.is_null() { *old_protect = 0x04; }
     STATUS_SUCCESS
 }
