@@ -1165,11 +1165,12 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         // no-op on Windows and leaves the existing protection untouched.
         let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x100000, -1, 0) };
         if p == !0usize as *mut u8 {
-            // Already mapped: committing again applies the requested protection
-            // (Windows semantics for re-committing committed pages).
-            let mr = unsafe { mprotect(req as *mut u8, sz, host_prot) };
+            // Already mapped (e.g. a file view or a previous commit): committing
+            // again succeeds and leaves the existing protection unchanged.
             return req as LPVOID;
         }
+        // Newly mapped at a fixed address: page permissions follow the request.
+        if host_prot != 3 { unsafe { mprotect(p, sz, host_prot); } }
         p as LPVOID
     } else {
         // No flags: plain Private mapping (Windows treats 0 as MEM_COMMIT).
