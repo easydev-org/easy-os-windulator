@@ -323,3 +323,29 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       matrix would embed the Rust DLL implementations or delegate over IPC).
 - [ ] easyos filesystem / console / process services (FsSession, child
       processes, network) for real applications.
+
+## M14 — real GUI applications (in progress)
+
+- [x] `7zFM.exe` (7-Zip File Manager, x64 MSVC) starts, creates its main window
+      (`7-Zip`, 800x540 with toolbar + panel children), runs its message loop
+      and renders the window into the software framebuffer (43.9% of the
+      frame; `tests/gui_app`, `PHASE_M12_GUI_APP_PASS`).
+- [x] `user32` menu model (`Get/Set/InsertMenuItemW`, `Enable/CheckMenuItem`,
+      `CheckMenuRadioItem`, `RemoveMenu`, `GetSubMenu`, `GetMenuItemCount`,
+      `DrawMenuBar`, `GetSystemMenu`), window helpers (`GetParent`/`SetParent`,
+      `ScreenToClient`/`ClientToScreen`, `Get/SetWindowLongPtrW`,
+      `GetWindowTextLengthW`, `Get/SetWindowPlacement`, `IsIconic`,
+      `IsWindowEnabled`, `Get/SetCursorPos`, `MapVirtualKeyW`,
+      `MonitorFromWindow`/`GetMonitorInfoA`, `EnumDisplayMonitors`,
+      `WindowFromPoint`, `ChildWindowFromPointEx`, `GetClassInfoW`,
+      `CallWindowProcW`, `RegisterClipboardFormatW`, `DestroyIcon`),
+      `comctl32` (`ImageList_*`, `CreateToolbarEx`, `CreateStatusWindowW`,
+      `PropertySheetW`), `ole32` (`OleInitialize/OleUninitialize`,
+      `RegisterDragDrop/RevokeDragDrop/DoDragDrop`, `ReleaseStgMedium`).
+- [x] Headless window semantics: `CW_USEDEFAULT` placement, `SWP_SHOWWINDOW`,
+      `WINDOWPLACEMENT.showCmd`, `GetStartupInfoA/W` `wShowWindow`,
+      `SHGetFileInfoW` fields, `CoTaskMemAlloc`/`Free` allocator consistency.
+- [ ] Full common controls (list-view/tree-view rendering, real toolbar
+      bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
+      into controls, real `7zFM` interaction (open archive via GUI).
+- [ ] easyos backend for GUI apps (display/input service + Win32 DLLs).
