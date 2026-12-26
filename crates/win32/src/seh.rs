@@ -436,6 +436,7 @@ pub unsafe extern "win64" fn crt_rtl_capture_context(ctx: *mut Context) {
         "pop rax",
         "mov [rcx + 0x44], eax",
         "mov dword ptr [rcx + 0x30], 0x0010000f",
+        "stmxcsr [rcx + 0x34]",
         "fxsave [rcx + 0x100]",
         "ret",
     );
