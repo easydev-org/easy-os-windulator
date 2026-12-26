@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
     printf("cwd=%d ", cwd[0] != 0 ? 1 : 0);
     printf("access=%d %d ", _access(argv[1], 0), _access("C:\\no_such_windulator_file_zz", 0));
     struct _stat64i32 st;
-    int sr = _stat64i32(argv[1], &st);
+    int sr = _stat64i32("windulator_stat_probe.txt", &st);
     printf("stat=%d size=%ld ", sr, (long)st.st_size);
     struct _finddata64i32_t fd; intptr_t fh = _findfirst64i32("C:\\no_such_dir_zz\\*", &fd);
     printf("find=%d\n", (int)fh);
@@ -104,8 +104,9 @@ C
 RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
 
+printf 'stat-probe-data' > "$HERE/out/windulator_stat_probe.txt"
 set +e
-out="$("$RT" "$OUT/ucrt.exe" "$OUT/ucrt.exe" 2>/dev/null)"; rc=$?
+out="$(cd "$HERE/out" && "$RT" "$OUT/ucrt.exe" "$OUT/ucrt.exe" 2>/dev/null)"; rc=$?
 set -e
 echo "--- ucrt"; echo "$out"
 ok=1
