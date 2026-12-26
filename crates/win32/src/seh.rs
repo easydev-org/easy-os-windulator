@@ -611,17 +611,18 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
         guard += 1;
         if guard > 100_000 { break; }
         if debug { eprintln!("[seh] raise pc={pc:#x} rsp={:#x}", cur.rsp); }
+        if debug && find_function_entry(pc).is_none() {
+            eprintln!("[seh] nonmodule pc={pc:#x} CONSOL_ACTIVE={} target={}", unsafe { CONSOL_ACTIVE }, unsafe { CONSOL_TARGET_CTX.is_some() });
+        }
         if unsafe { CONSOL_ACTIVE && CONSOL_TARGET_CTX.is_some() } && find_function_entry(pc).is_none() {
             if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
                 unsafe { CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
                 cur = tc;
-                // Continue search from the *caller* of the target frame: the
-                // target frame's own catch already handled the exception and
-                // a rethrow must propagate outward.
-                let ret = *(cur.rsp as *const u64);
-                cur.rsp += 8;
-                cur.rip = ret;
-                pc = ret;
+                // The target frame's catch already handled the exception; a
+                // rethrow must continue searching outward, which the
+                // personality's in-catch logic handles when it sees the
+                // target frame's context.
+                pc = cur.rip;
                 continue;
             }
         }
@@ -929,6 +930,7 @@ unsafe extern "win64" fn rtl_unwind_inner(a: *const UnwindArgs) -> ! {
     // target frame and resume at the continuation address it returns.
     if consolidate && (*er).num_params >= 1 && (*er).info[0] != 0 {
         CONSOL_TARGET_CTX = Some(cur);
+        CONSOL_ACTIVE = true;
         let cont = winulator_call_consolidate(&cur, (*er).info[0], er);
         if debug { eprintln!("[seh] consolidate catch -> cont={cont:#x} rsp={:#x}", cur.rsp); }
         // Keep CONSOL_TARGET_CTX set so that a rethrow inside the catch
