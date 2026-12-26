@@ -531,6 +531,25 @@ extern "win64" fn k32_virtual_protect(addr: LPVOID, size: SIZE_T, newprot: DWORD
 
 use std::collections::HashMap as Map2;
 
+// Thread-safe global maps.  Previously these were bare `static mut HashMap`s
+// mutated concurrently by every managed/threadpool/GC thread, which is UB and
+// caused lost handles / corrupted state under GC pressure.
+static SYNC_TYPES_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, u32>>> = std::sync::OnceLock::new();
+static SYNC_EVENTS_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, bool>>> = std::sync::OnceLock::new();
+static SYNC_THREADS_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, ThreadState>>> = std::sync::OnceLock::new();
+static FILES_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, i32>>> = std::sync::OnceLock::new();
+static NAMED_EVENTS_M: std::sync::OnceLock<std::sync::Mutex<Map2<String, u64>>> = std::sync::OnceLock::new();
+static SYNC_NEXT_M: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x2000);
+static MODULE_HANDLES_M: std::sync::OnceLock<std::sync::Mutex<Map2<String, u64>>> = std::sync::OnceLock::new();
+static WINDULATOR_MODULE_CACHE_M: std::sync::OnceLock<std::sync::Mutex<Map2<String, u64>>> = std::sync::OnceLock::new();
+fn sync_types() -> &'static std::sync::Mutex<Map2<u64, u32>> { SYNC_TYPES_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
+fn sync_events() -> &'static std::sync::Mutex<Map2<u64, bool>> { SYNC_EVENTS_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
+fn sync_threads() -> &'static std::sync::Mutex<Map2<u64, ThreadState>> { SYNC_THREADS_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
+fn files_m() -> &'static std::sync::Mutex<Map2<u64, i32>> { FILES_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
+fn named_events_m() -> &'static std::sync::Mutex<Map2<String, u64>> { NAMED_EVENTS_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
+fn module_handles_m() -> &'static std::sync::Mutex<Map2<String, u64>> { MODULE_HANDLES_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
+fn windulator_module_cache_m() -> &'static std::sync::Mutex<Map2<String, u64>> { WINDULATOR_MODULE_CACHE_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
+
 static mut MODULE_HANDLES: Option<Map2<String, u64>> = None;
 static mut STDHANDLES: [u64; 3] = [1, 2, 3];
 
@@ -730,7 +749,7 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     if v == 0 { set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     handle_meta().lock().unwrap().remove(&v);
     // File/pipe handles: close the underlying host fd.
-    let fd = unsafe { FILES.as_mut().and_then(|m| m.remove(&v)) };
+    let fd = files_m().lock().unwrap().remove(&v);
     if let Some(fd) = fd {
         extern "C" { fn close(fd: i32) -> i32; }
         unsafe { close(fd); }
@@ -749,11 +768,9 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
         if g.remove(&v).is_some() { return TRUE; }
     }
     // Sync objects (events/mutexes/semaphores) are released by dropping state.
-    unsafe {
-        if let Some(m) = SYNC_TYPES.as_mut() { m.remove(&v); }
-        if let Some(m) = SYNC_EVENTS.as_mut() { m.remove(&v); }
-        if let Some(m) = SYNC_THREADS.as_mut() { m.remove(&v); }
-    }
+    sync_types().lock().unwrap().remove(&v);
+    sync_events().lock().unwrap().remove(&v);
+    sync_threads().lock().unwrap().remove(&v);
     TRUE
 }
 // SRWLOCK is a single pointer-sized word.  Encoding: 0 = free, 1 = exclusive,
@@ -1106,12 +1123,8 @@ pub fn handle_is_inheritable(h: u64) -> bool {
 pub fn inheritable_files() -> Vec<(u64, i32)> {
     let meta = handle_meta().lock().unwrap();
     let mut out = Vec::new();
-    unsafe {
-        if let Some(f) = FILES.as_ref() {
-            for (&h, &fd) in f.iter() {
-                if meta.get(&h).map(|m| m.inherit).unwrap_or(false) { out.push((h, fd)); }
-            }
-        }
+    for (&h, &fd) in files_m().lock().unwrap().iter() {
+        if meta.get(&h).map(|m| m.inherit).unwrap_or(false) { out.push((h, fd)); }
     }
     out
 }
@@ -1123,10 +1136,7 @@ pub fn import_inherited_handles() {
     for item in spec.split(';').filter(|s| !s.is_empty()) {
         if let Some((hs, fds)) = item.split_once(':') {
             if let (Ok(h), Ok(fd)) = (hs.parse::<u64>(), fds.parse::<i32>()) {
-                unsafe {
-                    if FILES.is_none() { FILES = Some(Map2::new()); }
-                    FILES.as_mut().unwrap().insert(h, fd);
-                }
+                files_m().lock().unwrap().insert(h, fd);
                 register_handle(h, HandleKind::File, true);
             }
         }
@@ -1169,31 +1179,22 @@ fn wait_notified(timeout: std::time::Duration, poll: bool) {
 }
 
 // synchronization objects (events/mutexes/semaphores are ids)
-static mut SYNC_NEXT: u64 = 0x2000;
-static mut SYNC_TYPES: Option<Map2<u64, u32>> = None;
 fn new_sync(kind: u32) -> HANDLE {
-    unsafe {
-        let id = SYNC_NEXT; SYNC_NEXT += 1;
-        if SYNC_TYPES.is_none() { SYNC_TYPES = Some(Map2::new()); }
-        SYNC_TYPES.as_mut().unwrap().insert(id, kind);
-        register_handle(id, HandleKind::Sync, false);
-        id as HANDLE
-    }
-}
-static mut NAMED_EVENTS: Option<Map2<String, u64>> = None;
-fn named_events() -> &'static mut Map2<String, u64> {
-    unsafe { if NAMED_EVENTS.is_none() { NAMED_EVENTS = Some(Map2::new()); } NAMED_EVENTS.as_mut().unwrap() }
+    let id = SYNC_NEXT_M.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    sync_types().lock().unwrap().insert(id, kind);
+    register_handle(id, HandleKind::Sync, false);
+    id as HANDLE
 }
 fn create_event_common(attr: *mut c_void, manual: BOOL, initial: BOOL, name: Option<String>) -> HANDLE {
     // Named event that already exists: return the existing handle (Windows
     // ignores manual/initial in that case).
     if let Some(n) = &name {
-        if let Some(&h) = named_events().get(n) { return h as HANDLE; }
+        if let Some(&h) = named_events_m().lock().unwrap().get(n) { return h as HANDLE; }
     }
     let h = new_sync(if manual != 0 { 11 } else { 1 });
     if unsafe { sa_inherit(attr) } { set_handle_inherit(h as u64, true); }
-    unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, initial != 0); }
-    if let Some(n) = name { named_events().insert(n, h as u64); }
+    sync_events().lock().unwrap().insert(h as u64, initial != 0);
+    if let Some(n) = name { named_events_m().lock().unwrap().insert(n, h as u64); }
     h
 }
 extern "win64" fn k32_create_event_a(attr: *mut c_void, manual: BOOL, initial: BOOL, name: LPCSTR) -> HANDLE {
@@ -1222,7 +1223,7 @@ extern "win64" fn k32_open_event_w(access: DWORD, _inherit: BOOL, name: LPCWSTR)
     let _ = access;
     if name.is_null() { set_last_error(87); return core::ptr::null_mut(); }
     let n = unsafe { wstr_to_string(name) };
-    match named_events().get(&n).copied() {
+    match named_events_m().lock().unwrap().get(&n).copied() {
         Some(h) => h as HANDLE,
         None => { set_last_error(2); core::ptr::null_mut() }
     }
@@ -1234,14 +1235,11 @@ extern "win64" fn k32_open_event_a(access: DWORD, inherit: BOOL, name: LPCSTR) -
 }
 // Auto-reset events (kind 1) clear their signalled state when a wait succeeds.
 fn event_take(h: u64) -> bool {
-    unsafe {
-        let kind = SYNC_TYPES.as_ref().and_then(|m| m.get(&h).copied()).unwrap_or(0);
-        let sig = SYNC_EVENTS.as_ref().and_then(|m| m.get(&h).copied()).unwrap_or(false);
-        if sig && kind == 1 {
-            if let Some(m) = SYNC_EVENTS.as_mut() { m.insert(h, false); }
-        }
-        sig
-    }
+    let kind = sync_types().lock().unwrap().get(&h).copied().unwrap_or(0);
+    let mut ev = sync_events().lock().unwrap();
+    let sig = ev.get(&h).copied().unwrap_or(false);
+    if sig && kind == 1 { ev.insert(h, false); }
+    sig
 }
 static mut SYNC_EVENTS: Option<Map2<u64, bool>> = None;
 static mut SYNC_THREADS: Option<Map2<u64, ThreadState>> = None;
@@ -1269,7 +1267,7 @@ fn ensure_current_thread_ctl() -> (Arc<ThreadCtl>, u64) {
             if Arc::as_ptr(c) == p { return (ctl, *h); }
         }
         let id = new_sync(4) as u64;
-        unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id, ctl.clone()); }
+        sync_threads().lock().unwrap().insert(id, ctl.clone());
         thread_reg().lock().unwrap().insert(id, ctl.clone());
         return (ctl, id);
     }
@@ -1282,7 +1280,7 @@ fn ensure_current_thread_ctl() -> (Arc<ThreadCtl>, u64) {
     CURRENT_CTL.with(|c| c.set(Arc::as_ptr(&ctl)));
     windulator_win32::threads::install();
     windulator_win32::threads::set_current(Arc::as_ptr(&ctl));
-    unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id, ctl.clone()); }
+    sync_threads().lock().unwrap().insert(id, ctl.clone());
     thread_reg().lock().unwrap().insert(id, ctl.clone());
     (ctl, id)
 }
@@ -1294,11 +1292,11 @@ extern "win64" fn k32_set_waitable_timer(h: HANDLE, _due: *const i64, _period: i
 }
 extern "win64" fn k32_cancel_waitable_timer(h: HANDLE) -> BOOL { k32_reset_event(h) }
 extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
-    unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, true); }
+    sync_events().lock().unwrap().insert(h as u64, true);
     notify_waiters();
     TRUE
 }
-extern "win64" fn k32_reset_event(h: HANDLE) -> BOOL { unsafe { if SYNC_EVENTS.is_none() { SYNC_EVENTS = Some(Map2::new()); } SYNC_EVENTS.as_mut().unwrap().insert(h as u64, false); } TRUE }
+extern "win64" fn k32_reset_event(h: HANDLE) -> BOOL { sync_events().lock().unwrap().insert(h as u64, false); TRUE }
 extern "win64" fn k32_create_mutex_a(_attr: *mut c_void, _initial: BOOL, name: LPCSTR) -> HANDLE {
     let _ = name;
     new_sync(2)
@@ -1333,10 +1331,10 @@ extern "win64" fn k32_wait_for_multiple_objects_impl(count: DWORD, handles: *con
                 if wait_all == 0 && sig { return i as DWORD; }
                 continue;
             }
-            let kind = unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&h).copied()) }.unwrap_or(0);
+            let kind = sync_types().lock().unwrap().get(&h).copied().unwrap_or(0);
             let sig = match kind {
                 1 | 11 => event_take(h),
-                4 => unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&h)).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true) },
+                4 => sync_threads().lock().unwrap().get(&h).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true),
                 2 => true, // mutex: single-threaded approximation always acquire
                 _ => true,
             };
@@ -1371,7 +1369,7 @@ extern "win64" fn k32_signal_object_and_wait(h_sig: HANDLE, h_wait: HANDLE, ms: 
 extern "win64" fn k32_get_exit_code_thread(h: HANDLE, code: *mut DWORD) -> BOOL {
     if code.is_null() { return FALSE; }
     let v = h as u64;
-    let done = unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&v)).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true) };
+    let done = sync_threads().lock().unwrap().get(&v).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true);
     unsafe { *code = if done { 0 } else { 259 }; }
     TRUE
 }
@@ -1379,16 +1377,13 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
     if dst.is_null() { return FALSE; }
     let v = src as u64;
     // Duplicate file/pipe handles by duplicating the underlying fd.
-    let fd = unsafe { FILES.as_ref().and_then(|m| m.get(&v).copied()) };
+    let fd = files_m().lock().unwrap().get(&v).copied();
     if let Some(fd) = fd {
         extern "C" { fn dup(fd: i32) -> i32; }
         let nfd = unsafe { dup(fd) };
         if nfd < 0 { set_last_error(8); return FALSE; }
         let nh = nfd as u64 + 0x10000;
-        unsafe {
-            if FILES.is_none() { FILES = Some(Map2::new()); }
-            FILES.as_mut().unwrap().insert(nh, nfd);
-        }
+        files_m().lock().unwrap().insert(nh, nfd);
         register_handle(nh, HandleKind::File, inh != 0);
         unsafe { *dst = nh as HANDLE; }
         return TRUE;
@@ -1406,7 +1401,7 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         unsafe { *dst = src; }
         return TRUE;
     }
-    let kind = unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&v)).map(|_| HandleKind::Sync).unwrap_or(HandleKind::Other) };
+    let kind = if sync_types().lock().unwrap().contains_key(&v) { HandleKind::Sync } else { HandleKind::Other };
     register_handle(v, kind, inh != 0);
     unsafe { *dst = src; }
     TRUE
@@ -1426,9 +1421,9 @@ extern "win64" fn k32_get_handle_information(h: HANDLE, flags: *mut DWORD) -> BO
         unsafe { *flags = 1; }
         return TRUE;
     }
-    let known = unsafe { FILES.as_ref().and_then(|m| m.get(&v)).is_some() }
+    let known = files_m().lock().unwrap().contains_key(&v)
         || proc_handle_pid(v).is_some()
-        || unsafe { SYNC_TYPES.as_ref().and_then(|m| m.get(&v)).is_some() }
+        || sync_types().lock().unwrap().contains_key(&v)
         || fmap_table().lock().map(|g| g.contains_key(&v)).unwrap_or(false);
     if !known { set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     let inh = handle_is_inheritable(v) as u32;
@@ -1464,7 +1459,7 @@ fn win_prot_to_host(prot: DWORD) -> i32 {
         _ => 3,
     }
 }
-extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; fn munmap(a: *mut u8, l: usize) -> i32; }
+extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; fn munmap(a: *mut u8, l: usize) -> i32; fn madvise(a: *mut u8, l: usize, adv: i32) -> i32; }
 /// Allocate a mapping whose base is 64KB aligned, like Windows VirtualAlloc
 /// (allocation granularity).  CoreCLR's GC derives segment descriptors from
 /// `addr & ~0xffff`, so non-aligned bases corrupt its lookups.
@@ -1486,7 +1481,14 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
     const MEM_COMMIT: DWORD = 0x1000;
     const MEM_RESERVE: DWORD = 0x2000;
     const MEM_RELEASE: DWORD = 0x8000;
+    const MEM_RESET: DWORD = 0x80000;
     let req = addr as usize;
+    // MEM_RESET: pages remain committed but contents are no longer of interest;
+    // discard them so subsequent reads return zero (MADV_DONTNEED).
+    if alloc_type & MEM_RESET != 0 && req != 0 {
+        unsafe { madvise(req as *mut u8, sz, 4 /* MADV_DONTNEED */); }
+        return req as LPVOID;
+    }
     let want_reserve = alloc_type & MEM_RESERVE != 0;
     let want_commit = alloc_type & MEM_COMMIT != 0;
     let want_release = alloc_type & MEM_RELEASE != 0;
@@ -1557,7 +1559,19 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
         if in_res {
             let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x4000 | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0) };
             if p == !0usize as *mut u8 {
-                // Already mapped (a previous commit): just update protection.
+                // The range partially overlaps pages already committed (or
+                // host mappings): map only the holes page-by-page, then apply
+                // protection to the whole range.  A whole-range mmap would
+                // fail completely on any overlap, leaving new pages unmapped.
+                let mut a = req;
+                let end = req + sz;
+                while a < end {
+                    let mp = unsafe { mmap(a as *mut u8, 0x1000, host_prot, 0x22 | 0x4000 | 0x100000, -1, 0) };
+                    if mp == !0usize as *mut u8 {
+                        unsafe { mprotect(a as *mut u8, 0x1000, host_prot); }
+                    }
+                    a += 0x1000;
+                }
                 unsafe { mprotect(req as *mut u8, sz, host_prot); }
             }
             return req as LPVOID;
@@ -1607,9 +1621,14 @@ extern "win64" fn k32_virtual_free(addr: LPVOID, size: SIZE_T, free_type: DWORD)
         let l = if size > 0 { (size + 0xfff) & !0xfff } else { 0x1000 };
         unsafe { munmap(req as *mut u8, l); }
     } else if free_type & 0x4000 != 0 {
-        // MEM_DECOMMIT: keep the reservation, drop access.
+        // MEM_DECOMMIT: keep the reservation but release the pages.  Windows
+        // guarantees recommitting decommitted pages yields zeroed memory;
+        // MADV_DONTNEED discards backing pages so they fault in as zero.
         let l = if size > 0 { (size + 0xfff) & !0xfff } else { 0x1000 };
-        unsafe { mprotect(req as *mut u8, l, 0); }
+        unsafe {
+            madvise(req as *mut u8, l, 4 /* MADV_DONTNEED */);
+            mprotect(req as *mut u8, l, 0);
+        }
     }
     TRUE
 }
@@ -1676,7 +1695,7 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
         Ok(f) => {
             use std::os::unix::io::IntoRawFd;
             let fd = f.into_raw_fd();
-            unsafe { if FILES.is_none() { FILES = Some(Map2::new()); } FILES.as_mut().unwrap().insert(fd as u64 + 0x10000, fd); }
+            files_m().lock().unwrap().insert(fd as u64 + 0x10000, fd);
             register_handle(fd as u64 + 0x10000, HandleKind::File, false);
             (fd as u64 + 0x10000) as HANDLE
         }
@@ -1687,7 +1706,7 @@ static mut FILES: Option<Map2<u64, i32>> = None;
 fn file_fd(h: HANDLE) -> Option<i32> {
     let v = h as u64;
     if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) { return Some((v - STD_HANDLE_TAG) as i32); }
-    unsafe { FILES.as_ref().and_then(|m| m.get(&v).copied()) }
+    files_m().lock().unwrap().get(&v).copied()
 }
 extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWORD, ov: *mut c_void) -> BOOL {
     if buf.is_null() { return FALSE; }
@@ -2155,10 +2174,11 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
     let id_u = new_sync(4) as u64;
     let id = id_u;
     register_handle(id, HandleKind::Sync, false);
-    unsafe { if SYNC_THREADS.is_none() { SYNC_THREADS = Some(Map2::new()); } SYNC_THREADS.as_mut().unwrap().insert(id as u64, Arc::new(ThreadCtl::new())); }
-    thread_reg().lock().unwrap().insert(id as u64, unsafe { SYNC_THREADS.as_ref().unwrap().get(&(id as u64)).unwrap().clone() });
+    let new_ctl = Arc::new(ThreadCtl::new());
+    sync_threads().lock().unwrap().insert(id as u64, new_ctl.clone());
+    thread_reg().lock().unwrap().insert(id as u64, new_ctl.clone());
     let id_u: u64 = id_u;
-    let ctl = unsafe { SYNC_THREADS.as_ref().and_then(|m| m.get(&id_u)).cloned() }.unwrap();
+    let ctl = new_ctl;
     let ctl_for_thread = ctl.clone();
     let h = std::thread::spawn(move || {
         install_teb_thread();
@@ -2282,7 +2302,7 @@ fn finish_current_thread() {
     let h = CURRENT_THREAD_HANDLE.with(|c| *c.borrow());
     if h != 0 {
         unsafe {
-            if let Some(st) = SYNC_THREADS.as_mut().and_then(|m| m.get_mut(&h)) {
+            if let Some(st) = sync_threads().lock().unwrap().get(&h) {
                 st.finished.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
@@ -2693,14 +2713,15 @@ extern "win64" fn k32_create_pipe(read: *mut HANDLE, write: *mut HANDLE, sa: *mu
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 { set_last_error(8); return FALSE; }
     let inh = unsafe { sa_inherit(sa) };
     unsafe {
-        if FILES.is_none() { FILES = Some(Map2::new()); }
-        let f = FILES.as_mut().unwrap();
-        let rh = fds[0] as u64 + 0x10000; let wh = fds[1] as u64 + 0x10000;
-        f.insert(rh, fds[0]); f.insert(wh, fds[1]);
-        register_handle(rh, HandleKind::File, inh);
-        register_handle(wh, HandleKind::File, inh);
-        if !read.is_null() { *read = rh as HANDLE; }
-        if !write.is_null() { *write = wh as HANDLE; }
+        {
+            let mut fg = files_m().lock().unwrap();
+            let rh = fds[0] as u64 + 0x10000; let wh = fds[1] as u64 + 0x10000;
+            fg.insert(rh, fds[0]); fg.insert(wh, fds[1]);
+            register_handle(rh, HandleKind::File, inh);
+            register_handle(wh, HandleKind::File, inh);
+            if !read.is_null() { *read = rh as HANDLE; }
+            if !write.is_null() { *write = wh as HANDLE; }
+        }
     }
     TRUE
 }

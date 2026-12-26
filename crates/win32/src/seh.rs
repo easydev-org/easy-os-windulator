@@ -276,7 +276,8 @@ pub fn parse_unwind_info(base: u64, rva: u32) -> Option<UnwindInfo> {
             let info = c1 >> 4;
             // Number of *extra* 2-byte slots after the 2-byte code header.
             let slots: u32 = match op {
-                0 | 2 | 3 | 6 | 7 | 10 => 0,
+                0 | 2 | 3 | 7 | 10 => 0,
+                6 => 1,                             // UWOP_EPILOG (v2): one extra slot
                 1 => if info == 0 { 1 } else { 2 }, // alloc_large: u16 (scaled) or u32 (bytes)
                 4 => 1,                             // save_nonvol: u16 (scaled by 8)
                 5 => 2,                             // save_nonvol_far: u32 (bytes)
