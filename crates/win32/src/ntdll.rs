@@ -358,7 +358,9 @@ pub unsafe extern "win64" fn crt_nt_allocate_virtual_memory(
     if base.is_null() || size.is_null() { return STATUS_INVALID_PARAMETER; }
     let len = (*size + 0xfff) & !0xfff;
     if len == 0 { return STATUS_INVALID_PARAMETER; }
-    let p = sys_mmap(*base as *mut u8, len, 3, 0x22, -1, 0);
+    let req = *base as usize;
+    let flags = if req != 0 { 0x22 | 0x100000 /* MAP_FIXED_NOREPLACE */ } else { 0x22 };
+    let p = sys_mmap(if req != 0 { (req & !0xfff) as *mut u8 } else { core::ptr::null_mut() }, len, 3, flags, -1, 0);
     if p == !0usize as *mut u8 || p.is_null() { return STATUS_NO_MEMORY; }
     *base = p as *mut c_void;
     *size = len;

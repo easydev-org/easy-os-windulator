@@ -162,9 +162,6 @@ const HEAP_HEADER: usize = 16;
 extern "win64" fn k32_heap_alloc(_heap: HANDLE, flags: DWORD, dw_bytes: SIZE_T) -> LPVOID {
     let sz = dw_bytes.max(1);
     let p = unsafe { malloc(sz + HEAP_HEADER) };
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() && (p.is_null() || sz >= 0x100000) {
-        eprintln!("[k32] HeapAlloc size={dw_bytes:#x} -> {p:p}");
-    }
     if p.is_null() { return core::ptr::null_mut(); }
     unsafe {
         core::ptr::write_unaligned(p as *mut usize, sz);
@@ -1057,15 +1054,9 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
     if p == !0usize as *mut u8 {
         // A fixed-address request may partially overlap; report failure.
         set_last_error(487);
-        if std::env::var_os("WINDULATOR_TRACE_API").is_some() && !addr.is_null() {
-            eprintln!("[k32] VirtualAlloc fixed addr={addr:p} size={size:#x} failed");
-        }
         return core::ptr::null_mut();
     }
     let _ = (alloc_type, protect);
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() && size >= 0x100000 {
-        eprintln!("[k32] VirtualAlloc addr={addr:p} size={size:#x} type={alloc_type:#x} prot={protect:#x} -> {p:p}");
-    }
     p as LPVOID
 }
 extern "win64" fn k32_virtual_free(addr: LPVOID, size: SIZE_T, _free_type: DWORD) -> BOOL {
