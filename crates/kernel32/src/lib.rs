@@ -1039,6 +1039,8 @@ pub fn install_teb_thread() -> u64 {
         *(teb.add(0x60) as *mut u64) = peb as u64;
         *(peb.add(0x10) as *mut u64) = 0x140000000;
         syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as usize);
+        windulator_win32::tls::install_thread_tls(teb as u64);
+        windulator_win32::tls::run_callbacks(2);
         teb as u64
     }
 }

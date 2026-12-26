@@ -202,6 +202,11 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       filters inspecting ExceptionRecord params, and vectored continue.
 - [ ] Full ntdll surface (NtCreateFile/NtReadFile/NtAllocateVirtualMemory/...,
       RtlInitUnicodeString, RtlNtStatusToDosError).
-- [ ] PE `.rsrc` resource directory parser + LoadStringW/LoadIconW/LoadBitmapW.
-- [ ] PE TLS directory: TLS callbacks on process/thread init, real TLS slots.
+- [x] PE `.rsrc` resource directory parser (`crates/win32/src/rsrc.rs`):
+      FindResourceA/W/Ex, LoadResource, LockResource, SizeofResource,
+      LoadStringA/W, LoadIconA/W, LoadCursorA/W, LoadBitmapA/W, LoadMenuA/W,
+      LoadImageA/W; `tests/rsrc_tls` (windres STRINGTABLE/ICON/BITMAP).
+- [x] PE TLS directory (`crates/win32/src/tls.rs`): TLS image registration,
+      `_tls_index`, TLS callbacks at process attach/detach and thread
+      attach, per-thread TLS block at TEB+0x58 (`__declspec(thread)`).
 - [ ] CreateFileMapping/MapViewOfFile real backings, OVERLAPPED I/O.

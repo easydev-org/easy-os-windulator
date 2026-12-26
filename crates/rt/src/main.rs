@@ -400,9 +400,14 @@ fn main() {
     // current process's stack bounds (best-effort; placeholders are sufficient
     // for phase 0).
     windulator_win32::seh::register_pe_tables(img.base, img.size as u64);
+    let tls_slot = windulator_win32::tls::register_image(img.base, img.size as u64);
+    if verbose {
+        eprintln!("[windulator] TLS directory slot={:?}", tls_slot);
+    }
 
     let teb = install_teb(0, 0);
     windulator_win32::dllmgr::set_peb(teb.peb_addr);
+    windulator_win32::tls::install_thread_tls(teb.teb_addr);
     install_hw_exception_handlers();
     if verbose {
         eprintln!("[windulator] TEB gs base={:#x} PEB={:#x}", teb.teb_addr, teb.peb_addr);
@@ -418,10 +423,13 @@ fn main() {
     let pp = build_process_parameters(img.base, &args[1..]);
     unsafe { *(teb.peb_addr as *mut u64).add(0x20 / 8) = pp; }
 
+    // TLS callbacks run with DLL_PROCESS_ATTACH before the entry point.
+    windulator_win32::tls::run_callbacks(1);
     // Call the PE entry point once with the Microsoft x64 ABI (as Windows does
     // for an EXE image; CRT startup is part of the image's entry code).
     let entry: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(img.entry) };
     let rc = entry();
+    windulator_win32::tls::run_callbacks(0);
     if verbose { eprintln!("[windulator] entry returned {rc}"); }
     std::process::exit(rc & 0xff);
 }

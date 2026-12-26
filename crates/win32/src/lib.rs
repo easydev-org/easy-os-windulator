@@ -13,6 +13,8 @@ pub mod seh;
 pub mod dllmgr;
 pub mod win32k;
 pub mod scm;
+pub mod rsrc;
+pub mod tls;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }
@@ -1031,7 +1033,7 @@ fn table2(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
 }
 
 pub fn kernel32_extra_table() -> HashMap<String, u64> {
-    let mut m = HashMap::new();
+    let mut m = rsrc::extra_kernel32();
     for (n, a) in vec![
         ("AddVectoredExceptionHandler", seh::crt_rtl_add_vectored_exception_handler as usize),
         ("RemoveVectoredExceptionHandler", seh::crt_rtl_remove_vectored_exception_handler as usize),

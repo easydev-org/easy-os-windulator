@@ -330,6 +330,7 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
     refresh_peb_ldr();
     // Register unwind tables so SEH works inside the DLL.
     crate::seh::register_pe_tables(img.base, img.size as u64);
+    crate::tls::register_image(img.base, img.size as u64);
     // DllMain(hinstDLL, DLL_PROCESS_ATTACH, NULL).
     if entry != 0 {
         let f: extern "win64" fn(u64, u32, *mut c_void) -> i32 = unsafe { core::mem::transmute(entry) };

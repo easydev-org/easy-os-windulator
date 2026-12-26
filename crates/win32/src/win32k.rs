@@ -777,8 +777,34 @@ extern "win64" fn u32_get_system_metrics(idx: i32) -> i32 {
     match idx { 0 => 1920, 1 => 1080, 4 => 23, 5 => 23, 32 => 1, 33 => 1, _ => 0 }
 }
 extern "win64" fn u32_system_parameters_info_w(_act: u32, _p: u32, _pv: *mut c_void, _f: u32) -> i32 { 1 }
-extern "win64" fn u32_load_icon_w(_inst: u64, name: *const u16) -> u64 { name as u64 }
-extern "win64" fn u32_load_cursor_w(_inst: u64, name: *const u16) -> u64 { name as u64 }
+extern "win64" fn u32_load_icon_w(inst: u64, name: *const u16) -> u64 {
+    // IDI_APPLICATION (32512) etc. are system ids; resource-backed icons in
+    // the executable are found by id or name in RT_GROUP_ICON.
+    let h = crate::rsrc::crt_load_icon_w(inst, name);
+    if h != 0 { return h; }
+    name as u64
+}
+extern "win64" fn u32_load_icon_a(inst: u64, name: *const u8) -> u64 {
+    let h = crate::rsrc::crt_load_icon_a(inst, name);
+    if h != 0 { return h; }
+    name as u64
+}
+extern "win64" fn u32_load_cursor_w(inst: u64, name: *const u16) -> u64 {
+    let h = crate::rsrc::crt_load_cursor_w(inst, name);
+    if h != 0 { return h; }
+    name as u64
+}
+extern "win64" fn u32_load_cursor_a(inst: u64, name: *const u8) -> u64 {
+    let h = crate::rsrc::crt_load_cursor_a(inst, name);
+    if h != 0 { return h; }
+    name as u64
+}
+extern "win64" fn u32_load_bitmap_w(inst: u64, name: *const u16) -> u64 { crate::rsrc::crt_load_bitmap_w(inst, name) }
+extern "win64" fn u32_load_bitmap_a(inst: u64, name: *const u8) -> u64 { crate::rsrc::crt_load_bitmap_a(inst, name) }
+extern "win64" fn u32_load_menu_w(inst: u64, name: *const u16) -> u64 { crate::rsrc::crt_load_menu_w(inst, name) }
+extern "win64" fn u32_load_menu_a(inst: u64, name: *const u8) -> u64 { crate::rsrc::crt_load_menu_a(inst, name) }
+extern "win64" fn u32_load_string_w(inst: u64, id: u32, buf: *mut u16, max: i32) -> i32 { crate::rsrc::crt_load_string_w(inst, id, buf, max) }
+extern "win64" fn u32_load_string_a(inst: u64, id: u32, buf: *mut u8, max: i32) -> i32 { crate::rsrc::crt_load_string_a(inst, id, buf, max) }
 extern "win64" fn u32_dialog_box_param_w(inst: u64, tmpl: *const u16, parent: HWND, proc: u64, param: i64) -> i64 {
     // Minimal modal dialog: call the dialog proc with WM_INITDIALOG and WM_COMMAND IDOK/IDCANCEL.
     let _ = tmpl;
@@ -847,7 +873,12 @@ extern "win64" fn u32_translate_accelerator_w(_hwnd: HWND, _accel: u64, _msg: *m
 extern "win64" fn u32_enum_windows(_proc: u64, _param: i64) -> i32 { 1 }
 extern "win64" fn u32_show_cursor(_show: i32) -> i32 { 1 }
 extern "win64" fn u32_set_cursor(_c: u64) -> u64 { 0 }
-extern "win64" fn u32_load_image_w(_inst: u64, _name: *const u16, _type: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0 }
+extern "win64" fn u32_load_image_w(inst: u64, name: *const u16, typ: u32, cx: i32, cy: i32, flags: u32) -> u64 {
+    crate::rsrc::crt_load_image_w(inst, name, typ, cx, cy, flags)
+}
+extern "win64" fn u32_load_image_a(inst: u64, name: *const u8, typ: u32, cx: i32, cy: i32, flags: u32) -> u64 {
+    crate::rsrc::crt_load_image_a(inst, name, typ, cx, cy, flags)
+}
 extern "win64" fn u32_draw_text_w(_dc: HDC, _text: *const u16, _len: i32, _rc: *mut i32, _flags: u32) -> i32 { 0 }
 extern "win64" fn u32_get_dlg_item_text_a(_dlg: HWND, _id: i64, _buf: *mut u8, _max: i32) -> i32 { 0 }
 extern "win64" fn u32_post_thread_message(_tid: u32, _msg: u32, _w: u64, _l: i64) -> i32 { 1 }
@@ -1120,7 +1151,16 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetSystemMetrics", u32_get_system_metrics as usize),
         ("SystemParametersInfoW", u32_system_parameters_info_w as usize),
         ("LoadIconW", u32_load_icon_w as usize),
+        ("LoadIconA", u32_load_icon_a as usize),
         ("LoadCursorW", u32_load_cursor_w as usize),
+        ("LoadCursorA", u32_load_cursor_a as usize),
+        ("LoadBitmapW", u32_load_bitmap_w as usize),
+        ("LoadBitmapA", u32_load_bitmap_a as usize),
+        ("LoadMenuW", u32_load_menu_w as usize),
+        ("LoadMenuA", u32_load_menu_a as usize),
+        ("LoadStringW", u32_load_string_w as usize),
+        ("LoadStringA", u32_load_string_a as usize),
+        ("LoadImageA", u32_load_image_a as usize),
         ("DialogBoxParamW", u32_dialog_box_param_w as usize),
         ("EndDialog", u32_end_dialog as usize),
         ("GetDlgItem", u32_get_dlg_item as usize),
