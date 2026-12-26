@@ -388,6 +388,15 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
       `tests/dotnet/run.sh` additionally swaps in `tests/dotnet/throwtest.il`
       (prebuilt `throwtest.dll`) covering recursion, loops, nested
       try/finally + catch, rethrow, throw-inside-catch and filter clauses.
+      Further managed breadth verified with C# apps: custom exceptions and
+      inner exceptions, `using`/IDisposable, generics, iterators (`yield`),
+      lambdas/delegates, `List`/`Dictionary`/LINQ, `StringBuilder`,
+      `DateTime` formatting (needs `GetCalendarInfoEx`/
+      `EnumCalendarInfoExEx` and full en-US `GetLocaleInfoEx` table incl.
+      `LOCALE_RETURN_NUMBER`), `Thread`, `GC.Collect`, `string.Format`;
+      `Task.Run`/`ThreadPool` need real I/O completion ports
+      (`CreateIoCompletionPort`/`GetQueuedCompletionStatus(Ex)`/
+      `PostQueuedCompletionStatus`) and per-thread TEB stack bounds.
 - [ ] Full common controls (list-view/tree-view rendering, real toolbar
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).
