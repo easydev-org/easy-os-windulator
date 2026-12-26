@@ -526,6 +526,117 @@ fn apply_unwind_codes_ptrs(ui: &UnwindInfo, ctx: &mut Context, in_prolog_offset:
     }
 }
 
+/// Wine-compatible epilogue detection: returns true only if `pc` starts a
+/// complete epilogue ending in ret/jmp out of the function.  Conservative so
+/// normal function bodies are never misidentified.
+unsafe fn is_inside_epilog(pc: u64, base: u64, entry: &RuntimeFunction) -> bool {
+    let fstart = base + entry.begin as u64;
+    let fend = base + entry.end as u64;
+    let rb = |a: u64| *(a as *const u8);
+    let mut p = pc;
+    if rb(p) & 0xf8 == 0x48 {
+        match rb(p + 1) {
+            0x81 => { if rb(p) == 0x48 && rb(p + 2) == 0xc4 { p += 7; } else { return false; } }
+            0x83 => { if rb(p) == 0x48 && rb(p + 2) == 0xc4 { p += 4; } else { return false; } }
+            0x8d => {
+                if rb(p) & 0x06 != 0 { return false; }
+                if (rb(p + 2) >> 3) & 7 != 4 { return false; }
+                if rb(p + 2) & 7 == 4 { return false; }
+                let m = rb(p + 2) >> 6;
+                if m == 1 { p += 4; } else if m == 2 { p += 7; } else { return false; }
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let mut rex = 0u8;
+        if rb(p) & 0xf0 == 0x40 { rex = rb(p) & 0x0f; p += 1; }
+        match rb(p) {
+            0x58..=0x5f => { p += 1; }
+            0xc2 | 0xc3 => return true,
+            0xe9 => {
+                let rel = *((p + 1) as *const i32) as i64;
+                let t = p.wrapping_add(5).wrapping_add(rel as u64);
+                return t < fstart || t >= fend;
+            }
+            0xeb => {
+                let rel = *((p + 1) as *const i8) as i64;
+                let t = p.wrapping_add(2).wrapping_add(rel as u64);
+                return t < fstart || t >= fend;
+            }
+            0xf3 => return rb(p + 1) == 0xc3,
+            0xff => {
+                if rex != 0 && rex != 8 { return false; }
+                if rb(p + 1) == 0x25 { return true; }
+                return rex != 0 && ((rb(p + 1) >> 3) & 7) == 4;
+            }
+            _ => return false,
+        }
+    }
+}
+
+unsafe fn interpret_epilog(mut pc: u64, ctx: &mut Context, cptrs: *mut NonVolatileContextPointers) {
+    let rb = |a: u64| *(a as *const u8);
+    loop {
+        let mut rex = 0u8;
+        if rb(pc) & 0xf0 == 0x40 { rex = rb(pc) & 0x0f; pc += 1; }
+        let op = rb(pc);
+        match op {
+            0x58..=0x5f => {
+                let reg = (op - 0x58) as usize + if rex & 1 != 0 { 8 } else { 0 };
+                let slot = ctx.rsp;
+                let val = *(slot as *const u64);
+                if !cptrs.is_null() { *(*cptrs).int.get_unchecked_mut(reg) = slot as *mut u64; }
+                set_int_reg(ctx, reg, val);
+                ctx.rsp += 8;
+                pc += 1;
+            }
+            0x81 => {
+                let imm = *((pc + 2) as *const i32) as i64;
+                ctx.rsp = ctx.rsp.wrapping_add(imm as u64);
+                pc += 6;
+            }
+            0x83 => {
+                let imm = *((pc + 2) as *const i8) as i64;
+                ctx.rsp = ctx.rsp.wrapping_add(imm as u64);
+                pc += 3;
+            }
+            0x8d => {
+                let reg = (rb(pc + 1) & 7) as usize + if rex & 1 != 0 { 8 } else { 0 };
+                let bv = get_int_reg(ctx, reg);
+                if rb(pc + 1) >> 6 == 1 {
+                    let d = *((pc + 2) as *const i8) as i64;
+                    ctx.rsp = bv.wrapping_add(d as u64);
+                    pc += 3;
+                } else {
+                    let d = *((pc + 2) as *const i32) as i64;
+                    ctx.rsp = bv.wrapping_add(d as u64);
+                    pc += 6;
+                }
+            }
+            0xc2 => {
+                ctx.rip = *(ctx.rsp as *const u64);
+                ctx.rsp = ctx.rsp.wrapping_add(8).wrapping_add(*((pc + 1) as *const u16) as u64);
+                return;
+            }
+            0xe9 | 0xeb | 0xc3 | 0xf3 | 0xff => {
+                ctx.rip = *(ctx.rsp as *const u64);
+                ctx.rsp = ctx.rsp.wrapping_add(8);
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+fn get_int_reg(ctx: &Context, reg: usize) -> u64 {
+    match reg {
+        0 => ctx.rax, 1 => ctx.rcx, 2 => ctx.rdx, 3 => ctx.rbx, 5 => ctx.rbp,
+        6 => ctx.rsi, 7 => ctx.rdi, 8 => ctx.r8, 9 => ctx.r9, 10 => ctx.r10, 11 => ctx.r11,
+        12 => ctx.r12, 13 => ctx.r13, 14 => ctx.r14, 15 => ctx.r15, _ => 0,
+    }
+}
+
 /// RtlVirtualUnwind(HandlerType, ImageBase, ControlPc, FunctionEntry, Context,
 /// HandlerData, EstablisherFrame, ContextPointers) -> handler address (or 0).
 #[no_mangle]
@@ -558,7 +669,7 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
                 let ret = *((*ctx).rsp as *const u64);
                 (*ctx).rsp += 8;
                 (*ctx).rip = ret;
-                return 0;
+                    return 0;
             }
         }
     };
@@ -569,6 +680,16 @@ pub unsafe extern "win64" fn crt_rtl_virtual_unwind(
         // the image base.
         let fn_off = rva.saturating_sub(entry.begin);
         let in_prolog = fn_off < ui.prolog_size as u32;
+        // If the thread is inside a function epilogue (already restored RSP
+        // and nonvolatiles), decode and apply it instead of the prolog codes.
+        if !in_prolog && ui.flags & 4 == 0 && !ui.codes.is_empty()
+            && is_inside_epilog(control_pc, base, &entry) {
+            interpret_epilog(control_pc, ctx, context_pointers as *mut NonVolatileContextPointers);
+            if !establisher_frame.is_null() {
+                *establisher_frame = if ui.frame_reg != 0 { (*ctx).rsp.wrapping_sub(8) } else { (*ctx).rsp };
+            }
+                return 0;
+        }
         // EstablisherFrame is the frame's RSP after the prolog (the value at
         // which the return address sits), which is ctx.rsp once unwind codes
         // have been applied but before popping the return address.
