@@ -169,3 +169,20 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 | M4 — registry, token, crypto, shell32/COM/winhttp | done (host) | registry persistence (`$WINDULATOR_REGISTRY`), advapi32 token/crypto/security (CryptAcquireContextA/CryptGenRandom/OpenProcessToken/GetUserNameA), BCrypt SHA-256, shell32/shlwapi/ole32/version/winhttp tables, `tests/registry` |
 | M5 — win32k + user32/gdi32/comctl32/comdlg32 | done (host, headless) | `crates/win32/src/win32k.rs`: window classes, top-level/child windows, message queue GetMessage/PeekMessage/Send/Post, timers/menus/clipboard, GDI DCs + software rasterizer + 8x8 font, BitBlt/StretchBlt, PPM framebuffer + synthetic input script; `tests/gui` button click/menu/timer/paint, PPM frame verified (text/rect/button rendered) |
 | M6 — shell/desktop components + easyos bridge | done (host shell + easyos ring-3 desktop guest + host/easyos byte-for-byte matrix) | `crates/desktop`: .lnk parser/writer, .wapp bundles, file associations, known folders, `C:\\Windows` layout, Start Menu, `windesktop` shell/tools (desktop renderer, explorer/regedit/taskmgr/services/settings/dialogs), shared no_std manifest; `advapi32` SCM (services); `comdlg32` Open/Save dialog; `tests/desktop`, `tests/services`, `tests/easyos` (QEMU/KVM ring-3 `windesktop_guest` manifest matches host byte-for-byte: EASYOS_WINDESKTOP_MATRIX_PASS) |
+
+## M7 — process model & Host abstraction (in progress)
+
+- [x] Object manager basics: real `CloseHandle` (fd/sync/process) and
+      `DuplicateHandle` (dup(2) for files/pipes).
+- [x] Real `CreateProcessA/W`: spawns `windulator-rt <exe> [args...]` as a
+      host child, `STARTUPINFO` std-handle redirection (`STARTF_USESTDHANDLES`),
+      ANSI/UTF-16 environment blocks, working directory, `PROCESS_INFORMATION`.
+- [x] Process handles: `WaitForSingleObject(s)` polls `try_wait`,
+      `GetExitCodeProcess`, `GetProcessId`, `OpenProcess`, `TerminateProcess`.
+- [x] `GetStartupInfoW` reports the current std handles; `tests/proc` (Win32
+      parent spawns a child through a pipe, inherits env, reads output, exit
+      code, `DuplicateHandle`; also launches BusyBox).
+- [ ] `Host` trait extraction (`base-linux` + `easyos` backends).
+- [ ] Full per-process handle table + inheritance flags (currently process-wide).
+- [ ] Blocking waits via futex/condvar instead of polling.
+- [ ] `CreateProcess` handle inheritance beyond std handles; job objects.

@@ -114,7 +114,7 @@ if [ -f "$BB_EXE" ]; then
   # unknown applet and exits 127 without output.  What matters is that the
   # parent observed the wait and the real child exit code.
   echo "$bbout" | grep -q '^wait=0$' || ok=0
-  echo "$bbout" | grep -q '^exit=127$' || ok=0
+  echo "$bbout" | grep -q 'childout=exit=127' || ok=0
 fi
 
 if [ "$ok" -eq 1 ]; then echo "PHASE_M7_PROC_PASS"; else echo "PHASE_M7_PROC_FAIL"; exit 1; fi
