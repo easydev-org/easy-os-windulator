@@ -19,6 +19,7 @@ pub mod ntdll;
 pub mod winhttp;
 pub mod com;
 pub mod font;
+pub mod shell;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }
@@ -1322,18 +1323,10 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     ]);
     for (k, v) in scm::table() { adv.insert(k, v); }
     dlls.insert("advapi32.dll".into(), adv);
-    dlls.insert("shell32.dll".into(), table(vec![
-        ("SHGetFolderPathW", shell_shgetfolderpath_w as usize),
-        ("SHGetKnownFolderPath", shell_shgetknownfolderpath as usize),
-        ("ShellExecuteExW", shell_execute_ex as usize),
-    ]));
-    dlls.insert("shlwapi.dll".into(), table(vec![
-        ("PathCombineW", shlw_path_combine_w as usize), ("PathFileExistsW", shlw_path_file_exists_w as usize),
-        ("PathRemoveFileSpecW", shlw_path_remove_file_spec_w as usize), ("CharLowerW", shlw_char_lower_w as usize),
-        ("PathIsRelativeA", shlw_path_is_relative_a as usize),
-    ]));
+    dlls.insert("shell32.dll".into(), shell::shell32_table());
+    dlls.insert("shlwapi.dll".into(), shell::shlwapi_table());
     dlls.insert("ole32.dll".into(), com::table());
-    dlls.insert("version.dll".into(), table(vec![("GetFileVersionInfoSizeW", version_get_file_version_info_size_w as usize)]));
+    dlls.insert("version.dll".into(), shell::version_table());
     dlls.insert("winhttp.dll".into(), winhttp::table());
     dlls.insert("shcore.dll".into(), table(vec![]));
     let mut ole = table(vec![

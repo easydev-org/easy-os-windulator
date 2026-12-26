@@ -752,14 +752,14 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
     TRUE
 }
 extern "win64" fn k32_get_file_attributes_a(path: LPCSTR) -> DWORD {
-    let p = unsafe { cstr_to_string(path) };
+    let p = kpath(&unsafe { cstr_to_string(path) });
     match std::fs::metadata(&p) {
         Ok(m) => if m.is_dir() { 0x10 } else { 0x80 },
         Err(_) => { set_last_error(2); 0xffffffff }
     }
 }
 extern "win64" fn k32_get_file_attributes_w(path: LPCWSTR) -> DWORD {
-    let p = unsafe { wstr_to_string(path) };
+    let p = kpath(&unsafe { wstr_to_string(path) });
     match std::fs::metadata(&p) {
         Ok(m) => if m.is_dir() { 0x10 } else { 0x80 },
         Err(_) => { set_last_error(2); 0xffffffff }
