@@ -615,7 +615,13 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
             if let Some(tc) = unsafe { CONSOL_TARGET_CTX.take() } {
                 unsafe { CONSOL_ACTIVE = false; CONSOL_DEPTH = 0; CONSOL_RET_ADDR = 0; }
                 cur = tc;
-                pc = cur.rip;
+                // Continue search from the *caller* of the target frame: the
+                // target frame's own catch already handled the exception and
+                // a rethrow must propagate outward.
+                let ret = *(cur.rsp as *const u64);
+                cur.rsp += 8;
+                cur.rip = ret;
+                pc = ret;
                 continue;
             }
         }
@@ -1470,7 +1476,7 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
     };
     let fi = read_func_info(fi_ptr);
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
-    if debug { eprintln!("[cxx] handler entry pc={control_pc:#x} base={image_base:#x} hd={handler_data:p} first={first:#x} fi_ptr={fi_ptr:p} magic={:#x} try_count={} ipcount={} flags={:#x} code={:#x} np={}", fi.magic, fi.try_count, fi.ipmap_count, rec.flags, rec.code, rec.num_params); }
+    if debug { eprintln!("[cxx] handler entry pc_rva={:#x} magic={:#x} try_count={} flags={:#x} code={:#x} np={} info1={:#x} info2={:#x}", control_pc.wrapping_sub(image_base), fi.magic, fi.try_count, rec.flags, rec.code, rec.num_params, rec.info[1], rec.info[2]); }
     if fi.magic < 0x1993_0520 || fi.magic > 0x1993_0522 {
         if debug { eprintln!("[cxx] unknown FuncInfo magic {:#x}", fi.magic); }
         return 1;
@@ -1527,7 +1533,7 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
     }
     if rec.code != CXX_EXCEPTION_CODE { return 1; }
     if debug {
-        eprintln!("[cxx] search pc={control_pc:#x} frame={establisher_frame:#x} magic={:#x} trylevel={} try_count={}", fi.magic, trylevel, fi.try_count);
+        eprintln!("[cxx] search pc_rva={:#x} frame={establisher_frame:#x} trylevel={} try_count={}", control_pc.wrapping_sub(image_base), trylevel, fi.try_count);
     }
     if let Some((handler, start_level)) = find_catch_block(rec, orig_frame, image_base, control_pc, &fi) {
         if debug { eprintln!("[cxx] matched catch handler={handler:#x} start_level={start_level} pc={control_pc:#x}"); }
