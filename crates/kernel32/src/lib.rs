@@ -1576,24 +1576,25 @@ extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWOR
             }
             return req as LPVOID;
         }
-        // Commit a new region at a fixed address (CoreCLR also commits ranges
-        // allocated by VirtualAlloc on the host).
-        // Not inside a tracked reservation.  If the range is already mapped
-        // (e.g. a file view or pages committed earlier), committing again is a
-        // no-op on Windows and leaves the existing protection untouched.
-        let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x100000, -1, 0) };
-        if p == !0usize as *mut u8 {
-            // Already mapped (e.g. a file view or a previous commit): committing
-            // again succeeds.  For executable commits make the range RWX so the
-            // loader can both fill in and execute the committed code pages.
-            if (protect & 0xff) >= 0x10 { unsafe { mprotect(req as *mut u8, sz, 7); } }
-            return req as LPVOID;
-        }
-        // Newly mapped at a fixed address: executable code pages are mapped
-        // RWX (CoreCLR commits them executable and then writes code into them).
+        // Commit at a fixed address outside (or straddling) a tracked
+        // reservation.  Never use MAP_FIXED here: a range that partially
+        // overlaps already-committed pages would silently replace them with
+        // fresh zero pages and destroy live GC heap objects.  Instead map only
+        // the unmapped holes page-by-page and apply protection to the rest.
         let hostp = if (protect & 0xff) >= 0x10 { 7 } else { host_prot };
-        if hostp != 3 { unsafe { mprotect(p, sz, hostp); } }
-        p as LPVOID
+        let mut a = req;
+        let end = req + sz;
+        while a < end {
+            let mp = unsafe { mmap(a as *mut u8, 0x1000, hostp, 0x22 | 0x4000 | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0) };
+            if mp == !0usize as *mut u8 {
+                // Already mapped (previous commit / file view): keep contents,
+                // only update protection.
+                unsafe { mprotect(a as *mut u8, 0x1000, hostp); }
+            }
+            a += 0x1000;
+        }
+        if hostp != 3 { unsafe { mprotect(req as *mut u8, sz, hostp); } }
+        req as LPVOID
     } else {
         // No flags: plain Private mapping (Windows treats 0 as MEM_COMMIT).
         if req != 0 {
