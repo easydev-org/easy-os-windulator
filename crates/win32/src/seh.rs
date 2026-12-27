@@ -807,9 +807,22 @@ pub extern "win64" fn crt_rtl_add_function_table(table: *const RuntimeFunction, 
 #[no_mangle]
 pub extern "win64" fn crt_rtl_delete_function_table(table: *const RuntimeFunction) -> u8 {
     // BOOLEAN RtlDeleteFunctionTable(PRUNTIME_FUNCTION FunctionTable)
+    // For dynamic tables (RtlInstallFunctionTableCallback) CoreCLR passes the
+    // TableIdentifier (base | 3), not a RUNTIME_FUNCTION pointer.  Remove both
+    // static tables and dynamic callback ranges so deleted JIT code heaps can
+    // never be unwound via a stale callback.
     if table.is_null() { return 0; }
-    let mut g = MODULES.lock().unwrap();
-    g.retain(|m| m.table != table as u64);
+    let id = table as u64;
+    let base = id & !7u64;
+    {
+        let mut g = MODULES.lock().unwrap();
+        g.retain(|m| m.table != id && m.base != base);
+    }
+    {
+        let mut cbs = CALLBACKS.lock().unwrap();
+        cbs.retain(|(b, _, _, _)| *b != base);
+    }
+    rebuild_snapshot();
     1
 }
 
