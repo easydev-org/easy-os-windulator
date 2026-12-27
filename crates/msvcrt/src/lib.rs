@@ -178,7 +178,8 @@ extern "win64" fn crt_free(p: *mut u8) {
     unsafe {
         let h = p.sub(16);
         if mall_chk() {
-            let magic = core::ptr::read_unaligned(h as *const u64); let sz = core::ptr::read_unaligned(h.add(1) as *const u64) as usize;
+            let magic = core::ptr::read_unaligned(h as *const u64);
+            let sz = core::ptr::read_unaligned(h.add(8) as *const u64) as usize;
             let tail = core::ptr::read_unaligned(p.add(sz) as *const u64);
             if magic != MALL_MAGIC || tail != MALL_MAGIC {
                 eprintln!("[mcheck] HEAP CORRUPTION at free({p:p}): magic={magic:#x} sz={sz} tail={tail:#x}");
