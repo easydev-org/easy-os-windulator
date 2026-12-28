@@ -1328,6 +1328,9 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("EnumCalendarInfoExEx", k32_enum_calendar_info_ex_ex as usize),
         ("GetLocaleInfoA", k32_get_locale_info_a as usize),
         ("GetLocaleInfoW", k32_get_locale_info_a as usize),
+        ("GetDateFormatA", k32_get_date_format_a as usize),
+        ("CharUpperA", k32_char_upper_a as usize),
+        ("lstrcmpiA", k32_lstrcmpi_a as usize),
         ("GetSystemDefaultLCID", k32_get_system_default_lcid as usize),
         ("GetUserDefaultLCID", k32_get_user_default_lcid as usize),
         ("GetUserDefaultLocaleName", k32_get_user_default_locale_name as usize),
@@ -1764,9 +1767,62 @@ extern "win64" fn k32_enum_calendar_info_ex_ex(
     let rc = f(buf.as_mut_ptr(), calendar, core::ptr::null_mut(), lparam);
     if rc == 0 { FALSE } else { TRUE }
 }
-extern "win64" fn k32_get_locale_info_a(_locale: u32, _ty: u32, buf: *mut u8, cch: i32) -> i32 {
-    if !buf.is_null() && cch > 0 { unsafe { for i in 0..cch as usize { *buf.add(i) = 0; } *buf = b'1'; } }
-    2
+extern "win64" fn k32_get_locale_info_a(locale: u32, ty: u32, buf: *mut u8, cch: i32) -> i32 {
+    let mut wbuf = [0u16; 256];
+    let n = k32_get_locale_info_ex(core::ptr::null(), ty, wbuf.as_mut_ptr(), 256);
+    if n <= 0 { return 0; }
+    let mut s = String::new();
+    for i in 0..(n as usize).saturating_sub(1) {
+        if let Some(ch) = char::from_u32(wbuf[i] as u32) { s.push(ch); }
+    }
+    let b = s.as_bytes();
+    if buf.is_null() || cch == 0 { return (b.len() + 1) as i32; }
+    let m = b.len().min(cch as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, m); *buf.add(m) = 0; }
+    (m + 1) as i32
+}
+extern "win64" fn k32_get_locale_info_w_impl(locale: u32, ty: u32, buf: *mut u16, cch: i32) -> i32 {
+    let _ = locale;
+    k32_get_locale_info_ex(core::ptr::null(), ty, buf, cch)
+}
+// GetDateFormatA/W: only the common yyyy-MM-dd pattern used by apps.
+extern "win64" fn k32_get_date_format_a(
+    _locale: u32, _flags: u32, st: *const u16, fmt: LPCSTR, buf: LPSTR, cch: i32,
+) -> i32 {
+    if st.is_null() || buf.is_null() || cch <= 0 { return 0; }
+    let y = unsafe { *st };
+    let mo = unsafe { *st.add(1) };
+    let d = unsafe { *st.add(3) };
+    let f = if fmt.is_null() { String::new() } else { unsafe { cstr(fmt as *const u8) } };
+    let s = if f == "yyyy-MM-dd" { format!("{:04}-{:02}-{:02}", y, mo, d) }
+            else if f == "MM/dd/yyyy" { format!("{:02}/{:02}/{:04}", mo, d, y) }
+            else { format!("{:04}-{:02}-{:02}", y, mo, d) };
+    let b = s.as_bytes();
+    let n = b.len().min(cch as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
+    (n + 1) as i32
+}
+extern "win64" fn k32_get_file_attributes_ex_w2(_name: LPCWSTR, _flags: u32, _data: *mut c_void) -> BOOL { FALSE }
+extern "win64" fn k32_char_upper_a(s: LPSTR) -> LPSTR {
+    if s.is_null() { return s; }
+    unsafe {
+        let mut p = s;
+        let mut first = true;
+        while *p != 0 {
+            // MSDN: if the high-order word is 0 the pointer itself is a single char.
+            if first { first = false; }
+            *p = (*p).to_ascii_uppercase();
+            p = p.add(1);
+        }
+    }
+    s
+}
+extern "win64" fn k32_lstrcmpi_a(a: LPCSTR, b: LPCSTR) -> i32 {
+    let sa = unsafe { cstr(a) };
+    let sb = unsafe { cstr(b) };
+    match sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase()) {
+        core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1,
+    }
 }
 extern "win64" fn k32_get_system_default_lcid() -> u32 { 0x0409 }
 extern "win64" fn k32_get_user_default_lcid() -> u32 { 0x0409 }
@@ -2929,7 +2985,10 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     ]));
     dlls.insert("iphlpapi.dll".into(), table(vec![("if_nametoindex", iphlp_if_nametoindex as usize)]));
     dlls.insert("secur32.dll".into(), table(vec![("InitSecurityInterfaceA", secur_init_security_interface_a as usize)]));
-    dlls.insert("user32.dll".into(), win32k::user32_table());
+    let mut u32t = win32k::user32_table();
+    let _ = &mut u32t;
+    if !u32t.contains_key("CharUpperA") { u32t.insert("CharUpperA".into(), k32_char_upper_a as usize as u64); }
+    dlls.insert("user32.dll".into(), u32t);
     dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
     dlls.insert("comctl32.dll".into(), win32k::comctl32_table());
     dlls.insert("comdlg32.dll".into(), win32k::comdlg32_table());

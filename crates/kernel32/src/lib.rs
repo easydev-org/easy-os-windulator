@@ -1182,7 +1182,12 @@ fn notify_waiters() {
 /// wait woken by `notify_waiters` (SetEvent / thread finish / job terminate).
 fn wait_notified(timeout: std::time::Duration, poll: bool) {
     let hub = wait_hub();
-    let limit = if poll { timeout.min(std::time::Duration::from_millis(8)) } else { timeout };
+    // Always bound the wait by a short poll interval: a notifier can bump the
+    // generation between the caller's condition check and our gen0 snapshot,
+    // which would otherwise leave us blocked until the full timeout (hang on
+    // an infinite WaitForSingleObject(thread) when the worker just exited).
+    let cap = if poll { 8 } else { 2 };
+    let limit = timeout.min(std::time::Duration::from_millis(cap));
     let gen0 = *hub.0.lock().unwrap();
     let deadline = std::time::Instant::now() + limit;
     loop {
@@ -1685,7 +1690,7 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
 extern "win64" fn k32_get_file_attributes_a(path: LPCSTR) -> DWORD {
     let p = kpath(&unsafe { cstr_to_string(path) });
     match std::fs::metadata(&p) {
-        Ok(m) => if m.is_dir() { 0x10 } else { 0x80 },
+        Ok(m) => if m.is_dir() { 0x10 } else { 0x20 },
         Err(_) => { set_last_error(2); 0xffffffff }
     }
 }
@@ -1693,7 +1698,7 @@ extern "win64" fn k32_get_file_attributes_w(path: LPCWSTR) -> DWORD {
     let s = unsafe { wstr_to_string(path) };
     let p = kpath(&s);
     match std::fs::metadata(&p) {
-        Ok(m) => if m.is_dir() { 0x10 } else { 0x80 },
+        Ok(m) => if m.is_dir() { 0x10 } else { 0x20 },
         Err(_) => { set_last_error(2); 0xffffffff }
     }
 }
@@ -1722,7 +1727,7 @@ fn fill_find_data(data: *mut u8, e: &(String, bool, u64)) {
     if data.is_null() { return; }
     unsafe {
         for i in 0..320 { *data.add(i) = 0; }
-        *(data as *mut u32) = if e.1 { 0x10 } else { 0x80 };
+        *(data as *mut u32) = if e.1 { 0x10 } else { 0x20 };
         *(data.add(32) as *mut u64) = e.2; // nFileSizeHigh/Low region (simplified)
         let nb = e.0.as_bytes();
         let n = nb.len().min(259);
@@ -2251,14 +2256,35 @@ extern "win64" fn k32_get_command_line_w() -> LPWSTR {
     core::mem::forget(v);
     p
 }
-extern "win64" fn k32_get_full_path_name_a(path: LPCSTR, buf: LPSTR, size: DWORD, file_part: *mut LPSTR) -> DWORD {
+extern "win64" fn k32_get_full_path_name_a(path: LPCSTR, size: DWORD, buf: LPSTR, file_part: *mut LPSTR) -> DWORD {
     let p = unsafe { cstr_to_string(path) };
-    let abs = p;
-    let b = abs.as_bytes();
+    let joined = if p.starts_with('\\') || p.starts_with('/') || (p.len() >= 2 && p.as_bytes()[1] == b':') {
+        p.clone()
+    } else {
+        let cwd = std::env::current_dir().map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
+        format!("{}/{}", cwd.trim_end_matches('/'), p)
+    };
+    let unix = kpath(&joined);
+    // Lexically collapse `.` and `..` (Windows GetFullPathName does not touch the filesystem).
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in unix.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            s => parts.push(s),
+        }
+    }
+    let abs = format!("Z:/{}", parts.join("/"));
+    let win = abs.replace('/', "\\");
+    let b = win.as_bytes();
     if buf.is_null() || size == 0 { return b.len() as DWORD; }
     let n = b.len().min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
-    if !file_part.is_null() { unsafe { *file_part = buf; } }
+    if !file_part.is_null() {
+        let mut last = 0usize;
+        for i in 0..n { if b[i] == b'\\' || b[i] == b'/' { last = i + 1; } }
+        unsafe { *file_part = buf.add(last); }
+    }
     n as DWORD
 }
 
@@ -2311,7 +2337,7 @@ extern "win64" fn k32_exit_thread(code: DWORD) -> ! {
 extern "win64" fn k32_create_toolhelp32_snapshot(_flags: DWORD, _pid: DWORD) -> HANDLE { new_sync(5) }
 extern "win64" fn k32_module32_first(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_module32_next(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
-extern "win64" fn k32_get_current_directory_a(buf: LPSTR, size: DWORD) -> DWORD {
+extern "win64" fn k32_get_current_directory_a(size: DWORD, buf: LPSTR) -> DWORD {
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
     let b = cwd.as_bytes();
     if buf.is_null() || size as usize <= b.len() { return (b.len() + 1) as DWORD; }
@@ -2480,7 +2506,7 @@ fn fill_find_data_w(data: *mut u8, e: &(String, bool, u64)) {
     if data.is_null() { return; }
     unsafe {
         core::ptr::write_bytes(data, 0, 592);
-        *(data as *mut u32) = if e.1 { 0x10 } else { 0x80 };
+        *(data as *mut u32) = if e.1 { 0x10 } else { 0x20 };
         *(data.add(28) as *mut u32) = (e.2 >> 32) as u32;
         *(data.add(32) as *mut u32) = e.2 as u32;
         let w: Vec<u16> = e.0.encode_utf16().collect();
@@ -2538,7 +2564,7 @@ fn file_attr_data(p: &str, data: *mut u8) -> BOOL {
             use std::os::unix::fs::MetadataExt;
             let ft = |secs: i64| ((secs as i64 + 11644473600i64) as u64).wrapping_mul(10_000_000);
             for i in 0..36 { *data.add(i) = 0; }
-            *(data as *mut u32) = if m.is_dir() { 0x10 } else { 0x80 };
+            *(data as *mut u32) = if m.is_dir() { 0x10 } else { 0x20 };
             *(data.add(4) as *mut u64) = ft(m.ctime());
             *(data.add(12) as *mut u64) = ft(m.atime());
             *(data.add(20) as *mut u64) = ft(m.mtime());
@@ -2631,14 +2657,14 @@ extern "win64" fn k32_get_startup_info_w(si: *mut u8) {
         *(si.add(96) as *mut u64) = STD_HANDLE_TAG + 2;
     }
 }
-extern "win64" fn k32_get_temp_path_a(buf: LPSTR, size: DWORD) -> DWORD {
+extern "win64" fn k32_get_temp_path_a(size: DWORD, buf: LPSTR) -> DWORD {
     let p = std::env::temp_dir().to_string_lossy().into_owned() + "/";
     let b = p.as_bytes();
     if buf.is_null() || size as usize <= b.len() { return (b.len() + 1) as DWORD; }
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, b.len()); *buf.add(b.len()) = 0; }
     b.len() as DWORD
 }
-extern "win64" fn k32_get_temp_path_w(buf: LPWSTR, size: DWORD) -> DWORD {
+extern "win64" fn k32_get_temp_path_w(size: DWORD, buf: LPWSTR) -> DWORD {
     let p = std::env::temp_dir().to_string_lossy().into_owned() + "/";
     let w: Vec<u16> = p.encode_utf16().collect();
     if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; }
@@ -2692,7 +2718,7 @@ extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, inf
                 *(p.add(8) as *mut i64) = ft(u64_at(80) as i64) as i64;
                 *(p.add(16) as *mut i64) = ft(u64_at(88) as i64) as i64;
                 *(p.add(24) as *mut i64) = ft(u64_at(88) as i64) as i64;
-                *(p.add(32) as *mut u32) = if is_dir { 0x10 } else { 0x80 };
+                *(p.add(32) as *mut u32) = if is_dir { 0x10 } else { 0x20 };
             }
             TRUE
         }
@@ -2712,7 +2738,7 @@ extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, inf
         5 => { // FileAttributeTagInfo (8 bytes): FileAttributes + ReparseTag
             if len < 8 { return FALSE; }
             unsafe {
-                *(p as *mut u32) = if is_dir { 0x10 } else { 0x80 };
+                *(p as *mut u32) = if is_dir { 0x10 } else { 0x20 };
                 *(p.add(4) as *mut u32) = 0;
             }
             TRUE
@@ -2724,7 +2750,7 @@ extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, inf
         }
         9 => { // FileAttributeTagInfo
             if len < 8 { return FALSE; }
-            unsafe { *(p as *mut u32) = if is_dir { 0x10 } else { 0x80 }; *(p.add(4) as *mut u32) = 0; }
+            unsafe { *(p as *mut u32) = if is_dir { 0x10 } else { 0x20 }; *(p.add(4) as *mut u32) = 0; }
             TRUE
         }
         14 => { // FilePositionInfo
@@ -4206,7 +4232,7 @@ pub extern "C" fn __windulator_handle_fstat(h: *mut c_void, attrs: *mut u32, siz
     let u32_at = |o: usize| -> u32 { u32::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3]]) };
     let mode = u32_at(24);
     unsafe {
-        if !attrs.is_null() { *attrs = if (mode & 0o170000) == 0o040000 { 0x10 } else { 0x80 }; }
+        if !attrs.is_null() { *attrs = if (mode & 0o170000) == 0o040000 { 0x10 } else { 0x20 }; }
         if !size.is_null() { *size = u64_at(48); }
         if !ino.is_null() { *ino = u64_at(8); }
         if !dev.is_null() { *dev = u64_at(0); }
