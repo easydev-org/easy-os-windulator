@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# P0: MSVC ABI C++ client gate.  Compiles C++ with clang-cl targeting
+# x86_64-pc-windows-msvc against the Microsoft CRT/SDK headers (xwin splat at
+# /tmp/xwin-sdk) and runs the resulting PE64 binaries under windulator-rt.
+# Covers STL containers/iostream, std::thread/mutex/condition_variable,
+# C++ exceptions, std::filesystem, __declspec(thread) TLS.
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+RT="$ROOT/target/release/windulator-rt"
+[ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
+SDK="${XWIN_SDK:-/tmp/xwin-sdk}"
+if ! command -v clang-cl >/dev/null 2>&1 || [ ! -d "$SDK/crt/include" ]; then
+  echo "SKIP cpp_msvc (clang-cl or xwin SDK not present at $SDK)"; exit 0
+fi
+OUT="$HERE/out"; mkdir -p "$OUT"
+INC="-imsvc $SDK/crt/include -imsvc $SDK/sdk/include/ucrt -imsvc $SDK/sdk/include/shared -imsvc $SDK/sdk/include/um"
+LIBS="-Xlinker /libpath:$SDK/crt/lib/x86_64 -Xlinker /libpath:$SDK/sdk/lib/ucrt/x86_64 -Xlinker /libpath:$SDK/sdk/lib/um/x86_64 -fuse-ld=lld"
+CC=(clang-cl --target=x86_64-pc-windows-msvc -O1 /MT /std:c++17 /EHsc $INC $LIBS)
+ok=1
+"${CC[@]}" "$HERE/std.cpp" -o "$OUT/std.exe" 2>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
+"${CC[@]}" "$HERE/io.cpp" -o "$OUT/io.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
+if [ "$ok" -eq 1 ]; then
+  so="$("$RT" "$OUT/std.exe" 2>/dev/null | tr -d '\r' || true)"
+  echo "--- std"; echo "$so"
+  echo "$so" | grep -q '^std=hello:1297 a=12 sum=15 tc=7 p=shared fn=42 ex=1 caught=1 tc2=10 tls=41/5$' || ok=0
+  io="$("$RT" "$OUT/io.exe" 2>/dev/null | tr -d '\r' || true)"
+  echo "--- io"; echo "$io"
+  echo "$io" | grep -q '^cout val=42 neg=-7$' || ok=0
+  echo "$io" | grep -q '^in=file line 1 argv0=1$' || ok=0
+  rm -f /tmp/windulator_cpp_io.txt
+  # Thread-teardown stress: 50 iterations of std::thread spawn/join.
+  f=0
+  for i in $(seq 1 50); do
+    timeout 10 "$RT" "$OUT/std.exe" >/dev/null 2>&1 || f=$((f+1))
+  done
+  echo "stress fails=$f/50"
+  [ "$f" -eq 0 ] || ok=0
+fi
+if [ "$ok" -eq 1 ]; then echo "MSVC_CPP_PASS"; else echo "MSVC_CPP_FAIL"; exit 1; fi
