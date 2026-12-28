@@ -335,6 +335,7 @@ pub(crate) extern "win64" fn lv_insert_item_a(hwnd: HWND, idx: i32, item: *const
 }
 pub(crate) extern "win64" fn lv_insert_item_w(hwnd: HWND, idx: i32, item: *const u8) -> i32 {
     if item.is_null() { return -1; }
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] lv_insert_item_w hwnd={:p} idx={}", hwnd, idx); }
     unsafe {
         let psz = *(item.add(24) as *const *const u16) as usize;
         let text = if psz < 0x10000 { String::new() } else { win64_wstr(psz as *const u16) };

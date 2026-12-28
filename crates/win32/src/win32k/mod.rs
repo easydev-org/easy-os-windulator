@@ -817,6 +817,7 @@ extern "win64" fn u32_kill_timer(hwnd: HWND, id: u64) -> i32 {
 }
 extern "win64" fn u32_register_window_message_w(_name: *const u16) -> u32 { 0xC000 }
 extern "win64" fn u32_message_box_w(_hwnd: HWND, text: *const u16, cap: *const u16, _typ: u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] MessageBoxW text={:?} cap={:?}", unsafe { win64_wstr(text) }, unsafe { win64_wstr(cap) }); }
     eprintln!("{}: {}", win64_wstr(cap), win64_wstr(text));
     1
 }
@@ -858,6 +859,7 @@ extern "win64" fn u32_load_menu_a(inst: u64, name: *const u8) -> u64 { crate::rs
 extern "win64" fn u32_load_string_w(inst: u64, id: u32, buf: *mut u16, max: i32) -> i32 { crate::rsrc::crt_load_string_w(inst, id, buf, max) }
 extern "win64" fn u32_load_string_a(inst: u64, id: u32, buf: *mut u8, max: i32) -> i32 { crate::rsrc::crt_load_string_a(inst, id, buf, max) }
 extern "win64" fn u32_dialog_box_param_w(inst: u64, tmpl: *const u16, parent: HWND, proc: u64, param: i64) -> i64 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] DialogBoxParamW tmpl={:p} proc={:#x}", tmpl, proc); }
     // Minimal modal dialog: call the dialog proc with WM_INITDIALOG and WM_COMMAND IDOK/IDCANCEL.
     let _ = tmpl;
     if proc != 0 {
