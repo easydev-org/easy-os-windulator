@@ -4,3 +4,4 @@
 *.dll
 core.*
 tests/*/out
+__pycache__/
