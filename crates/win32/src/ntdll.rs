@@ -1001,6 +1001,24 @@ pub unsafe extern "win64" fn crt_nt_close_handle(h: *mut c_void) -> u32 {
     STATUS_SUCCESS_NT
 }
 
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_read_virtual_memory(
+    _process: *mut c_void, base: *mut c_void, buf: *mut c_void, len: usize, read: *mut usize,
+) -> u32 {
+    if buf.is_null() || base.is_null() { return STATUS_INVALID_PARAMETER; }
+    core::ptr::copy_nonoverlapping(base as *const u8, buf as *mut u8, len);
+    if !read.is_null() { *read = len; }
+    STATUS_SUCCESS
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_write_virtual_memory(
+    _process: *mut c_void, base: *mut c_void, buf: *const c_void, len: usize, written: *mut usize,
+) -> u32 {
+    if buf.is_null() || base.is_null() { return STATUS_INVALID_PARAMETER; }
+    core::ptr::copy_nonoverlapping(buf as *const u8, base as *mut u8, len);
+    if !written.is_null() { *written = len; }
+    STATUS_SUCCESS
+}
 pub fn rtl_ntstatus_to_dos(status: u32) -> u32 {
     match status {
         0 => 0,
@@ -1127,6 +1145,8 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtFreeVirtualMemory", crt_nt_free_virtual_memory as usize),
         ("NtProtectVirtualMemory", crt_nt_protect_virtual_memory as usize),
         ("NtQueryVirtualMemory", crt_nt_query_virtual_memory as usize),
+        ("NtReadVirtualMemory", crt_nt_read_virtual_memory as usize),
+        ("NtWriteVirtualMemory", crt_nt_write_virtual_memory as usize),
         ("NtQueryInformationProcess", crt_nt_query_information_process as usize),
         ("NtQueryInformationThread", crt_nt_query_information_thread as usize),
         ("NtQuerySystemTime", crt_nt_query_system_time as usize),

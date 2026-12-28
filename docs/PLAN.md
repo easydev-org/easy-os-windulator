@@ -236,7 +236,12 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
   and RtlCaptureContext/RtlLookupFunctionEntry.
 - `ntdll.rs` now holds the single VM state machine
   (`nt_allocate/nt_free/nt_protect/nt_query`) used by kernel32 wrappers;
-  `ntdll` exports `NtQueryVirtualMemory`, `NtRaiseException`, `RtlRaiseException`.
+  `ntdll` exports `NtQueryVirtualMemory`, `NtReadVirtualMemory`,
+  `NtWriteVirtualMemory`, `NtRaiseException`, `RtlRaiseException`, plus thin
+  thread/event/wait entry points (`NtSuspendThread`, `NtResumeThread`,
+  `NtGetContextThread`, `NtSetContextThread`, `NtWaitForSingleObject`,
+  `NtCreateEvent`, `NtSetEvent`, `NtResetEvent`); the thin suite covers all of
+  them (`ntthr`, `rwvm` probes).
 - `tests/run_all.sh`: 23 passed, 3 skipped, 0 failed (with thin suite);
   `tests/dotnet/run.sh` 10-run sample: 8 pass / 2 fail (the known M14
   intermittent GC issue, unrelated to VM changes).

@@ -349,4 +349,35 @@ echo "$nto" | grep -q '^wait1 st=0$' || ok=0
 echo "$nto" | grep -q '^close st=0$' || ok=0
 echo "$nto" | grep -q '^susp st=0 ripin=0 rspin=1 gtc=0$' || ok=0
 echo "$nto" | grep -q '^res st=0' || ok=0
+
+# ---- NtReadVirtualMemory / NtWriteVirtualMemory ----
+cat > "$OUT/rwvm.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <winternl.h>
+typedef NTSTATUS (NTAPI *PFN_RVM)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+typedef NTSTATUS (NTAPI *PFN_WVM)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    PFN_RVM rv = (PFN_RVM)GetProcAddress(nt, "NtReadVirtualMemory");
+    PFN_WVM wv = (PFN_WVM)GetProcAddress(nt, "NtWriteVirtualMemory");
+    printf("rmw=%d\n", rv && wv);
+    char src[16] = "hello-nt-vm";
+    char dst[16] = {0}, back[16] = {0};
+    SIZE_T n = 0;
+    NTSTATUS st = rv((HANDLE)-1, src, dst, 12, &n);
+    printf("read st=%lx n=%llu data=%.11s\n", (unsigned long)st, (unsigned long long)n, dst);
+    st = wv((HANDLE)-1, back, "written!", 8, &n);
+    printf("write st=%lx n=%llu data=%.8s\n", (unsigned long)st, (unsigned long long)n, back);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/rwvm.c" -o "$OUT/rwvm.exe"
+rvm="$("$RT" "$OUT/rwvm.exe" 2>/dev/null || true)"
+echo "--- rwvm"; echo "$rvm"
+echo "$rvm" | grep -q '^rmw=1$' || ok=0
+echo "$rvm" | grep -q '^read st=0 n=12 data=hello-nt-vm$' || ok=0
+echo "$rvm" | grep -q '^write st=0 n=8 data=written!$' || ok=0
 if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi
