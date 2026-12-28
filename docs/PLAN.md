@@ -573,3 +573,85 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
       bitmaps, property sheet pages), real file dialogs, keyboard/mouse input
       into controls, real `7zFM` interaction (open archive via GUI).
 - [ ] easyos backend for GUI apps (display/input service + Win32 DLLs).
+
+### P0-P5 completion (2026-12-28, base-linux host)
+
+P0 (MSVC C++ runtime) — done:
+- `crates/win32/src/msvcp.rs` implements `msvcp140.dll`/`concrt140.dll`
+  surfaces in Rust: `ios_base`/`basic_ios`/`basic_streambuf`/`basic_ostream`/
+  `basic_istream`/`basic_iostream`, `cout`/`cerr`/`clog`/`cin` console objects,
+  int/uint/float/pointer/bool formatting with width/fill/base/flags, `operator>>`
+  numeric/bool parse, getline/read/gcount/peek, `setw`/`setdecimal` etc.
+  manipulators, locale facet lookup (`_Locimp`/`facet` id tables),
+  `_Mtx_*`/`_Cnd_*`/`_Thrd_*`/`_Query_perf_*` thread ABI on our real Win32
+  threads, exception throw helpers; all 1515 `msvcp140` and 291 `concrt140`
+  export names bound (real impls or generic fallback). Fixed `__std_exception_data`
+  layout (`{const char*, bool}`), `_beginthreadex` Win64 bridge, `GetTempPathA/W`
+  and `GetFullPathNameA` argument order, `__declspec(thread)` TLS, and a
+  lost-wakeup hang in `wait_notified` (bounded poll).
+- Gate: `tests/cpp_msvc/run.sh` (clang-cl /MT + /MD: STL containers, iostream,
+  stringstream, threads/mutex/condition_variable, exceptions, filesystem, TLS,
+  50+20 stress runs); `MSVC_CPP_PASS`.
+
+P1 (metadata-driven export surface) — done:
+- `tools/abi/win32_surface.txt` (18,265 exports from 55 mingw-w64 import
+  libraries) merged into `windulator_win32::symbol_tables()`; real impls take
+  precedence, missing names get unique `autostub` thunks
+  (`WINDULATOR_VERBOSE=1` logs `AUTO-STUB dll!name`,
+  `WINDULATOR_AUTOSTUB_STRICT=1` exits 86).
+- `tools/abi/surface_gate.py` verifies all 55 DLLs / 18,265 symbols are present;
+  `tests/autostub/run.sh` verifies strict mode failure on `user32!MessageBeep`
+  and zero hits for `hello.exe`; wired into `tests/abi/run.sh` and
+  `tests/run_all.sh` (`AUTOSTUB_GATE_PASS`).
+- Synthetic DLL handles in `GetModuleHandle`/`GetProcAddress` are unique per DLL
+  and resolve against that DLL's table first.
+
+P2 (Windows behavior oracle + L2 corpus) — done:
+- Wine 10 installed as a reference oracle only (no vendored code/runtime dep).
+  `tests/oracle/{probe.c,probe2.c,run.sh}` compare 45 deterministic behavioral
+  lines (paths, files, locale/date/time, env, sync objects/threads, strings,
+  console, registry, semaphores/mutex, FindFirst/Next, temp file/atoms,
+  FormatMessage) between windulator and Wine: `ORACLE_WINE_PASS`.
+- L2 corpus restored and passing: curl 8.24, trurl, jq 1.8.2, BusyBox, ripgrep
+  14.1.1, 7-Zip 24.09 (`L2_APPS_PASS`).
+
+P3 (GUI/desktop stack) — done:
+- `win32k`: real state+messages for ListView (insert/get/set text, state,
+  selected count/next, columns, delete, ensure-visible), TreeView (insert/get/
+  delete/expand/select/count/next), Toolbar (add buttons/state), StatusBar
+  (set text/parts), ProgressBar (range/pos), Tab control (insert/count/cur-sel/
+  get item), Button check, Edit text; controls render into the framebuffer
+  (headers, selection highlight, buttons, progress fill, tabs, status parts).
+- `CreateFontIndirectW`/`CreateFontW`, `GetDlgItemTextA`, `SetDefaultDllDirectories`/
+  `AddDllDirectory`. 7zFM opens and renders (`PHASE_M12_GUI_APP_PASS`).
+- Gate: `tests/gui_controls/run.sh` (`PHASE_GUI_CONTROLS_PASS`, 151 framebuffer
+  colors vs 3 before). 7zFM still only emits its own few colors because it
+  custom-draws most controls; interaction/bitmap toolbar/dialogs and keyboard/
+  mouse routing into controls remain future GUI work.
+
+P4 (system framework breadth) — done:
+- BCrypt: SHA-256, HMAC-SHA256 keyed hashes, AES-256-CBC encrypt/decrypt with
+  PKCS#7 padding and `ChainingMode` property, symmetric key objects,
+  `BCryptHash`, RNG. Crypt32: `CryptBinaryToStringA/W` (BASE64/HEX) +
+  `CryptStringToBinaryA/W`. Advapi32: fixed `CryptGenRandom` argument order
+  (hProv, dwLen, pbBuffer), registry DWORD A/W values, `RegCreateKeyExA`/
+  `RegDeleteKeyA`, `GetUserNameA/W`.
+- Gate: `tests/framework/run.sh` (`PHASE_FRAMEWORK_PASS`).
+
+P5 (stabilization/fuzz/perf) — done:
+- `tests/fuzz/fuzz.py` (120 malformed PE64 mutants: headers, truncation,
+  section count, data directories, bit flips): no panic/hang (`FUZZ_PE_PASS`).
+- `tests/leak/run.sh`: 3x400 event/thread/heap create-destroy loops
+  (`LEAK_GATE_PASS`).
+- `tests/perf/run.sh`: startup baselines (hello ~22-32 ms, jq -n ~32 ms,
+  budgets 1500/2500 ms): `PERF_GATE_PASS`.
+
+Final host gate (`tests/run_all.sh`): 32 passed, 3 skipped (easyos x2, .NET app
+not present in this environment), 0 failed. Symbol gate: SDK 308/308, L2
+684/684, metadata arity 976; layout gate PASS; surface gate 55 DLLs/18,265
+exports PASS; thin ABI PASS.
+
+Remaining follow-ups (not blocking P0-P5): .NET app re-download for dotnet gate,
+easyos backend (deferred per instruction), deeper GUI interaction (keyboard/
+mouse routing into real controls, bitmap toolbar, property sheets, file dialogs),
+WinHTTP HTTPS, COM object breadth.
