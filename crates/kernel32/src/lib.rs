@@ -2033,7 +2033,26 @@ extern "win64" fn k32_local_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_he
 extern "win64" fn k32_local_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), mem); core::ptr::null_mut() }
 extern "win64" fn k32_global_realloc(mem: LPVOID, bytes: SIZE_T) -> LPVOID { k32_heap_realloc(core::ptr::null_mut(), 0, mem, bytes) }
 extern "win64" fn k32_output_debug_string_a(_fmt: *const u8, _args: *const u64) {}
-extern "win64" fn k32_set_environment_variable_a(_name: LPCSTR, _val: LPCSTR, _overwrite: BOOL) -> BOOL { FALSE }
+extern "win64" fn k32_set_environment_variable_a(name: LPCSTR, val: LPCSTR, overwrite: BOOL) -> BOOL {
+    if name.is_null() { set_last_error(87); return FALSE; }
+    let n = unsafe { cstr_to_string(name) };
+    if n.is_empty() || n.contains('=') { set_last_error(87); return FALSE; }
+    if val.is_null() {
+        if overwrite == 0 || std::env::var_os(&n).is_some() {
+            std::env::remove_var(&n);
+        }
+        set_last_error(0);
+        return TRUE;
+    }
+    let v = unsafe { cstr_to_string(val) };
+    if overwrite == 0 && std::env::var_os(&n).is_some() {
+        set_last_error(183); // ERROR_ALREADY_EXISTS
+        return FALSE;
+    }
+    std::env::set_var(&n, &v);
+    set_last_error(0);
+    TRUE
+}
 extern "win64" fn k32_get_command_line_w() -> LPWSTR {
     let s = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -2575,7 +2594,18 @@ extern "win64" fn k32_write_console_a(_h: HANDLE, buf: *const u8, len: DWORD, wr
     if !written.is_null() { unsafe { *written = len; } }
     TRUE
 }
-extern "win64" fn k32_set_environment_variable_w(_n: LPCWSTR, _v: LPCWSTR) -> BOOL { FALSE }
+extern "win64" fn k32_set_environment_variable_w(n: LPCWSTR, v: LPCWSTR) -> BOOL {
+    if n.is_null() { set_last_error(87); return FALSE; }
+    let name = unsafe { wstr_to_string(n) };
+    if name.is_empty() || name.contains('=') { set_last_error(87); return FALSE; }
+    if v.is_null() {
+        std::env::remove_var(&name);
+        return TRUE;
+    }
+    let val = unsafe { wstr_to_string(v) };
+    std::env::set_var(&name, &val);
+    TRUE
+}
 
 
 extern "win64" fn k32_get_cp_info(cp: UINT, info: *mut u8) -> BOOL {
@@ -2594,8 +2624,19 @@ extern "win64" fn k32_get_process_affinity_mask(_h: HANDLE, proc: *mut usize, sy
     TRUE
 }
 extern "win64" fn k32_set_process_affinity_mask(_h: HANDLE, _mask: usize) -> BOOL { TRUE }
-extern "win64" fn k32_get_thread_priority(_h: HANDLE) -> i32 { 0 }
-extern "win64" fn k32_set_thread_priority(_h: HANDLE, _p: i32) -> BOOL { TRUE }
+thread_local! {
+    static THREAD_PRIORITY: Cell<i32> = const { Cell::new(0) };
+}
+extern "win64" fn k32_get_thread_priority(_h: HANDLE) -> i32 {
+    THREAD_PRIORITY.with(|c| c.get())
+}
+extern "win64" fn k32_set_thread_priority(h: HANDLE, p: i32) -> BOOL {
+    // Validate the priority class range [-15, 15] (THREAD_PRIORITY_IDLE..TIME_CRITICAL).
+    if p < -15 || p > 15 { set_last_error(87); return FALSE; }
+    let _ = h;
+    THREAD_PRIORITY.with(|c| c.set(p));
+    TRUE
+}
 extern "win64" fn k32_suspend_thread(h: HANDLE) -> DWORD {
     let v = h as u64;
     let ctl = if v == PSEUDO_CURRENT_THREAD { ensure_current_thread_ctl().0 } else { match thread_ctl(v) { Some(c) => c, None => { set_last_error(6); return 0xffff_ffff; } } };
@@ -2633,7 +2674,7 @@ extern "win64" fn k32_set_thread_context(h: HANDLE, ctx: *const c_void) -> BOOL 
 // ---- console / process / volume / console-info breadth (phase 3) -------------
 extern "win64" fn k32_are_file_apis_ansi() -> BOOL { TRUE }
 extern "win64" fn k32_get_acp() -> UINT { 0 }
-extern "win64" fn k32_get_console_cp() -> UINT { 0 }
+extern "win64" fn k32_get_console_cp() -> UINT { 0 /* OEM CP */ }
 extern "win64" fn k32_get_console_output_cp() -> UINT { 0 }
 extern "win64" fn k32_get_console_window() -> HWND { 0 as HWND }
 extern "win64" fn k32_get_console_title_a(buf: LPSTR, size: DWORD) -> DWORD {
