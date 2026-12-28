@@ -327,6 +327,28 @@ def arity_gaps(exports):
     return checked, gaps
 
 
+def collect_autostub_hits():
+    """Run built client probes with WINDULATOR_AUTOSTUB_REPORT=1 and sum
+    auto-stub hit counts (P1 observability contract)."""
+    probes = [os.path.join(ROOT, "tests", "hello", "out", "hello.exe"),
+              os.path.join(ROOT, "tests", "ntdll", "out", "nt.exe"),
+              os.path.join(ROOT, "tests", "oracle", "out", "probe.exe")]
+    total, details = 0, []
+    env = dict(os.environ, WINDULATOR_AUTOSTUB_REPORT="1")
+    for p in probes:
+        if not os.path.isfile(p):
+            continue
+        r = subprocess.run([RT, p], capture_output=True, text=True, timeout=30, env=env)
+        for line in (r.stderr or "").splitlines():
+            if "AUTOSTUB_REPORT" in line:
+                m = re.search(r"total_hits=(\d+)", line)
+                if m:
+                    n = int(m.group(1))
+                    total += n
+                    details.append(f"{os.path.basename(p)}:{n}")
+    return total, details
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--update-baseline", action="store_true")
@@ -411,6 +433,9 @@ def main():
     }
     # API-set map gate: every contract prefix the runtime advertises must map
     # to a DLL that actually has exports (no dead contract).
+    astub_total, astub_details = collect_autostub_hits()
+    summary["autostub_hits"] = astub_total
+    summary["autostub_probes"] = astub_details
     if args.json:
         summary["api_set_gaps"] = api_set_gaps
         print(json.dumps(summary, indent=2, sort_keys=True))
@@ -418,7 +443,8 @@ def main():
         print(f"symbol gate: SDK probes {sdk_cov}/{sdk_total} covered, "
               f"L2 binary imports {l2_cov}/{l2_total} covered, "
               f".NET host imports {dn_cov}/{dn_total} covered, "
-              f"metadata arity {arity_checked} exported APIs checked")
+              f"metadata arity {arity_checked} exported APIs checked, "
+              f"auto-stub hits {astub_total} ({' '.join(astub_details) or 'no probes'})")
         for e in probe_errors:
             print(f"  PROBE ERROR: {e}")
         for dll, syms in sorted(win_gaps.items()):
@@ -438,6 +464,8 @@ def main():
         for m in arity_gap_list:
             print(f"  ARITY MISMATCH: {m}")
 
+    if astub_total > 0:
+        print(f"  AUTO-STUB HITS: {astub_total} ({' '.join(astub_details)})")
     gate_failed = (bool(missing_required or api_set_gaps or probe_errors)
                    or bool(new_gaps) or bool(l2_gaps) or bool(dn_gaps)
                    or bool(arity_gap_list))

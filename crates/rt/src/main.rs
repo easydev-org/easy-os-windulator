@@ -464,7 +464,13 @@ fn main() {
     // for an EXE image; CRT startup is part of the image's entry code).
     let entry: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(img.entry) };
     let rc = entry();
+    windulator_win32::autostub::emit_report_if_enabled();
     windulator_win32::tls::run_callbacks(0);
     if verbose { eprintln!("[windulator] entry returned {rc}"); }
+    if std::env::var_os("WINDULATOR_AUTOSTUB_REPORT").is_some() {
+        let hits = windulator_win32::autostub::total_hits();
+        let names = windulator_win32::autostub::seen_names();
+        eprintln!("[windulator] AUTOSTUB_REPORT total_hits={} distinct={} names={}", hits, names.len(), names.join(","));
+    }
     std::process::exit(rc & 0xff);
 }

@@ -114,3 +114,15 @@ pub fn total_hits() -> u64 {
 pub fn seen_names() -> Vec<String> {
     state().lock().map(|g| g.seen.iter().filter_map(|&i| g.labels.get(i).cloned()).collect()).unwrap_or_default()
 }
+
+/// Print `AUTOSTUB_REPORT total_hits=... distinct=... names=...` on stderr when
+/// `WINDULATOR_AUTOSTUB_REPORT` is set.  Called from ExitProcess and the runner.
+pub fn emit_report_if_enabled() {
+    if std::env::var_os("WINDULATOR_AUTOSTUB_REPORT").is_none() { return; }
+    let hits = total_hits();
+    let names = seen_names();
+    eprintln!("[windulator] AUTOSTUB_REPORT total_hits={} distinct={} names={}", hits, names.len(), names.join(","));
+}
+
+#[no_mangle]
+pub extern "C" fn __windulator_autostub_report() { emit_report_if_enabled(); }

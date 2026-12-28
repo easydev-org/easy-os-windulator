@@ -111,6 +111,7 @@ extern "win64" fn k32_exit_process(u_exit_code: UINT) -> ! {
     // must not run glibc atexit/exit handlers: doing so races with worker
     // threads that are concurrently in pthread_exit()/FreeLibraryAndExitThread
     // (glibc aborts in that race).
+    windulator_win32::autostub::emit_report_if_enabled();
     extern "C" { fn _exit(code: i32) -> !; }
     unsafe { _exit((u_exit_code & 0xff) as i32) }
 }

@@ -498,10 +498,16 @@ extern "win64" fn crt_wrename(a: *const u16, b: *const u16) -> i32 {
 }
 
 extern "win64" fn crt_exit(code: i32) -> ! {
+    extern "C" { fn __windulator_autostub_report(); }
+    unsafe { __windulator_autostub_report(); }
     run_atexit();
     unsafe { _exit(code) }
 }
-extern "win64" fn crt__exit(code: i32) -> ! { unsafe { _exit(code) } }
+extern "win64" fn crt__exit(code: i32) -> ! {
+    extern "C" { fn __windulator_autostub_report(); }
+    unsafe { __windulator_autostub_report(); }
+    unsafe { _exit(code) }
+}
 extern "win64" fn crt_cexit() {}
 extern "win64" fn crt_c_exit() {}
 extern "win64" fn crt_amsg_exit(code: i32) -> ! {

@@ -449,15 +449,17 @@ fn draw_text(dc: &mut Dc, x: i32, y: i32, text: &str, color: u32, bg: Option<u32
 // ---- Win32 sanitized user32 exports ---------------------------------------
 
 fn win64_wstr(p: *const u16) -> String {
-    if p.is_null() { return String::new(); }
+    let a = p as usize;
+    if p.is_null() || a < 0x10000 || a > 0x0000_7fff_ffff_ffff { return String::new(); }
     let mut n = 0usize;
-    unsafe { while *p.add(n) != 0 { n += 1; } }
+    while n < 4096 && unsafe { core::ptr::read_volatile(p.add(n)) } != 0 { n += 1; }
     String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n) })
 }
 fn win64_cstr(p: *const u8) -> String {
-    if p.is_null() { return String::new(); }
+    let a = p as usize;
+    if p.is_null() || a < 0x10000 || a > 0x0000_7fff_ffff_ffff { return String::new(); }
     let mut n = 0usize;
-    unsafe { while *p.add(n) != 0 { n += 1; } }
+    while n < 4096 && unsafe { core::ptr::read_volatile(p.add(n)) } != 0 { n += 1; }
     String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(p, n) }).into_owned()
 }
 
@@ -515,9 +517,10 @@ extern "win64" fn u32_create_window_ex_a(
 }
 
 fn create_window_common(
-    _exstyle: u32, cls_raw: &str, cls_l: String, title: &str, style: u32,
+    exstyle: u32, cls_raw: &str, cls_l: String, title: &str, style: u32,
     x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, _param: *mut c_void, wide: bool,
 ) -> HWND {
+    let _exstyle = exstyle;
     let mut g = k().lock().unwrap();
     let proc = g.class_proc(&cls_l);
     let hwnd = g.next_hwnd; g.next_hwnd += 0x10;
@@ -544,6 +547,7 @@ fn create_window_common(
     let (b, p, f) = g.default_pen_brush();
     let dc = g.new_dc(cw, ch, hwnd);
     if let Some(d) = g.dcs.get_mut(&dc) { d.sel_brush = b; d.sel_pen = p; d.sel_font = f; d.bk_color = 0x00ffffff; }
+    let cls_trace = cls_l.clone();
     let win = Window {
         hwnd, class: cls_l.clone(), title: title.to_string(),
         rect: (ax, ay, ax + cw, ay + ch), client: (ax, ay, ax + cw, ay + ch),
@@ -563,8 +567,28 @@ fn create_window_common(
     let proc_ = proc;
     drop(g);
     if proc_ != 0 {
-        send_message_inner(hwnd, 0x0001, 0, 0);
+        // Build a real CREATESTRUCTW for WM_NCCREATE / WM_CREATE.
+        let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let cls_w: Vec<u16> = cls_raw.encode_utf16().chain(Some(0)).collect();
+        let mut cs = [0u8; 80];
+        unsafe {
+            *(cs.as_mut_ptr() as *mut u64) = _param as u64; // lpCreateParams
+            *(cs.as_mut_ptr().add(16) as *mut u64) = menu; // hMenu
+            *(cs.as_mut_ptr().add(24) as *mut u64) = parent; // hwndParent
+            *(cs.as_mut_ptr().add(32) as *mut i32) = h; // cy
+            *(cs.as_mut_ptr().add(36) as *mut i32) = w; // cx
+            *(cs.as_mut_ptr().add(40) as *mut i32) = y; // y
+            *(cs.as_mut_ptr().add(44) as *mut i32) = x; // x
+            *(cs.as_mut_ptr().add(48) as *mut u32) = style; // style
+            *(cs.as_mut_ptr().add(56) as *mut u64) = title_w.as_ptr() as u64; // lpszName
+            *(cs.as_mut_ptr().add(64) as *mut u64) = cls_w.as_ptr() as u64; // lpszClass
+            *(cs.as_mut_ptr().add(72) as *mut u32) = _exstyle; // dwExStyle
+        }
+        let csp = cs.as_mut_ptr() as i64;
+        send_message_inner(hwnd, 0x0081 /* WM_NCCREATE */, 0, csp);
+        send_message_inner(hwnd, 0x0001 /* WM_CREATE */, 0, csp);
     }
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] CreateWindow cls={:?} title={:?} style={:#x}", cls_trace, title, style); }
     hwnd as HWND
 }
 
@@ -589,6 +613,7 @@ extern "win64" fn u32_destroy_window(hwnd: HWND) -> i32 {
     1
 }
 extern "win64" fn u32_show_window(hwnd: HWND, cmd: i32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] ShowWindow hwnd={:p} cmd={}", hwnd, cmd); }
     let show = cmd != 0; // SW_HIDE=0
     {
         let mut g = k().lock().unwrap();
@@ -653,6 +678,7 @@ fn def_window_proc_inner(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
 }
 
 fn send_message_inner(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() && msg != 0x0100 && msg != 0x0102 { eprintln!("[gui] SendMessage hwnd={:#x} msg={:#x} w={:#x} l={:#x}", hwnd, msg, wparam, lparam); }
     if let Some(r) = control_message(hwnd, msg, wparam, lparam) { return r; }
     let proc = k().lock().unwrap().windows.get(&hwnd).map(|w| w.proc);
     match proc {
@@ -760,6 +786,7 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
 }
 
 extern "win64" fn u32_get_message_w(msg: *mut WinMsg, _hwnd: HWND, _min: u32, _max: u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] GetMessage"); }
     if msg.is_null() { return 0; }
     loop {
         if let Some(m) = pump_next(true) {
@@ -778,6 +805,7 @@ extern "win64" fn u32_get_message_w(msg: *mut WinMsg, _hwnd: HWND, _min: u32, _m
     }
 }
 extern "win64" fn u32_peek_message_w(msg: *mut WinMsg, _hwnd: HWND, _min: u32, _max: u32, remove: u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] PeekMessage remove={}", remove); }
     if msg.is_null() { return 0; }
     match pump_next(remove != 0) {
         Some(m) => { unsafe { *msg = m; } 1 }
@@ -811,6 +839,7 @@ extern "win64" fn u32_end_paint(hwnd: HWND, _ps: *mut u8) -> i32 {
     1
 }
 extern "win64" fn u32_get_dc(hwnd: HWND) -> HDC {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] GetDC hwnd={:p}", hwnd); }
     let g = k().lock().unwrap();
     let h = if hwnd.is_null() { 0 } else { hwnd as u64 };
     if h == 0 {
@@ -1316,6 +1345,7 @@ extern "win64" fn u32_get_parent(hwnd: HWND) -> HWND {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.parent as HWND).unwrap_or(core::ptr::null_mut())
 }
 extern "win64" fn u32_set_parent(hwnd: HWND, parent: HWND) -> HWND {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] SetParent hwnd={:p} parent={:p}", hwnd, parent); }
     let mut g = k().lock().unwrap();
     let h = hwnd as u64;
     let old = g.windows.get(&h).map(|w| w.parent).unwrap_or(0);
@@ -1726,6 +1756,7 @@ extern "win64" fn gdi_rectangle(dc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32 
     1
 }
 extern "win64" fn gdi_fill_rect(dc: HDC, rc: *const i32, brush: u64) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] FillRect dc={:p} rc={:?} brush={:#x}", dc, if rc.is_null() { None } else { Some(unsafe { [*rc, *rc.add(1), *rc.add(2), *rc.add(3)] }) }, brush); }
     if rc.is_null() { return 0; }
     let (l, t, r, b) = unsafe { (*rc, *rc.add(1), *rc.add(2), *rc.add(3)) };
     let mut g = k().lock().unwrap();
@@ -1735,6 +1766,7 @@ extern "win64" fn gdi_fill_rect(dc: HDC, rc: *const i32, brush: u64) -> i32 {
     1
 }
 extern "win64" fn gdi_text_out_w(dc: HDC, x: i32, y: i32, text: *const u16, len: i32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] TextOutW dc={:p} x={} y={} len={}", dc, x, y, len); }
     let s = if len >= 0 && !text.is_null() {
         String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, len as usize) })
     } else { win64_wstr(text) };
@@ -2633,8 +2665,8 @@ extern "win64" fn lv_insert_item_a(hwnd: HWND, idx: i32, item: *const u8) -> i32
     unsafe {
         // LVITEMA x64: mask@0 (4), iItem@4, iSubItem@8, state@12, stateMask@16,
         // pszText@24, cchTextMax@32, iImage@36, lParam@40
-        let psz = *(item.add(24) as *const *const u8);
-        let text = if psz.is_null() { String::new() } else { win64_cstr(psz) };
+        let psz = *(item.add(24) as *const *const u8) as usize;
+        let text = if psz < 0x10000 { String::new() } else { win64_cstr(psz as *const u8) };
         let image = *(item.add(36) as *const i32);
         let lparam = *(item.add(40) as *const i64);
         if let Some(c) = control_data(hwnd as u64) {
@@ -2648,8 +2680,8 @@ extern "win64" fn lv_insert_item_a(hwnd: HWND, idx: i32, item: *const u8) -> i32
 extern "win64" fn lv_insert_item_w(hwnd: HWND, idx: i32, item: *const u8) -> i32 {
     if item.is_null() { return -1; }
     unsafe {
-        let psz = *(item.add(24) as *const *const u16);
-        let text = if psz.is_null() { String::new() } else { win64_wstr(psz) };
+        let psz = *(item.add(24) as *const *const u16) as usize;
+        let text = if psz < 0x10000 { String::new() } else { win64_wstr(psz as *const u16) };
         let image = *(item.add(36) as *const i32);
         let lparam = *(item.add(40) as *const i64);
         if let Some(c) = control_data(hwnd as u64) {
