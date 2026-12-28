@@ -230,10 +230,50 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
   failures to 0/60, `tests/dotnet/run.sh` 5/5 and `tests/run_all.sh` 3/3
   consecutive passes.
 
-### M17 — ABI contract generation/gate
+### M17 — ABI contract generation/gate — IN PROGRESS (gates extended)
 - Extend `tools/abi/symbol_gate.py` with signature/layout checks generated
   from Win32 metadata (x64 struct sizes/offsets, calling convention arity).
 - Generate `.def`/headers/API-set map from the export tables.
+- [x] Gate coverage extended: `layout_gate.py` covers PROCESSOR_NUMBER,
+  GROUP_AFFINITY, SLPI/SLPIEX, GROUP_RELATIONSHIP, SYSTEM_INFO fields,
+  STARTUPINFO, PROCESS_INFORMATION, UNICODE_STRING, SYSTEMTIME, SRWLOCK/
+  CONDITION_VARIABLE/INIT_ONCE; `symbol_gate.py` adds an API-set map contract
+  check (no dead contracts) and a .NET host import gate (coreclr/hostfxr/
+  hostpolicy, 431/431).
+- [x] L2 corpus restored (curl 8.24.0, trurl 0.16.2, jq 1.8.2, BusyBox 1.39,
+  ripgrep 14.1.1, 7-Zip 24.09): L2 imports 684/684 covered by the symbol gate,
+  `tests/l2/run.sh` passes all apps' functional checks.
+- [ ] Signature/arity checks from Win32 metadata for the full export table
+  (beyond the layout probe).
+
+### P0/P2 ABI behavior work (2026-12-28)
+- CPU topology: host processor count from online CPU count (capped to one
+  64-bit group), `GetCurrentProcessorNumber/Ex` via `sched_getcpu`,
+  `GetActiveProcessorCount`, real `GetLogicalProcessorInformation/Ex`
+  records (core/package/NUMA/cache/group), process/thread group affinity,
+  `SetThreadAffinityMask`, ideal processor queries.
+- Synchronization: non-blocking `TryEnterCriticalSection`; real semaphores
+  (`CreateSemaphoreA/W/ExW`, `ReleaseSemaphore`, wait decrement, over-release
+  error 298); mutex ownership/recursion (`CreateMutexA/W`, `ReleaseMutex`,
+  wait acquire); `WaitOnAddress`/`WakeByAddressSingle/All` with compare under
+  lock; `CopyContext(dst, mask, src)`; thread exit codes.
+- Misc: `IsProcessorFeaturePresent` via CPUID; `GlobalFree`/`LocalFree` really
+  free, `GlobalSize` reads the heap header; `GetFinalPathNameByHandleW` from
+  `/proc/self/fd`; `GetDiskFreeSpaceExW` via `statvfs`; `SetFileTime` via
+  `futimens`; `CreateHardLinkW` via `hard_link`; `GetProcessTimes`/
+  `GetThreadTimes`; `SetEnvironmentVariableA/W`; per-thread priority;
+  `FindFirstFileW` failure returns `INVALID_HANDLE_VALUE`;
+  `RemoveDirectoryW`/`SetFileAttributesW` drive-letter path mapping;
+  `OpenEventW` named event lookup; `shcore.dll` DPI exports; UCRT
+  `_wremove`/`_wrename`; ntdll `NtWaitForMultipleObjects`/`NtContinue`.
+- Thin suite (`tests/thin/run.sh`) adds `sync` (critical section try,
+  semaphore, WaitOnAddress, CPU topology, LPIE group, CopyContext, OpenEvent)
+  and `thr2` (thread exit code) probes.
+- Evidence: `t_f.exe` 0/30 failures; `tests/dotnet/run.sh` 3/3;
+  `tests/l2/run.sh` L2_APPS_PASS; `tests/thin/run.sh`
+  PHASE_M15_THIN_ABI_PASS; symbol gate 308/308 SDK + 684/684 L2 + 431/431
+  .NET host; layout gate LAYOUT_GATE_PASS; `tests/run_all.sh` 25 passed,
+  2 skipped (easyos), 0 failed.
 
 ### M15 evidence (2026-12-28)
 - `tests/thin/run.sh` → `PHASE_M15_THIN_ABI_PASS`: VM state machine
