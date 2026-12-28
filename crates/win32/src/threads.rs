@@ -45,6 +45,8 @@ const FUTEX_WAKE: i64 = 1;
 pub struct ThreadCtl {
     pub finished: AtomicBool,
     pub tid: AtomicU32,
+    /// Thread exit code (valid once `finished` is set).
+    pub exit_code: AtomicU32,
     guest: UnsafeCell<GuestFrame>,
     ucontext: AtomicU64,
     pub suspend_count: AtomicU32,
@@ -70,6 +72,7 @@ impl ThreadCtl {
         ThreadCtl {
             finished: AtomicBool::new(false),
             tid: AtomicU32::new(0),
+            exit_code: AtomicU32::new(0),
             guest: core::cell::UnsafeCell::new(GuestFrame { rip: 0, rsp: 0, rbp: 0, rbx: 0, rsi: 0, rdi: 0, r12: 0, r13: 0, r14: 0, r15: 0 }),
             ucontext: AtomicU64::new(0),
             suspend_count: AtomicU32::new(0),

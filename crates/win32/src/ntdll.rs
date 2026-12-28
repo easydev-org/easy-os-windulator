@@ -933,6 +933,7 @@ extern "C" {
     fn __windulator_m16_suspend(h: *mut c_void) -> u32;
     fn __windulator_m16_resume(h: *mut c_void) -> u32;
     fn __windulator_m16_wait(h: *mut c_void, ms: u32) -> u32;
+    fn __windulator_m16_wait_multiple(count: u32, handles: *const *mut c_void, wait_all: i32, ms: u32) -> u32;
     fn __windulator_m16_create_event(manual: i32, initial: i32) -> *mut c_void;
     fn __windulator_m16_set_event(h: *mut c_void) -> i32;
     fn __windulator_m16_reset_event(h: *mut c_void) -> i32;
@@ -962,6 +963,28 @@ pub unsafe extern "win64" fn crt_nt_get_context_thread(h: *mut c_void, ctx: *mut
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_set_context_thread(h: *mut c_void, ctx: *const c_void) -> u32 {
     if __windulator_m16_set_context(h, ctx) != 0 { STATUS_SUCCESS_NT } else { 0xC000_0005 }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_wait_for_multiple_objects(
+    count: u32, handles: *const *mut c_void, wait_type: u32, _alert: u8, timeout: *const i64,
+) -> u32 {
+    if count == 0 || handles.is_null() { return 0xC000_000D; /* STATUS_INVALID_PARAMETER */ }
+    let ms = if timeout.is_null() { 0xffff_ffffu32 } else {
+        let t = *timeout;
+        if t >= 0 { 0 } else { ((-t) / 10_000).min(0xffff_fffe) as u32 }
+    };
+    let wait_all = if wait_type == 0 /* WaitAll */ { 1 } else { 0 };
+    match __windulator_m16_wait_multiple(count, handles, wait_all, ms) {
+        r if r < count => r, // STATUS_WAIT_0 + index
+        0x102 => 0x102,     // STATUS_TIMEOUT
+        _ => 0xC000_0008,
+    }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_continue(ctx: *mut c_void, _alertable: u8) -> u32 {
+    if ctx.is_null() { return 0xC000_000D; }
+    extern "win64" { fn k32_rtl_restore_context(ctx: *mut c_void, rec: *mut c_void) -> !; }
+    k32_rtl_restore_context(ctx, core::ptr::null_mut());
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_wait_for_single_object(h: *mut c_void, _alert: u8, timeout: *const i64) -> u32 {
@@ -1176,6 +1199,8 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtGetContextThread", crt_nt_get_context_thread as usize),
         ("NtSetContextThread", crt_nt_set_context_thread as usize),
         ("NtWaitForSingleObject", crt_nt_wait_for_single_object as usize),
+        ("NtWaitForMultipleObjects", crt_nt_wait_for_multiple_objects as usize),
+        ("NtContinue", crt_nt_continue as usize),
         ("NtCreateEvent", crt_nt_create_event as usize),
         ("NtSetEvent", crt_nt_set_event as usize),
         ("NtResetEvent", crt_nt_reset_event as usize),

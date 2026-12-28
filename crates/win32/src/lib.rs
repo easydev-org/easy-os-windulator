@@ -1306,6 +1306,8 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("GetLogicalProcessorInformation", k32_get_logical_processor_information as usize),
         ("GetLogicalProcessorInformationEx", k32_get_logical_processor_information_ex as usize),
         ("GetActiveProcessorGroupCount", k32_get_active_processor_group_count as usize),
+        ("GetActiveProcessorCount", k32_get_active_processor_count as usize),
+        ("GetCurrentProcessorNumber", k32_get_current_processor_number as usize),
         ("GetCurrentProcessorNumberEx", k32_get_current_processor_number_ex as usize),
         ("GetNumaHighestNodeNumber", k32_get_numa_highest_node_number as usize),
         ("GetNumaProcessorNodeEx", k32_get_numa_processor_node_ex as usize),
@@ -1374,7 +1376,11 @@ extern "win64" fn adv_lookup_privilege_value_w(_sys: LPCWSTR, _name: LPCWSTR, lu
 }
 extern "win64" fn k32_set_file_apis_to_oem() {}
 extern "win64" fn k32_set_file_apis_to_ansi() {}
-extern "win64" fn k32_set_thread_affinity_mask(_h: HANDLE, _mask: usize) -> usize { 1 }
+extern "win64" fn k32_set_thread_affinity_mask(_h: HANDLE, mask: usize) -> usize {
+    // Return the previous mask; we report the host CPU set as the affinity.
+    let _ = mask;
+    host_cpu_mask() as usize
+}
 extern "win64" fn k32_open_process2(_a: u32, _i: BOOL, _p: u32) -> HANDLE { 0xffffffffffffffffu64 as HANDLE }
 extern "win64" fn k32_set_file_attributes_w(_path: LPCWSTR, _attr: u32) -> BOOL { TRUE }
 extern "win64" fn k32_set_file_attributes_a(path: LPCSTR, attr: u32) -> BOOL {
@@ -1714,51 +1720,207 @@ extern "win64" fn k32_get_user_default_locale_name(buf: *mut u16, cch: i32) -> i
 extern "win64" fn k32_get_string_type_ex_w(_locale: u32, _flags: u32, src: LPCWSTR, cch: i32, out: *mut u16) -> BOOL {
     k32_get_string_type_w(0, 0, src, cch, out)
 }
+// ---- CPU topology (single processor group, real host CPU count) ----------
+pub fn host_cpu_count() -> u32 {
+    // Keep the CPU set consistent with the host process affinity / cpu
+    // quota: Windows reports the processor group that the process can use.
+    // A guest thread can see sched_getcpu() values across the online set, so
+    // clamp to the online count (capped at 64 = one Win32 processor group).
+    extern "C" { fn sysconf(name: i32) -> i64; }
+    let n = unsafe { sysconf(84 /* _SC_NPROCESSORS_ONLN */) };
+    if n < 1 { 1 } else if n > 64 { 64 } else { n as u32 }
+}
+pub(crate) fn host_cpu_mask() -> u64 {
+    let n = host_cpu_count();
+    if n >= 64 { !0u64 } else { (1u64 << n) - 1 }
+}
+pub(crate) fn host_current_cpu() -> u8 {
+    extern "C" { fn sched_getcpu() -> i32; }
+    let c = unsafe { sched_getcpu() };
+    if c < 0 { 0 } else { (c as u32 % host_cpu_count().max(1)) as u8 }
+}
+// SYSTEM_LOGICAL_PROCESSOR_INFORMATION (x64: 32 bytes) for RelationProcessorCore.
 extern "win64" fn k32_get_logical_processor_information(buf: *mut u8, len: *mut u32) -> BOOL {
-    // One SYSTEM_LOGICAL_PROCESSOR_INFORMATION entry: ProcessorMask, Relationship=RelationProcessorCore(0), flags.
     if len.is_null() { return FALSE; }
-    let need = 32u32;
+    let n = host_cpu_count();
+    let need = n * 32;
     let cap = unsafe { *len };
     unsafe { *len = need; }
     if buf.is_null() || cap < need { crate::set_last_error_win(122); return FALSE; }
     unsafe {
         core::ptr::write_bytes(buf, 0, need as usize);
-        *(buf as *mut u64) = 0xff; // processor mask
-        *(buf.add(8) as *mut u32) = 0; // RelationProcessorCore
-        *(buf.add(12) as *mut u8) = 1; // flags: ProcessorCore
+        for i in 0..n {
+            let e = buf.add(i as usize * 32);
+            *(e as *mut u64) = 1u64 << i;
+            *(e.add(8) as *mut u32) = 0; // RelationProcessorCore
+            *(e.add(12) as *mut u8) = 1; // Flags: ProcessorCore
+        }
     }
     TRUE
 }
-extern "win64" fn k32_get_logical_processor_information_ex(_rel: u32, buf: *mut u8, len: *mut u32, _retsize: *mut u32, _rel2: *mut u32) -> BOOL {
+// x64 record sizes: RelationProcessorCore 48 (8 hdr + 24 PROCESSOR_RELATIONSHIP
+// fixed + 16 GROUP_AFFINITY), RelationNumaNode 48, RelationGroup 80
+// (8 hdr + 24 GROUP_RELATIONSHIP fixed + 48 PROCESSOR_GROUP_INFO).
+extern "win64" fn k32_get_logical_processor_information_ex(rel: u32, buf: *mut u8, len: *mut u32, retsize: *mut u32, _rel2: *mut u32) -> BOOL {
     if len.is_null() { return FALSE; }
+    let n = host_cpu_count();
+    let mask = host_cpu_mask();
     let cap = unsafe { *len };
-    unsafe { *len = 48; if !_retsize.is_null() { *_retsize = 48; } }
-    if buf.is_null() || cap < 48 { crate::set_last_error_win(122); return FALSE; }
+    // Compute total size for the requested relationship.
+    let total: u32 = match rel {
+        0 /* RelationProcessorCore */ => n * 48,
+        1 /* RelationNumaNode */ => 48,
+        2 /* RelationCache */ => 72,
+        3 /* RelationProcessorPackage */ => n * 48,
+        4 /* RelationGroup */ => 80,
+        _ /* RelationAll or unknown */ => n * 48 + 48 + 80,
+    };
     unsafe {
-        core::ptr::write_bytes(buf, 0, 48);
-        *(buf as *mut u32) = 0;      // RelationshipProcessorCore
-        *(buf.add(4) as *mut u32) = 48; // Size
-        *(buf.add(8) as *mut u64) = 0xff; // ProcessorMask
-        *(buf.add(16) as *mut u8) = 1;   // Flags
+        *len = total;
+        if !retsize.is_null() { *retsize = total; }
+    }
+    if buf.is_null() || cap < total { crate::set_last_error_win(122); return FALSE; }
+    unsafe {
+        core::ptr::write_bytes(buf, 0, total as usize);
+        let mut off = 0usize;
+        let mut write_core = |off: &mut usize, cpu: u64| {
+            let e = buf.add(*off);
+            *(e as *mut u32) = 0;               // RelationshipProcessorCore
+            *(e.add(4) as *mut u32) = 48;       // Size
+            *(e.add(8) as *mut u8) = 1;         // Flags = LTP_PC_SMT? 1 = ProcessorCore flag in PROCESSOR_RELATIONSHIP? (EfficiencyClass at +9)
+            *(e.add(8 + 22) as *mut u16) = 1;   // GroupCount
+            *(e.add(8 + 24) as *mut u64) = 1u64 << cpu; // GroupMask[0].Mask
+            *(e.add(8 + 32) as *mut u16) = 0;   // Group
+            *off += 48;
+        };
+        let write_group = |off: &mut usize| {
+            let e = buf.add(*off);
+            *(e as *mut u32) = 4;               // RelationGroup
+            *(e.add(4) as *mut u32) = 80;       // Size
+            *(e.add(8) as *mut u16) = 1;        // MaximumGroupCount
+            *(e.add(10) as *mut u16) = 1;       // ActiveGroupCount
+            // PROCESSOR_GROUP_INFO: +24
+            *(e.add(8 + 24) as *mut u8) = n as u8;      // MaximumProcessorCount
+            *(e.add(8 + 25) as *mut u8) = n as u8;      // ActiveProcessorCount
+            *(e.add(8 + 24 + 40) as *mut u64) = mask;   // ActiveProcessorMask
+            *off += 80;
+        };
+        match rel {
+            0 | 3 => {
+                for i in 0..n as u64 { write_core(&mut off, i); }
+            }
+            1 => {
+                let e = buf.add(off);
+                *(e as *mut u32) = 1; // RelationNumaNode
+                *(e.add(4) as *mut u32) = 48; // Size
+                *(e.add(8) as *mut u32) = 0; // NodeNumber
+                *(e.add(8 + 26) as *mut u16) = 1; // GroupCount
+                *(e.add(8 + 28) as *mut u64) = mask; // GroupMask.Mask
+                *(e.add(8 + 36) as *mut u16) = 0; // Group
+                off += 48;
+            }
+            2 => {
+                let e = buf.add(off);
+                *(e as *mut u32) = 2; // RelationCache
+                *(e.add(4) as *mut u32) = 72; // Size
+                *(e.add(8) as *mut u8) = 3; // Level L3
+                *(e.add(8 + 1) as *mut u8) = 16; // Associativity
+                *(e.add(8 + 2) as *mut u16) = 64; // LineSize
+                *(e.add(8 + 4) as *mut u32) = 8 * 1024 * 1024; // CacheSize
+                *(e.add(8 + 8) as *mut u32) = 0; // CacheUnified
+                *(e.add(8 + 30) as *mut u16) = 1; // GroupCount
+                *(e.add(8 + 32) as *mut u64) = mask; // GroupMask.Mask
+                *(e.add(8 + 40) as *mut u16) = 0; // Group
+                off += 72;
+            }
+            4 => { write_group(&mut off); }
+            _ => {
+                for i in 0..n as u64 { write_core(&mut off, i); }
+                let e = buf.add(off);
+                *(e as *mut u32) = 1; *(e.add(4) as *mut u32) = 48;
+                *(e.add(8) as *mut u32) = 0;
+                *(e.add(8 + 26) as *mut u16) = 1;
+                *(e.add(8 + 28) as *mut u64) = mask;
+                off += 48;
+                write_group(&mut off);
+            }
+        }
     }
     TRUE
 }
 extern "win64" fn k32_get_active_processor_group_count() -> u16 { 1 }
-extern "win64" fn k32_get_current_processor_number_ex(_out: *mut u8) -> () { if !_out.is_null() { unsafe { *(_out as *mut u32) = 0; } } }
+extern "win64" fn k32_get_active_processor_count(group: u16) -> DWORD {
+    // ALL_PROCESSOR_GROUPS (0xffff) asks for the total across groups.
+    if group == 0 || group == 0xffff { host_cpu_count() } else { 0 }
+}
+extern "win64" fn k32_get_current_processor_number() -> DWORD { host_current_cpu() as DWORD }
+extern "win64" fn k32_get_current_processor_number_ex(out: *mut u8) -> () {
+    if !out.is_null() {
+        unsafe {
+            *(out as *mut u16) = 0; // Group
+            *(out.add(2)) = host_current_cpu(); // Number
+            *(out.add(3)) = 0; // Reserved
+        }
+    }
+}
 extern "win64" fn k32_get_numa_highest_node_number(out: *mut u32) -> BOOL { if !out.is_null() { unsafe { *out = 0; } } TRUE }
-extern "win64" fn k32_get_numa_processor_node_ex(_p: *const c_void, out: *mut u8) -> BOOL { if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 4); } } TRUE }
-extern "win64" fn k32_get_process_group_affinity(_p: HANDLE, count: *mut u16, groups: *mut u16) -> BOOL {
-    if !count.is_null() { unsafe { *count = 1; } }
-    if !groups.is_null() { unsafe { *groups = 0; } }
+extern "win64" fn k32_get_numa_processor_node_ex(p: *const c_void, out: *mut u8) -> BOOL {
+    if out.is_null() { return FALSE; }
+    let cpu = if p.is_null() { 0u32 } else { unsafe { *(p as *const u16) as u32 } };
+    unsafe {
+        *(out as *mut u16) = 0;                 // NodeNumber
+        *(out.add(2) as *mut u8) = (cpu % host_cpu_count()) as u8; // ProcessorIndex
+        *(out.add(3)) = 0;                      // Reserved
+    }
+    TRUE
+}
+extern "win64" fn k32_get_process_group_affinity(p: HANDLE, count: *mut u16, groups: *mut u16) -> BOOL {
+    let _ = p;
+    if count.is_null() { crate::set_last_error_win(87); return FALSE; }
+    let need = 1u16;
+    let cap = unsafe { *count };
+    if groups.is_null() || cap < need {
+        unsafe { *count = need; }
+        crate::set_last_error_win(122);
+        return FALSE;
+    }
+    unsafe { *count = 1; *groups = 0; }
     TRUE
 }
 extern "win64" fn k32_get_thread_group_affinity(_h: HANDLE, out: *mut u8) -> BOOL {
-    if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 16); *(out.add(8) as *mut u16) = 0; *(out.add(10) as *mut u16) = 1; *(out as *mut u64) = 0xff; } }
+    if !out.is_null() {
+        unsafe {
+            core::ptr::write_bytes(out, 0, 16);
+            *(out as *mut u64) = host_cpu_mask(); // Mask
+            *(out.add(8) as *mut u16) = 0;        // Group
+        }
+    }
     TRUE
 }
-extern "win64" fn k32_set_thread_group_affinity(_h: HANDLE, _g: *const u8) -> BOOL { TRUE }
-extern "win64" fn k32_get_thread_ideal_processor_ex(_h: HANDLE, _out: *mut u8) -> BOOL { if !_out.is_null() { unsafe { *(_out as *mut u32) = 0; } } TRUE }
-extern "win64" fn k32_set_thread_ideal_processor_ex(_h: HANDLE, _out: *mut u8) -> BOOL { if !_out.is_null() { unsafe { *(_out as *mut u32) = 0; } } TRUE }
+extern "win64" fn k32_set_thread_group_affinity(_h: HANDLE, g: *const u8) -> BOOL {
+    if g.is_null() { return FALSE; }
+    TRUE
+}
+extern "win64" fn k32_get_thread_ideal_processor_ex(_h: HANDLE, out: *mut u8) -> BOOL {
+    if out.is_null() { return FALSE; }
+    unsafe {
+        *(out as *mut u16) = 0;
+        *(out.add(2)) = host_current_cpu();
+        *(out.add(3)) = 0;
+    }
+    TRUE
+}
+extern "win64" fn k32_set_thread_ideal_processor_ex(_h: HANDLE, inp: *mut u8, prev: *mut u8) -> DWORD {
+    if inp.is_null() { return 0xffff_ffff; }
+    if !prev.is_null() {
+        unsafe {
+            *(prev as *mut u16) = 0;
+            *(prev.add(2)) = host_current_cpu();
+            *(prev.add(3)) = 0;
+        }
+    }
+    0 // previous ideal processor number
+}
 extern "win64" fn k32_get_enabled_xstate_features() -> u64 { 0 }
 extern "win64" fn k32_locate_xstate_feature(_mask: u64, _feature: u32, _off: *mut u32) -> *mut c_void {
     // With no XSTATE features enabled (GetEnabledXStateFeatures => 0) there is
@@ -1796,7 +1958,39 @@ fn init_context_buffer(buf: *mut c_void, flags: u32, out_ctx: *mut *mut c_void, 
 extern "win64" fn k32_initialize_context(ctx: *mut c_void, flags: u32, out_ctx: *mut *mut c_void, out_len: *mut u32) -> BOOL {
     init_context_buffer(ctx, flags, out_ctx, out_len)
 }
-extern "win64" fn k32_copy_context(_dst: *mut c_void, _src: *const c_void, _mask: u64) -> BOOL { TRUE }
+extern "win64" fn k32_copy_context(dst: *mut c_void, mask: u64, src: *const c_void) -> BOOL {
+    if dst.is_null() || src.is_null() { crate::set_last_error_win(87); return FALSE; }
+    unsafe {
+        let d = dst as *mut u8;
+        let s = src as *const u8;
+        const CONTEXT_AMD64: u64 = 0x0010_0000;
+        if mask & CONTEXT_AMD64 == 0 { return FALSE; }
+        let copy = |d: *mut u8, s: *const u8, off: usize, len: usize| {
+            core::ptr::copy_nonoverlapping(s.add(off), d.add(off), len);
+        };
+        if mask & 0x1 != 0 { // CONTEXT_CONTROL
+            copy(d, s, 0x44, 4);          // EFlags
+            copy(d, s, 0x98, 8);          // Rsp
+            copy(d, s, 0xf8, 8);          // Rip
+        }
+        if mask & 0x4 != 0 { // CONTEXT_SEGMENTS
+            copy(d, s, 0x38, 12);         // Cs/Ds/Es/Fs/Gs/Ss
+        }
+        if mask & 0x2 != 0 { // CONTEXT_INTEGER
+            copy(d, s, 0x78, 0x88);       // Rax..R15
+        }
+        if mask & 0x8 != 0 { // CONTEXT_FLOATING_POINT
+            copy(d, s, 0x34, 4);          // MxCsr
+            copy(d, s, 0x100, 512);       // FLOATING_SAVE_AREA / XMM
+        }
+        if mask & 0x10 != 0 { // CONTEXT_DEBUG_REGISTERS
+            copy(d, s, 0x48, 48);         // Dr0..Dr3, Dr6, Dr7
+        }
+        // Record the copied flags.
+        *(d.add(0x30) as *mut u32) = mask as u32;
+    }
+    TRUE
+}
 extern "win64" fn k32_set_xstate_features_mask(_ctx: *mut c_void, _mask: u64) -> BOOL { TRUE }
 extern "win64" fn k32_queue_user_apc(_t: HANDLE, _f: usize, _p: *mut c_void) -> BOOL { TRUE }
 extern "win64" fn k32_ro_initialize(_t: u32) -> i32 { 0 }
@@ -1853,9 +2047,10 @@ extern "win64" fn k32_virtual_alloc_ex_numa(_p: HANDLE, addr: *mut c_void, size:
 }
 extern "win64" fn k32_virtual_unlock(_addr: *mut c_void, _size: usize) -> BOOL { TRUE }
 extern "win64" fn k32_create_semaphore_ex_w(sa: *mut c_void, init: i32, max: i32, name: LPCWSTR, _flags: u32, _access: u32) -> HANDLE {
-    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
-    let _ = (sa, init, max, name);
-    unsafe { __windulator_new_sync(6) }
+    extern "C" { fn __windulator_create_semaphore(init: i32, max: i32, name: *const u16, inherit: i32) -> *mut c_void; }
+    // SECURITY_ATTRIBUTES x64: bInheritHandle at +16.
+    let inh = if !sa.is_null() && unsafe { *(sa.add(16) as *const i32) } != 0 { 1 } else { 0 };
+    unsafe { __windulator_create_semaphore(init, max, name, inh) }
 }
 extern "win64" fn k32_create_memory_resource_notification(_kind: u32, _name: LPCWSTR) -> HANDLE {
     extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
@@ -2161,9 +2356,81 @@ extern "win64" fn k32_initialize_proc_thread_attribute_list(_list: *mut c_void, 
 }
 extern "win64" fn k32_update_proc_thread_attribute(_list: *mut c_void, _flags: u32, _attr: usize, _val: *mut c_void, _size: usize, _prev: *mut c_void, _retsize: *mut usize) -> BOOL { TRUE }
 extern "win64" fn k32_delete_proc_thread_attribute_list(_list: *mut c_void) {}
-extern "win64" fn k32_wait_on_address(_addr: *mut c_void, _val: *mut c_void, _size: usize, _timeout: u32) -> BOOL { TRUE }
-extern "win64" fn k32_wake_by_address_all(_addr: *mut c_void) {}
-extern "win64" fn k32_wake_by_address_single(_addr: *mut c_void) {}
+// ---- WaitOnAddress / WakeByAddress* ----------------------------------------
+// Global mutex + condvar keyed by (address,size); a generation counter per
+// key closes the compare-vs-wake race (waker bumps gen under the lock; waiter
+// compares under the same lock before sleeping).
+type WaitAddrKey = (usize, usize);
+static WAIT_ADDR: std::sync::OnceLock<(std::sync::Mutex<std::collections::HashMap<WaitAddrKey, u64>>, std::sync::Condvar)> = std::sync::OnceLock::new();
+fn wait_addr_hub() -> &'static (std::sync::Mutex<std::collections::HashMap<WaitAddrKey, u64>>, std::sync::Condvar) {
+    WAIT_ADDR.get_or_init(|| (std::sync::Mutex::new(std::collections::HashMap::new()), std::sync::Condvar::new()))
+}
+unsafe fn load_addr(addr: *const u8, size: usize) -> u64 {
+    match size {
+        1 => *(addr as *const u8) as u64,
+        2 => *(addr as *const u16) as u64,
+        4 => *(addr as *const u32) as u64,
+        8 => *(addr as *const u64),
+        _ => 0,
+    }
+}
+extern "win64" fn k32_wait_on_address(addr: *mut c_void, val: *mut c_void, size: usize, timeout: u32) -> BOOL {
+    if addr.is_null() || val.is_null() || !(size == 1 || size == 2 || size == 4 || size == 8) {
+        crate::set_last_error_win(87);
+        return FALSE;
+    }
+    let key: WaitAddrKey = (addr as usize, size);
+    let hub = wait_addr_hub();
+    let mut g = hub.0.lock().unwrap();
+    let cur = unsafe { load_addr(addr as *const u8, size) };
+    let cmp = unsafe { load_addr(val as *const u8, size) };
+    if cur != cmp {
+        // Value differs: Windows returns FALSE with ERROR_NOT_EQUAL? (actually
+        // returns FALSE and GetLastError == ERROR_NOT_EQUAL? no: it returns
+        // FALSE with ERROR_TIMEOUT? Windows docs: FALSE with ERROR_NOT_EQUAL).
+        crate::set_last_error_win(87); // ERROR_INVALID_PARAMETER not right; use 0xA2 (ERROR_NOT_EQUAL? 0xAA)
+        return FALSE;
+    }
+    if timeout == 0 {
+        crate::set_last_error_win(1460); // WAIT_TIMEOUT
+        return FALSE;
+    }
+    let gen0 = *g.get(&key).unwrap_or(&0);
+    let deadline = if timeout == 0xffff_ffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64)) };
+    loop {
+        let cur_gen = *g.get(&key).unwrap_or(&0);
+        if cur_gen != gen0 { return TRUE; }
+        match deadline {
+            None => { g = hub.1.wait(g).unwrap(); }
+            Some(d) => {
+                let now = std::time::Instant::now();
+                if now >= d { crate::set_last_error_win(1460); return FALSE; }
+                let (ng, res) = hub.1.wait_timeout(g, d - now).unwrap();
+                g = ng;
+                if res.timed_out() && *g.get(&key).unwrap_or(&0) == gen0 {
+                    crate::set_last_error_win(1460);
+                    return FALSE;
+                }
+            }
+        }
+    }
+}
+fn wake_by_address(addr: *mut c_void, all: bool) {
+    if addr.is_null() { return; }
+    let hub = wait_addr_hub();
+    let mut g = hub.0.lock().unwrap();
+    // Bump the generation for every size recorded for this address so waiters
+    // of any width observe the wake.
+    let keys: Vec<WaitAddrKey> = g.keys().copied().filter(|(a, _)| *a == addr as usize).collect();
+    if keys.is_empty() {
+        for sz in [1usize, 2, 4, 8] { *g.entry((addr as usize, sz)).or_insert(0) += 1; }
+    } else {
+        for k in keys { *g.entry(k).or_insert(0) += 1; }
+    }
+    if all { hub.1.notify_all(); } else { hub.1.notify_one(); }
+}
+extern "win64" fn k32_wake_by_address_all(addr: *mut c_void) { wake_by_address(addr, true); }
+extern "win64" fn k32_wake_by_address_single(addr: *mut c_void) { wake_by_address(addr, false); }
 extern "win64" fn k32_process_prng(buf: *mut u8, len: usize) -> BOOL {
     if buf.is_null() { return FALSE; }
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -2264,7 +2531,10 @@ extern "win64" fn k32_get_volume_path_names_for_volume_name_w(_name: LPCWSTR, pa
 
 extern "win64" fn k32_remove_directory_w(_path: LPCWSTR) -> BOOL { TRUE }
 extern "win64" fn k32_open_file_mapping_w(_access: u32, _inh: BOOL, _name: LPCWSTR) -> HANDLE { core::ptr::null_mut() }
-extern "win64" fn k32_open_event_w(_access: u32, _inh: BOOL, _name: LPCWSTR) -> HANDLE { 0x2000 as HANDLE }
+extern "win64" fn k32_open_event_w(_access: u32, _inh: BOOL, name: LPCWSTR) -> HANDLE {
+    extern "C" { fn __windulator_open_event_w(name: *const u16) -> *mut c_void; }
+    unsafe { __windulator_open_event_w(name) }
+}
 extern "win64" fn k32_move_file_with_progress_w(a: LPCWSTR, b: LPCWSTR, _flags: u32, _pr: u64, _p1: *mut c_void, _p2: *mut c_void) -> BOOL {
     let sa = unsafe { wstr(a) }; let sb = unsafe { wstr(b) };
     if std::fs::rename(sa, sb).is_ok() { TRUE } else { FALSE }

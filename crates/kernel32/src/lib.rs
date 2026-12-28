@@ -490,6 +490,9 @@ use std::collections::HashMap as Map2;
 // caused lost handles / corrupted state under GC pressure.
 static SYNC_TYPES_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, u32>>> = std::sync::OnceLock::new();
 static SYNC_EVENTS_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, bool>>> = std::sync::OnceLock::new();
+// Semaphores: handle -> (current count, max count).
+static SYNC_SEM_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, (i32, i32)>>> = std::sync::OnceLock::new();
+fn sync_sems() -> &'static std::sync::Mutex<Map2<u64, (i32, i32)>> { SYNC_SEM_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
 static SYNC_THREADS_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, ThreadState>>> = std::sync::OnceLock::new();
 static FILES_M: std::sync::OnceLock<std::sync::Mutex<Map2<u64, i32>>> = std::sync::OnceLock::new();
 static NAMED_EVENTS_M: std::sync::OnceLock<std::sync::Mutex<Map2<String, u64>>> = std::sync::OnceLock::new();
@@ -1290,6 +1293,13 @@ extern "win64" fn k32_wait_for_multiple_objects_impl(count: DWORD, handles: *con
                 1 | 11 => event_take(h),
                 4 => sync_threads().lock().unwrap().get(&h).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true),
                 2 => true, // mutex: single-threaded approximation always acquire
+                6 => {
+                    // Semaphore: acquire one count if available.
+                    let mut g = sync_sems().lock().unwrap();
+                    if let Some(&(cur, max)) = g.get(&h) {
+                        if cur > 0 { g.insert(h, (cur - 1, max)); true } else { false }
+                    } else { false }
+                }
                 _ => true,
             };
             if sig { any = true; if first_idx.is_none() { first_idx = Some(i); } } else { all = false; }
@@ -1323,8 +1333,17 @@ extern "win64" fn k32_signal_object_and_wait(h_sig: HANDLE, h_wait: HANDLE, ms: 
 extern "win64" fn k32_get_exit_code_thread(h: HANDLE, code: *mut DWORD) -> BOOL {
     if code.is_null() { return FALSE; }
     let v = h as u64;
-    let done = sync_threads().lock().unwrap().get(&v).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true);
-    unsafe { *code = if done { 0 } else { 259 }; }
+    let t = sync_threads().lock().unwrap().get(&v).cloned();
+    match t {
+        Some(t) => {
+            if t.finished.load(Ordering::SeqCst) {
+                unsafe { *code = t.exit_code.load(Ordering::SeqCst); }
+            } else {
+                unsafe { *code = 259 /* STILL_ACTIVE */; }
+            }
+        }
+        None => { set_last_error(6); return FALSE; }
+    }
     TRUE
 }
 extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDLE, dst: *mut HANDLE, _access: DWORD, inh: BOOL, _opts: DWORD) -> BOOL {
@@ -1435,11 +1454,11 @@ extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T)
 // derives its GC/thread-suspension processor count from GetSystemInfo and
 // GetProcessAffinityMask; reporting 1 while threads actually run on several
 // cores makes it use uniprocessor synchronization assumptions under real SMP.
-fn host_processor_count() -> u32 {
-    extern "C" { fn sysconf(name: i32) -> i64; }
-    const SC_NPROCESSORS_ONLN: i32 = 84;
-    let n = unsafe { sysconf(SC_NPROCESSORS_ONLN) };
-    if n < 1 { 1 } else if n > 64 { 64 } else { n as u32 }
+pub fn host_processor_count() -> u32 { windulator_win32::host_cpu_count() }
+fn host_current_cpu() -> u8 {
+    extern "C" { fn sched_getcpu() -> i32; }
+    let c = unsafe { sched_getcpu() };
+    if c < 0 { 0 } else { (c as u32 % host_processor_count().max(1)) as u8 }
 }
 extern "win64" fn k32_get_system_info(si: *mut u8) -> () {
     if si.is_null() { return; }
@@ -2000,6 +2019,7 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
         windulator_win32::threads::set_current(Arc::as_ptr(&ctl_for_thread));
         let ff: extern "win64" fn(*mut c_void) -> DWORD = unsafe { core::mem::transmute(f) };
         let rc = ff(p as *mut c_void);
+        ctl_for_thread.exit_code.store(rc, Ordering::SeqCst);
         // Remember a valid context and mark finished before the OS thread goes
         // away: CoreCLR can still try to suspend a just-exited thread handle.
         windulator_win32::threads::capture_current(&ctl_for_thread);
@@ -2441,8 +2461,45 @@ extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, inf
         _ => { set_last_error(87); FALSE }
     }
 }
-extern "win64" fn k32_create_semaphore_a(_sa: *mut c_void, _init: i32, _max: i32, _name: LPCSTR) -> HANDLE { new_sync(6) }
-extern "win64" fn k32_release_semaphore(_h: HANDLE, _n: i32, _prev: *mut i32) -> BOOL { TRUE }
+fn create_semaphore_common(sa: *mut c_void, init: i32, max: i32, name: Option<String>) -> HANDLE {
+    if init < 0 || max <= 0 || init > max {
+        set_last_error(87);
+        return core::ptr::null_mut();
+    }
+    if let Some(n) = &name {
+        if let Some(&h) = named_events_m().lock().unwrap().get(n) { return h as HANDLE; }
+    }
+    let h = new_sync(6);
+    if unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
+    sync_sems().lock().unwrap().insert(h as u64, (init, max));
+    if let Some(n) = name { named_events_m().lock().unwrap().insert(n, h as u64); }
+    h
+}
+extern "win64" fn k32_create_semaphore_a(sa: *mut c_void, init: i32, max: i32, name: LPCSTR) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { cstr_to_string(name) }) };
+    create_semaphore_common(sa, init, max, n)
+}
+extern "win64" fn k32_create_semaphore_w(sa: *mut c_void, init: i32, max: i32, name: LPCWSTR) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
+    create_semaphore_common(sa, init, max, n)
+}
+extern "win64" fn k32_create_semaphore_ex_w(sa: *mut c_void, init: i32, max: i32, name: LPCWSTR, _flags: u32, _access: u32) -> HANDLE {
+    k32_create_semaphore_w(sa, init, max, name)
+}
+extern "win64" fn k32_release_semaphore(h: HANDLE, n: i32, prev: *mut i32) -> BOOL {
+    if n <= 0 { set_last_error(87); return FALSE; }
+    let mut g = sync_sems().lock().unwrap();
+    let Some(&(cur, max)) = g.get(&(h as u64)) else { set_last_error(6); return FALSE; };
+    if cur + n > max {
+        set_last_error(298); // ERROR_TOO_MANY_POSTS
+        return FALSE;
+    }
+    if !prev.is_null() { unsafe { *prev = cur; } }
+    g.insert(h as u64, (cur + n, max));
+    drop(g);
+    notify_waiters();
+    TRUE
+}
 extern "win64" fn k32_write_console_a(_h: HANDLE, buf: *const u8, len: DWORD, written: *mut DWORD, _res: *mut c_void) -> BOOL {
     if buf.is_null() { return FALSE; }
     let data = unsafe { core::slice::from_raw_parts(buf, len as usize) };
@@ -3037,6 +3094,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("SetEndOfFile", k32_set_end_of_file as usize),
         ("GetFileInformationByHandleEx", k32_get_file_information_by_handle_ex as usize),
         ("CreateSemaphoreA", k32_create_semaphore_a as usize),
+        ("CreateSemaphoreW", k32_create_semaphore_w as usize),
         ("ReleaseSemaphore", k32_release_semaphore as usize),
         ("WriteConsoleA", k32_write_console_a as usize),
         ("SetEnvironmentVariableW", k32_set_environment_variable_w as usize),
@@ -3099,7 +3157,24 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
     ]
 }
 
-extern "win64" fn k32_try_enter_cs(cs: *mut c_void) -> BOOL { k32_enter_cs(cs); TRUE }
+extern "win64" fn k32_try_enter_cs(cs: *mut c_void) -> BOOL {
+    if cs.is_null() { return FALSE; }
+    let tid = current_tid();
+    let owner = unsafe { cs.add(16) as *mut u32 };
+    let cur = unsafe { core::ptr::read_volatile(owner) };
+    if cur == tid {
+        unsafe { let rc = cs.add(12) as *mut u32; *rc = *rc + 1; }
+        return TRUE;
+    }
+    if cur == 0 && unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(owner).compare_exchange(0, tid,
+            core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok()
+    } {
+        unsafe { let rc = cs.add(12) as *mut u32; *rc = 1; }
+        return TRUE;
+    }
+    FALSE
+}
 extern "win64" fn k32_get_thread_id(h: HANDLE) -> DWORD {
     let v = h as u64;
     if v == PSEUDO_CURRENT_THREAD { extern "C" { fn gettid() -> i32; } return unsafe { gettid() as u32 }; }
@@ -3810,6 +3885,28 @@ pub extern "C" fn __windulator_new_sync(kind: u32) -> *mut c_void {
     new_sync(kind)
 }
 #[no_mangle]
+pub extern "C" fn __windulator_create_semaphore(init: i32, max: i32, name: *const u16, inherit: i32) -> *mut c_void {
+    let n = if name.is_null() { None } else {
+        let mut len = 0usize;
+        unsafe { while *name.add(len) != 0 { len += 1; } }
+        Some(String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(name, len) }))
+    };
+    let h = create_semaphore_common(core::ptr::null_mut(), init, max, n);
+    if inherit != 0 { set_handle_inherit(h as u64, true); }
+    h
+}
+#[no_mangle]
+pub extern "C" fn __windulator_open_event_w(name: *const u16) -> *mut c_void {
+    if name.is_null() { set_last_error(87); return core::ptr::null_mut(); }
+    let mut len = 0usize;
+    unsafe { while *name.add(len) != 0 { len += 1; } }
+    let n = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(name, len) });
+    match named_events_m().lock().unwrap().get(&n).copied() {
+        Some(h) => h as *mut c_void,
+        None => { set_last_error(2); core::ptr::null_mut() }
+    }
+}
+#[no_mangle]
 pub extern "C" fn __windulator_set_last_error(e: u32) {
     set_last_error(e);
 }
@@ -3823,6 +3920,14 @@ pub extern "C" fn __windulator_m16_resume(h: *mut c_void) -> u32 { k32_resume_th
 pub extern "C" fn __windulator_m16_wait(h: *mut c_void, ms: u32) -> u32 {
     let r = k32_wait_for_single_object_impl(h, ms);
     if r == 0 || r == 0x102 { r } else { 0 }
+}
+#[no_mangle]
+pub extern "C" fn __windulator_m16_wait_multiple(count: u32, handles: *const *mut c_void, wait_all: i32, ms: u32) -> u32 {
+    // Convert the ntdll HANDLE array (same pointer size) and wait.
+    let hs = unsafe { core::slice::from_raw_parts(handles, count as usize) };
+    let mut conv: Vec<HANDLE> = Vec::with_capacity(count as usize);
+    for h in hs { conv.push(*h as HANDLE); }
+    k32_wait_for_multiple_objects_impl(count, conv.as_ptr(), if wait_all != 0 { TRUE } else { FALSE }, ms)
 }
 #[no_mangle]
 pub extern "C" fn __windulator_m16_create_event(manual: i32, initial: i32) -> *mut c_void {

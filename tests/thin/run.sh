@@ -483,4 +483,149 @@ vlo="$("$RT" "$OUT/vmlayer.exe" 2>/dev/null || true)"
 echo "--- vmlayer"; echo "$vlo"
 echo "$vlo" | grep -q '^stack k32=1000 ntdll=1000 ret=48 both_commit=1$' || ok=0
 echo "$vlo" | grep -q '^res k32=2000 prot=4$' || ok=0
+
+# ---- ABI behavior: CPU topology, sync primitives, context/thread state ----
+cat > "$OUT/sync.c" <<'C'
+#include <stdio.h>
+#include <windows.h>
+#include <string.h>
+typedef BOOL (WINAPI *PFN_WOA)(volatile VOID*, PVOID, SIZE_T, DWORD);
+typedef VOID (WINAPI *PFN_WBA)(PVOID);
+static LONG counter = 0;
+static CRITICAL_SECTION cs;
+static DWORD WINAPI t_try(LPVOID p) {
+    (void)p;
+    BOOL b = TryEnterCriticalSection(&cs);
+    if (b) { InterlockedIncrement(&counter); LeaveCriticalSection(&cs); }
+    return b ? 1 : 0;
+}
+static HANDLE sem;
+static DWORD WINAPI sem_waiter(LPVOID p) {
+    (void)p;
+    WaitForSingleObject(sem, 2000);
+    InterlockedIncrement(&counter);
+    return 0;
+}
+static volatile LONG addr_word = 0;
+static PFN_WOA p_woa;
+static DWORD WINAPI woa_waiter(LPVOID p) {
+    (void)p;
+    LONG zero = 0;
+    p_woa((volatile VOID*)&addr_word, (PVOID)&zero, sizeof(LONG), 2000);
+    InterlockedIncrement(&counter);
+    return 0;
+}
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    p_woa = (PFN_WOA)GetProcAddress(k, "WaitOnAddress");
+    PFN_WBA p_wba = (PFN_WBA)GetProcAddress(k, "WakeByAddressAll");
+    // TryEnterCriticalSection: owner-held must fail, unlocked must succeed.
+    InitializeCriticalSection(&cs);
+    EnterCriticalSection(&cs);
+    HANDLE t = CreateThread(NULL, 0, t_try, NULL, 0, NULL);
+    WaitForSingleObject(t, 2000);
+    DWORD code = 0; GetExitCodeThread(t, &code);
+    printf("try_locked=%lu\n", (unsigned long)code);
+    LeaveCriticalSection(&cs);
+    HANDLE t2 = CreateThread(NULL, 0, t_try, NULL, 0, NULL);
+    WaitForSingleObject(t2, 2000);
+    GetExitCodeThread(t2, &code);
+    printf("try_free=%lu\n", (unsigned long)code);
+    // Semaphore: count 0 blocks waiter; ReleaseSemaphore wakes it and returns prev count.
+    sem = CreateSemaphoreA(NULL, 0, 2, NULL);
+    counter = 0;
+    HANDLE tw = CreateThread(NULL, 0, sem_waiter, NULL, 0, NULL);
+    Sleep(60);
+    LONG prev = -1;
+    BOOL rel = ReleaseSemaphore(sem, 1, &prev);
+    WaitForSingleObject(tw, 2000);
+    printf("sem rel=%d prev=%ld counter=%ld\n", rel, (long)prev, (long)counter);
+    LONG p2 = -1; BOOL r2 = ReleaseSemaphore(sem, 3, &p2);
+    printf("sem_over=%d err=%lu\n", r2, (unsigned long)GetLastError());
+    // WaitOnAddress blocks until the value changes / WakeByAddressAll; timeout returns 0.
+    counter = 0; addr_word = 0;
+    HANDLE tw2 = CreateThread(NULL, 0, woa_waiter, NULL, 0, NULL);
+    Sleep(60);
+    addr_word = 1;
+    p_wba((PVOID)&addr_word);
+    WaitForSingleObject(tw2, 2000);
+    printf("woa counter=%ld\n", (long)counter);
+    LONG zero = 0, zero2 = 0;
+    BOOL wt = p_woa((volatile VOID*)&zero, (PVOID)&zero2, sizeof(LONG), 20);
+    printf("woa_timeout=%d\n", wt != 0);
+    // CPU topology: reported processor count is host-derived and consistent
+    // between GetSystemInfo, affinity, GetActiveProcessorCount and the
+    // current-processor APIs.
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    DWORD_PTR pm = 0, sm = 0; GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm);
+    DWORD cur = GetCurrentProcessorNumber();
+    PROCESSOR_NUMBER pn; memset(&pn, 0xff, sizeof pn); GetCurrentProcessorNumberEx(&pn);
+    DWORD apc = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    printf("cpu n=%lu sane=%d mask_sane=%d active_sane=%d cur_sane=%d\n",
+        (unsigned long)si.dwNumberOfProcessors,
+        si.dwNumberOfProcessors >= 1 && si.dwNumberOfProcessors <= 64,
+        (pm != 0) && (sm & pm) == pm && ((pm >> (si.dwNumberOfProcessors - 1)) & 1) == 1,
+        apc == si.dwNumberOfProcessors,
+        cur < si.dwNumberOfProcessors && pn.Number < si.dwNumberOfProcessors && pn.Group == 0);
+    DWORD len = 0;
+    BOOL q = GetLogicalProcessorInformationEx(RelationGroup, NULL, &len);
+    BYTE buf[256]; DWORD blen = sizeof buf;
+    BOOL g = GetLogicalProcessorInformationEx(RelationGroup, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &blen);
+    PGROUP_RELATIONSHIP gr = (PGROUP_RELATIONSHIP)(buf + 8);
+    printf("lpi q=%d err=%lu g=%d size=%lu active=%u mask_ok=%d\n",
+        q, (unsigned long)GetLastError(), g,
+        (unsigned long)((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf)->Size,
+        gr->GroupInfo[0].ActiveProcessorCount,
+        gr->GroupInfo[0].ActiveProcessorMask == (KAFFINITY)pm);
+    // CopyContext: copies selected register groups in Win64 CONTEXT order
+    // (dst, mask, src).
+    CONTEXT a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+    a.Rip = 0x123456789ULL; a.Rsp = 0x99887766ULL; a.Rax = 0x55aa; a.Rbx = 0xdead; a.EFlags = 0x202;
+    BOOL cc = CopyContext(&b, CONTEXT_CONTROL | CONTEXT_INTEGER, &a);
+    printf("copyctx=%d rip=%llx rsp=%llx rax=%llx rbx=%llx\n", cc,
+        (unsigned long long)b.Rip, (unsigned long long)b.Rsp, (unsigned long long)b.Rax,
+        (unsigned long long)b.Rbx);
+    // OpenEventW finds an existing named event and fails for a missing one.
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"thin_probe_evt");
+    HANDLE ev2 = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"thin_probe_evt");
+    HANDLE ev3 = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"thin_no_such_evt");
+    printf("openev=%d missing=%d\n", ev2 == ev, ev3 == NULL);
+    // Thread exit code is propagated (not always 0).
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/sync.c" -o "$OUT/sync.exe"
+sy="$("$RT" "$OUT/sync.exe" 2>/dev/null || true)"
+echo "--- sync"; echo "$sy"
+echo "$sy" | grep -q '^try_locked=0$' || ok=0
+echo "$sy" | grep -q '^try_free=1$' || ok=0
+echo "$sy" | grep -q '^sem rel=1 prev=0 counter=1$' || ok=0
+echo "$sy" | grep -q '^sem_over=0 err=298$' || ok=0
+echo "$sy" | grep -q '^woa counter=1$' || ok=0
+echo "$sy" | grep -q '^woa_timeout=0$' || ok=0
+echo "$sy" | grep -q '^cpu n=[1-9][0-9]* sane=1 mask_sane=1 active_sane=1 cur_sane=1$' || ok=0
+echo "$sy" | grep -q '^lpi q=0 err=122 g=1 size=80 active=[1-9][0-9]* mask_ok=1$' || ok=0
+echo "$sy" | grep -q '^copyctx=1 rip=123456789 rsp=99887766 rax=55aa rbx=dead$' || ok=0
+echo "$sy" | grep -q '^openev=1 missing=1$' || ok=0
+
+# ---- thread exit code + suspend multipliers ----
+cat > "$OUT/thr2.c" <<'C'
+#include <stdio.h>
+#include <windows.h>
+static DWORD WINAPI worker(LPVOID p) { (void)p; return 42; }
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    WaitForSingleObject(t, 2000);
+    DWORD c = 0; BOOL ok = GetExitCodeThread(t, &c);
+    printf("thr exit ok=%d code=%lu\n", ok, (unsigned long)c);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/thr2.c" -o "$OUT/thr2.exe"
+t2="$("$RT" "$OUT/thr2.exe" 2>/dev/null || true)"
+echo "--- thr2"; echo "$t2"
+echo "$t2" | grep -q '^thr exit ok=1 code=42$' || ok=0
+
 if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi

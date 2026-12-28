@@ -488,6 +488,14 @@ extern "win64" fn crt_fileno(f: *mut c_void) -> i32 {
 extern "win64" fn crt_ferror(f: *mut c_void) -> i32 { if stdio_fd(f).is_some() { 0 } else { unsafe { if (*(f as *mut FileObj)).err { 1 } else { 0 } } } }
 extern "win64" fn crt_feof(f: *mut c_void) -> i32 { if stdio_fd(f).is_some() { 0 } else { unsafe { if (*(f as *mut FileObj)).eof { 1 } else { 0 } } } }
 extern "win64" fn crt_remove(p: *const u8) -> i32 { match std::fs::remove_file(unsafe { read_cstr(p) }) { Ok(_) => 0, Err(_) => -1 } }
+extern "win64" fn crt_wremove(p: *const u16) -> i32 {
+    let path = wstr_to_string(p);
+    match std::fs::remove_file(win_path(&path)) { Ok(_) => 0, Err(_) => -1 }
+}
+extern "win64" fn crt_wrename(a: *const u16, b: *const u16) -> i32 {
+    let (x, y) = (win_path(&wstr_to_string(a)), win_path(&wstr_to_string(b)));
+    match std::fs::rename(x, y) { Ok(_) => 0, Err(_) => -1 }
+}
 
 extern "win64" fn crt_exit(code: i32) -> ! {
     run_atexit();
@@ -3526,6 +3534,8 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("feof", crt_feof as usize),
         ("fflush", crt_fflush as usize),
         ("remove", crt_remove as usize),
+        ("_wremove", crt_wremove as usize),
+        ("_wrename", crt_wrename as usize),
         // env/argv/startup
         ("__getmainargs", crt_getmainargs as usize),
         ("_get_initial_narrow_environment", crt_get_initial_env as usize),
