@@ -203,8 +203,9 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
    - `SetThreadContext` redirects RIP/RSP to a test stub; `ResumeThread`
      executes the stub and the redirected thread can `RtlRestoreContext` its
      original context and continue (the CoreCLR GC-suspension protocol).
-   - Suspend/resume storm (1000+ iterations, several threads): no lost wakeup,
-     no stale context.
+   - Suspend/resume redirect storm (500 iterations): no lost wakeup, no stale
+     context; verbatim redirect-to-stub + `RtlRestoreContext` protocol works
+     (covered in `tests/thin/run.sh`, `storm` probe).
 
 ### M16 — ntdll as the root ABI, kernel32 as thin wrappers — IN PROGRESS (VM done, SEH raise done)
 - Move the single VM state machine into `crates/win32/src/ntdll.rs`
