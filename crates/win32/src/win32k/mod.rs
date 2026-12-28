@@ -585,9 +585,10 @@ struct WinMsg { hwnd: u64, message: u32, _pad: u32, wParam: u64, lParam: i64, ti
 fn pump_next(remove: bool) -> Option<WinMsg> {
     let mut g = k().lock().unwrap();
     g.tick += 1;
-    // Fire due timers (default 16ms tick).
+    // Fire due timers (default 16ms tick); stop once quit was requested so
+    // queued input/messages drain and WM_QUIT is finally returned.
     let now = g.tick;
-    let due: Vec<(u64, u64, u32, u64)> = g.timers.iter().filter(|t| t.2 > 0 && now.wrapping_sub(t.3) >= 1).cloned().collect();
+    let due: Vec<(u64, u64, u32, u64)> = if g.quit { Vec::new() } else { g.timers.iter().filter(|t| t.2 > 0 && now.wrapping_sub(t.3) >= 1).cloned().collect() };
     for (hwnd, id, elapse, _) in due {
         g.timers.retain(|t| !(t.0 == hwnd && t.1 == id));
         g.timers.push((hwnd, id, elapse, now));
@@ -646,12 +647,12 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             g.quit = true;
         }
     }
-    if g.quit {
-        return Some(WinMsg { hwnd: 0, message: 0x0012 /* WM_QUIT */, _pad: 0, wParam: g.quit_code as u64, lParam: 0, time: g.tick as u32, _pad2: 0, pt: (0, 0) });
-    }
     if let Some(ev) = g.queue.pop_front() {
         if !remove { g.queue.push_front(ev.clone()); }
         return Some(WinMsg { hwnd: ev.hwnd, message: ev.msg, _pad: 0, wParam: ev.wparam, lParam: ev.lparam, time: ev.time as u32, _pad2: 0, pt: ev.pt });
+    }
+    if g.quit {
+        return Some(WinMsg { hwnd: 0, message: 0x0012 /* WM_QUIT */, _pad: 0, wParam: g.quit_code as u64, lParam: 0, time: g.tick as u32, _pad2: 0, pt: (0, 0) });
     }
     None
 }
