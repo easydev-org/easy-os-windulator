@@ -380,4 +380,66 @@ echo "--- rwvm"; echo "$rvm"
 echo "$rvm" | grep -q '^rmw=1$' || ok=0
 echo "$rvm" | grep -q '^read st=0 n=12 data=hello-nt-vm$' || ok=0
 echo "$rvm" | grep -q '^write st=0 n=8 data=written!$' || ok=0
+
+# ---- suspend/resume redirect storm (CoreCLR GC suspension protocol) ----
+cat > "$OUT/storm.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+static volatile LONG stop = 0;
+static volatile LONG ran_stub = 0;
+static LONG total_cycles = 0;
+static LONG redirects = 0;
+static CONTEXT g_saved;
+static volatile LONG in_restore = 0;
+__attribute__((noinline)) static int busy_body(void) {
+    LONG x = 0;
+    while (!stop) { x += 1; }
+    return (int)x;
+}
+static DWORD WINAPI worker(LPVOID p) {
+    (void)p;
+    return (DWORD)busy_body();
+}
+// Redirect target: restore original context and continue (like CoreCLR's
+// RedirectedHandledJITCase -> RtlRestoreContext).
+static void WINAPI restore_stub(void) {
+    in_restore = 1;
+    InterlockedIncrement(&redirects);
+    RtlRestoreContext(&g_saved, NULL);
+}
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    Sleep(30);
+    int ok = 1;
+    for (int i = 0; i < 500; i++) {
+        if (SuspendThread(t) == (DWORD)-1) { printf("susp fail i=%d\n", i); ok = 0; break; }
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+        if (!GetThreadContext(t, &c)) { printf("gtc fail i=%d\n", i); ok = 0; ResumeThread(t); break; }
+        if ((uintptr_t)c.Rip >= (uintptr_t)restore_stub && (uintptr_t)c.Rip < (uintptr_t)restore_stub + 0x100) {
+            // Suspended while in the redirect stub itself (or its restore
+            // path): skip this cycle instead of creating a self-loop.
+            ResumeThread(t);
+            continue;
+        }
+        if (c.Rip < 0x140000000ULL || c.Rip >= 0x150000000ULL || c.Rsp == 0) { printf("bad ctx i=%d rip=%llx rsp=%llx\n", i, (unsigned long long)c.Rip, (unsigned long long)c.Rsp); ok = 0; break; }
+        g_saved = c;
+        c.Rip = (DWORD64)(uintptr_t)restore_stub;
+        c.Rsp = (c.Rsp - 0x80) & ~0xFULL;
+        if (!SetThreadContext(t, &c)) { printf("stc fail i=%d\n", i); ok = 0; }
+        ResumeThread(t);
+        Sleep(1);
+        total_cycles++;
+    }
+    stop = 1;
+    WaitForSingleObject(t, 5000);
+    printf("storm ok=%d cycles=%ld redirects=%ld\n", ok, (long)total_cycles, (long)redirects);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/storm.c" -o "$OUT/storm.exe"
+so="$("$RT" "$OUT/storm.exe" 2>/dev/null || true)"
+echo "--- storm"; echo "$so"
+echo "$so" | grep -q '^storm ok=1 cycles=500 redirects=500$' || ok=0
 if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi
