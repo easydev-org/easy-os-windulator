@@ -218,8 +218,17 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
   `NtCreateEvent`, `NtSetEvent`, `NtResetEvent`.
 - Keep every existing gate green (308/308 symbol gate, 684/684 L2 imports,
   M1-M14 tests, `tests/dotnet/run.sh`).
-- Fix the CoreCLR `0x80131506` GC corruption using the M15 contracts as the
-  reproducibility vehicle (thread-context redirect protocol + VM semantics).
+- [x] Fix the CoreCLR `0x80131506` GC corruption using the M15 contracts as
+  the reproducibility vehicle (thread-context redirect protocol + VM
+  semantics).  Root cause: `GetSystemInfo` / `GetProcessAffinityMask`
+  reported **1 processor** while guest threads actually ran on all host
+  CPUs.  CoreCLR derived its processor count from those APIs and used
+  uniprocessor synchronization assumptions under real SMP, so its GC
+  occasionally observed a stale GC-mode / thread state and scanned a thread
+  that was allocating.  Host CPU count (clamped to 64 for the 64-bit
+  affinity mask) is now reported consistently; `t_f.exe` went from ~7-12/30
+  failures to 0/60, `tests/dotnet/run.sh` 5/5 and `tests/run_all.sh` 3/3
+  consecutive passes.
 
 ### M17 — ABI contract generation/gate
 - Extend `tools/abi/symbol_gate.py` with signature/layout checks generated

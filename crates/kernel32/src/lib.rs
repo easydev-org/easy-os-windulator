@@ -1431,16 +1431,28 @@ extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T)
     unsafe { *(buf as *mut windulator_win32::ntdll::MemoryBasicInformation) = mbi; }
     n
 }
+// Number of online host CPUs as reported to guest Win32 APIs.  CoreCLR
+// derives its GC/thread-suspension processor count from GetSystemInfo and
+// GetProcessAffinityMask; reporting 1 while threads actually run on several
+// cores makes it use uniprocessor synchronization assumptions under real SMP.
+fn host_processor_count() -> u32 {
+    extern "C" { fn sysconf(name: i32) -> i64; }
+    const SC_NPROCESSORS_ONLN: i32 = 84;
+    let n = unsafe { sysconf(SC_NPROCESSORS_ONLN) };
+    if n < 1 { 1 } else if n > 64 { 64 } else { n as u32 }
+}
 extern "win64" fn k32_get_system_info(si: *mut u8) -> () {
     if si.is_null() { return; }
+    let n = host_processor_count();
+    let mask: u64 = if n >= 64 { !0u64 } else { (1u64 << n) - 1 };
     unsafe {
         for i in 0..48 { *si.add(i) = 0; }
         *(si as *mut u16) = 9;            // wProcessorArchitecture = AMD64
         *(si.add(4) as *mut u32) = 0x1000; // dwPageSize
         *(si.add(8) as *mut u64) = 0x10000; // lpMinimumApplicationAddress
         *(si.add(16) as *mut u64) = 0x7ffffffeffff; // lpMaximumApplicationAddress
-        *(si.add(24) as *mut u64) = 1;    // dwActiveProcessorMask
-        *(si.add(32) as *mut u32) = 1;    // dwNumberOfProcessors
+        *(si.add(24) as *mut u64) = mask; // dwActiveProcessorMask
+        *(si.add(32) as *mut u32) = n;    // dwNumberOfProcessors
         *(si.add(36) as *mut u32) = 8664; // dwProcessorType
         *(si.add(40) as *mut u32) = 0x10000; // dwAllocationGranularity
     }
@@ -2450,8 +2462,10 @@ extern "win64" fn k32_get_cp_info(cp: UINT, info: *mut u8) -> BOOL {
     TRUE
 }
 extern "win64" fn k32_get_process_affinity_mask(_h: HANDLE, proc: *mut usize, sys: *mut usize) -> BOOL {
-    if !proc.is_null() { unsafe { *proc = 1; } }
-    if !sys.is_null() { unsafe { *sys = 1; } }
+    let n = host_processor_count();
+    let mask: usize = if n >= 64 { !0usize } else { (1usize << n) - 1 };
+    if !proc.is_null() { unsafe { *proc = mask; } }
+    if !sys.is_null() { unsafe { *sys = mask; } }
     TRUE
 }
 extern "win64" fn k32_set_process_affinity_mask(_h: HANDLE, _mask: usize) -> BOOL { TRUE }
