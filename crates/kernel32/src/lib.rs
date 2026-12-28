@@ -106,8 +106,13 @@ extern "win64" fn k32_get_last_error() -> DWORD {
 extern "win64" fn k32_set_last_error(err: DWORD) {
     set_last_error(err);
 }
-extern "win64" fn k32_exit_process(u_exit_code: UINT) {
-    std::process::exit((u_exit_code & 0xff) as i32);
+extern "win64" fn k32_exit_process(u_exit_code: UINT) -> ! {
+    // ExitProcess terminates all threads immediately (Windows semantics) and
+    // must not run glibc atexit/exit handlers: doing so races with worker
+    // threads that are concurrently in pthread_exit()/FreeLibraryAndExitThread
+    // (glibc aborts in that race).
+    extern "C" { fn _exit(code: i32) -> !; }
+    unsafe { _exit((u_exit_code & 0xff) as i32) }
 }
 extern "win64" fn k32_get_current_process_id() -> DWORD { std::process::id() }
 extern "win64" fn k32_get_current_thread_id() -> DWORD {
@@ -2059,7 +2064,10 @@ extern "win64" fn k32_set_console_ctrl_handler(handler: usize, add: BOOL) -> BOO
 }
 extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL {
     let v = h as u64;
-    if v == 0xffff_ffff_ffff_ffff { std::process::exit((code & 0xff) as i32); }
+    if v == 0xffff_ffff_ffff_ffff {
+        extern "C" { fn _exit(code: i32) -> !; }
+        unsafe { _exit((code & 0xff) as i32) }
+    }
     if let Some(pid) = proc_handle_pid(v) {
         let mut g = procs().lock().unwrap();
         if let Some(pe) = g.by_handle.get_mut(&v) {
@@ -2071,7 +2079,8 @@ extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL {
             return TRUE;
         }
     }
-    std::process::exit((code & 0xff) as i32)
+    extern "C" { fn _exit(code: i32) -> !; }
+    unsafe { _exit((code & 0xff) as i32) }
 }
 extern "win64" fn k32_load_library_a(name: LPCSTR) -> HMODULE {
     if name.is_null() { return 0x140000000 as HMODULE; }
@@ -2112,8 +2121,7 @@ fn synthetic_base(name: &str) -> u64 {
 extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmgr::free_library(h as u64); TRUE }
 extern "win64" fn k32_free_library_and_exit_thread(h: HMODULE, code: DWORD) -> ! {
     windulator_win32::dllmgr::free_library(h as u64);
-    finish_current_thread();
-    unsafe { pthread_exit(code as usize as *mut c_void) }
+    exit_current_os_thread(code)
 }
 extern "win64" fn k32_is_valid_locale(locale: u32, flags: DWORD) -> BOOL {
     let _ = flags;
@@ -2219,8 +2227,7 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
     id as u64 as HANDLE
 }
 extern "win64" fn k32_exit_thread(code: DWORD) -> ! {
-    finish_current_thread();
-    unsafe { pthread_exit(code as usize as *mut c_void) }
+    exit_current_os_thread(code)
 }
 extern "win64" fn k32_create_toolhelp32_snapshot(_flags: DWORD, _pid: DWORD) -> HANDLE { new_sync(5) }
 extern "win64" fn k32_module32_first(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
@@ -2327,6 +2334,17 @@ fn finish_current_thread() {
         notify_waiters();
     }
 }
+/// End the current OS thread without going through glibc's cancellation
+/// unwinder.  MSVC CRT threads exit by calling ExitThread/FreeLibraryAndExitThread
+/// deep inside guest code; glibc's pthread_exit() can abort (forced-unwind
+/// race with other exiting threads) in that situation.  SYS_exit terminates
+/// only this thread; Win32 thread handles track completion via
+/// `finish_current_thread()` and the detached Rust JoinHandle is forgotten.
+fn exit_current_os_thread(code: u32) -> ! {
+    finish_current_thread();
+    unsafe { syscall(60 /* SYS_exit */, code as usize, 0usize, 0usize, 0usize, 0usize, 0usize); }
+    loop { std::thread::yield_now(); }
+}
 extern "win64" fn k32_crt_thread_tramp(p: *mut c_void) -> DWORD {
     let a = unsafe { Box::from_raw(p as *mut CrtThreadArg) };
     let f: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(a.func) };
@@ -2344,8 +2362,7 @@ pub extern "win64" fn k32_crt_beginthreadex(_sa: *mut c_void, stack: usize, star
 #[no_mangle]
 #[export_name = "endthreadex_impl"]
 pub extern "win64" fn k32_crt_endthreadex(code: DWORD) -> ! {
-    finish_current_thread();
-    unsafe { pthread_exit(code as usize as *mut c_void) }
+    exit_current_os_thread(code)
 }
 
 
