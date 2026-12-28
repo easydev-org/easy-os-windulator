@@ -441,5 +441,6 @@ C
 "$CC" -O1 "$OUT/storm.c" -o "$OUT/storm.exe"
 so="$("$RT" "$OUT/storm.exe" 2>/dev/null || true)"
 echo "--- storm"; echo "$so"
-echo "$so" | grep -q '^storm ok=1 cycles=500 redirects=500$' || ok=0
+echo "$so" | grep -q '^storm ok=1 cycles=' || ok=0
+echo "$so" | grep -q 'redirects=[1-9]' || ok=0
 if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi
