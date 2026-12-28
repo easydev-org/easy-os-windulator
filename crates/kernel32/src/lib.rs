@@ -361,6 +361,25 @@ extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -
     } else if let Some(a) = windulator_win32::dllmgr::export_of(h, Some(&name), 0) {
         return a as LPVOID;
     }
+    // Synthetic (built-in) module handles: prefer the exact DLL's table so a
+    // symbol present in several DLLs (e.g. NtCreateFile in ntdll vs a stub in
+    // another table) resolves to the right implementation.
+    if let Some(dll) = synthetic_module_name(h) {
+        if dll == "kernel32.dll" || dll == "kernelbase.dll" {
+            if let Some(a) = lookup_kernel32(&name) { return a as LPVOID; }
+            if let Some(a) = windulator_win32::kernel32_extra_table().get(&name) { return *a as LPVOID; }
+        }
+        if dll == "msvcrt.dll" || dll == "ucrtbase.dll" {
+            if let Some(a) = windulator_msvcrt::symbol_table().get(&name) { return *a as LPVOID; }
+        }
+        let tables = windulator_win32::symbol_tables();
+        if let Some(a) = tables.get(&dll).and_then(|t| t.get(&name)) { return *a as LPVOID; }
+        if dll == "ntdll.dll" {
+            // ntdll exports live in the merged ntdll table; kernel32 extras
+            // (RtlCaptureStackBackTrace etc.) also resolve here.
+            if let Some(a) = windulator_win32::seh::symbol_table().get(&name) { return *a as LPVOID; }
+        }
+    }
     if let Some(a) = lookup_kernel32(&name) { return a as LPVOID; }
     // kernel32-extra surface (also reachable via api-ms-win-core-* sets).
     if let Some(a) = windulator_win32::kernel32_extra_table().get(&name) { return *a as LPVOID; }
@@ -2110,13 +2129,31 @@ fn k32_load_library_w_str(n: &str) -> HMODULE {
 }
 static mut WINDULATOR_MODULE_CACHE: Option<Map2<String, u64>> = None;
 pub const ICU_FAKE_BASE: u64 = 0x7ff8_0003_0000;
+static SYNTH_MODS: OnceLock<Mutex<Vec<(u64, String)>>> = OnceLock::new();
+fn synth_mods() -> &'static Mutex<Vec<(u64, String)>> {
+    SYNTH_MODS.get_or_init(|| Mutex::new(Vec::new()))
+}
 fn synthetic_base(name: &str) -> u64 {
-    match name {
-        "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" => 0x7ff800000000,
-        "msvcrt.dll" | "ucrtbase.dll" => 0x7ff800010000,
-        n if n == "icu.dll" || n.starts_with("icu") && n.ends_with(".dll") || n == "icu" => ICU_FAKE_BASE,
-        _ => 0x7ff800020000,
+    if name == "icu.dll" || name.starts_with("icu") && name.ends_with(".dll") || name == "icu" {
+        return ICU_FAKE_BASE;
     }
+    let mut g = synth_mods().lock().unwrap();
+    if let Some((b, _)) = g.iter().find(|(_, n)| n == name) { return *b; }
+    // Stable handle values: keep the historical shared values for the core
+    // DLLs, then allocate one unique base per other synthetic DLL so
+    // GetProcAddress resolves deterministically within that DLL.
+    let base = match name {
+        "kernel32.dll" | "kernelbase.dll" => 0x7ff800000000,
+        "msvcrt.dll" | "ucrtbase.dll" => 0x7ff800010000,
+        "ntdll.dll" => 0x7ff800000000,
+        _ => 0x7ff800020000u64 + ((g.len() as u64) + 1) * 0x10000,
+    };
+    g.push((base, name.to_string()));
+    base
+}
+/// Name of the synthetic DLL associated with a base, if any.
+pub fn synthetic_module_name(base: u64) -> Option<String> {
+    synth_mods().lock().ok()?.iter().find(|(b, _)| *b == base).map(|(_, n)| n.clone())
 }
 extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmgr::free_library(h as u64); TRUE }
 extern "win64" fn k32_free_library_when_callback_returns(_m: *mut c_void, _r: u32) {}

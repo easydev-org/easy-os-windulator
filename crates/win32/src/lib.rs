@@ -22,6 +22,7 @@ pub mod com;
 pub mod font;
 pub mod shell;
 pub mod msvcp;
+pub mod autostub;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }
@@ -3076,5 +3077,21 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("ldap_simple_bind_s", wldap_fail3 as usize), ("ldap_sslinit", wldap_sslinit as usize),
         ("ldap_unbind_s", wldap_noop1 as usize), ("ldap_value_free_len", wldap_noop1 as usize),
     ]));
+    // P1: metadata-driven export surface.  Every export in the mingw-w64
+    // import libraries for our served DLLs gets a unique observable stub when
+    // no real implementation exists above (WINDULATOR_AUTOSTUB_STRICT=1 aborts
+    // on first call, WINDULATOR_VERBOSE logs `AUTO-STUB dll!name`).
+    for line in include_str!("../../../tools/abi/win32_surface.txt").lines() {
+        let mut it = line.split_whitespace();
+        let (dll, name) = match (it.next(), it.next()) {
+            (Some(d), Some(n)) => (d.to_ascii_lowercase(), n),
+            _ => continue,
+        };
+        let entry = dlls.entry(dll.clone()).or_insert_with(HashMap::new);
+        if !entry.contains_key(name) {
+            let addr = autostub::autostub_thunk(&dll, name);
+            if addr != 0 { entry.insert(name.to_string(), addr); }
+        }
+    }
     dlls
 }

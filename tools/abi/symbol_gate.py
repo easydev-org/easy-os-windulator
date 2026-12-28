@@ -195,6 +195,7 @@ RUST_SRCS = [
     "crates/win32/src/rsrc.rs",
     "crates/win32/src/win32k.rs",
     "crates/win32/src/scm.rs",
+    "crates/win32/src/autostub.rs",
 ]
 
 

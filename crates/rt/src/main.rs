@@ -164,7 +164,10 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("api-ms-win-crt-runtime-l1-1-0.dll".into(), crt.clone());
     // Modern MSVC C runtime aliases (phase 1: same table).
     dlls.insert("ucrtbase.dll".into(), crt);
-    for (k, v) in windulator_win32::symbol_tables() { dlls.insert(k, v); }
+    for (k, v) in windulator_win32::symbol_tables() {
+        let e = dlls.entry(k).or_insert_with(HashMap::new);
+        for (n, a) in v { e.entry(n).or_insert(a); }
+    }
     dlls
 }
 

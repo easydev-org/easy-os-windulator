@@ -1,0 +1,116 @@
+//! Observable automatic stubs for the metadata-driven Win32 export surface.
+//!
+//! `tools/abi/win32_surface.txt` lists every export in the mingw-w64 import
+//! libraries for the DLLs windulator serves.  Real implementations take
+//! precedence; every remaining name gets a unique thunk that records the
+//! `dll!name` on first use, returns 0, and (with
+//! `WINDULATOR_AUTOSTUB_STRICT=1`) aborts so a gate can flag a call to a
+//! not-yet-implemented API.
+
+#![allow(non_snake_case)]
+#![allow(static_mut_refs)]
+
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+
+extern "C" {
+    fn __windulator_auto_stub_entry() -> u64;
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+}
+
+struct StubState {
+    labels: Vec<String>,
+    seen: HashSet<usize>,
+    hits: u64,
+}
+
+fn state() -> &'static Mutex<StubState> {
+    static S: OnceLock<Mutex<StubState>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(StubState { labels: Vec::new(), seen: HashSet::new(), hits: 0 }))
+}
+
+struct Page {
+    base: *mut u8,
+    next: usize,
+}
+static mut PAGE: Option<Page> = None;
+
+#[no_mangle]
+pub extern "win64" fn __windulator_auto_stub() -> u64 {
+    // The thunk sets r10d = index before jumping here (volatile register not
+    // used for Win64 arguments).  Capture it via a tiny asm shim below.
+    0
+}
+
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".globl __windulator_auto_stub_entry",
+    "__windulator_auto_stub_entry:",
+    "mov ecx, r10d",
+    "sub rsp, 0x28",
+    "call __windulator_auto_stub_dispatch",
+    "add rsp, 0x28",
+    "ret",
+);
+
+#[no_mangle]
+pub extern "win64" fn __windulator_auto_stub_dispatch(index: u32) -> u64 {
+    let idx = index as usize;
+    let strict = std::env::var_os("WINDULATOR_AUTOSTUB_STRICT").is_some();
+    let verbose = std::env::var_os("WINDULATOR_VERBOSE").is_some();
+    let mut report = None;
+    let label = {
+        let mut g = state().lock().unwrap();
+        g.hits += 1;
+        let lab = g.labels.get(idx).cloned();
+        if let Some(l) = &lab {
+            if g.seen.insert(idx) || verbose { report = Some(l.clone()); }
+        }
+        lab
+    };
+    if let Some(label) = &report { eprintln!("[windulator] AUTO-STUB {label}"); }
+    let _ = label;
+    if strict {
+        if let Some(l) = &report {
+            eprintln!("[windulator] AUTO-STUB strict failure: {l}");
+        }
+        extern "C" { fn _exit(code: i32) -> !; }
+        unsafe { _exit(86) }
+    }
+    0
+}
+
+/// Return a unique callable stub address for `dll!name`.
+pub fn autostub_thunk(dll: &str, name: &str) -> u64 {
+    unsafe {
+        if PAGE.is_none() {
+            let base = mmap(core::ptr::null_mut(), 0x100000, 7, 0x22, -1, 0);
+            if base == !0usize as *mut u8 || base.is_null() { return 0; }
+            PAGE = Some(Page { base, next: 0 });
+        }
+        let page = PAGE.as_mut().unwrap();
+        if page.next >= (0x100000 / 32) - 1 { return 0; }
+        let mut g = state().lock().unwrap();
+        let idx = g.labels.len();
+        g.labels.push(format!("{dll}!{name}"));
+        let code = page.base.add(page.next * 32);
+        page.next += 1;
+        // mov r10d, idx ; mov rax, entry ; jmp rax
+        // 41 ba <imm32> ; 48 b8 <imm64> ; ff e0
+        code.write(0x41); code.add(1).write(0xba);
+        core::ptr::write_unaligned(code.add(2) as *mut u32, idx as u32);
+        code.add(6).write(0x48); code.add(7).write(0xb8);
+        core::ptr::write_unaligned(code.add(8) as *mut u64, __windulator_auto_stub_entry as usize as u64);
+        code.add(16).write(0xff); code.add(17).write(0xe0);
+        code as usize as u64
+    }
+}
+
+pub fn total_hits() -> u64 {
+    state().lock().map(|g| g.hits).unwrap_or(0)
+}
+
+pub fn seen_names() -> Vec<String> {
+    state().lock().map(|g| g.seen.iter().filter_map(|&i| g.labels.get(i).cloned()).collect()).unwrap_or_default()
+}
