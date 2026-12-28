@@ -1191,6 +1191,7 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("MoveFileWithProgressW", k32_move_file_with_progress_w as usize),
         ("GlobalMemoryStatusEx", k32_global_memory_status_ex as usize),
         ("GetProcessTimes", k32_get_process_times as usize),
+        ("GetThreadTimes", k32_get_thread_times as usize),
         ("GetLargePageMinimum", k32_get_large_page_minimum as usize),
         ("GetFileInformationByHandle", k32_get_file_information_by_handle as usize),
         ("GetDiskFreeSpaceW", k32_get_disk_free_space_w as usize),
@@ -2602,8 +2603,24 @@ extern "win64" fn k32_global_memory_status_ex(m: *mut u8) -> BOOL {
     }
     TRUE
 }
+fn now_filetime() -> u64 {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    ((d.as_secs() + 11644473600) * 10_000_000).wrapping_add(d.subsec_nanos() as u64 / 100)
+}
 extern "win64" fn k32_get_process_times(_p: HANDLE, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> BOOL {
-    for ptr in [c, e, k, u] { if !ptr.is_null() { unsafe { *ptr = 0; } } }
+    let ft = now_filetime();
+    if !c.is_null() { unsafe { *c = ft; } }
+    if !e.is_null() { unsafe { *e = ft; } }
+    if !k.is_null() { unsafe { *k = 0; } }
+    if !u.is_null() { unsafe { *u = 0; } }
+    TRUE
+}
+extern "win64" fn k32_get_thread_times(_h: HANDLE, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> BOOL {
+    let ft = now_filetime();
+    if !c.is_null() { unsafe { *c = ft; } }
+    if !e.is_null() { unsafe { *e = ft; } }
+    if !k.is_null() { unsafe { *k = 0; } }
+    if !u.is_null() { unsafe { *u = 0; } }
     TRUE
 }
 extern "win64" fn k32_get_large_page_minimum() -> usize { 0 }
