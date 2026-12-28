@@ -1423,10 +1423,10 @@ extern "win64" fn comctl_create_status_window_w(style: u32, text: *const u16, pa
 }
 /// CreateToolbarEx(hwnd, ws, wID, nBitmaps, hBMInst, wBMID, lpButtons, iNumButtons,
 /// dxButton, dyButton, dxBitmap, dyBitmap, uStructSize) -> HWND
-extern "win64" fn comctl_create_toolbar_ex(hwnd: u64, ws: u32, wid: u32, _n: u32, _inst: u64, _bmid: u64, _btns: *const u8, _num: i32, _dxb: i32, _dyb: i32, _dxbm: i32, _dybm: i32, _sz: u32) -> HWND {
+extern "win64" fn comctl_create_toolbar_ex(hwnd: u64, ws: u32, wid: u32, _n: u32, _inst: u64, _bmid: u64, btns: *const u8, num: i32, _dxb: i32, _dyb: i32, _dxbm: i32, _dybm: i32, _sz: u32) -> HWND {
     let style = ws | 0x4000_0000 | 0x1000_0000;
     let h = create_window_common(0, "toolbarwindow32", "toolbarwindow32".into(), "", style, 0, 0, 400, 28, hwnd, wid as u64, core::ptr::null_mut(), true);
-    let _ = h;
+    if !btns.is_null() && num > 0 { tb_add_buttons_w(h, num, btns); }
     h
 }
 /// PropertySheetW(lpps): PROPSHEETHEADERW x64:

@@ -281,6 +281,14 @@ pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64
                 }
                 return Some(0);
             }
+            "toolbarwindow32" | "systoolbar32" => {
+                if msg == 0x0201 {
+                    let idx = (x - 4) / 26;
+                    let id = control_data(hwnd).and_then(|c| c.tb_buttons.get(idx.max(0) as usize).map(|b| b.id));
+                    if let Some(id) = id { notify_parent(hwnd, id); }
+                }
+                return Some(0);
+            }
             "button" => {
                 if msg == 0x0201 {
                     let cur = button_get_check(hwnd as HWND);

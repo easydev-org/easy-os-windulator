@@ -2118,6 +2118,7 @@ extern "win64" fn k32_load_library_w(name: LPCWSTR) -> HMODULE {
     k32_load_library_w_str(&n)
 }
 fn k32_load_library_w_str(n: &str) -> HMODULE {
+    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[k32] LoadLibrary({n})"); }
     // Built-in (Rust) DLLs may already be "loaded": return a synthetic base.
     match windulator_win32::dllmgr::load_library(n) {
         Some(m) => m.base as HMODULE,
