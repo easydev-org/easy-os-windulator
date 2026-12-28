@@ -1076,6 +1076,8 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("RtlCaptureStackBackTrace", crt_rtl_capture_stack_back_trace as usize),
         ("NtCurrentTeb", crt_nt_current_teb as usize),
         ("RtlGetCurrentPeb", crt_rtl_get_current_peb as usize),
+        ("NtRaiseException", crate::seh::crt_raise_exception as usize),
+        ("RtlRaiseException", crate::seh::crt_raise_exception as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
