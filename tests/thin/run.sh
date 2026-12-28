@@ -443,4 +443,44 @@ so="$("$RT" "$OUT/storm.exe" 2>/dev/null || true)"
 echo "--- storm"; echo "$so"
 echo "$so" | grep -q '^storm ok=1 cycles=' || ok=0
 echo "$so" | grep -q 'redirects=[1-9]' || ok=0
+
+# ---- VM layering: kernel32 and ntdll must report identical state ----
+cat > "$OUT/vmlayer.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <winternl.h>
+typedef NTSTATUS (NTAPI *PFN_NQVM)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
+static void pr(const char *tag, void *p) {
+    int st = 0, kind = 0;
+    if (pr == 0) {} // no-op
+    char *q = (char *)p;
+    if (q[0] == 'x') st = 1;
+    (void)kind;
+}
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    PFN_NQVM nq = (PFN_NQVM)GetProcAddress(nt, "NtQueryVirtualMemory");
+    MEMORY_BASIC_INFORMATION a, b;
+    memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+    VirtualQuery(&a, &a, sizeof a);
+    SIZE_T ret = 0;
+    NTSTATUS st = nq((HANDLE)-1, &b, 0, &b, sizeof b, &ret);
+    printf("stack k32=%lx ntdll=%lx ret=%llu both_commit=%d\n",
+           (unsigned long)a.State, (unsigned long)b.State, (unsigned long long)ret,
+           a.State == MEM_COMMIT && b.State == MEM_COMMIT);
+    void *r = VirtualAlloc(NULL, 4096, MEM_RESERVE, PAGE_READWRITE);
+    memset(&a, 0, sizeof a);
+    VirtualQuery(r, &a, sizeof a);
+    printf("res k32=%lx prot=%lx\n", (unsigned long)a.State, (unsigned long)a.Protect);
+    VirtualFree(r, 0, MEM_RELEASE);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/vmlayer.c" -o "$OUT/vmlayer.exe"
+vlo="$("$RT" "$OUT/vmlayer.exe" 2>/dev/null || true)"
+echo "--- vmlayer"; echo "$vlo"
+echo "$vlo" | grep -q '^stack k32=1000 ntdll=1000 ret=48 both_commit=1$' || ok=0
+echo "$vlo" | grep -q '^res k32=2000 prot=4$' || ok=0
 if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi
