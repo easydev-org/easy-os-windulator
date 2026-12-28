@@ -1382,9 +1382,24 @@ extern "win64" fn k32_set_thread_affinity_mask(_h: HANDLE, mask: usize) -> usize
     host_cpu_mask() as usize
 }
 extern "win64" fn k32_open_process2(_a: u32, _i: BOOL, _p: u32) -> HANDLE { 0xffffffffffffffffu64 as HANDLE }
+fn win_to_host_path(p: &str) -> String {
+    let mut p = p.to_string();
+    if let Some(rest) = p.strip_prefix("\\\\?\\") {
+        if let Some(unc) = rest.strip_prefix("UNC\\") { p = format!("//{}", unc); }
+        else if rest.starts_with('\\') { p = rest.to_string(); }
+        else { p = format!("/{}", rest); }
+    }
+    let mut s = p.replace('\\', "/");
+    if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+        s = s[2..].to_string();
+        if s.is_empty() { s = "/".into(); }
+        if !s.starts_with('/') { s.insert(0, '/'); }
+    }
+    s
+}
 extern "win64" fn k32_set_file_attributes_w(path: LPCWSTR, attr: u32) -> BOOL {
     if path.is_null() { return FALSE; }
-    let p = unsafe { wstr(path) };
+    let p = win_to_host_path(&unsafe { wstr(path) });
     match std::fs::metadata(&p) {
         Ok(m) => {
             let mut perm = m.permissions();
@@ -2303,7 +2318,7 @@ extern "win64" fn k32_get_computer_name_ex_a(_fmt: i32, buf: LPSTR, size: *mut u
     TRUE
 }
 extern "win64" fn k32_find_first_file_ex_w(name: LPCWSTR, _info: i32, data: *mut u8, _flags: u32) -> HANDLE {
-    // Fallback: FindFirstFileExW shares FindFirstFileW's FIND_DATA layout here.
+    // FindFirstFileExW shares FindFirstFileW's failure contract: INVALID_HANDLE_VALUE.
     extern "C" { fn __windulator_find_first_file_w(name: *const u16, data: *mut u8) -> *mut c_void; }
     unsafe { __windulator_find_first_file_w(name, data) }
 }
@@ -2545,8 +2560,19 @@ extern "win64" fn k32_get_volume_path_names_for_volume_name_w(_name: LPCWSTR, pa
 
 extern "win64" fn k32_remove_directory_w(path: LPCWSTR) -> BOOL {
     if path.is_null() { crate::set_last_error_win(87); return FALSE; }
-    let p = unsafe { wstr(path) };
-    match std::fs::remove_dir(p) { Ok(_) => TRUE, Err(_) => { crate::set_last_error_win(3); FALSE } }
+    let p = win_to_host_path(&unsafe { wstr(path) });
+    match std::fs::remove_dir(&p) {
+        Ok(_) => TRUE,
+        Err(e) => {
+            // Windows RemoveDirectoryW on a file fails with ERROR_DIRECTORY (267).
+            let code = if std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) { 267 }
+                else if e.kind() == std::io::ErrorKind::NotFound { 2 }
+                else if e.kind() == std::io::ErrorKind::DirectoryNotEmpty { 145 }
+                else { 3 };
+            crate::set_last_error_win(code);
+            FALSE
+        }
+    }
 }
 extern "win64" fn k32_open_file_mapping_w(_access: u32, _inh: BOOL, _name: LPCWSTR) -> HANDLE { core::ptr::null_mut() }
 extern "win64" fn k32_open_event_w(_access: u32, _inh: BOOL, name: LPCWSTR) -> HANDLE {

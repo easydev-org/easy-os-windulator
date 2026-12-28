@@ -1627,7 +1627,8 @@ extern "win64" fn k32_get_file_attributes_a(path: LPCSTR) -> DWORD {
     }
 }
 extern "win64" fn k32_get_file_attributes_w(path: LPCWSTR) -> DWORD {
-    let p = kpath(&unsafe { wstr_to_string(path) });
+    let s = unsafe { wstr_to_string(path) };
+    let p = kpath(&s);
     match std::fs::metadata(&p) {
         Ok(m) => if m.is_dir() { 0x10 } else { 0x80 },
         Err(_) => { set_last_error(2); 0xffffffff }
@@ -1645,7 +1646,7 @@ extern "win64" fn k32_find_first_file_a(spec: LPCSTR, data: *mut u8) -> HANDLE {
             entries.push((name, m.as_ref().map(|m| m.is_dir()).unwrap_or(false), m.map(|m| m.len()).unwrap_or(0)));
         }
     }
-    if entries.is_empty() { set_last_error(2); return core::ptr::null_mut(); }
+    if entries.is_empty() { set_last_error(2); return INVALID_HANDLE_VALUE; }
     unsafe {
         FIND_STATE.push(Some((entries, 0)));
         let id = FIND_STATE.len() - 1;
@@ -2286,7 +2287,10 @@ fn find_first_entries(spec: &str) -> Option<Vec<(String, bool, u64)>> {
 }
 extern "win64" fn k32_find_first_file_w(spec: LPCWSTR, data: *mut u8) -> HANDLE {
     let s = unsafe { wstr_to_string(spec) };
-    let Some(entries) = find_first_entries(&s) else { set_last_error(2); return core::ptr::null_mut(); };
+    let Some(entries) = find_first_entries(&s) else {
+        set_last_error(2);
+        return INVALID_HANDLE_VALUE;
+    };
     unsafe {
         FIND_STATE.push(Some((entries, 1)));
         let id = FIND_STATE.len() - 1;
