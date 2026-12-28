@@ -613,7 +613,11 @@ P2 (Windows behavior oracle + L2 corpus) — done:
   console, registry, semaphores/mutex, FindFirst/Next, temp file/atoms,
   FormatMessage) between windulator and Wine: `ORACLE_WINE_PASS`.
 - L2 corpus restored and passing: curl 8.24, trurl, jq 1.8.2, BusyBox, ripgrep
-  14.1.1, 7-Zip 24.09 (`L2_APPS_PASS`).
+  14.1.1, 7-Zip 24.09, plus new modern MSVC C++ app **SQLite 3.50** (MSVC /MD
+  amalgamation build with `_msize` heap calls + official win-x64 CLI; SQL
+  create/insert/select/group_concat/tables assertions) and modern mingw SQLite
+  3.50 (`L2_APPS_PASS`). Proper quoted `GetCommandLineW/A` reconstruction added
+  so CRT re-parsing sees original argv.
 
 P3 (GUI/desktop stack) — done:
 - `win32k`: real state+messages for ListView (insert/get/set text, state,
@@ -625,9 +629,21 @@ P3 (GUI/desktop stack) — done:
 - `CreateFontIndirectW`/`CreateFontW`, `GetDlgItemTextA`, `SetDefaultDllDirectories`/
   `AddDllDirectory`. 7zFM opens and renders (`PHASE_M12_GUI_APP_PASS`).
 - Gate: `tests/gui_controls/run.sh` (`PHASE_GUI_CONTROLS_PASS`, 151 framebuffer
-  colors vs 3 before). 7zFM still only emits its own few colors because it
-  custom-draws most controls; interaction/bitmap toolbar/dialogs and keyboard/
-  mouse routing into controls remain future GUI work.
+  colors) + `tests/gui_app/run.sh` (`PHASE_M12_GUI_APP_PASS`): 7zFM now builds
+  its full hierarchy (toolbar 7 buttons, panel, `syslistview32` with 18 columns
+  and 4 items, rebar + second toolbar + comboboxex, status bar with 4 parts)
+  through real `WM_NCCREATE`/`WM_CREATE` with `CREATESTRUCTW`, `WM_SIZE` after
+  `SetWindowPos`, `WM_PAINT` delivery after `InvalidateRect`, virtual-list text
+  via `LVN_GETDISPINFOW`, selection via `LVN_ITEMCHANGED`, toolbar click
+  hit-testing.  Opening `/tmp/arch/demo.zip` on the command line populates
+  `a.txt`/`b.txt` (257 framebuffer colors, 561k dark text pixels), and synthetic
+  `click:140,203` selects a row (`lv_sel=1`).
+- `win32k` was split into `win32k/{mod,gdi,controls}.rs` (1805/555/677 lines);
+  `symbol_gate` parses all submodules. Contract tests: `tests/gui_controls`,
+  `tests/gui`, `tests/gdi`, `tests/gui_app`.
+- Known remaining limit: triggering Archive→Open through the toolbar/menu path
+  (file-dialog route while an archive is loaded) still reports "Progress Error";
+  command-line archive open and in-window selection/render are covered.
 
 P4 (system framework breadth) — done:
 - BCrypt: SHA-256, HMAC-SHA256 keyed hashes, AES-256-CBC encrypt/decrypt with
