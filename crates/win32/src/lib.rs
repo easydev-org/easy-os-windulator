@@ -2358,13 +2358,11 @@ extern "win64" fn k32_get_module_handle_ex_w(flags: u32, name: LPCWSTR, out: *mu
     if base != 0 { TRUE } else { FALSE }
 }
 extern "win64" fn k32_get_final_path_name_by_handle_w(h: HANDLE, buf: LPWSTR, size: DWORD, _flags: DWORD) -> DWORD {
-    let _ = h;
-    if buf.is_null() || size == 0 { return 0; }
-    let s = "C:\\Users\\user\\Documents";
-    let w: Vec<u16> = s.encode_utf16().collect();
-    let n = w.len().min(size as usize - 1);
-    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
-    n as DWORD
+    if buf.is_null() || size == 0 { crate::set_last_error_win(87); return 0; }
+    extern "C" { fn __windulator_file_final_path_w(h: *mut c_void, buf: *mut u16, size: u32) -> u32; }
+    let n = unsafe { __windulator_file_final_path_w(h, buf, size) };
+    if n == 0 { crate::set_last_error_win(6); }
+    n
 }
 extern "win64" fn k32_write_file_ex(h: HANDLE, buf: *const c_void, n: DWORD, _ov: *mut c_void, _cb: usize) -> BOOL {
     // Use WriteFile from kernel32 via the resolved export table (avoid crate cycle).
@@ -2746,7 +2744,15 @@ extern "win64" fn k32_format_message_w(_flags: u32, _src: u64, _id: u32, _lang: 
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as u32
 }
-extern "win64" fn k32_create_hard_link_w(_new: LPCWSTR, _old: LPCWSTR, _sa: *mut c_void) -> BOOL { FALSE }
+extern "win64" fn k32_create_hard_link_w(newp: LPCWSTR, oldp: LPCWSTR, _sa: *mut c_void) -> BOOL {
+    if newp.is_null() || oldp.is_null() { crate::set_last_error_win(87); return FALSE; }
+    let n = win_to_host_path(&unsafe { wstr(newp) });
+    let o = win_to_host_path(&unsafe { wstr(oldp) });
+    match std::fs::hard_link(&o, &n) {
+        Ok(_) => TRUE,
+        Err(_) => { crate::set_last_error_win(1); FALSE }
+    }
+}
 extern "C" { #[link_name = "k32_find_next_file_w_impl"] fn k32_find_next_file_w_impl(h: HANDLE, data: *mut u8) -> BOOL; }
 extern "win64" fn k32_find_next_file_w(h: HANDLE, data: *mut u8) -> BOOL { unsafe { k32_find_next_file_w_impl(h, data) } }
 extern "win64" fn k32_find_first_stream_w(_path: LPCWSTR, _cls: u32, data: *mut u8, _size: u32) -> HANDLE {

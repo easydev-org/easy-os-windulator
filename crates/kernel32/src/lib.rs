@@ -1915,7 +1915,21 @@ extern "win64" fn k32_get_file_time(h: HANDLE, c: *mut u64, a: *mut u64, w: *mut
     }
     TRUE
 }
-extern "win64" fn k32_set_file_time(_h: HANDLE, _c: *const u64, _a: *const u64, _w: *const u64) -> BOOL { TRUE }
+extern "win64" fn k32_set_file_time(h: HANDLE, c: *const u64, a: *const u64, w: *const u64) -> BOOL {
+    let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
+    extern "C" { fn futimens(fd: i32, times: *const u64) -> i32; }
+    let to_ts = |ft: u64| -> (i64, i64) {
+        let ns = ft.saturating_mul(100).wrapping_sub((11644473600u64).wrapping_mul(1_000_000_000));
+        ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
+    };
+    // utimensat times: [atime_s, atime_ns, mtime_s, mtime_ns]; UTIME_OMIT = (1<<30)-2.
+    let omit: i64 = (1i64 << 30) - 2;
+    let mut t: [u64; 4] = [omit as u64, omit as u64, omit as u64, omit as u64];
+    if !a.is_null() { let (s, ns) = to_ts(unsafe { *a }); t[0] = s as u64; t[1] = ns as u64; }
+    if !w.is_null() { let (s, ns) = to_ts(unsafe { *w }); t[2] = s as u64; t[3] = ns as u64; }
+    let _ = c; // creation time not supported on POSIX
+    if unsafe { futimens(fd, t.as_ptr()) } == 0 { TRUE } else { set_last_error(5); FALSE }
+}
 extern "win64" fn k32_file_time_to_system_time(ft: *const u64, st: *mut SYSTEMTIME) -> BOOL {
     if ft.is_null() || st.is_null() { return FALSE; }
     let t = unsafe { (*ft / 10_000_000) as i64 - 11644473600 };
@@ -2709,14 +2723,31 @@ extern "win64" fn k32_create_pipe(read: *mut HANDLE, write: *mut HANDLE, sa: *mu
     TRUE
 }
 extern "win64" fn k32_create_named_pipe_a(_name: LPCSTR, _mode: DWORD, _pmode: DWORD, _max: DWORD, _out: DWORD, _in: DWORD, _timeout: DWORD, _sa: *mut c_void) -> HANDLE { new_sync(7) }
-extern "win64" fn k32_get_disk_free_space_ex_a(_path: LPCSTR, _avail: *mut u64, _total: *mut u64, _free: *mut u64) -> BOOL {
-    if !_total.is_null() { unsafe { *_total = 100u64 << 30; } }
-    if !_free.is_null() { unsafe { *_free = 50u64 << 30; } }
-    if !_avail.is_null() { unsafe { *_avail = 50u64 << 30; } }
-    TRUE
+fn disk_free_space(path: Option<&str>, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL {
+    extern "C" { fn statvfs(path: *const i8, buf: *mut u8) -> i32; }
+    let p = path.unwrap_or(".");
+    let c = std::ffi::CString::new(kpath(p)).unwrap_or_default();
+    let mut st = [0u8; 256];
+    let OK = if unsafe { statvfs(c.as_ptr(), st.as_mut_ptr()) } == 0 {
+        // Linux x86_64 struct statvfs: f_bsize@0, f_frsize@8, f_blocks@16,
+        // f_bfree@24, f_bavail@32 (all unsigned long / u64).
+        let rd = |o: usize| u64::from_le_bytes([st[o],st[o+1],st[o+2],st[o+3],st[o+4],st[o+5],st[o+6],st[o+7]]);
+        let frsize = rd(8);
+        let blocks = rd(16); let bfree = rd(24); let bavail = rd(32);
+        if !total.is_null() { unsafe { *total = blocks.saturating_mul(frsize); } }
+        if !free.is_null() { unsafe { *free = bfree.saturating_mul(frsize); } }
+        if !avail.is_null() { unsafe { *avail = bavail.saturating_mul(frsize); } }
+        TRUE
+    } else { set_last_error(2); FALSE };
+    OK
 }
-extern "win64" fn k32_get_disk_free_space_ex_w(_path: LPCWSTR, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL {
-    k32_get_disk_free_space_ex_a(core::ptr::null(), avail, total, free)
+extern "win64" fn k32_get_disk_free_space_ex_a(path: LPCSTR, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL {
+    let p = if path.is_null() { None } else { Some(unsafe { cstr_to_string(path) }) };
+    disk_free_space(p.as_deref(), avail, total, free)
+}
+extern "win64" fn k32_get_disk_free_space_ex_w(path: LPCWSTR, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL {
+    let p = if path.is_null() { None } else { Some(unsafe { wstr_to_string(path) }) };
+    disk_free_space(p.as_deref(), avail, total, free)
 }
 extern "win64" fn k32_get_drive_type_a(_root: LPCSTR) -> UINT { 3 /* DRIVE_FIXED */ }
 extern "win64" fn k32_get_compressed_file_size_a(_path: LPCSTR, hi: *mut DWORD) -> DWORD { if !hi.is_null() { unsafe { *hi = 0; } } 0 }
@@ -3935,6 +3966,21 @@ pub extern "C" fn __windulator_write_file(h: *mut c_void, buf: *const c_void, n:
 #[no_mangle]
 pub extern "C" fn __windulator_read_file(h: *mut c_void, buf: *mut c_void, n: u32, r: *mut u32, ov: *mut c_void) -> i32 {
     k32_read_file(h, buf, n, r, ov)
+}
+#[no_mangle]
+pub extern "C" fn __windulator_file_final_path_w(h: *mut c_void, buf: *mut u16, size: u32) -> u32 {
+    let Some(fd) = file_fd(h) else { return 0; };
+    let link = format!("/proc/self/fd/{fd}");
+    let Ok(real) = std::fs::read_link(&link) else { return 0; };
+    let s = real.to_string_lossy();
+    // Map the host path back to a C:\... drive path.
+    let win = if let Some(rest) = s.strip_prefix("/") {
+        format!("C:\\{}", rest.replace('/', "\\"))
+    } else { s.replace('/', "\\") };
+    let w: Vec<u16> = win.encode_utf16().collect();
+    let n = w.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as u32
 }
 #[no_mangle]
 pub extern "C" fn __windulator_find_first_file_w(name: *const u16, data: *mut u8) -> *mut c_void {
