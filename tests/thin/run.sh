@@ -275,4 +275,78 @@ echo "$lay" | grep -q '^mbi size=48 base=0 alloc=8 reg=24 state=32 prot=36$' || 
 echo "$lay" | grep -q '^exc size=152 code=0 addr=16 np=24 info=32$' || ok=0
 echo "$lay" | grep -q '^rf size=12 begin=0 end=4 unwind=8$' || ok=0
 echo "$lay" | grep -q '^cap flagsok=1 ripin=1 rspin=1 lookup=1 basematch=1$' || ok=0
+
+# ---- ntdll thread/event/wait/context entry points (M16) ----
+cat > "$OUT/ntthr.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <winternl.h>
+typedef NTSTATUS (NTAPI *PFN_NSusp)(HANDLE, PULONG);
+typedef NTSTATUS (NTAPI *PFN_NRes)(HANDLE, PULONG);
+typedef NTSTATUS (NTAPI *PFN_NGtc)(HANDLE, PCONTEXT);
+typedef NTSTATUS (NTAPI *PFN_NStc)(HANDLE, PCONTEXT);
+typedef NTSTATUS (NTAPI *PFN_NWait)(HANDLE, BOOLEAN, PLARGE_INTEGER);
+typedef NTSTATUS (NTAPI *PFN_NCreateEvent)(PHANDLE, ULONG, PVOID, ULONG, BOOLEAN);
+typedef NTSTATUS (NTAPI *PFN_NSetEvent)(HANDLE, LONG, PLONG);
+typedef NTSTATUS (NTAPI *PFN_NResetEvent)(HANDLE, PLONG);
+typedef NTSTATUS (NTAPI *PFN_NClose)(HANDLE);
+static volatile LONG spin = 1;
+static DWORD WINAPI worker(LPVOID p) { (void)p; while (spin) { spin++; } return 0; }
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    PFN_NSusp nsusp = (PFN_NSusp)GetProcAddress(nt, "NtSuspendThread");
+    PFN_NRes nres = (PFN_NRes)GetProcAddress(nt, "NtResumeThread");
+    PFN_NGtc ngtc = (PFN_NGtc)GetProcAddress(nt, "NtGetContextThread");
+    PFN_NStc nstc = (PFN_NStc)GetProcAddress(nt, "NtSetContextThread");
+    PFN_NWait nwait = (PFN_NWait)GetProcAddress(nt, "NtWaitForSingleObject");
+    PFN_NCreateEvent nce = (PFN_NCreateEvent)GetProcAddress(nt, "NtCreateEvent");
+    PFN_NSetEvent nse = (PFN_NSetEvent)GetProcAddress(nt, "NtSetEvent");
+    PFN_NResetEvent nre = (PFN_NResetEvent)GetProcAddress(nt, "NtResetEvent");
+    PFN_NClose ncl = (PFN_NClose)GetProcAddress(nt, "NtClose");
+    printf("ntprocs=%d\n", nsusp && nres && ngtc && nstc && nwait && nce && nse && nre && ncl);
+    // event create/set/wait/reset through ntdll
+    HANDLE ev = NULL;
+    NTSTATUS st = nce(&ev, 0, NULL, 0 /* SynchronizationEvent */, 1);
+    printf("create st=%lx ev=%d\n", (unsigned long)st, ev != NULL);
+    LARGE_INTEGER zero; zero.QuadPart = 0;
+    st = nwait(ev, FALSE, &zero);
+    printf("wait0 st=%lx\n", (unsigned long)st);
+    st = nwait(ev, FALSE, &zero);
+    printf("wait_timeout st=%lx\n", (unsigned long)st);
+    st = nse(ev, 0, NULL);
+    printf("set st=%lx\n", (unsigned long)st);
+    st = nwait(ev, FALSE, &zero);
+    printf("wait1 st=%lx\n", (unsigned long)st);
+    st = ncl(ev);
+    printf("close st=%lx\n", (unsigned long)st);
+    // thread suspend/get/set context/resume via ntdll
+    HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    Sleep(20);
+    ULONG prev = 0;
+    st = nsusp(t, &prev);
+    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+    NTSTATUS st2 = ngtc(t, &c);
+    printf("susp st=%lx ripin=%d rspin=%d gtc=%lx\n", (unsigned long)st,
+           (c.Rip >> 40) == 0x1, c.Rsp != 0, (unsigned long)st2);
+    st = nres(t, &prev);
+    printf("res st=%lx prev=%lu\n", (unsigned long)st, (unsigned long)prev);
+    spin = 0;
+    WaitForSingleObject(t, 5000);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/ntthr.c" -o "$OUT/ntthr.exe"
+nto="$("$RT" "$OUT/ntthr.exe" 2>/dev/null || true)"
+echo "--- ntthr"; echo "$nto"
+echo "$nto" | grep -q '^ntprocs=1$' || ok=0
+echo "$nto" | grep -q '^create st=0 ev=1$' || ok=0
+echo "$nto" | grep -q '^wait0 st=0$' || ok=0
+echo "$nto" | grep -q '^wait_timeout st=102$' || ok=0
+echo "$nto" | grep -q '^set st=0$' || ok=0
+echo "$nto" | grep -q '^wait1 st=0$' || ok=0
+echo "$nto" | grep -q '^close st=0$' || ok=0
+echo "$nto" | grep -q '^susp st=0 ripin=0 rspin=1 gtc=0$' || ok=0
+echo "$nto" | grep -q '^res st=0' || ok=0
 if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi

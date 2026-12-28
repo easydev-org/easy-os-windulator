@@ -3799,3 +3799,32 @@ pub extern "C" fn __windulator_new_sync(kind: u32) -> *mut c_void {
 pub extern "C" fn __windulator_set_last_error(e: u32) {
     set_last_error(e);
 }
+
+// C-ABI bridges for ntdll thin wrappers (M16).
+#[no_mangle]
+pub extern "C" fn __windulator_m16_suspend(h: *mut c_void) -> u32 { k32_suspend_thread(h) }
+#[no_mangle]
+pub extern "C" fn __windulator_m16_resume(h: *mut c_void) -> u32 { k32_resume_thread(h) }
+#[no_mangle]
+pub extern "C" fn __windulator_m16_wait(h: *mut c_void, ms: u32) -> u32 {
+    let r = k32_wait_for_single_object_impl(h, ms);
+    if r == 0 || r == 0x102 { r } else { 0 }
+}
+#[no_mangle]
+pub extern "C" fn __windulator_m16_create_event(manual: i32, initial: i32) -> *mut c_void {
+    k32_create_event_w(core::ptr::null_mut(), manual, initial, core::ptr::null())
+}
+#[no_mangle]
+pub extern "C" fn __windulator_m16_set_event(h: *mut c_void) -> i32 { k32_set_event(h) }
+#[no_mangle]
+pub extern "C" fn __windulator_m16_reset_event(h: *mut c_void) -> i32 { k32_reset_event(h) }
+#[no_mangle]
+pub extern "C" fn __windulator_m16_close(h: *mut c_void) -> i32 { k32_close_handle(h) }
+#[no_mangle]
+pub extern "C" fn __windulator_m16_get_context(h: *mut c_void, ctx: *mut c_void) -> i32 {
+    k32_get_thread_context_impl(h, ctx)
+}
+#[no_mangle]
+pub extern "C" fn __windulator_m16_set_context(h: *mut c_void, ctx: *const c_void) -> i32 {
+    k32_set_thread_context(h, ctx)
+}

@@ -926,6 +926,81 @@ pub unsafe extern "win64" fn crt_rtl_free_unicode_string(s: *mut UnicodeString) 
 }
 #[no_mangle]
 /// NTSTATUS -> Win32 error code for kernel32 thin wrappers.
+// ---- M16: ntdll thin thread/event/wait entry points ---------------------
+// The host scheduler lives in kernel32; ntdll exposes the NT-shaped entry
+// points (arguments, NTSTATUS, CONTEXT layout) as thin adapters.
+extern "C" {
+    fn __windulator_m16_suspend(h: *mut c_void) -> u32;
+    fn __windulator_m16_resume(h: *mut c_void) -> u32;
+    fn __windulator_m16_wait(h: *mut c_void, ms: u32) -> u32;
+    fn __windulator_m16_create_event(manual: i32, initial: i32) -> *mut c_void;
+    fn __windulator_m16_set_event(h: *mut c_void) -> i32;
+    fn __windulator_m16_reset_event(h: *mut c_void) -> i32;
+    fn __windulator_m16_close(h: *mut c_void) -> i32;
+    fn __windulator_m16_get_context(h: *mut c_void, ctx: *mut c_void) -> i32;
+    fn __windulator_m16_set_context(h: *mut c_void, ctx: *const c_void) -> i32;
+}
+const STATUS_SUCCESS_NT: u32 = 0;
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_suspend_thread(h: *mut c_void, prev: *mut u32) -> u32 {
+    let r = __windulator_m16_suspend(h);
+    if r == 0xffff_ffff { return 0xC000_0008; }
+    if !prev.is_null() { *prev = r; }
+    STATUS_SUCCESS_NT
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_resume_thread(h: *mut c_void, prev: *mut u32) -> u32 {
+    let r = __windulator_m16_resume(h);
+    if r == 0xffff_ffff { return 0xC000_0008; }
+    if !prev.is_null() { *prev = r; }
+    STATUS_SUCCESS_NT
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_get_context_thread(h: *mut c_void, ctx: *mut c_void) -> u32 {
+    if __windulator_m16_get_context(h, ctx) != 0 { STATUS_SUCCESS_NT } else { 0xC000_0005 }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_set_context_thread(h: *mut c_void, ctx: *const c_void) -> u32 {
+    if __windulator_m16_set_context(h, ctx) != 0 { STATUS_SUCCESS_NT } else { 0xC000_0005 }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_wait_for_single_object(h: *mut c_void, _alert: u8, timeout: *const i64) -> u32 {
+    let ms = if timeout.is_null() { 0xffff_ffffu32 } else {
+        let t = *timeout;
+        if t >= 0 { 0 } else { ((-t) / 10_000).min(0xffff_fffe) as u32 }
+    };
+    match __windulator_m16_wait(h, ms) {
+        0 => 0,          // STATUS_WAIT_0
+        0x102 => 0x102,  // STATUS_TIMEOUT
+        _ => 0xC000_0008,
+    }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_create_event(
+    out: *mut *mut c_void, _desired: u32, _oa: *mut c_void, typ: u32, _initial: u8,
+) -> u32 {
+    if out.is_null() { return STATUS_INVALID_PARAMETER; }
+    let manual = if typ == 1 /* NotificationEvent */ { 1 } else { 0 };
+    let initial = if (_initial & 1) != 0 { 1 } else { 0 };
+    let h = __windulator_m16_create_event(manual, initial);
+    if h.is_null() { return STATUS_NO_MEMORY; }
+    *out = h;
+    STATUS_SUCCESS_NT
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_set_event(h: *mut c_void, _inc: i32, _prev: *mut i32) -> u32 {
+    if __windulator_m16_set_event(h) != 0 { STATUS_SUCCESS_NT } else { 0xC000_0008 }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_reset_event(h: *mut c_void, _prev: *mut i32) -> u32 {
+    if __windulator_m16_reset_event(h) != 0 { STATUS_SUCCESS_NT } else { 0xC000_0008 }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_close_handle(h: *mut c_void) -> u32 {
+    let _ = __windulator_m16_close(h);
+    STATUS_SUCCESS_NT
+}
+
 pub fn rtl_ntstatus_to_dos(status: u32) -> u32 {
     match status {
         0 => 0,
@@ -1076,6 +1151,15 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("RtlCaptureStackBackTrace", crt_rtl_capture_stack_back_trace as usize),
         ("NtCurrentTeb", crt_nt_current_teb as usize),
         ("RtlGetCurrentPeb", crt_rtl_get_current_peb as usize),
+        ("NtSuspendThread", crt_nt_suspend_thread as usize),
+        ("NtResumeThread", crt_nt_resume_thread as usize),
+        ("NtGetContextThread", crt_nt_get_context_thread as usize),
+        ("NtSetContextThread", crt_nt_set_context_thread as usize),
+        ("NtWaitForSingleObject", crt_nt_wait_for_single_object as usize),
+        ("NtCreateEvent", crt_nt_create_event as usize),
+        ("NtSetEvent", crt_nt_set_event as usize),
+        ("NtResetEvent", crt_nt_reset_event as usize),
+        ("NtClose", crt_nt_close as usize),
         ("NtRaiseException", crate::seh::crt_raise_exception as usize),
         ("RtlRaiseException", crate::seh::crt_raise_exception as usize),
     ];
