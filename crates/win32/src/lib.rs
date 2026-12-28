@@ -1982,7 +1982,16 @@ extern "win64" fn com_co_wait_for_multiple_handles(_flags: u32, _count: u32, _ha
 extern "win64" fn k32_is_debugger_present() -> BOOL { FALSE }
 extern "win64" fn k32_encode_pointer(p: *const c_void) -> *mut c_void { p as *mut c_void }
 extern "win64" fn k32_decode_pointer(p: *const c_void) -> *mut c_void { p as *mut c_void }
-extern "win64" fn k32_initialize_slist_head(_h: *mut c_void) { if !_h.is_null() { unsafe { *( _h as *mut u64) = 0; } } }
+extern "win64" fn k32_initialize_slist_head(h: *mut c_void) {
+    if !h.is_null() {
+        unsafe {
+            // SLIST_HEADER on x64 is 16 bytes: zero the whole header (Next,
+            // Depth, Sequence, padding) so concurrent Interlocked*SList
+            // operations see a consistent initial state.
+            core::ptr::write_bytes(h as *mut u8, 0, 16);
+        }
+    }
+}
 extern "win64" fn k32_rtl_pc_to_file_header(pc: u64, base: *mut u64) -> u64 {
     // Returns the base address of the image containing Pc (and writes it to
     // BaseOfImage); 0 when no loaded module covers the address.
