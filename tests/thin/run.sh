@@ -124,4 +124,108 @@ echo "$out" | grep -q '^ntalloc st=0 base=1 sz=8192$' || ok=0
 echo "$out" | grep -q '^ntprot st=0 old=4$' || ok=0
 echo "$out" | grep -q '^ntquery st=0 state=1000 ret=48$' || ok=0
 echo "$out" | grep -q '^ntfree st=0$' || ok=0
-if [ "$ok" -eq 1 ]; then echo "PHASE_M15_VM_PASS"; else echo "PHASE_M15_VM_FAIL"; exit 1; fi
+
+# ---- SEH/unwind contract: walk our own stack through RtlVirtualUnwind ----
+cat > "$OUT/uw.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+__attribute__((noinline)) static void mark(void) {
+    CONTEXT ctx; RtlCaptureContext(&ctx);
+    DWORD64 ip = ctx.Rip;
+    int n = 0;
+    for (; n < 16; n++) {
+        DWORD64 base = 0;
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(ip, &base, NULL);
+        if (!rf) { printf("nf ip=%llx\n", (unsigned long long)ip); break; }
+        DWORD64 rsp = ctx.Rsp;
+        DWORD64 est = 0; PVOID hd = NULL;
+        (void)RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ip, rf, &ctx, &hd, &est, NULL);
+        printf("fr %d ip=%llx rsp=%llx next=%llx\n", n, (unsigned long long)ip, (unsigned long long)rsp, (unsigned long long)ctx.Rip);
+        if (ctx.Rip == ip) break;
+        ip = ctx.Rip;
+    }
+    printf("walked=%d\n", n);
+}
+__attribute__((noinline)) static void mid(void) { mark(); }
+int main(void) { setvbuf(stdout, NULL, _IONBF, 0); mid(); return 0; }
+C
+"$CC" -O1 "$OUT/uw.c" -o "$OUT/uw.exe"
+uwout="$("$RT" "$OUT/uw.exe" 2>/dev/null || true)"
+echo "--- unw"; echo "$uwout"
+echo "$uwout" | grep -q '^fr 0 ip=' || ok=0
+echo "$uwout" | grep -q '^fr 1 ip=' || ok=0
+echo "$uwout" | grep -q '^fr 2 ip=' || ok=0
+echo "$uwout" | grep -q '^walked=[3-9]' || ok=0
+
+# ---- thread-context contract: suspend, capture, redirect, resume ----
+cat > "$OUT/tc.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+static volatile LONG running = 1;
+static volatile LONG did_redirect = 0;
+static volatile LONG stop_spin = 0;
+static DWORD WINAPI spinner(LPVOID p) {
+    (void)p;
+    while (!stop_spin) { running++; }
+    return 0;
+}
+static volatile LONG stop_sleeper = 0;
+__attribute__((noinline)) static int sleeper_body(void) {
+    while (!stop_sleeper) { Sleep(2); }
+    return 7;
+}
+static DWORD WINAPI sleeper(LPVOID p) {
+    (void)p;
+    return (DWORD)sleeper_body();
+}
+static PVOID g_orig_rip;
+static DWORD64 g_orig_rsp;
+static CONTEXT g_saved;
+static void WINAPI redirect_stub(void) {
+    did_redirect = 1;
+    // Restore the original context and continue the thread where it was.
+    RtlRestoreContext(&g_saved, NULL);
+}
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    // 1. Suspend a spinning worker; its captured RIP/RSP must be sane.
+    HANDLE t = CreateThread(NULL, 0, spinner, NULL, 0, NULL);
+    Sleep(20);
+    DWORD sc = SuspendThread(t);
+    CONTEXT c;
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_FULL;
+    BOOL ok = GetThreadContext(t, &c);
+    printf("susp=%d gtc=%d rip=%llx rsp=%llx\n",
+           sc != (DWORD)-1, ok, (unsigned long long)c.Rip, (unsigned long long)c.Rsp);
+    ResumeThread(t);
+    stop_spin = 1;
+    WaitForSingleObject(t, 5000);
+    // 2. Redirect a sleeping worker to redirect_stub via SetThreadContext; the
+    //    stub restores the original context so the thread returns normally.
+    HANDLE t2 = CreateThread(NULL, 0, sleeper, NULL, 0, NULL);
+    Sleep(30);
+    SuspendThread(t2);
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_FULL;
+    GetThreadContext(t2, &c);
+    g_saved = c;
+    c.Rip = (DWORD64)(uintptr_t)redirect_stub;
+    c.Rsp = (c.Rsp - 0x40) & ~0xFULL;
+    BOOL stc = SetThreadContext(t2, &c);
+    ResumeThread(t2);
+    stop_sleeper = 1;
+    DWORD wr = WaitForSingleObject(t2, 5000);
+    DWORD ec = 0; GetExitCodeThread(t2, &ec);
+    printf("stc=%d did=%d wait=%d exit=%lu\n", stc, did_redirect, wr, (unsigned long)ec);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/tc.c" -o "$OUT/tc.exe"
+tcout="$("$RT" "$OUT/tc.exe" 2>/dev/null || true)"
+echo "--- tc"; echo "$tcout"
+echo "$tcout" | grep -q '^susp=1 gtc=1 rip=140' || ok=0
+echo "$tcout" | grep -q '^stc=1 did=1 wait=0' || ok=0
+if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi
