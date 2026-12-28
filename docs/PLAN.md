@@ -242,6 +242,10 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
   `NtGetContextThread`, `NtSetContextThread`, `NtWaitForSingleObject`,
   `NtCreateEvent`, `NtSetEvent`, `NtResetEvent`); the thin suite covers all of
   them (`ntthr`, `rwvm` probes).
+- `tests/thin/run.sh` also includes a 500-cycle suspend -> GetThreadContext ->
+  SetThreadContext(redirect to stub) -> ResumeThread -> RtlRestoreContext
+  storm (`storm` probe), mirroring CoreCLR's GC thread-redirect protocol; it
+  passes repeatedly (observed 5/5).
 - `tests/run_all.sh`: 23 passed, 3 skipped, 0 failed (with thin suite);
   `tests/dotnet/run.sh` 10-run sample: 8 pass / 2 fail (the known M14
   intermittent GC issue, unrelated to VM changes).
