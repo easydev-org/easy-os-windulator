@@ -708,7 +708,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-struct BcryptHash { data: Vec<u8> }
+struct BcryptHash { data: Vec<u8>, key: Vec<u8> }
 static BCRYPT_HASHES: OnceLock<Mutex<HashMap<usize, BcryptHash>>> = OnceLock::new();
 fn bcrypt_hashes() -> &'static Mutex<HashMap<usize, BcryptHash>> { BCRYPT_HASHES.get_or_init(|| Mutex::new(HashMap::new())) }
 static mut BCRYPT_NEXT: usize = 0x7000;
@@ -733,11 +733,12 @@ extern "win64" fn bcrypt_get_property(_h: usize, _prop: LPCWSTR, _out: *mut u8, 
     if !outlen.is_null() { unsafe { *outlen = 4; } }
     0
 }
-extern "win64" fn bcrypt_create_hash(h: *mut usize, _alg: usize, _secret: *mut u8, _secretlen: u32, _hashobj: *mut u8, _hashobjlen: u32, _flags: u32) -> i32 {
+extern "win64" fn bcrypt_create_hash(_alg: usize, h: *mut usize, _hashobj: *mut u8, _hashobjlen: u32, secret: *mut u8, secretlen: u32, _flags: u32) -> i32 {
     if h.is_null() { return -1; }
     let mut g = bcrypt_hashes().lock().unwrap();
-    unsafe { BCRYPT_NEXT += 1; *h = BCRYPT_NEXT; }
-    g.insert(unsafe { *h }, BcryptHash { data: Vec::new() });
+    let id = unsafe { BCRYPT_NEXT += 1; *h = BCRYPT_NEXT; BCRYPT_NEXT };
+    let key = if !secret.is_null() && secretlen > 0 { unsafe { core::slice::from_raw_parts(secret, secretlen as usize).to_vec() } } else { Vec::new() };
+    g.insert(id, BcryptHash { data: Vec::new(), key });
     0
 }
 extern "win64" fn bcrypt_hash_data(h: usize, data: *mut u8, len: u32, _flags: u32) -> i32 {
@@ -753,7 +754,17 @@ extern "win64" fn bcrypt_finish_hash(h: usize, out: *mut u8, len: u32, _flags: u
     let mut g = bcrypt_hashes().lock().unwrap();
     if let Some(ent) = g.get_mut(&h) {
         if out.is_null() { return -1; }
-        let d = sha256(&ent.data);
+        let d = if ent.key.is_empty() { sha256(&ent.data) } else {
+            let mut k0 = [0u8; 64];
+            if ent.key.len() <= 64 { k0[..ent.key.len()].copy_from_slice(&ent.key); }
+            else { let h = sha256(&ent.key); k0[..32].copy_from_slice(&h); }
+            let mut inner: Vec<u8> = k0.iter().map(|b| b ^ 0x36).collect();
+            inner.extend_from_slice(&ent.data);
+            let ih = sha256(&inner);
+            let mut outer: Vec<u8> = k0.iter().map(|b| b ^ 0x5c).collect();
+            outer.extend_from_slice(&ih);
+            sha256(&outer)
+        };
         let n = (len as usize).min(32);
         unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), out, n); }
         ent.data.clear();
@@ -769,7 +780,327 @@ extern "win64" fn bcrypt_hash(_alg: usize, _secret: *mut u8, _secretlen: u32, da
     0
 }
 
+// ---- BCrypt symmetric keys / AES-CBC --------------------------------------
+struct BcryptKey { key: Vec<u8>, chaining: Vec<u16> }
+static BCRYPT_KEYS: OnceLock<Mutex<HashMap<usize, BcryptKey>>> = OnceLock::new();
+fn bcrypt_keys() -> &'static Mutex<HashMap<usize, BcryptKey>> { BCRYPT_KEYS.get_or_init(|| Mutex::new(HashMap::new())) }
+static BCRYPT_ALGS: OnceLock<Mutex<HashMap<usize, Vec<u16>>>> = OnceLock::new();
+fn bcrypt_algs() -> &'static Mutex<HashMap<usize, Vec<u16>>> { BCRYPT_ALGS.get_or_init(|| Mutex::new(HashMap::new())) }
+extern "win64" fn bcrypt_set_property(obj: usize, prop: LPCWSTR, input: *mut u8, inputlen: u32, _flags: u32) -> i32 {
+    let pname = unsafe { wstr(prop) };
+    if pname.eq_ignore_ascii_case("ChainingMode") {
+        let val = if input.is_null() || inputlen < 2 { String::new() } else { unsafe { wstr(input as *const u16) } };
+        bcrypt_algs().lock().unwrap().insert(obj, val.encode_utf16().collect());
+        return 0;
+    }
+    0
+}
+extern "win64" fn bcrypt_generate_symmetric_key(alg: usize, phkey: *mut usize, _keyobj: *mut u8, _keyobjlen: u32, secret: *mut u8, secretlen: u32, _flags: u32) -> i32 {
+    if phkey.is_null() { return -1; }
+    let key = if secret.is_null() || secretlen == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(secret, secretlen as usize).to_vec() } };
+    let chaining = bcrypt_algs().lock().unwrap().get(&alg).cloned().unwrap_or_else(|| "ChainingModeCBC".encode_utf16().collect());
+    let id = unsafe { BCRYPT_NEXT += 1; BCRYPT_NEXT };
+    bcrypt_keys().lock().unwrap().insert(id, BcryptKey { key, chaining });
+    unsafe { *phkey = id; }
+    0
+}
+extern "win64" fn bcrypt_destroy_key(h: usize) -> i32 { bcrypt_keys().lock().unwrap().remove(&h); 0 }
+
+// AES-256 (single key size) block cipher + CBC mode.  Pure Rust, FIPS-197.
+fn aes256_expand(key: &[u8]) -> [u32; 60] {
+    let mut w = [0u32; 60];
+    let nk = 8usize;
+    for i in 0..nk {
+        let k = key.get(i * 4..i * 4 + 4).unwrap_or(&[0, 0, 0, 0]);
+        w[i] = u32::from_be_bytes([k[0], k[1], k[2], k[3]]);
+    }
+    let mut rcon: u8 = 1;
+    for i in nk..60 {
+        let mut t = w[i - 1];
+        if i % nk == 0 {
+            t = (t << 8) | (t >> 24);
+            t = (SBOX[(t >> 24) as usize] as u32) << 24 | (SBOX[((t >> 16) & 0xff) as usize] as u32) << 16
+                | (SBOX[((t >> 8) & 0xff) as usize] as u32) << 8 | (SBOX[(t & 0xff) as usize] as u32);
+            t ^= (rcon as u32) << 24;
+            rcon = xtime(rcon);
+        } else if i % nk == 4 {
+            t = (SBOX[(t >> 24) as usize] as u32) << 24 | (SBOX[((t >> 16) & 0xff) as usize] as u32) << 16
+                | (SBOX[((t >> 8) & 0xff) as usize] as u32) << 8 | (SBOX[(t & 0xff) as usize] as u32);
+        }
+        w[i] = w[i - nk] ^ t;
+    }
+    w
+}
+const SBOX: [u8; 256] = [
+0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16];
+const INV_SBOX: [u8; 256] = [
+0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d];
+fn xtime(x: u8) -> u8 { (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 } }
+fn aes_encrypt_block(rk: &[u32; 60], block: &mut [u8; 16]) {
+    let mut s = [0u8; 16];
+    for i in 0..4 { let w = rk[i]; s[i*4] = (block[i*4] ^ (w >> 24) as u8); s[i*4+1] = (block[i*4+1] ^ (w >> 16) as u8); s[i*4+2] = (block[i*4+2] ^ (w >> 8) as u8); s[i*4+3] = (block[i*4+3] ^ w as u8); }
+    for round in 1..14 {
+        for b in s.iter_mut() { *b = SBOX[*b as usize]; }
+        // ShiftRows (column-major state: index = col*4 + row)
+        let t = s;
+        s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
+        s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
+        s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
+        // MixColumns
+        for c in 0..4 {
+            let i = c * 4;
+            let (a0, a1, a2, a3) = (s[i], s[i+1], s[i+2], s[i+3]);
+            s[i] = xtime(a0) ^ (xtime(a1) ^ a1) ^ a2 ^ a3;
+            s[i+1] = a0 ^ xtime(a1) ^ (xtime(a2) ^ a2) ^ a3;
+            s[i+2] = a0 ^ a1 ^ xtime(a2) ^ (xtime(a3) ^ a3);
+            s[i+3] = (xtime(a0) ^ a0) ^ a1 ^ a2 ^ xtime(a3);
+        }
+        for c in 0..4 {
+            let w = rk[round * 4 + c];
+            let i = c * 4;
+            s[i] ^= (w >> 24) as u8; s[i+1] ^= (w >> 16) as u8; s[i+2] ^= (w >> 8) as u8; s[i+3] ^= w as u8;
+        }
+    }
+    for b in s.iter_mut() { *b = SBOX[*b as usize]; }
+    let t = s;
+    s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
+    s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
+    s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
+    for c in 0..4 {
+        let w = rk[56 + c];
+        block[c*4] = s[c*4] ^ (w >> 24) as u8; block[c*4+1] = s[c*4+1] ^ (w >> 16) as u8;
+        block[c*4+2] = s[c*4+2] ^ (w >> 8) as u8; block[c*4+3] = s[c*4+3] ^ w as u8;
+    }
+}
+fn gf_mul(mut a: u8, mut b: u8) -> u8 { let mut r = 0u8; for _ in 0..8 { if b & 1 != 0 { r ^= a; } let hi = a & 0x80; a <<= 1; if hi != 0 { a ^= 0x1b; } b >>= 1; } r }
+fn aes_decrypt_block(rk: &[u32; 60], block: &mut [u8; 16]) {
+    let mut s = [0u8; 16];
+    for c in 0..4 {
+        let w = rk[56 + c];
+        s[c*4] = block[c*4] ^ (w >> 24) as u8; s[c*4+1] = block[c*4+1] ^ (w >> 16) as u8;
+        s[c*4+2] = block[c*4+2] ^ (w >> 8) as u8; s[c*4+3] = block[c*4+3] ^ w as u8;
+    }
+    for round in (1..14).rev() {
+        // InvShiftRows
+        let t = s;
+        s[1] = t[13]; s[5] = t[1]; s[9] = t[5]; s[13] = t[9];
+        s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
+        s[3] = t[7]; s[7] = t[11]; s[11] = t[15]; s[15] = t[3];
+        for b in s.iter_mut() { *b = INV_SBOX[*b as usize]; }
+        for c in 0..4 {
+            let w = rk[round * 4 + c];
+            let i = c * 4;
+            s[i] ^= (w >> 24) as u8; s[i+1] ^= (w >> 16) as u8; s[i+2] ^= (w >> 8) as u8; s[i+3] ^= w as u8;
+        }
+        // InvMixColumns
+        for c in 0..4 {
+            let i = c * 4;
+            let (a0, a1, a2, a3) = (s[i], s[i+1], s[i+2], s[i+3]);
+            s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+            s[i+1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+            s[i+2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+            s[i+3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+        }
+    }
+    // final round
+    let t = s;
+    s[1] = t[13]; s[5] = t[1]; s[9] = t[5]; s[13] = t[9];
+    s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
+    s[3] = t[7]; s[7] = t[11]; s[11] = t[15]; s[15] = t[3];
+    for b in s.iter_mut() { *b = INV_SBOX[*b as usize]; }
+    for c in 0..4 {
+        let w = rk[c];
+        block[c*4] = s[c*4] ^ (w >> 24) as u8; block[c*4+1] = s[c*4+1] ^ (w >> 16) as u8;
+        block[c*4+2] = s[c*4+2] ^ (w >> 8) as u8; block[c*4+3] = s[c*4+3] ^ w as u8;
+    }
+}
+extern "win64" fn bcrypt_encrypt(hkey: usize, input: *mut u8, inputlen: u32, _pad: *mut c_void, iv: *mut u8, ivlen: u32, output: *mut u8, outputcap: u32, result: *mut u32, flags: u32) -> i32 {
+    if input.is_null() || output.is_null() || result.is_null() { return -1; }
+    let (key, _) = { let g = bcrypt_keys().lock().unwrap(); match g.get(&hkey) { Some(k) => (k.key.clone(), ()), None => return -1 } };
+    let rk = aes256_expand(&key);
+    let chaining = { let g = bcrypt_keys().lock().unwrap(); g.get(&hkey).map(|k| k.chaining.clone()).unwrap_or_default() };
+    let is_cbc = String::from_utf16_lossy(&chaining).contains("CBC");
+    let mut prev = [0u8; 16];
+    if !iv.is_null() && ivlen >= 16 { let s = unsafe { core::slice::from_raw_parts(iv, 16) }; prev.copy_from_slice(s); }
+    let mut inbuf = unsafe { core::slice::from_raw_parts(input, inputlen as usize).to_vec() };
+    let mut padlen = 0usize;
+    if flags & 1 != 0 /* BCRYPT_BLOCK_PADDING */ {
+        padlen = 16 - (inbuf.len() % 16); if padlen == 0 { padlen = 16; }
+        inbuf.extend(std::iter::repeat(padlen as u8).take(padlen));
+    }
+    let blocks = (inbuf.len() + 15) / 16;
+    let outlen = blocks * 16;
+    if outputcap < outlen as u32 { return -0x3fffffe; /* STATUS_BUFFER_TOO_SMALL */ }
+    let mut out = vec![0u8; outlen];
+    for b in 0..blocks {
+        let mut blk = [0u8; 16];
+        let src_i = b * 16;
+        let copy = (inbuf.len() - src_i).min(16);
+        blk[..copy].copy_from_slice(&inbuf[src_i..src_i + copy]);
+        if is_cbc { for i in 0..16 { blk[i] ^= prev[i]; } }
+        aes_encrypt_block(&rk, &mut blk);
+        if is_cbc { prev = blk; }
+        out[b*16..b*16+16].copy_from_slice(&blk);
+    }
+    unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), output, outlen); *result = outlen as u32; }
+    0
+}
+extern "win64" fn bcrypt_decrypt(hkey: usize, input: *mut u8, inputlen: u32, _pad: *mut c_void, iv: *mut u8, ivlen: u32, output: *mut u8, outputcap: u32, result: *mut u32, flags: u32) -> i32 {
+    if input.is_null() || output.is_null() || result.is_null() { return -1; }
+    let key = { let g = bcrypt_keys().lock().unwrap(); match g.get(&hkey) { Some(k) => k.key.clone(), None => return -1 } };
+    let chaining = { let g = bcrypt_keys().lock().unwrap(); g.get(&hkey).map(|k| k.chaining.clone()).unwrap_or_default() };
+    let is_cbc = String::from_utf16_lossy(&chaining).contains("CBC");
+    let rk = aes256_expand(&key);
+    let mut prev = [0u8; 16];
+    if !iv.is_null() && ivlen >= 16 { let s = unsafe { core::slice::from_raw_parts(iv, 16) }; prev.copy_from_slice(s); }
+    let blocks = inputlen as usize / 16;
+    let outlen = blocks * 16;
+    if outputcap < outlen as u32 { return -0x3fffffe; }
+    let mut out = vec![0u8; outlen];
+    for b in 0..blocks {
+        let mut blk = [0u8; 16];
+        unsafe { core::ptr::copy_nonoverlapping(input.add(b * 16), blk.as_mut_ptr(), 16); }
+        let ct = blk;
+        aes_decrypt_block(&rk, &mut blk);
+        if is_cbc { for i in 0..16 { blk[i] ^= prev[i]; } prev = ct; }
+        out[b*16..b*16+16].copy_from_slice(&blk);
+    }
+    if flags & 1 != 0 {
+        let mut n = outlen;
+        if n > 0 { let p = out[n - 1] as usize; if p >= 1 && p <= 16 && p <= n { n -= p; } }
+        unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), output, n); *result = n as u32; }
+        return 0;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), output, outlen); *result = outlen as u32; }
+    0
+}
+
+// ---- Crypt32 string conversions (BASE64 / HEX) ----------------------------
+const B64C: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+extern "win64" fn crypt_binary_to_string_a(data: *const u8, len: u32, flags: u32, out: *mut u8, outlen: *mut u32) -> i32 {
+    if outlen.is_null() { return 0; }
+    let outlen = unsafe { &mut *outlen };
+    let flags = flags & 0xfff;
+    let input = if data.is_null() || len == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(data, len as usize) } };
+    let s = if flags == 1 /* CRYPT_STRING_BASE64 */ || flags == 0x4000_0001 {
+        let mut o = String::new();
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i] as u32;
+            let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+            let n = (input.len() - i).min(3);
+            o.push(B64C[((b0 >> 2) & 0x3f) as usize] as char);
+            o.push(B64C[(((b0 << 4) | (b1 >> 4)) & 0x3f) as usize] as char);
+            o.push(if n > 1 { B64C[(((b1 << 2) | (b2 >> 6)) & 0x3f) as usize] as char } else { '=' });
+            o.push(if n > 2 { B64C[(b2 & 0x3f) as usize] as char } else { '=' });
+            i += 3;
+        }
+        o
+    } else if flags == 4 /* CRYPT_STRING_HEX */ || flags == 0xC {
+        let mut o = String::new();
+        for (i, b) in input.iter().enumerate() {
+            let sep = if flags == 0xC && i > 0 { " " } else { "" };
+            o.push_str(&format!("{sep}{:02X}", b));
+        }
+        o
+    } else if flags == 2 /* CRYPT_STRING_HEXRAW */ {
+        let mut o = String::new();
+        for b in input { o.push_str(&format!("{:02X}", b)); }
+        o
+    } else {
+        let mut o = String::new();
+        for (i, b) in input.iter().enumerate() { if i > 0 { o.push(' '); } o.push_str(&format!("{:02X}", b)); }
+        o
+    };
+    let sb = s.as_bytes();
+    let need = (sb.len() + 1) as u32;
+    if out.is_null() || *outlen < need {
+        *outlen = need;
+        return if !out.is_null() { 0 } else { 1 };
+    }
+    unsafe { core::ptr::copy_nonoverlapping(sb.as_ptr(), out, sb.len()); *out.add(sb.len()) = 0; }
+    *outlen = need;
+    1
+}
+extern "win64" fn crypt_string_to_binary_a(s: *const u8, cch: u32, flags: u32, out: *mut u8, outlen: *mut u32, skip: *mut u32, _used: *mut u32) -> i32 {
+    if outlen.is_null() { return 0; }
+    let outlen = unsafe { &mut *outlen };
+    let text = if s.is_null() { String::new() } else {
+        let raw = if cch == 0 { unsafe { cstr(s) } } else { String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(s, cch as usize) }).into_owned() };
+        raw
+    };
+    let flags = flags & 0xfff;
+    let mut outv: Vec<u8> = Vec::new();
+    if flags == 1 || flags == 0x4000_0001 {
+        let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        let mut vals: Vec<u8> = Vec::new();
+        for &c in &clean {
+            if c == b'=' { vals.push(0); continue; }
+            if let Some(p) = B64C.iter().position(|&x| x == c) { vals.push(p as u8); } else { return 0; }
+        }
+        let mut i = 0;
+        while i + 3 < vals.len() {
+            outv.push((vals[i] << 2) | (vals[i+1] >> 4));
+            outv.push((vals[i+1] << 4) | (vals[i+2] >> 2));
+            outv.push((vals[i+2] << 6) | vals[i+3]);
+            i += 4;
+        }
+        let pad = clean.iter().rev().take_while(|&&c| c == b'=').count();
+        for _ in 0..pad { outv.pop(); }
+    } else {
+        let clean: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        let b = clean.as_bytes();
+        let mut i = 0;
+        while i + 1 < b.len() {
+            let hi = (b[i] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (b[i+1] as char).to_digit(16).unwrap_or(0) as u8;
+            outv.push((hi << 4) | lo);
+            i += 2;
+        }
+    }
+    if !skip.is_null() { unsafe { *skip = 0; } }
+    let need = outv.len() as u32;
+    if out.is_null() || *outlen < need {
+        *outlen = need;
+        return if out.is_null() { 1 } else { 0 };
+    }
+    unsafe { core::ptr::copy_nonoverlapping(outv.as_ptr(), out, outv.len()); }
+    *outlen = need;
+    1
+}
 // ============================================================================
+// crypt32 — minimal certificate store stubs// ============================================================================
 // crypt32 — minimal certificate store stubs
 // ============================================================================
 extern "win64" fn crypt_open_store(_prov: *const c_void, _enc: u32, _flags: u32, _para: *mut c_void, _name: *const c_void) -> HANDLE { 0x8000 as HANDLE }
@@ -1193,11 +1524,10 @@ extern "win64" fn adv_crypt_acquire_context_a(prov: *mut usize, _cont: *const u8
     if !prov.is_null() { unsafe { *prov = 0x7100; } }
     1
 }
-extern "win64" fn adv_crypt_gen_random(h: usize, buf: *mut u8, len: u32) -> i32 {
-    let _ = h;
+extern "win64" fn adv_crypt_gen_random(_h: usize, len: u32, buf: *mut u8) -> i32 {
     if buf.is_null() { return 0; }
+    use std::io::Read;
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 1; }
     }
     0
@@ -3019,12 +3349,21 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("BCryptFinishHash", bcrypt_finish_hash as usize),
         ("BCryptDestroyHash", bcrypt_destroy_hash as usize),
         ("BCryptHash", bcrypt_hash as usize),
+        ("BCryptSetProperty", bcrypt_set_property as usize),
+        ("BCryptGenerateSymmetricKey", bcrypt_generate_symmetric_key as usize),
+        ("BCryptDestroyKey", bcrypt_destroy_key as usize),
+        ("BCryptEncrypt", bcrypt_encrypt as usize),
+        ("BCryptDecrypt", bcrypt_decrypt as usize),
     ]));
     dlls.insert("crypt32.dll".into(), table(vec![
         ("CertOpenStore", crypt_open_store as usize), ("CertCloseStore", crypt_close_store as usize),
         ("CertEnumCertificatesInStore", crypt_enum_certs as usize), ("CertFreeCertificateContext", crypt_free_cert as usize),
         ("CertGetEnhancedKeyUsage", crypt_get_eku as usize), ("CertGetIntendedKeyUsage", crypt_get_intended_key_usage as usize),
         ("CertGetNameStringA", crypt_get_name_string_a as usize),
+        ("CryptBinaryToStringA", crypt_binary_to_string_a as usize),
+        ("CryptBinaryToStringW", crypt_binary_to_string_a as usize),
+        ("CryptStringToBinaryA", crypt_string_to_binary_a as usize),
+        ("CryptStringToBinaryW", crypt_string_to_binary_a as usize),
     ]));
     dlls.insert("normaliz.dll".into(), table(vec![
         ("IdnToAscii", normaliz_idn_to_ascii as usize), ("IdnToUnicode", normaliz_idn_to_unicode as usize),
