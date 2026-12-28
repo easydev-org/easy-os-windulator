@@ -2164,6 +2164,9 @@ extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmg
 extern "win64" fn k32_free_library_when_callback_returns(_m: *mut c_void, _r: u32) {}
 extern "win64" fn k32_disable_thread_library_calls(_h: HMODULE) -> BOOL { TRUE }
 extern "win64" fn k32_query_depth_slist(_h: *mut c_void) -> u16 { 0 }
+extern "win64" fn k32_set_default_dll_directories(_flags: u32) -> BOOL { TRUE }
+extern "win64" fn k32_add_dll_directory(_path: LPCWSTR) -> HANDLE { 0x1234_0001 as HANDLE }
+extern "win64" fn k32_remove_dll_directory(_h: HANDLE) -> BOOL { TRUE }
 extern "win64" fn k32_close_threadpool_work(_p: *mut c_void) {}
 extern "win64" fn k32_close_threadpool_timer(_p: *mut c_void) {}
 extern "win64" fn k32_close_threadpool_wait(_p: *mut c_void) {}
@@ -3469,6 +3472,9 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("FreeLibrary", k32_free_library as usize),
         ("FreeLibraryWhenCallbackReturns", k32_free_library_when_callback_returns as usize),
         ("DisableThreadLibraryCalls", k32_disable_thread_library_calls as usize),
+        ("SetDefaultDllDirectories", k32_set_default_dll_directories as usize),
+        ("AddDllDirectory", k32_add_dll_directory as usize),
+        ("RemoveDllDirectory", k32_remove_dll_directory as usize),
         ("QueryDepthSList", k32_query_depth_slist as usize),
         ("CloseThreadpoolWork", k32_close_threadpool_work as usize),
         ("CloseThreadpoolTimer", k32_close_threadpool_timer as usize),

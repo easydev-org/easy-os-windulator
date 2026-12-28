@@ -183,13 +183,96 @@ impl K {
         if let Some(dc_h) = dc_h {
             if is_child {
                 if let Some(dc) = self.dcs.get_mut(&dc_h) {
-                    let bg = match cls.as_str() { "button" => 0x00d4d0c8, "edit" => 0x00ffffff, "static" => 0x00d4d0c8, _ => 0x00ffffff };
+                    let bg = match cls.as_str() {
+                        "button" | "static" | "msctls_statusbar32" | "toolbarwindow32" | "systoolbar32" => 0x00d4d0c8,
+                        "edit" => 0x00ffffff,
+                        "syslistview32" => 0x00ffffff,
+                        "systreeview32" => 0x00ffffff,
+                        "msctls_trackbar32" => 0x00d4d0c8,
+                        _ => 0x00ffffff,
+                    };
                     for p in dc.px.iter_mut() { *p = bg; }
+                    let (w, h) = (dc.w, dc.h);
                     if (cls == "button" || cls == "static") && !title.is_empty() {
-                        let (w, h) = (dc.w, dc.h);
                         let tx = (w - (title.chars().count() as i32 * 8)) / 2;
                         draw_text(dc, tx.max(4), (h - 8) / 2, &title, 0x000000, None, 1);
                         if cls == "button" { rect_outline(dc, 0, 0, w, h, 0x000000, 1); }
+                    } else if cls == "syslistview32" {
+                        if let Some(c) = control_data(hwnd) {
+                            let mut y = 4;
+                            // header
+                            if !c.lv_cols.is_empty() {
+                                fill_rect(dc, 1, 1, w - 1, 22, 0x00f0f0f0);
+                                rect_outline(dc, 1, 1, w - 1, 22, 0x00808080, 1);
+                                let mut x = 6;
+                                for col in c.lv_cols.iter() {
+                                    draw_text(dc, x, 6, col, 0x000000, None, 1);
+                                    x += 120;
+                                }
+                                y = 26;
+                            }
+                            for (i, it) in c.lv_items.iter().enumerate() {
+                                if y + 16 > h { break; }
+                                if c.lv_sel.contains(&i) || it.state & 2 != 0 {
+                                    fill_rect(dc, 1, y, w - 1, y + 16, 0x003399ff);
+                                }
+                                draw_text(dc, 20, y + 4, &it.text, 0x000000, None, 1);
+                                y += 18;
+                            }
+                        }
+                    } else if cls == "systreeview32" {
+                        if let Some(c) = control_data(hwnd) {
+                            let mut y = 4;
+                            let mut n = 0;
+                            for (_, it) in c.tv_items.iter() {
+                                if y + 16 > h || n > 40 { break; }
+                                draw_text(dc, 8, y + 4, &it.text, 0x000000, None, 1);
+                                y += 18; n += 1;
+                            }
+                        }
+                    } else if cls == "toolbarwindow32" || cls == "systoolbar32" {
+                        if let Some(c) = control_data(hwnd) {
+                            let mut x = 4;
+                            for b in c.tb_buttons.iter() {
+                                if x + 24 > w { break; }
+                                let pressed = b.state & 0x02 != 0 || b.state & 0x04 != 0;
+                                let col = if pressed { 0x00b0b0b0 } else { 0x00e0e0e0 };
+                                fill_rect(dc, x, 3, x + 22, h - 3, col);
+                                rect_outline(dc, x, 3, x + 22, h - 3, 0x00808080, 1);
+                                draw_text(dc, x + 4, (h - 8) / 2, "T", 0x000000, None, 1);
+                                x += 26;
+                            }
+                        }
+                    } else if cls == "msctls_statusbar32" {
+                        if let Some(c) = control_data(hwnd) {
+                            let mut x = 6;
+                            for part in c.sb_parts.iter() {
+                                draw_text(dc, x, (h - 8) / 2, part, 0x000000, None, 1);
+                                x += 80;
+                            }
+                        }
+                    } else if cls == "msctls_progress32" {
+                        if let Some(c) = control_data(hwnd) {
+                            let (pos, mn, mx) = c.progress;
+                            let span = (mx - mn).max(1);
+                            let frac = ((pos - mn).clamp(0, span)) as f32 / span as f32;
+                            let fillw = (frac * (w - 4) as f32) as i32;
+                            if fillw > 0 { fill_rect(dc, 2, 2, 2 + fillw, h - 2, 0x0000c000); }
+                            rect_outline(dc, 1, 1, w - 1, h - 1, 0x00808080, 1);
+                        }
+                    } else if cls == "systabcontrol32" {
+                        if let Some(c) = control_data(hwnd) {
+                            let mut x = 4;
+                            for (i, t) in c.tabs.iter().enumerate() {
+                                let col = if i == c.tab_sel { 0x00ffffff } else { 0x00e8e8e8 };
+                                fill_rect(dc, x, 2, x + 70, 22, col);
+                                rect_outline(dc, x, 2, x + 70, 22, 0x00808080, 1);
+                                draw_text(dc, x + 6, 8, &t.text, 0x000000, None, 1);
+                                x += 72;
+                            }
+                        }
+                    } else if cls == "edit" && !title.is_empty() {
+                        draw_text(dc, 4, (h - 8) / 2, &title, 0x000000, None, 1);
                     }
                 }
             }
@@ -570,6 +653,7 @@ fn def_window_proc_inner(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
 }
 
 fn send_message_inner(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    if let Some(r) = control_message(hwnd, msg, wparam, lparam) { return r; }
     let proc = k().lock().unwrap().windows.get(&hwnd).map(|w| w.proc);
     match proc {
         Some(p) => call_wndproc(p, hwnd, msg, wparam, lparam),
@@ -2008,6 +2092,12 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("LoadStringA", u32_load_string_a as usize),
         ("LoadImageA", u32_load_image_a as usize),
         ("DialogBoxParamW", u32_dialog_box_param_w as usize),
+        ("CreateFontIndirectW", u32_create_font_indirect_w as usize),
+        ("CreateFontW", u32_create_font_w as usize),
+        ("GetDlgItemTextA", u32_dlg_get_item_text_a as usize),
+        ("SendDlgItemMessageW", u32_send_dlg_item_message_w as usize),
+        ("IsDlgButtonChecked", u32_is_dlg_button_checked as usize),
+        ("CheckDlgButton", u32_check_dlg_button as usize),
         ("EndDialog", u32_end_dialog as usize),
         ("GetDlgItem", u32_get_dlg_item as usize),
         ("SetDlgItemTextW", u32_set_dlg_item_text_w as usize),
@@ -2171,6 +2261,52 @@ pub fn comctl32_table() -> HashMap<String, u64> {
         ("PropertySheetW", comctl_property_sheet_w as usize),
         ("PropertySheetA", comctl_property_sheet_w as usize),
         ("#17", comctl_init_common_controls_ex as usize),
+        ("ListView_GetItemCount", lv_get_item_count as usize),
+        ("ListView_SetItemCount", lv_set_item_count as usize),
+        ("ListView_InsertItem", lv_insert_item_a as usize),
+        ("ListView_InsertItemA", lv_insert_item_a as usize),
+        ("ListView_InsertItemW", lv_insert_item_w as usize),
+        ("ListView_SetItemText", lv_set_item_text_a as usize),
+        ("ListView_SetItemTextA", lv_set_item_text_a as usize),
+        ("ListView_SetItemTextW", lv_set_item_text_w as usize),
+        ("ListView_GetItemText", lv_get_item_text_a as usize),
+        ("ListView_GetItemTextA", lv_get_item_text_a as usize),
+        ("ListView_GetItemTextW", lv_get_item_text_w as usize),
+        ("ListView_DeleteItem", lv_delete_item as usize),
+        ("ListView_DeleteAllItems", lv_delete_all_items as usize),
+        ("ListView_GetSelectedCount", lv_get_selected_count as usize),
+        ("ListView_GetSelectedItem", lv_get_selected_item as usize),
+        ("ListView_SetItemState", lv_set_item_state as usize),
+        ("ListView_GetItemState", lv_get_item_state as usize),
+        ("ListView_InsertColumn", lv_insert_column as usize),
+        ("ListView_InsertColumnA", lv_insert_column as usize),
+        ("ListView_InsertColumnW", lv_insert_column_w as usize),
+        ("ListView_EnsureVisible", lv_ensure_visible as usize),
+        ("TreeView_InsertItem", tv_insert_item_w as usize),
+        ("TreeView_InsertItemA", tv_insert_item_a as usize),
+        ("TreeView_InsertItemW", tv_insert_item_w as usize),
+        ("TreeView_GetItem", tv_get_item_w as usize),
+        ("TreeView_DeleteItem", tv_delete_item as usize),
+        ("TreeView_DeleteAllItems", tv_delete_all_items as usize),
+        ("TreeView_GetCount", tv_get_count as usize),
+        ("TreeView_Expand", tv_expand as usize),
+        ("TreeView_SelectItem", tv_select_item as usize),
+        ("TreeView_GetSelection", tv_get_selection as usize),
+        ("TreeView_GetNextItem", tv_get_next_item as usize),
+        ("Toolbar_AddButtons", tb_add_buttons_w as usize),
+        ("Toolbar_SetState", tb_set_state as usize),
+        ("Toolbar_GetState", tb_get_state as usize),
+        ("StatusBar_SetText", sb_set_text_a as usize),
+        ("StatusBar_SetTextA", sb_set_text_a as usize),
+        ("StatusBar_SetTextW", sb_set_text_w as usize),
+        ("StatusBar_SetParts", sb_set_parts as usize),
+        ("Progress_SetRange", progress_set_range as usize),
+        ("Progress_SetPos", progress_set_pos as usize),
+        ("TabCtrl_InsertItem", tab_insert_item_w as usize),
+        ("TabCtrl_GetItemCount", tab_get_item_count as usize),
+        ("TabCtrl_GetCurSel", tab_get_cur_sel as usize),
+        ("TabCtrl_SetCurSel", tab_set_cur_sel as usize),
+        ("TabCtrl_SetCurFocus", tab_set_cur_focus as usize),
     ])
 }
 pub fn comdlg32_table() -> HashMap<String, u64> {
@@ -2179,4 +2315,578 @@ pub fn comdlg32_table() -> HashMap<String, u64> {
         ("GetSaveFileNameW", comdlg_get_save_file_name_w as usize),
         ("CommDlgExtendedError", comdlg_commdlg_extended_error as usize),
     ])
+}
+
+// ---- P3: common controls state & messages ----------------------------------
+// ListView/TreeView/Toolbar/StatusBar/Progress/Tab are modelled as windows with
+// a per-control item table; messages mutate the table and InvalidateRect
+// triggers a repaint that renders the items into the control DC.
+
+#[derive(Clone)]
+struct LvItem { text: String, image: i32, state: u32, lparam: i64 }
+#[derive(Clone)]
+struct TvItem { text: String, children: Vec<u64>, expanded: bool, state: u32 }
+#[derive(Clone)]
+struct ToolBtn { id: u32, text: String, state: u32 }
+#[derive(Clone)]
+struct TabItem { text: String }
+
+#[derive(Default)]
+struct ControlData {
+    lv_items: Vec<LvItem>,
+    lv_sel: Vec<usize>,
+    lv_cols: Vec<String>,
+    tv_items: HashMap<u64, TvItem>,
+    tv_root: u64,
+    tb_buttons: Vec<ToolBtn>,
+    sb_parts: Vec<String>,
+    sb_text: String,
+    progress: (i32, i32, i32), // pos, min, max
+    tabs: Vec<TabItem>,
+    tab_sel: usize,
+    edit_text: String,
+    caret: usize,
+    checked: bool,
+    scroll_pos: i32,
+}
+
+fn ctl_of(cl: &str) -> bool {
+    matches!(cl, "button" | "edit" | "static" | "listbox" | "combobox" | "syslistview32" | "systreeview32"
+        | "toolbarwindow32" | "msctls_statusbar32" | "msctls_progress32" | "msctls_trackbar32" | "systabcontrol32"
+        | "msctls_hotkey32" | "msctls_updown32" | "systoolbar32")
+}
+
+fn control_data(hwnd: u64) -> Option<&'static mut ControlData> {
+    static mut MAP: Option<HashMap<u64, *mut ControlData>> = None;
+    unsafe {
+        if MAP.is_none() { MAP = Some(HashMap::new()); }
+        let m = MAP.as_mut().unwrap();
+        if !m.contains_key(&hwnd) {
+            let p = Box::into_raw(Box::new(ControlData::default()));
+            m.insert(hwnd, p);
+        }
+        Some(&mut **m.get_mut(&hwnd).unwrap())
+    }
+}
+
+// control notification helper
+fn notify_parent(hwnd: u64, code: u32) {
+    let (parent, id) = { let kk = k().lock().unwrap(); match kk.windows.get(&hwnd) { Some(w) => (w.parent, w.id), None => return } };
+    if parent == 0 { return; }
+    let (h, w) = (hwnd, id as u64);
+    let packed = ((code as u64) << 16) | (id as u64);
+    let mut kk = k().lock().unwrap();
+    kk.post(parent, 0x0111 /* WM_COMMAND */, packed, h as i64);
+    let _ = w;
+}
+
+extern "win64" fn u32_create_font_indirect_w(_lplf: *const c_void) -> u64 { 0x4000_0001 }
+extern "win64" fn u32_create_font_w(_h: i32, _w: i32, _esc: i32, _ori: i32, _wt: i32, _it: u32, _ul: u32,
+    _str: u32, _ca: u32, _cp: u32, _q: u32, _pf: *const u16, _a13: u32, _a14: u32) -> u64 { 0x4000_0002 }
+
+extern "win64" fn u32_dlg_get_item_text_a(dlg: HWND, id: i64, buf: *mut u8, max: i32) -> u32 {
+    let h = u32_get_dlg_item(dlg, id);
+    if h.is_null() || buf.is_null() || max <= 0 { return 0; }
+    let s = unsafe { ctl_of_hwnd(h as usize as u64) };
+    let b = s.as_bytes();
+    let n = b.len().min(max as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as u32
+}
+fn ctl_text_of(hwnd: u64) -> String {
+    let kk = k().lock().unwrap();
+    let (cls, title) = match kk.windows.get(&hwnd) { Some(w) => (w.class.clone(), w.title.clone()), None => return String::new() };
+    drop(kk);
+    if cls == "edit" {
+        let _ = control_data(hwnd);
+        // edit text is stored in the window title for simplicity
+    }
+    title
+}
+unsafe fn ctl_of_hwnd(hwnd: u64) -> String { ctl_text_of(hwnd) }
+
+
+// ---- P3: control message routing -------------------------------------------
+fn control_class(hwnd: u64) -> String {
+    k().lock().unwrap().windows.get(&hwnd).map(|w| w.class.clone()).unwrap_or_default()
+}
+fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64> {
+    let cls = control_class(hwnd);
+    if !ctl_of(&cls) && cls != "button" && cls != "edit" { return None; }
+    if msg == 0x000D { // WM_GETTEXT
+        let text = ctl_text_of(hwnd);
+        let wbuf = l as *mut u16;
+        let wlen: Vec<u16> = text.encode_utf16().collect();
+        if !wbuf.is_null() && w > 0 {
+            let n = wlen.len().min(w as usize - 1);
+            unsafe { core::ptr::copy_nonoverlapping(wlen.as_ptr(), wbuf, n); *wbuf.add(n) = 0; }
+        }
+        return Some(wlen.len() as i64);
+    }
+    if msg == 0x000C { // WM_SETTEXT
+        let p = l as *const u16;
+        let s = if p.is_null() { String::new() } else { unsafe { win64_wstr(p) } };
+        let mut g = k().lock().unwrap();
+        if let Some(win) = g.windows.get_mut(&hwnd) { win.title = s; }
+        return Some(1);
+    }
+    // Dispatch by message ranges (avoids const-expr patterns).
+    const LVM_FIRST: u32 = 0x1000;
+    const TVM_FIRST: u32 = 0x1100;
+    const TCM_FIRST: u32 = 0x1300;
+    const WM_USER: u32 = 0x400;
+    if msg == LVM_FIRST + 4 { return Some(lv_get_item_count(hwnd as HWND) as i64); }
+    if msg == LVM_FIRST + 7 { return Some(lv_insert_item_a(hwnd as HWND, w as i32, l as *const u8) as i64); }
+    if msg == LVM_FIRST + 77 { return Some(lv_insert_item_w(hwnd as HWND, w as i32, l as *const u8) as i64); }
+    if msg == LVM_FIRST + 45 { return Some(lv_get_item_text_a(hwnd as HWND, w as i32, l as *mut u8) as i64); }
+    if msg == LVM_FIRST + 115 { return Some(lv_get_item_text_w(hwnd as HWND, w as i32, l as *mut u8) as i64); }
+    if msg == LVM_FIRST + 46 { return Some(lv_set_item_text_a(hwnd as HWND, w as i32, l as *const u8) as i64); }
+    if msg == LVM_FIRST + 116 { return Some(lv_set_item_text_w(hwnd as HWND, w as i32, l as *const u8) as i64); }
+    if msg == LVM_FIRST + 43 {
+        let p = l as *const u8;
+        if p.is_null() { return Some(0); }
+        let (st, mask) = unsafe { (*(p.add(12) as *const u32), *(p.add(16) as *const u32)) };
+        return Some(lv_set_item_state(hwnd as HWND, w as i32, st, mask) as i64);
+    }
+    if msg == LVM_FIRST + 44 { return Some(lv_get_item_state(hwnd as HWND, w as i32, l as u32) as i64); }
+    if msg == LVM_FIRST + 50 { return Some(lv_get_selected_count(hwnd as HWND) as i64); }
+    if msg == LVM_FIRST + 12 {
+        let start = w as i32; let flags = l as u32;
+        if flags & 2 != 0 && start < 0 { return Some(lv_get_selected_item(hwnd as HWND, 0) as i64); }
+        let cnt = lv_get_item_count(hwnd as HWND);
+        let next = if start < 0 { 0 } else { start + 1 };
+        return Some(if next < cnt { next as i64 } else { -1 });
+    }
+    if msg == LVM_FIRST + 8 { return Some(lv_delete_item(hwnd as HWND, w as i32) as i64); }
+    if msg == LVM_FIRST + 9 { return Some(lv_delete_all_items(hwnd as HWND) as i64); }
+    if msg == LVM_FIRST + 27 || msg == LVM_FIRST + 97 { return Some(lv_insert_column_a(hwnd as HWND, w as i32, l as *const u8) as i64); }
+    if msg == LVM_FIRST + 47 { lv_set_item_count(hwnd as HWND, w as i32); return Some(0); }
+    if msg == LVM_FIRST + 19 { return Some(lv_ensure_visible(hwnd as HWND, w as i32, l as i32) as i64); }
+    if msg == TVM_FIRST + 50 { return Some(tv_insert_item_w(hwnd as HWND, l as *mut u8) as i64); }
+    if msg == TVM_FIRST + 0 { return Some(tv_insert_item_a(hwnd as HWND, l as *mut u8) as i64); }
+    if msg == TVM_FIRST + 62 || msg == TVM_FIRST + 12 { return Some(tv_get_item_w(hwnd as HWND, l as *mut u8) as i64); }
+    if msg == TVM_FIRST + 1 { return Some(tv_delete_item(hwnd as HWND, l as u64) as i64); }
+    if msg == TVM_FIRST + 5 { return Some(tv_get_count(hwnd as HWND) as i64); }
+    if msg == TVM_FIRST + 2 { return Some(tv_expand(hwnd as HWND, l as u64, w as u32) as i64); }
+    if msg == TVM_FIRST + 11 { return Some(tv_select_item(hwnd as HWND, l as u64) as i64); }
+    if msg == TVM_FIRST + 10 { return Some(tv_get_next_item(hwnd as HWND, l as u64, w as u32) as i64); }
+    if msg == TVM_FIRST + 3 { return Some(tv_get_selection(hwnd as HWND) as i64); }
+    if msg == WM_USER + 68 || msg == WM_USER + 20 { return Some(tb_add_buttons_w(hwnd as HWND, w as i32, l as *const u8) as i64); }
+    if msg == WM_USER + 17 { return Some(tb_set_state(hwnd as HWND, w as u32, l as u32) as i64); }
+    if msg == WM_USER + 18 { return Some(tb_get_state(hwnd as HWND, w as u32) as i64); }
+    if msg == WM_USER + 24 { return Some(guard_ctl(hwnd, |c| c.tb_buttons.len() as i64).unwrap_or(0)); }
+    if msg == WM_USER + 11 {
+        let r = sb_set_text_w(hwnd as HWND, w as i32, l as *const u16);
+        if w == 0 {
+            let p = l as *const u16;
+            let s = if p.is_null() { String::new() } else { unsafe { win64_wstr(p) } };
+            if let Some(win) = k().lock().unwrap().windows.get_mut(&hwnd) { win.title = s; }
+        }
+        return Some(r as i64);
+    }
+    if msg == WM_USER + 4 { return Some(sb_set_parts(hwnd as HWND, w as i32, l as *const i32) as i64); }
+    if cls == "msctls_progress32" {
+        if msg == WM_USER + 1 { return Some(progress_set_range(hwnd as HWND, (l & 0xffff) as i16 as i32, ((l >> 16) & 0xffff) as i16 as i32) as i64); }
+        if msg == WM_USER + 6 { return Some(progress_set_range(hwnd as HWND, l as i32, (l >> 32) as i32) as i64); }
+        if msg == WM_USER + 2 { return Some(progress_set_pos(hwnd as HWND, w as i32) as i64); }
+        if msg == WM_USER + 8 { return Some(guard_ctl(hwnd, |c| c.progress.0 as i64).unwrap_or(0)); }
+    }
+    if msg == TCM_FIRST + 62 || msg == TCM_FIRST + 7 { return Some(tab_insert_item_w(hwnd as HWND, w as i32, l as *const u8) as i64); }
+    if msg == TCM_FIRST + 4 { return Some(tab_get_item_count(hwnd as HWND) as i64); }
+    if msg == TCM_FIRST + 11 { return Some(tab_get_cur_sel(hwnd as HWND) as i64); }
+    if msg == TCM_FIRST + 12 { return Some(tab_set_cur_sel(hwnd as HWND, w as i32) as i64); }
+    if msg == TCM_FIRST + 60 || msg == TCM_FIRST + 5 {
+        let p = l as *mut u8;
+        if p.is_null() { return Some(0); }
+        let idx = w as usize;
+        let text = guard_ctl(hwnd, |c| c.tabs.get(idx).map(|t| t.text.clone()).unwrap_or_default()).unwrap_or_default();
+        unsafe {
+            let psz = *(p.add(16) as *const *mut u16);
+            let cch = *(p.add(24) as *const i32);
+            let wlen: Vec<u16> = text.encode_utf16().collect();
+            if !psz.is_null() && cch > 0 {
+                let n = wlen.len().min(cch as usize - 1);
+                core::ptr::copy_nonoverlapping(wlen.as_ptr(), psz, n);
+                *psz.add(n) = 0;
+            }
+        }
+        return Some(1);
+    }
+    if msg == TCM_FIRST + 61 || msg == TCM_FIRST + 6 { return Some(1); }
+    if msg == TCM_FIRST + 9 { guard_ctl(hwnd, |c| c.tabs.clear()); return Some(1); }
+    if cls == "button" && msg == 0x00F0 { return Some(button_get_check(hwnd as HWND) as i64); }
+    if cls == "button" && msg == 0x00F1 { return Some(button_set_check(hwnd as HWND, w as i32) as i64); }
+    None
+}
+// ---- ListView --------------------------------------------------------------
+extern "win64" fn lv_get_item_count(hwnd: HWND) -> i32 {
+    control_data(hwnd as u64).map(|c| c.lv_items.len() as i32).unwrap_or(0)
+}
+extern "win64" fn lv_set_item_count(hwnd: HWND, n: i32) {
+    if let Some(c) = control_data(hwnd as u64) {
+        let n = n.max(0) as usize;
+        c.lv_items.resize_with(n, || LvItem { text: String::new(), image: 0, state: 0, lparam: 0 });
+    }
+    notify_parent(hwnd as u64, 0);
+}
+extern "win64" fn lv_insert_item_a(hwnd: HWND, idx: i32, item: *const u8) -> i32 {
+    if item.is_null() { return -1; }
+    unsafe {
+        // LVITEMA x64: mask@0 (4), iItem@4, iSubItem@8, state@12, stateMask@16,
+        // pszText@24, cchTextMax@32, iImage@36, lParam@40
+        let psz = *(item.add(24) as *const *const u8);
+        let text = if psz.is_null() { String::new() } else { win64_cstr(psz) };
+        let image = *(item.add(36) as *const i32);
+        let lparam = *(item.add(40) as *const i64);
+        if let Some(c) = control_data(hwnd as u64) {
+            let at = if idx < 0 || idx as usize > c.lv_items.len() { c.lv_items.len() } else { idx as usize };
+            c.lv_items.insert(at, LvItem { text, image, state: 0, lparam });
+            return at as i32;
+        }
+    }
+    -1
+}
+extern "win64" fn lv_insert_item_w(hwnd: HWND, idx: i32, item: *const u8) -> i32 {
+    if item.is_null() { return -1; }
+    unsafe {
+        let psz = *(item.add(24) as *const *const u16);
+        let text = if psz.is_null() { String::new() } else { win64_wstr(psz) };
+        let image = *(item.add(36) as *const i32);
+        let lparam = *(item.add(40) as *const i64);
+        if let Some(c) = control_data(hwnd as u64) {
+            let at = if idx < 0 || idx as usize > c.lv_items.len() { c.lv_items.len() } else { idx as usize };
+            c.lv_items.insert(at, LvItem { text, image, state: 0, lparam });
+            return at as i32;
+        }
+    }
+    -1
+}
+extern "win64" fn lv_set_item_text_a(hwnd: HWND, idx: i32, item: *const u8) -> i32 {
+    if item.is_null() { return 0; }
+    unsafe {
+        let text = { let p = *(item.add(24) as *const *const u8); if p.is_null() { String::new() } else { win64_cstr(p) } };
+        if let Some(c) = control_data(hwnd as u64) {
+            if let Some(it) = c.lv_items.get_mut(idx as usize) { it.text = text; return 1; }
+        }
+    }
+    0
+}
+extern "win64" fn lv_set_item_text_w(hwnd: HWND, idx: i32, item: *const u8) -> i32 {
+    if item.is_null() { return 0; }
+    unsafe {
+        let text = { let p = *(item.add(24) as *const *const u16); if p.is_null() { String::new() } else { win64_wstr(p) } };
+        if let Some(c) = control_data(hwnd as u64) {
+            if let Some(it) = c.lv_items.get_mut(idx as usize) { it.text = text; return 1; }
+        }
+    }
+    0
+}
+extern "win64" fn lv_get_item_text_a(hwnd: HWND, idx: i32, item: *mut u8) -> i32 {
+    if item.is_null() { return 0; }
+    unsafe {
+        if let Some(c) = control_data(hwnd as u64) {
+            if let Some(it) = c.lv_items.get(idx as usize) {
+                let psz = *(item.add(24) as *const *mut u8);
+                let cch = *(item.add(32) as *const i32);
+                if !psz.is_null() && cch > 0 {
+                    let b = it.text.as_bytes();
+                    let n = b.len().min(cch as usize - 1);
+                    core::ptr::copy_nonoverlapping(b.as_ptr(), psz, n);
+                    *psz.add(n) = 0;
+                }
+                return it.text.len() as i32;
+            }
+        }
+    }
+    0
+}
+extern "win64" fn lv_get_item_text_w(hwnd: HWND, idx: i32, item: *mut u8) -> i32 {
+    if item.is_null() { return 0; }
+    unsafe {
+        if let Some(c) = control_data(hwnd as u64) {
+            if let Some(it) = c.lv_items.get(idx as usize) {
+                let psz = *(item.add(24) as *const *mut u16);
+                let cch = *(item.add(32) as *const i32);
+                let w: Vec<u16> = it.text.encode_utf16().collect();
+                if !psz.is_null() && cch > 0 {
+                    let n = w.len().min(cch as usize - 1);
+                    core::ptr::copy_nonoverlapping(w.as_ptr(), psz, n);
+                    *psz.add(n) = 0;
+                }
+                return w.len() as i32;
+            }
+        }
+    }
+    0
+}
+extern "win64" fn lv_delete_item(hwnd: HWND, idx: i32) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) {
+        if (idx as usize) < c.lv_items.len() { c.lv_items.remove(idx as usize); return 1; }
+    }
+    0
+}
+extern "win64" fn lv_delete_all_items(hwnd: HWND) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) { c.lv_items.clear(); c.lv_sel.clear(); }
+    1
+}
+extern "win64" fn lv_get_selected_count(hwnd: HWND) -> i32 {
+    control_data(hwnd as u64).map(|c| c.lv_sel.len() as i32).unwrap_or(0)
+}
+extern "win64" fn lv_get_selected_item(hwnd: HWND, idx: i32) -> i32 {
+    control_data(hwnd as u64).and_then(|c| c.lv_sel.get(idx as usize).copied()).map(|v| v as i32).unwrap_or(-1)
+}
+extern "win64" fn lv_set_item_state(hwnd: HWND, idx: i32, state: u32, mask: u32) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) {
+        if let Some(it) = c.lv_items.get_mut(idx as usize) {
+            it.state = (it.state & !mask) | (state & mask);
+            if state & 0x2 != 0 /* LVIS_SELECTED */ {
+                if !c.lv_sel.contains(&(idx as usize)) { c.lv_sel.push(idx as usize); }
+            } else if mask & 0x2 != 0 {
+                c.lv_sel.retain(|&i| i != idx as usize);
+            }
+            return 1;
+        }
+    }
+    0
+}
+extern "win64" fn lv_get_item_state(hwnd: HWND, idx: i32, mask: u32) -> u32 {
+    control_data(hwnd as u64).and_then(|c| c.lv_items.get(idx as usize)).map(|it| it.state & mask).unwrap_or(0)
+}
+extern "win64" fn lv_insert_column(hwnd: HWND, idx: i32, col: *const u8) -> i32 {
+    if col.is_null() { return -1; }
+    unsafe {
+        let psz = *(col.add(24) as *const *const u8);
+        let text = if psz.is_null() { String::new() } else { win64_cstr(psz) };
+        if let Some(c) = control_data(hwnd as u64) {
+            let at = if idx < 0 || idx as usize > c.lv_cols.len() { c.lv_cols.len() } else { idx as usize };
+            c.lv_cols.insert(at, text);
+            return at as i32;
+        }
+    }
+    -1
+}
+extern "win64" fn lv_insert_column_a(hwnd: HWND, idx: i32, col: *const u8) -> i32 {
+    if col.is_null() { return -1; }
+    unsafe {
+        let psz = *(col.add(24) as *const *const u8);
+        let text = if psz.is_null() { String::new() } else { win64_cstr(psz) };
+        if let Some(c) = control_data(hwnd as u64) {
+            let at = if idx < 0 || idx as usize > c.lv_cols.len() { c.lv_cols.len() } else { idx as usize };
+            c.lv_cols.insert(at, text);
+            return at as i32;
+        }
+    }
+    -1
+}
+extern "win64" fn lv_insert_column_w(hwnd: HWND, idx: i32, col: *const u8) -> i32 {
+    if col.is_null() { return -1; }
+    unsafe {
+        let psz = *(col.add(24) as *const *const u16);
+        let text = if psz.is_null() { String::new() } else { win64_wstr(psz) };
+        if let Some(c) = control_data(hwnd as u64) {
+            let at = if idx < 0 || idx as usize > c.lv_cols.len() { c.lv_cols.len() } else { idx as usize };
+            c.lv_cols.insert(at, text);
+            return at as i32;
+        }
+    }
+    -1
+}
+extern "win64" fn lv_ensure_visible(hwnd: HWND, idx: i32, _partial: i32) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) {
+        if (idx as usize) < c.lv_items.len() { c.scroll_pos = idx.max(0); return 1; }
+    }
+    0
+}
+
+// ---- TreeView --------------------------------------------------------------
+extern "win64" fn tv_insert_item_w(hwnd: HWND, item: *mut u8) -> u64 {
+    if item.is_null() { return 0; }
+    unsafe {
+        // TVITEMW x64: mask@0, hItem@8, state@16, stateMask@20, pszText@24,
+        // cchTextMax@32, iImage@36, iSelectedImage@40, cChildren@44, lParam@48
+        let hitem = *(item.add(8) as *const u64);
+        let psz = *(item.add(24) as *const *mut u16);
+        let text = if psz.is_null() { String::new() } else { win64_wstr(psz) };
+        if let Some(c) = control_data(hwnd as u64) {
+            let id = if hitem != 0 { hitem } else { 0x1000 + c.tv_items.len() as u64 + 1 };
+            if c.tv_root == 0 { c.tv_root = id; }
+            c.tv_items.insert(id, TvItem { text, children: Vec::new(), expanded: false, state: 0 });
+            *(item.add(8) as *mut u64) = id;
+            return id;
+        }
+    }
+    0
+}
+extern "win64" fn tv_insert_item_a(hwnd: HWND, item: *mut u8) -> u64 {
+    if item.is_null() { return 0; }
+    unsafe {
+        let hitem = *(item.add(8) as *const u64);
+        let psz = *(item.add(24) as *const *mut u8);
+        let text = if psz.is_null() { String::new() } else { win64_cstr(psz) };
+        if let Some(c) = control_data(hwnd as u64) {
+            let id = if hitem != 0 { hitem } else { 0x1000 + c.tv_items.len() as u64 + 1 };
+            if c.tv_root == 0 { c.tv_root = id; }
+            c.tv_items.insert(id, TvItem { text, children: Vec::new(), expanded: false, state: 0 });
+            *(item.add(8) as *mut u64) = id;
+            return id;
+        }
+    }
+    0
+}
+extern "win64" fn tv_get_item_w(hwnd: HWND, item: *mut u8) -> i32 {
+    if item.is_null() { return 0; }
+    unsafe {
+        let hitem = *(item.add(8) as *const u64);
+        if let Some(c) = control_data(hwnd as u64) {
+            if let Some(it) = c.tv_items.get(&hitem) {
+                let psz = *(item.add(24) as *const *mut u16);
+                let cch = *(item.add(32) as *const i32);
+                let w: Vec<u16> = it.text.encode_utf16().collect();
+                if !psz.is_null() && cch > 0 {
+                    let n = w.len().min(cch as usize - 1);
+                    core::ptr::copy_nonoverlapping(w.as_ptr(), psz, n);
+                    *psz.add(n) = 0;
+                }
+                *(item.add(16) as *mut u32) = it.state;
+                return 1;
+            }
+        }
+    }
+    0
+}
+extern "win64" fn tv_delete_item(hwnd: HWND, hitem: u64) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) { c.tv_items.remove(&hitem); return 1; }
+    0
+}
+extern "win64" fn tv_delete_all_items(hwnd: HWND) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) { c.tv_items.clear(); c.tv_root = 0; }
+    1
+}
+extern "win64" fn tv_get_count(hwnd: HWND) -> u32 {
+    control_data(hwnd as u64).map(|c| c.tv_items.len() as u32).unwrap_or(0)
+}
+extern "win64" fn tv_expand(hwnd: HWND, hitem: u64, code: u32) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) {
+        if let Some(it) = c.tv_items.get_mut(&hitem) {
+            match code { 1 => it.expanded = true, 2 => it.expanded = false, 3 => it.expanded = !it.expanded, _ => {} }
+            let _ = it;
+            return 1;
+        }
+    }
+    0
+}
+extern "win64" fn tv_select_item(hwnd: HWND, hitem: u64) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) {
+        if let Some(it) = c.tv_items.get_mut(&hitem) { it.state |= 0x2; return 1; }
+    }
+    0
+}
+extern "win64" fn tv_get_selection(hwnd: HWND) -> u64 {
+    if let Some(c) = control_data(hwnd as u64) {
+        for (id, it) in c.tv_items.iter() { if it.state & 2 != 0 { return *id; } }
+    }
+    0
+}
+extern "win64" fn tv_get_next_item(hwnd: HWND, hitem: u64, code: u32) -> u64 {
+    if let Some(c) = control_data(hwnd as u64) {
+        let ids: Vec<u64> = c.tv_items.keys().copied().collect();
+        if code == 1 /* TVGN_CHILD */ || code == 0 /* ROOT */ { return if code == 0 { c.tv_root } else { *ids.first().unwrap_or(&0) }; }
+        if let Some(pos) = ids.iter().position(|&x| x == hitem) {
+            return if code == 5 /* NEXT */ || code == 3 /* NEXT_VISIBLE */ { ids.get(pos + 1).copied().unwrap_or(0) } else { 0 };
+        }
+    }
+    0
+}
+
+// ---- Toolbar / StatusBar / Progress / Tab ----------------------------------
+extern "win64" fn tb_add_buttons_w(hwnd: HWND, n: i32, buttons: *const u8) -> i32 {
+    if buttons.is_null() || n <= 0 { return 0; }
+    unsafe {
+        // TBBUTTON x64: iBitmap@0, idCommand@4, fsState@8, fsStyle@12, bReserved@14,
+        // dwData@16(i64), iString@24(i64)
+        let base = { guard_ctl(hwnd as u64, |c| c.tb_buttons.len() as i32).unwrap_or(0) };
+        if let Some(c) = control_data(hwnd as u64) {
+            for i in 0..n as usize {
+                let p = buttons.add(i * 32);
+                let id = *(p.add(4) as *const i32) as u32;
+                let state = *(p.add(8) as *const i32) as u32;
+                let istr = *(p.add(16) as *const i64);
+                let text = if istr != 0 { format!("#{}", istr) } else { String::new() };
+                c.tb_buttons.push(ToolBtn { id, text, state });
+            }
+            let total = c.tb_buttons.len() as i32;
+            return total;
+        }
+        base
+    }
+}
+fn guard_ctl<T, F: FnOnce(&mut ControlData) -> T>(hwnd: u64, f: F) -> Option<T> {
+    control_data(hwnd).map(f)
+}
+extern "win64" fn tb_set_state(hwnd: HWND, id: u32, state: u32) -> i32 {
+    guard_ctl(hwnd as u64, |c| {
+        for b in c.tb_buttons.iter_mut() { if b.id == id { b.state = state; return 1; } }
+        0
+    }).unwrap_or(0)
+}
+extern "win64" fn tb_get_state(hwnd: HWND, id: u32) -> u32 {
+    guard_ctl(hwnd as u64, |c| c.tb_buttons.iter().find(|b| b.id == id).map(|b| b.state).unwrap_or(0)).unwrap_or(0)
+}
+extern "win64" fn sb_set_text_w(hwnd: HWND, part: i32, text: *const u16) -> i32 {
+    let s = if text.is_null() { String::new() } else { unsafe { win64_wstr(text) } };
+    guard_ctl(hwnd as u64, |c| { if part == 0 { c.sb_text = s.clone(); } while c.sb_parts.len() <= part.max(0) as usize { c.sb_parts.push(String::new()); } if part >= 0 { c.sb_parts[part as usize] = s; } 1 }).unwrap_or(0)
+}
+extern "win64" fn sb_set_text_a(hwnd: HWND, part: i32, text: *const u8) -> i32 {
+    let s = if text.is_null() { String::new() } else { unsafe { win64_cstr(text) } };
+    guard_ctl(hwnd as u64, |c| { while c.sb_parts.len() <= part.max(0) as usize { c.sb_parts.push(String::new()); } if part >= 0 { c.sb_parts[part as usize] = s; } 1 }).unwrap_or(0)
+}
+extern "win64" fn sb_set_parts(hwnd: HWND, n: i32, edges: *const i32) -> i32 {
+    let _ = edges;
+    guard_ctl(hwnd as u64, |c| { while c.sb_parts.len() < n.max(0) as usize { c.sb_parts.push(String::new()); } 1 }).unwrap_or(0)
+}
+extern "win64" fn progress_set_range(hwnd: HWND, low: i32, high: i32) -> i32 {
+    guard_ctl(hwnd as u64, |c| { c.progress.1 = low; c.progress.2 = high; 0 }).unwrap_or(0)
+}
+extern "win64" fn progress_set_pos(hwnd: HWND, pos: i32) -> i32 {
+    guard_ctl(hwnd as u64, |c| { let old = c.progress.0; c.progress.0 = pos; old }).unwrap_or(0)
+}
+extern "win64" fn tab_insert_item_w(hwnd: HWND, idx: i32, item: *const u8) -> i32 {
+    if item.is_null() { return -1; }
+    unsafe {
+        let psz = *(item.add(16) as *const *const u16);
+        let text = if psz.is_null() { String::new() } else { win64_wstr(psz) };
+        guard_ctl(hwnd as u64, |c| {
+            let at = if idx < 0 || idx as usize > c.tabs.len() { c.tabs.len() } else { idx as usize };
+            c.tabs.insert(at, TabItem { text });
+            at as i32
+        }).unwrap_or(-1)
+    }
+}
+extern "win64" fn tab_get_item_count(hwnd: HWND) -> i32 {
+    guard_ctl(hwnd as u64, |c| c.tabs.len() as i32).unwrap_or(0)
+}
+extern "win64" fn tab_get_cur_sel(hwnd: HWND) -> i32 {
+    guard_ctl(hwnd as u64, |c| c.tab_sel as i32).unwrap_or(0)
+}
+extern "win64" fn tab_set_cur_sel(hwnd: HWND, idx: i32) -> i32 {
+    guard_ctl(hwnd as u64, |c| { let old = c.tab_sel as i32; c.tab_sel = idx.max(0) as usize; old }).unwrap_or(0)
+}
+extern "win64" fn tab_set_cur_focus(hwnd: HWND, idx: i32) -> i32 { if idx >= 0 { notify_parent(hwnd as u64, 0xFFFF_FFFE); } idx }
+extern "win64" fn edit_set_sel(hwnd: HWND, _start: i32, _end: i32) {
+    let _ = hwnd;
+}
+extern "win64" fn button_get_check(hwnd: HWND) -> i32 {
+    // BS_AUTOCHECKBOX toggles state; state lives in window's menu-like userdata.
+    let mut kk = k().lock().unwrap();
+    if let Some(w) = kk.windows.get_mut(&(hwnd as u64)) { return (w.style >> 16 & 1) as i32; }
+    0
+}
+extern "win64" fn button_set_check(hwnd: HWND, check: i32) -> i32 {
+    let mut kk = k().lock().unwrap();
+    if let Some(w) = kk.windows.get_mut(&(hwnd as u64)) {
+        let old = ((w.style >> 16) & 1) as i32;
+        w.style = (w.style & !0x1_0000) | ((check & 1) as u32) << 16;
+        return old;
+    }
+    0
 }
