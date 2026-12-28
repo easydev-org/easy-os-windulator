@@ -2110,6 +2110,27 @@ fn synthetic_base(name: &str) -> u64 {
     }
 }
 extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmgr::free_library(h as u64); TRUE }
+extern "win64" fn k32_free_library_and_exit_thread(h: HMODULE, code: DWORD) -> ! {
+    windulator_win32::dllmgr::free_library(h as u64);
+    finish_current_thread();
+    unsafe { pthread_exit(code as usize as *mut c_void) }
+}
+extern "win64" fn k32_is_valid_locale(locale: u32, flags: DWORD) -> BOOL {
+    let _ = flags;
+    // LCID 0x0409 (en-US), 0x7f (LOCALE_INVARIANT), 0x0800 (system default)
+    // and any primary language in our supported set are valid.
+    if locale == 0x0409 || locale == 0x7f || locale == 0x0800 || locale == 0x00000409 { TRUE } else { FALSE }
+}
+extern "win64" fn k32_enum_system_locales_w(proc: usize, flags: DWORD) -> BOOL {
+    let _ = flags;
+    if proc == 0 { set_last_error(87); return FALSE; }
+    // Callback WCHAR buffer: "0409\0" - return TRUE after the first locale.
+    let f: extern "win64" fn(*const u16) -> BOOL = unsafe { core::mem::transmute(proc) };
+    let name: Vec<u16> = "0409\0".encode_utf16().collect();
+    let r = f(name.as_ptr());
+    let _ = r;
+    TRUE
+}
 extern "win64" fn k32_global_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), if flags & 0x40 != 0 { 0x8 } else { 0 }, bytes) }
 extern "win64" fn k32_global_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), 0, mem); core::ptr::null_mut() }
 extern "win64" fn k32_local_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), if flags & 0x40 != 0 { 0x8 } else { 0 }, bytes) }
@@ -3270,6 +3291,9 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("LoadLibraryA", k32_load_library_a as usize),
         ("LoadLibraryW", k32_load_library_w as usize),
         ("FreeLibrary", k32_free_library as usize),
+        ("FreeLibraryAndExitThread", k32_free_library_and_exit_thread as usize),
+        ("EnumSystemLocalesW", k32_enum_system_locales_w as usize),
+        ("IsValidLocale", k32_is_valid_locale as usize),
         ("GlobalAlloc", k32_global_alloc as usize),
         ("GlobalFree", k32_global_free as usize),
         ("GlobalReAlloc", k32_global_realloc as usize),
