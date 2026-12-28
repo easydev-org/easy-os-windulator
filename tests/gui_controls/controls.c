@@ -45,5 +45,19 @@ int main(){
     // render so children composite into frame
     InvalidateRect(w, NULL, TRUE);
     UpdateWindow(w);
+    // Keyboard/mouse message routing into focused controls.
+    SetFocus(tc);
+    PostMessageW(tc, WM_KEYDOWN, VK_RIGHT, 0);
+    PostMessageW(tc, WM_KEYDOWN, VK_RIGHT, 0);
+    MSG msg; int got = 0;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); got++; }
+    printf("input msgs=%d tab_sel_after=%d\n", got, (int)SendMessageW(tc, TCM_GETCURSEL, 0, 0));
+    // mouse click at lv row 0 -> selection
+    SendMessageW(lv, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 30));
+    SendMessageW(lv, WM_LBUTTONUP, 0, MAKELPARAM(20, 30));
+    printf("mouse lv_sel=%d\n", (int)SendMessageW(lv, LVM_GETSELECTEDCOUNT, 0, 0));
+    // checkbox button click toggles check state
+    SendMessageW(btn, BM_CLICK, 0, 0);
+    printf("btn_checked=%d\n", (int)SendMessageW(btn, BM_GETCHECK, 0, 0));
     return 0;
 }

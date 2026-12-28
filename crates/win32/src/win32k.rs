@@ -720,30 +720,29 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             g.cursor = (x, y);
             // find the deepest visible window containing the point
             let mut target = 0u64;
+            let mut local_x = x; let mut local_y = y;
             for h in g.order.clone() {
                 if let Some(w) = g.windows.get(&h) {
                     if w.visible && x >= w.client.0 && x < w.client.2 && y >= w.client.1 && y < w.client.3 {
                         target = h;
                         for c in w.children.clone() {
                             if let Some(cw) = g.windows.get(&c) {
-                                if cw.visible && x >= cw.client.0 && x < cw.client.2 && y >= cw.client.1 && y < cw.client.3 { target = c; }
+                                if cw.visible && x >= cw.client.0 && x < cw.client.2 && y >= cw.client.1 && y < cw.client.3 {
+                                    target = c;
+                                    local_x = x - cw.rect.0;
+                                    local_y = y - cw.rect.1;
+                                }
                             }
                         }
                     }
                 }
             }
-            let lparam = ((y as i64 & 0xffff) << 16) | (x as i64 & 0xffff);
+            let lparam = ((local_y as i64 & 0xffff) << 16) | (local_x as i64 & 0xffff);
             let t = g.tick;
+            if target != 0 { g.focus = target; }
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0201, wparam: 1, lparam, time: t, pt: (x, y) });
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0202, wparam: 0, lparam, time: t + 1, pt: (x, y) });
-            // If the target is a button, send WM_COMMAND to the parent.
-            if let Some(w) = g.windows.get(&target) {
-                if w.class == "button" {
-                    let (id, parent) = (w.id, w.parent);
-                    let notify = ((0x0000u64) << 16) | id as u64;
-                    g.queue.push_back(MsgEvent { hwnd: parent, msg: 0x0111, wparam: notify, lparam: target as i64, time: t + 2, pt: (x, y) });
-                }
-            }
+
         } else if ev == "timer" {
             g.timers.push((focus, 1, 16, now));
         } else if ev == "quit" {
@@ -789,8 +788,7 @@ extern "win64" fn u32_translate_message(_msg: *const WinMsg) -> i32 { 1 }
 extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> i64 {
     if msg.is_null() { return 0; }
     let m = unsafe { *msg };
-    let proc = k().lock().unwrap().windows.get(&m.hwnd).map(|w| w.proc).unwrap_or(0);
-    call_wndproc(proc, m.hwnd, m.message, m.wParam, m.lParam)
+    send_message_inner(m.hwnd, m.message, m.wParam, m.lParam)
 }
 extern "win64" fn u32_begin_paint(hwnd: HWND, ps: *mut u8) -> HDC {
     let mut g = k().lock().unwrap();
@@ -2516,6 +2514,107 @@ fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64> {
     if msg == TCM_FIRST + 9 { guard_ctl(hwnd, |c| c.tabs.clear()); return Some(1); }
     if cls == "button" && msg == 0x00F0 { return Some(button_get_check(hwnd as HWND) as i64); }
     if cls == "button" && msg == 0x00F1 { return Some(button_set_check(hwnd as HWND, w as i32) as i64); }
+    if cls == "button" && msg == 0x00F5 /* BM_CLICK */ {
+        let cur = button_get_check(hwnd as HWND);
+        button_set_check(hwnd as HWND, if cur != 0 { 0 } else { 1 });
+        notify_parent(hwnd, 0 /* BN_CLICKED */);
+        return Some(0);
+    }
+    // Keyboard navigation for controls.
+    if msg == 0x0100 /* WM_KEYDOWN */ {
+        match cls.as_str() {
+            "systabcontrol32" => {
+                let count = tab_get_item_count(hwnd as HWND);
+                let cur = tab_get_cur_sel(hwnd as HWND);
+                let next = match w as u32 {
+                    0x27 /* VK_RIGHT */ => if count > 0 { (cur + 1) % count } else { 0 },
+                    0x25 /* VK_LEFT */ => if count > 0 { (cur - 1 + count) % count } else { 0 },
+                    _ => cur,
+                };
+                tab_set_cur_sel(hwnd as HWND, next);
+                return Some(0);
+            }
+            "syslistview32" => {
+                let count = lv_get_item_count(hwnd as HWND);
+                let cur = lv_get_selected_item(hwnd as HWND, 0);
+                let next = match w as u32 {
+                    0x28 /* VK_DOWN */ => if cur + 1 < count { cur + 1 } else { cur },
+                    0x26 /* VK_UP */ => if cur > 0 { cur - 1 } else { 0 },
+                    0x24 /* VK_HOME */ => 0,
+                    0x23 /* VK_END */ => (count - 1).max(0),
+                    _ => cur,
+                };
+                if next >= 0 && next < count {
+                    lv_set_item_state(hwnd as HWND, cur, 0, 2);
+                    lv_set_item_state(hwnd as HWND, next, 2, 2);
+                }
+                return Some(0);
+            }
+            "msctls_progress32" => {
+                let delta = if w as u32 == 0x27 || w as u32 == 0x28 { 1 } else if w as u32 == 0x25 || w as u32 == 0x26 { -1 } else { 0 };
+                if delta != 0 {
+                    if let Some(c) = control_data(hwnd) { c.progress.0 = (c.progress.0 + delta).clamp(c.progress.1, c.progress.2); }
+                }
+                return Some(0);
+            }
+            _ => {}
+        }
+    }
+    // Mouse clicks inside controls.
+    if msg == 0x0201 /* WM_LBUTTONDOWN */ || msg == 0x0202 /* WM_LBUTTONUP */ {
+        let x = (l & 0xffff) as i16 as i32;
+        let y = ((l >> 16) & 0xffff) as i16 as i32;
+        match cls.as_str() {
+            "syslistview32" => {
+                if let Some(c) = control_data(hwnd) {
+                    let mut row_y = if c.lv_cols.is_empty() { 4 } else { 26 };
+                    for (i, _) in c.lv_items.iter().enumerate() {
+                        if y >= row_y && y < row_y + 18 {
+                            if msg == 0x0201 {
+                                c.lv_sel.clear();
+                                for it in c.lv_items.iter_mut() { it.state &= !2; }
+                                c.lv_sel.push(i);
+                                c.lv_items[i].state |= 2;
+                                notify_parent(hwnd, 0xFFFF_FF9B /* LVN_ITEMCHANGED */);
+                            }
+                            break;
+                        }
+                        row_y += 18;
+                    }
+                }
+                return Some(0);
+            }
+            "systabcontrol32" => {
+                if msg == 0x0201 {
+                    if let Some(c) = control_data(hwnd) {
+                        let idx = (x / 72) as usize;
+                        if idx < c.tabs.len() { c.tab_sel = idx; notify_parent(hwnd, 0xFFFF_FDD9 /* TCN_SELCHANGE */); }
+                    }
+                }
+                return Some(0);
+            }
+            "button" => {
+                if msg == 0x0201 {
+                    let cur = button_get_check(hwnd as HWND);
+                    button_set_check(hwnd as HWND, if cur != 0 { 0 } else { 1 });
+                    notify_parent(hwnd, 0);
+                }
+                return Some(0);
+            }
+            "msctls_progress32" => {
+                if msg == 0x0201 {
+                    if let Some(c) = control_data(hwnd) {
+                        let (w_, _h) = { let kk = k().lock().unwrap(); kk.windows.get(&hwnd).map(|w| (w.client.2 - w.client.0, 0)).unwrap_or((100, 0)) };
+                        let span = (c.progress.2 - c.progress.1).max(1);
+                        let frac = (x.clamp(0, w_.max(1)) as f32) / (w_.max(1) as f32);
+                        c.progress.0 = c.progress.1 + (frac * span as f32) as i32;
+                    }
+                }
+                return Some(0);
+            }
+            _ => {}
+        }
+    }
     None
 }
 // ---- ListView --------------------------------------------------------------
