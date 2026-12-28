@@ -1716,7 +1716,7 @@ extern "win64" fn k32_find_first_file_a(spec: LPCSTR, data: *mut u8) -> HANDLE {
     }
     if entries.is_empty() { set_last_error(2); return INVALID_HANDLE_VALUE; }
     unsafe {
-        FIND_STATE.push(Some((entries, 0)));
+        FIND_STATE.push(Some((entries, 1)));
         let id = FIND_STATE.len() - 1;
         fill_find_data(data, &FIND_STATE[id].as_ref().unwrap().0[0]);
         (id + 0x3000) as HANDLE
@@ -2664,6 +2664,60 @@ extern "win64" fn k32_get_temp_path_a(size: DWORD, buf: LPSTR) -> DWORD {
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, b.len()); *buf.add(b.len()) = 0; }
     b.len() as DWORD
 }
+extern "win64" fn k32_get_temp_file_name_a(path: LPCSTR, prefix: LPCSTR, unique: UINT, out: LPSTR) -> UINT {
+    if out.is_null() { return 0; }
+    let dir = if path.is_null() { String::new() } else { unsafe { cstr_to_string(path) } };
+    let pre = if prefix.is_null() { "tmp".to_string() } else { unsafe { cstr_to_string(prefix) } };
+    let pre = if pre.len() > 3 { pre[..3].to_string() } else { pre };
+    let dir = if dir.is_empty() { std::env::temp_dir().to_string_lossy().into_owned() } else { dir };
+    let mut n = unique;
+    if n == 0 {
+        static CTR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        n = (std::process::id() as u32 & 0xffff) | (CTR.fetch_add(1, std::sync::atomic::Ordering::SeqCst) << 16);
+    }
+    let host_dir = kpath(&dir);
+    let name = format!("{}{:04X}.TMP", pre, (n & 0xffff) as u16);
+    let host = format!("{}/{}", host_dir.trim_end_matches('/'), name);
+    let _ = std::fs::File::create(&host);
+    let full = format!("{}{}{}", dir.trim_end_matches(['\\', '/']), '\\', name);
+    let b = full.as_bytes();
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()); *out.add(b.len()) = 0; }
+    n
+}
+static ATOMS: OnceLock<Mutex<Vec<(u16, String)>>> = OnceLock::new();
+fn atoms() -> &'static Mutex<Vec<(u16, String)>> { ATOMS.get_or_init(|| Mutex::new(Vec::new())) }
+extern "win64" fn k32_global_add_atom_a(s: LPCSTR) -> u16 {
+    if s.is_null() { return 0; }
+    let name = unsafe { cstr_to_string(s) };
+    let mut g = atoms().lock().unwrap();
+    if let Some((id, _)) = g.iter().find(|(_, n)| n.eq_ignore_ascii_case(&name)) { return *id; }
+    let id = (g.len() as u16 + 0xc000).wrapping_add(1);
+    g.push((id, name)); id
+}
+extern "win64" fn k32_global_add_atom_w(s: LPCWSTR) -> u16 {
+    if s.is_null() { return 0; }
+    let name = unsafe { wstr_to_string(s) };
+    let b = name.into_bytes();
+    k32_global_add_atom_a(b.as_ptr())
+}
+extern "win64" fn k32_global_find_atom_a(s: LPCSTR) -> u16 {
+    if s.is_null() { return 0; }
+    let name = unsafe { cstr_to_string(s) };
+    atoms().lock().unwrap().iter().find(|(_, n)| n.eq_ignore_ascii_case(&name)).map(|(id, _)| *id).unwrap_or(0)
+}
+extern "win64" fn k32_global_delete_atom(a: u16) -> u16 {
+    let mut g = atoms().lock().unwrap();
+    if let Some(i) = g.iter().position(|(id, _)| *id == a) { g.remove(i); 0 } else { a }
+}
+extern "win64" fn k32_global_get_atom_name_a(a: u16, buf: LPSTR, n: i32) -> u32 {
+    let g = atoms().lock().unwrap();
+    let Some((_, name)) = g.iter().find(|(id, _)| *id == a) else { set_last_error(1411); return 0; };
+    if buf.is_null() || n <= 0 { return 0; }
+    let b = name.as_bytes();
+    if b.len() + 1 > n as usize { set_last_error(122); return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, b.len()); *buf.add(b.len()) = 0; }
+    b.len() as u32
+}
 extern "win64" fn k32_get_temp_path_w(size: DWORD, buf: LPWSTR) -> DWORD {
     let p = std::env::temp_dir().to_string_lossy().into_owned() + "/";
     let w: Vec<u16> = p.encode_utf16().collect();
@@ -3460,6 +3514,12 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("GetStartupInfoW", k32_get_startup_info_w as usize),
         ("GetTempPathA", k32_get_temp_path_a as usize),
         ("GetTempPathW", k32_get_temp_path_w as usize),
+        ("GetTempFileNameA", k32_get_temp_file_name_a as usize),
+        ("GlobalAddAtomA", k32_global_add_atom_a as usize),
+        ("GlobalAddAtomW", k32_global_add_atom_w as usize),
+        ("GlobalFindAtomA", k32_global_find_atom_a as usize),
+        ("GlobalDeleteAtom", k32_global_delete_atom as usize),
+        ("GlobalGetAtomNameA", k32_global_get_atom_name_a as usize),
         ("GetVersionExW", k32_get_version_ex_w as usize),
         ("HeapReAlloc", k32_heap_realloc as usize),
         ("HeapSize", k32_heap_size as usize),

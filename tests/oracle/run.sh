@@ -15,10 +15,14 @@ if ! command -v "$CC" >/dev/null 2>&1; then echo "SKIP oracle (mingw compiler no
 if ! command -v wine64 >/dev/null 2>&1; then echo "SKIP oracle (wine64 not present)"; exit 0; fi
 export WINEPREFIX="${WINEPREFIX:-/tmp/windulator-wineprefix}" WINEDEBUG=-all
 if [ ! -d "$WINEPREFIX" ]; then timeout 120 wine64 wineboot -u >/dev/null 2>&1 || true; fi
-( cd "$ROOT" && "$RT" "$OUT/probe.exe" arg1 2>/dev/null | tr -d '\r' ) > "$OUT/ours.txt"
-( cd "$ROOT" && timeout 60 wine64 "$OUT/probe.exe" arg1 2>/dev/null | tr -d '\r' ) > "$OUT/wine.txt"
-if diff -u "$OUT/wine.txt" "$OUT/ours.txt" > "$OUT/diff.txt"; then
-  echo "oracle: $(wc -l < "$OUT/ours.txt") behavior lines match"; echo "ORACLE_WINE_PASS"
+"$CC" -O1 "$HERE/probe2.c" -o "$OUT/probe2.exe" 2>/dev/null
+norm() { tr -d '\r' | sed -E 's/^tmpname\.ok=[0-9]+/tmpname.ok=X/'; }
+( cd "$ROOT" && "$RT" "$OUT/probe.exe" arg1 2>/dev/null | norm ) > "$OUT/ours.txt"
+( cd "$ROOT" && timeout 60 wine64 "$OUT/probe.exe" arg1 2>/dev/null | norm ) > "$OUT/wine.txt"
+( cd "$ROOT" && "$RT" "$OUT/probe2.exe" 2>/dev/null | norm ) > "$OUT/ours2.txt"
+( cd "$ROOT" && timeout 60 wine64 "$OUT/probe2.exe" 2>/dev/null | norm ) > "$OUT/wine2.txt"
+if diff -u "$OUT/wine.txt" "$OUT/ours.txt" > "$OUT/diff.txt" && diff -u "$OUT/wine2.txt" "$OUT/ours2.txt" >> "$OUT/diff.txt"; then
+  echo "oracle: $(cat "$OUT/ours.txt" "$OUT/ours2.txt" | wc -l) behavior lines match"; echo "ORACLE_WINE_PASS"
 else
   echo "--- wine vs windulator diff"; head -40 "$OUT/diff.txt"; echo "ORACLE_WINE_FAIL"; exit 1
 fi

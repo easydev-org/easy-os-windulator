@@ -828,14 +828,48 @@ fn reg_keys() -> &'static Mutex<HashMap<usize, RegKey>> { REG_KEYS.get_or_init(|
 
 extern "win64" fn adv_reg_open_key_ex_w(root: usize, sub: LPCWSTR, _opts: u32, _sam: u32, out: *mut usize) -> i32 {
     if out.is_null() { return 2; }
+    reg_load();
     let path = unsafe { wstr(sub) };
-    let id = reg_open_path(root, &path);
-    unsafe { *out = id; }
-    0
+    let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
+    let full = if path.is_empty() { prefix.to_string() } else { format!("{prefix}\\{path}") };
+    let mut g = reg_keys().lock().unwrap();
+    if let Some((id, _)) = g.iter().find(|(_, k)| k.path.eq_ignore_ascii_case(&full)) {
+        unsafe { *out = *id; }
+        return 0;
+    }
+    // Roots are always open.
+    if path.is_empty() || path.eq_ignore_ascii_case("Software") {
+        let id = REG_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        g.insert(id, RegKey { path: full, values: HashMap::new() });
+        unsafe { *out = id; }
+        return 0;
+    }
+    2
 }
-extern "win64" fn adv_reg_create_key_ex_w(root: usize, sub: LPCWSTR, _reserved: u32, _class: *mut u16, _opts: u32, sam: u32, _sa: *mut c_void, out: *mut usize, disp: *mut u32) -> i32 {
+extern "win64" fn adv_reg_create_key_ex_w(root: usize, sub: LPCWSTR, _reserved: u32, _class: *mut u16, _opts: u32, _sam: u32, _sa: *mut c_void, out: *mut usize, disp: *mut u32) -> i32 {
+    reg_load();
+    let path = unsafe { wstr(sub) };
+    let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
+    let full = if path.is_empty() { prefix.to_string() } else { format!("{prefix}\\{path}") };
+    let mut g = reg_keys().lock().unwrap();
+    if let Some((id, _)) = g.iter().find(|(_, k)| k.path.eq_ignore_ascii_case(&full)) {
+        if !disp.is_null() { unsafe { *disp = 2; } }
+        if !out.is_null() { unsafe { *out = *id; } }
+        return 0;
+    }
+    // create parent paths too
+    let mut cur = prefix.to_string();
+    for seg in path.split('\\').filter(|s| !s.is_empty()) {
+        cur = format!("{cur}\\{seg}");
+        if !g.values().any(|k| k.path.eq_ignore_ascii_case(&cur)) {
+            let id = REG_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            g.insert(id, RegKey { path: cur.clone(), values: HashMap::new() });
+        }
+    }
+    let id = g.iter().find(|(_, k)| k.path.eq_ignore_ascii_case(&full)).map(|(id, _)| *id).unwrap();
     if !disp.is_null() { unsafe { *disp = 1; } }
-    adv_reg_open_key_ex_w(root, sub, _opts, sam, out)
+    if !out.is_null() { unsafe { *out = id; } }
+    0
 }
 extern "win64" fn adv_reg_query_value_ex_w(key: usize, name: LPCWSTR, _res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
     let nm = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
@@ -887,7 +921,9 @@ extern "win64" fn adv_reg_delete_key_w(root: usize, sub: LPCWSTR) -> i32 {
     let mut g = reg_keys().lock().unwrap();
     let before = g.len();
     g.retain(|_, k| k.path != full && !k.path.starts_with(&format!("{full}\\")));
-    if g.len() != before { 0 } else { 2 }
+    let changed = g.len() != before;
+    drop(g);
+    if changed { reg_save(); 0 } else { 2 }
 }
 extern "win64" fn adv_reg_delete_key_ex_w(root: usize, sub: LPCWSTR, _view: u32, _reserved: u32) -> i32 { adv_reg_delete_key_w(root, sub) }
 extern "win64" fn adv_reg_delete_key_a(root: usize, sub: LPCSTR) -> i32 {
@@ -941,6 +977,16 @@ extern "win64" fn adv_lsa_add_account_rights(_h: usize, _sid: *const c_void, _ri
 
 extern "win64" fn adv_reg_query_value_w(key: usize, name: LPCWSTR, _res: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32 {
     adv_reg_query_value_ex_w(key, name, core::ptr::null_mut(), typ, data, len)
+}
+extern "win64" fn adv_reg_create_key_ex_a(root: usize, sub: LPCSTR, reserved: u32, class: *mut u16, opts: u32, sam: u32, sa: *mut c_void, out: *mut usize, disp: *mut u32) -> i32 {
+    let s = unsafe { cstr(sub) };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    adv_reg_create_key_ex_w(root, w.as_ptr(), reserved, class, opts, sam, sa, out, disp)
+}
+extern "win64" fn adv_reg_delete_key_a2(root: usize, sub: LPCSTR) -> i32 {
+    let s = unsafe { cstr(sub) };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    adv_reg_delete_key_w(root, w.as_ptr())
 }
 extern "win64" fn adv_reg_open_key_ex_a(_root: usize, sub: LPCSTR, opts: u32, sam: u32, out: *mut usize) -> i32 {
     let s = unsafe { cstr(sub) };
@@ -2996,6 +3042,8 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("concrt140.dll".into(), msvcp::concrt140_table());
     let mut adv = table(vec![
         ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),
+        ("RegCreateKeyExA", adv_reg_create_key_ex_a as usize),
+        ("RegDeleteKeyA", adv_reg_delete_key_a2 as usize),
         ("RegCreateKeyExW", adv_reg_create_key_ex_w as usize),
         ("RegQueryValueExW", adv_reg_query_value_w as usize), ("RegQueryValueExA", adv_reg_query_value_ex_a as usize),
         ("RegSetValueExW", adv_reg_set_value_ex_w as usize), ("RegSetValueExA", adv_reg_set_value_ex_a as usize),
