@@ -148,6 +148,40 @@ else
   echo "SKIP 7z (not present)"
 fi
 
+
+# SQLite 3.50 (MSVC /MD build from the official amalgamation + official
+# sqlite-tools win-x64 build): modern C/C++ database engine exercises UCRT
+# heap/_msize, file I/O, SQL execution and persistence.
+SQLITE_MSVC="${SQLITE_MSVC_EXE:-/tmp/sqlite3_msvc.exe}"
+if [ -f "$SQLITE_MSVC" ]; then
+  sver="$("$RT" "$SQLITE_MSVC" -version 2>/dev/null | head -1)"
+  echo "sqlite(msvc) version: $sver"
+  echo "$sver" | grep -q '^3\.50\.' || ok=0
+  sdb="$(mktemp -u /tmp/windulator_sqlite_msvc.XXXXXX.db)"
+  printf 'CREATE TABLE t(a INTEGER, b TEXT); INSERT INTO t VALUES(1,'"'"'x'"'"'),(2,'"'"'y'"'"'),(3,'"'"'z'"'"'); SELECT count(*), sum(a), group_concat(b) FROM t;\n' \
+    | "$RT" "$SQLITE_MSVC" "$sdb" 2>/dev/null | tr -d '\r' > "$sdb.out" || ok=0
+  echo "sqlite(msvc) query: $(cat "$sdb.out")"
+  grep -q '^3|6|x,y,z$' "$sdb.out" || ok=0
+  tbl="$("$RT" "$SQLITE_MSVC" "$sdb" ".tables" 2>/dev/null | tr -d '\r')"
+  echo "sqlite(msvc) tables: $tbl"
+  [ "$tbl" = "t" ] || ok=0
+  rm -f "$sdb" "$sdb.out"
+else
+  echo "SKIP sqlite3 (msvc) (not present)"
+fi
+
+SQLITE_MINGW="${SQLITE_EXE:-/tmp/sqlite3.exe}"
+if [ -f "$SQLITE_MINGW" ]; then
+  mver="$("$RT" "$SQLITE_MINGW" -version 2>/dev/null | head -1)"
+  echo "sqlite(mingw) version: $mver"
+  echo "$mver" | grep -q '^3\.50\.' || ok=0
+  mres="$("$RT" "$SQLITE_MINGW" :memory: "SELECT 40+2;" 2>/dev/null | tr -d '\r')"
+  echo "sqlite(mingw) arg query: $mres"
+  [ "$mres" = "42" ] || ok=0
+else
+  echo "SKIP sqlite3 (mingw) (not present)"
+fi
+
 if [ "$ok" -eq 1 ]; then
   echo "L2_APPS_PASS"
 else

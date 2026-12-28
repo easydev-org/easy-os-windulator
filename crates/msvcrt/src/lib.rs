@@ -191,6 +191,14 @@ extern "win64" fn crt_free(p: *mut u8) {
 }
 extern "win64" fn crt_aligned_malloc(n: SIZE_T, _align: SIZE_T) -> *mut u8 { crt_malloc(n) }
 extern "win64" fn crt_aligned_free(p: *mut u8) { crt_free(p) }
+extern "win64" fn crt_msize(p: *mut u8) -> SIZE_T {
+    if p.is_null() { return 0; }
+    unsafe { let h = p.sub(16); core::ptr::read_unaligned(h.add(8) as *const u64) as SIZE_T }
+}
+extern "win64" fn crt_expand(_p: *mut u8, _n: SIZE_T) -> *mut u8 { core::ptr::null_mut() }
+extern "win64" fn crt_recalloc(p: *mut u8, n: SIZE_T) -> *mut u8 { crt_realloc(p, n) }
+extern "win64" fn crt_aligned_realloc(p: *mut u8, n: SIZE_T, _align: SIZE_T) -> *mut u8 { crt_realloc(p, n) }
+extern "win64" fn crt_aligned_msize(p: *mut u8, _align: SIZE_T, _off: SIZE_T) -> SIZE_T { crt_msize(p) }
 
 // ---- string / memory --------------------------------------------------------
 
@@ -3548,6 +3556,11 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("free", crt_free as usize),
         ("_aligned_malloc", crt_aligned_malloc as usize),
         ("_aligned_free", crt_aligned_free as usize),
+        ("_msize", crt_msize as usize),
+        ("_expand", crt_expand as usize),
+        ("_recalloc", crt_recalloc as usize),
+        ("_aligned_realloc", crt_aligned_realloc as usize),
+        ("_aligned_msize", crt_aligned_msize as usize),
         // strings/mem
         ("memcpy", crt_memcpy as usize),
         ("memmove", crt_memmove as usize),

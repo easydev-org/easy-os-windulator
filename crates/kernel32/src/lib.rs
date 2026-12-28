@@ -198,7 +198,7 @@ extern "win64" fn k32_heap_size(_heap: HANDLE, _flags: DWORD, mem: LPVOID) -> SI
 }
 
 extern "win64" fn k32_get_command_line_a() -> LPSTR {
-    let s = std::env::args().skip(1).collect::<Vec<_>>().join(" ") + "\0";
+    let s = win_cmdline_args() + "\0";
     let b = s.into_bytes();
     let p = b.as_ptr() as LPSTR;
     std::mem::forget(b);
@@ -2165,6 +2165,10 @@ extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmg
 extern "win64" fn k32_free_library_when_callback_returns(_m: *mut c_void, _r: u32) {}
 extern "win64" fn k32_disable_thread_library_calls(_h: HMODULE) -> BOOL { TRUE }
 extern "win64" fn k32_query_depth_slist(_h: *mut c_void) -> u16 { 0 }
+extern "win64" fn k32_app_policy_get_process_termination_method(_token: HANDLE, out: *mut u32) -> i32 {
+    if !out.is_null() { unsafe { *out = 0; } } // AppPolicyProcessTerminationMethod_ExitProcess
+    0
+}
 extern "win64" fn k32_set_default_dll_directories(_flags: u32) -> BOOL { TRUE }
 extern "win64" fn k32_add_dll_directory(_path: LPCWSTR) -> HANDLE { 0x1234_0001 as HANDLE }
 extern "win64" fn k32_remove_dll_directory(_h: HANDLE) -> BOOL { TRUE }
@@ -2252,8 +2256,29 @@ extern "win64" fn k32_set_environment_variable_a(name: LPCSTR, val: LPCSTR) -> B
     set_last_error(0);
     TRUE
 }
+fn win_cmdline_args() -> String {
+    // Reconstruct a Windows-style command line from argv[1..].  Arguments with
+    // spaces or quotes are double-quoted with embedded quotes doubled, so a
+    // C runtime that re-parses GetCommandLineW sees the original argv.
+    let mut out = Vec::new();
+    for a in std::env::args().skip(1) {
+        let needq = a.is_empty() || a.contains(' ') || a.contains('\t') || a.contains('"');
+        if needq {
+            let mut q = String::from("\"");
+            for ch in a.chars() {
+                if ch == '"' { q.push('"'); }
+                q.push(ch);
+            }
+            q.push('"');
+            out.push(q);
+        } else {
+            out.push(a);
+        }
+    }
+    out.join(" ")
+}
 extern "win64" fn k32_get_command_line_w() -> LPWSTR {
-    let s = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    let s = win_cmdline_args();
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
     let p = v.as_mut_ptr();
@@ -3474,6 +3499,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("FreeLibraryWhenCallbackReturns", k32_free_library_when_callback_returns as usize),
         ("DisableThreadLibraryCalls", k32_disable_thread_library_calls as usize),
         ("SetDefaultDllDirectories", k32_set_default_dll_directories as usize),
+        ("AppPolicyGetProcessTerminationMethod", k32_app_policy_get_process_termination_method as usize),
         ("AddDllDirectory", k32_add_dll_directory as usize),
         ("RemoveDllDirectory", k32_remove_dll_directory as usize),
         ("QueryDepthSList", k32_query_depth_slist as usize),
