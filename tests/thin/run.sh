@@ -228,4 +228,51 @@ tcout="$("$RT" "$OUT/tc.exe" 2>/dev/null || true)"
 echo "--- tc"; echo "$tcout"
 echo "$tcout" | grep -q '^susp=1 gtc=1 rip=140' || ok=0
 echo "$tcout" | grep -q '^stc=1 did=1 wait=0' || ok=0
+
+# ---- layout/ABI contract: struct sizes/offsets + RtlCaptureContext/lookup ----
+cat > "$OUT/layout.c" <<'C'
+#include <stdio.h>
+#include <stddef.h>
+#include <string.h>
+#include <windows.h>
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("context size=%zu rip=%zu rsp=%zu mx=%zu flags=%zu\n",
+           sizeof(CONTEXT), offsetof(CONTEXT, Rip), offsetof(CONTEXT, Rsp),
+           offsetof(CONTEXT, MxCsr), offsetof(CONTEXT, ContextFlags));
+    printf("mbi size=%zu base=%zu alloc=%zu reg=%zu state=%zu prot=%zu\n",
+           sizeof(MEMORY_BASIC_INFORMATION), offsetof(MEMORY_BASIC_INFORMATION, BaseAddress),
+           offsetof(MEMORY_BASIC_INFORMATION, AllocationBase),
+           offsetof(MEMORY_BASIC_INFORMATION, RegionSize),
+           offsetof(MEMORY_BASIC_INFORMATION, State),
+           offsetof(MEMORY_BASIC_INFORMATION, Protect));
+    printf("exc size=%zu code=%zu addr=%zu np=%zu info=%zu\n",
+           sizeof(EXCEPTION_RECORD), offsetof(EXCEPTION_RECORD, ExceptionCode),
+           offsetof(EXCEPTION_RECORD, ExceptionAddress),
+           offsetof(EXCEPTION_RECORD, NumberParameters),
+           offsetof(EXCEPTION_RECORD, ExceptionInformation));
+    printf("rf size=%zu begin=%zu end=%zu unwind=%zu\n",
+           sizeof(RUNTIME_FUNCTION), offsetof(RUNTIME_FUNCTION, BeginAddress),
+           offsetof(RUNTIME_FUNCTION, EndAddress), offsetof(RUNTIME_FUNCTION, UnwindData));
+    CONTEXT c;
+    memset(&c, 0, sizeof c);
+    RtlCaptureContext(&c);
+    HMODULE me = GetModuleHandleW(NULL);
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+    printf("cap flagsok=%d ripin=%d rspin=%d lookup=%d basematch=%d\n",
+           (c.ContextFlags & CONTEXT_FULL) == CONTEXT_FULL,
+           c.Rip >= (DWORD64)(uintptr_t)me && c.Rip < (DWORD64)(uintptr_t)me + 0x100000,
+           c.Rsp != 0, rf != NULL, base == (DWORD64)(uintptr_t)me);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/layout.c" -o "$OUT/layout.exe"
+lay="$("$RT" "$OUT/layout.exe" 2>/dev/null || true)"
+echo "--- layout"; echo "$lay"
+echo "$lay" | grep -q '^context size=1232 rip=248 rsp=152 mx=52 flags=48$' || ok=0
+echo "$lay" | grep -q '^mbi size=48 base=0 alloc=8 reg=24 state=32 prot=36$' || ok=0
+echo "$lay" | grep -q '^exc size=152 code=0 addr=16 np=24 info=32$' || ok=0
+echo "$lay" | grep -q '^rf size=12 begin=0 end=4 unwind=8$' || ok=0
+echo "$lay" | grep -q '^cap flagsok=1 ripin=1 rspin=1 lookup=1 basematch=1$' || ok=0
 if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi

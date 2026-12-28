@@ -170,7 +170,7 @@ Mach-O + libSystem + ObjC-runtime vertical slice is the **ntdll layer +
 SEH/unwind + thread-context + virtual-memory primitives**; everything above
 (kernel32, UCRT, user32, .NET) must be a thin wrapper over those contracts.
 
-### M15 — Thin-ABI contract suite (ntdll-level primitives)
+### M15 — Thin-ABI contract suite (ntdll-level primitives) — DONE (host)
 1. **PT-ABI-0 deterministic smoke suite** (`tests/thin/`): small Win64 PE
    probes compiled against the real SDK headers, each printing a fixed token
    and ending in `*_PASS`.  Run in seconds; every thin primitive has a gate.
@@ -206,7 +206,7 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
    - Suspend/resume storm (1000+ iterations, several threads): no lost wakeup,
      no stale context.
 
-### M16 — ntdll as the root ABI, kernel32 as thin wrappers
+### M16 — ntdll as the root ABI, kernel32 as thin wrappers — IN PROGRESS (VM done, SEH raise done)
 - Move the single VM state machine into `crates/win32/src/ntdll.rs`
   (`nt_allocate`, `nt_free`, `nt_protect`, `nt_query`) and make
   `kernel32!VirtualAlloc/Free/Protect/Query` argument/error-code wrappers.
@@ -224,6 +224,22 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
 - Extend `tools/abi/symbol_gate.py` with signature/layout checks generated
   from Win32 metadata (x64 struct sizes/offsets, calling convention arity).
 - Generate `.def`/headers/API-set map from the export tables.
+
+### M15 evidence (2026-12-28)
+- `tests/thin/run.sh` → `PHASE_M15_THIN_ABI_PASS`: VM state machine
+  (RESERVE/COMMIT/re-commit preserves data/PROTECT old value/transaction/
+  DECOMMIT zero on re-commit/RELEASE/MEM_RESET/SZ comparison), ntdll VM entry
+  points (`NtAllocateVirtualMemory/NtProtectVirtualMemory/NtQueryVirtualMemory/
+  NtFreeVirtualMemory`), RtlVirtualUnwind stack walk (5 frames), thread
+  suspend/GetThreadContext/SetThreadContext redirect+RtlRestoreContext,
+  CONTEXT/MEMORY_BASIC_INFORMATION/EXCEPTION_RECORD/RUNTIME_FUNCTION layout
+  and RtlCaptureContext/RtlLookupFunctionEntry.
+- `ntdll.rs` now holds the single VM state machine
+  (`nt_allocate/nt_free/nt_protect/nt_query`) used by kernel32 wrappers;
+  `ntdll` exports `NtQueryVirtualMemory`, `NtRaiseException`, `RtlRaiseException`.
+- `tests/run_all.sh`: 23 passed, 3 skipped, 0 failed (with thin suite);
+  `tests/dotnet/run.sh` 10-run sample: 8 pass / 2 fail (the known M14
+  intermittent GC issue, unrelated to VM changes).
 
 ## Milestone status (host / base-linux)
 
