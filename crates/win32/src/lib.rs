@@ -2714,6 +2714,29 @@ fn table(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
 
+static DPI_AWARE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+extern "win64" fn shcore_set_process_dpi_awareness(v: i32) -> i32 {
+    let _ = v;
+    DPI_AWARE.store(v, std::sync::atomic::Ordering::Relaxed);
+    0 // S_OK
+}
+extern "win64" fn shcore_get_process_dpi_awareness(_h: *mut c_void, out: *mut i32) -> i32 {
+    if out.is_null() { return 0x80070057u32 as i32; }
+    unsafe { *out = DPI_AWARE.load(std::sync::atomic::Ordering::Relaxed); }
+    0
+}
+extern "win64" fn shcore_get_scale_factor_for_monitor(_h: *mut c_void, out: *mut i32) -> i32 {
+    if out.is_null() { return 0x80070057u32 as i32; }
+    unsafe { *out = 100; } // 100%
+    0 // S_OK
+}
+extern "win64" fn shcore_get_dpi_for_monitor(_h: *mut c_void, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32 {
+    let _ = dpi_type;
+    if dpi_x.is_null() || dpi_y.is_null() { return 0x80070057u32 as i32; }
+    unsafe { *dpi_x = 96; *dpi_y = 96; }
+    0
+}
+
 pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     let mut dlls = HashMap::new();
     dlls.insert("ws2_32.dll".into(), table(vec![
@@ -2861,7 +2884,15 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         dlls.insert("version.dll".into(), ver);
     }
     dlls.insert("winhttp.dll".into(), winhttp::table());
-    dlls.insert("shcore.dll".into(), table(vec![]));
+    // shcore.dll: DPI / scale helpers (headless defaults: 96 DPI, scale 100%).
+    let mut shcore = table(vec![
+        ("SetProcessDpiAwareness", shcore_set_process_dpi_awareness as usize),
+        ("GetProcessDpiAwareness", shcore_get_process_dpi_awareness as usize),
+        ("GetScaleFactorForMonitor", shcore_get_scale_factor_for_monitor as usize),
+        ("GetDpiForMonitor", shcore_get_dpi_for_monitor as usize),
+    ]);
+    let _ = &mut shcore;
+    dlls.insert("shcore.dll".into(), shcore);
     let mut ole = table(vec![
         ("SysAllocString", ole_sys_alloc_string as usize),
         ("SysAllocStringLen", ole_sys_alloc_string_len as usize),

@@ -134,6 +134,21 @@ def collect_source_imports():
     return imports, errors
 
 
+def collect_dotnet_imports():
+    """CoreCLR host contract: import tables of the .NET 8 runtime DLLs."""
+    imports = defaultdict(set)
+    paths = [
+        "/tmp/dnapp/out/coreclr.dll",
+        "/tmp/dnapp/out/hostfxr.dll",
+        "/tmp/dnapp/out/hostpolicy.dll",
+    ]
+    for p in paths:
+        if os.path.isfile(p):
+            for dll, syms in pe_imports(p).items():
+                imports[map_dll(dll)].update(syms)
+    return imports
+
+
 def collect_l2_imports():
     imports = defaultdict(set)
     l2 = [p for p in os.environ.get("WINDULATOR_L2_BINARIES", "").split(os.pathsep)
@@ -174,8 +189,16 @@ def main():
     args = ap.parse_args()
 
     exports = load_exports()
+    api_set_gaps = []
+    r_map = run([RT, "--api-set-map"])
+    if r_map.returncode == 0:
+        for line in r_map.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and not exports.get(parts[1].lower()):
+                api_set_gaps.append(f"{parts[0]} -> {parts[1]} (no exports)")
     imports, probe_errors = collect_source_imports()
     l2 = collect_l2_imports()
+    dn = collect_dotnet_imports()
 
     baseline = json.load(open(BASELINE)) if os.path.isfile(BASELINE) else {}
     required = json.load(open(REQUIRED)) if os.path.isfile(REQUIRED) else {}
@@ -183,6 +206,7 @@ def main():
 
     win_gaps, rt_gaps = split_gaps(imports, exports)
     l2_gaps, l2_rt_gaps = split_gaps(l2, exports)
+    dn_gaps, dn_rt_gaps = split_gaps(dn, exports)
     new_gaps = {}
     for dll, syms in win_gaps.items():
         extra = [s for s in syms if s not in old.get(dll, set())]
@@ -200,6 +224,7 @@ def main():
 
     sdk_total, sdk_cov = counts(imports, win_gaps)
     l2_total, l2_cov = counts(l2, l2_gaps)
+    dn_total, dn_cov = counts(dn, dn_gaps)
 
     summary = {
         "sdk_probe_imports": sdk_total,
@@ -211,13 +236,19 @@ def main():
         "runtime_gaps": rt_gaps,
         "new_gaps": new_gaps,
         "l2_gaps": l2_gaps,
+        "dotnet_imports": dn_total,
+        "dotnet_covered": dn_cov,
         "missing_required": missing_required,
     }
+    # API-set map gate: every contract prefix the runtime advertises must map
+    # to a DLL that actually has exports (no dead contract).
     if args.json:
+        summary["api_set_gaps"] = api_set_gaps
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
         print(f"symbol gate: SDK probes {sdk_cov}/{sdk_total} covered, "
-              f"L2 binary imports {l2_cov}/{l2_total} covered")
+              f"L2 binary imports {l2_cov}/{l2_total} covered, "
+              f".NET host imports {dn_cov}/{dn_total} covered")
         for e in probe_errors:
             print(f"  PROBE ERROR: {e}")
         for dll, syms in sorted(win_gaps.items()):
@@ -226,11 +257,18 @@ def main():
             print(f"  gap [{tag}] {dll}: {len(syms)}{extra}")
         for dll, syms in sorted(l2_gaps.items()):
             print(f"  L2 GAP {dll}: {len(syms)}: {' '.join(syms[:8])}")
+        for dll, syms in sorted(dn_gaps.items()):
+            print(f"  DOTNET GAP {dll}: {len(syms)}: {' '.join(syms[:8])}")
         for dll, syms in sorted(rt_gaps.items()):
             print(f"  runtime-only {dll}: {len(syms)}")
         for m in missing_required:
             print(f"  MISSING REQUIRED: {m}")
+        for m in api_set_gaps:
+            print(f"  API-SET GAP: {m}")
 
+    gate_failed = bool(missing_required or api_set_gaps or probe_errors) or bool(new_gaps) or bool(l2_gaps) or bool(dn_gaps)
+    if gate_failed and not args.update_baseline:
+        sys.exit(1)
     if args.update_baseline:
         json.dump({"win32": win_gaps, "l2": l2_gaps}, open(BASELINE, "w"),
                   indent=2, sort_keys=True)

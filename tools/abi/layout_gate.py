@@ -32,6 +32,17 @@ def main():
             "OVERLAPPED 32 0 24",
             "CRITICAL_SECTION 40",
             "SECURITY_ATTRIBUTES 24 8 16",
+            "PROCESSOR_NUMBER 4 0 2",
+            "GROUP_AFFINITY 16 0 8",
+            "SLPI 32 0 8",
+            "SLPIEX 80 0 4",
+            "GROUP_REL 72 0 24",
+            "SYSTEM_INFO_FIELDS 0 4 24 32 40",
+            "STARTUPINFO 104 80",
+            "PROCESS_INFORMATION 24 0 16",
+            "UNICODE_STRING 16 8 0",
+            "SYSTEMTIME 16 0 14",
+            "SYNC_SIZES 8 8 8",
         }
         got = set(out.splitlines())
         missing = sorted(expected - got)
