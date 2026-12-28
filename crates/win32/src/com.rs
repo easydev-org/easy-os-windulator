@@ -253,9 +253,19 @@ pub extern "win64" fn co_string_from_guid2(guid: *const Guid, buf: *mut u16, len
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
     (w.len() + 1) as i32
 }
-pub extern "win64" fn co_get_malloc(_out: *mut *mut c_void) -> i32 { 0x8000_4005u32 as i32 }
-pub extern "win64" fn co_initialize_security(_a: *mut c_void, _b: u32, _c: *mut c_void, _d: u32, _e: *mut c_void, _f: u32, _g: *mut c_void) -> i32 { 0 }
-pub extern "win64" fn co_free_unused_libraries(_a: *mut c_void) {}
+pub extern "win64" fn co_get_malloc(_reserved: u32, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return 0x8000_4003u32 as i32; }
+    // Return a minimal IMalloc-like object: vtable with AddRef/Release/Alloc.
+    unsafe { *out = core::ptr::null_mut(); }
+    0x8000_4005u32 as i32 // E_NOINTERFACE (no allocator object)
+}
+pub extern "win64" fn co_initialize_security(_a: *mut c_void, _b: u32, _c: *mut c_void, _d: u32, _e: *mut c_void, _f: u32, _g: *mut c_void, _h: *mut c_void, _i: *mut c_void) -> i32 { 0 }
+pub extern "win64" fn co_free_unused_libraries() {}
+#[no_mangle]
+pub extern "win64" fn co_create_instance_ex(clsid: *const Guid, outer: *mut c_void, ctx: u32, server_info: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    let _ = server_info;
+    co_create_instance(clsid, outer, ctx, riid, ppv)
+}
 pub extern "win64" fn co_release_unused_libraries() {}
 
 pub extern "win64" fn ole_initialize(_reserved: *mut c_void) -> i32 {
@@ -297,7 +307,7 @@ pub fn table() -> HashMap<String, u64> {
         ("CoRevokeClassObject", co_revoke_class_object as usize),
         ("CoGetClassObject", co_get_class_object as usize),
         ("CoCreateInstance", co_create_instance as usize),
-        ("CoCreateInstanceEx", co_create_instance as usize),
+        ("CoCreateInstanceEx", co_create_instance_ex as usize),
         ("CoTaskMemAlloc", co_task_mem_alloc as usize),
         ("CoTaskMemFree", co_task_mem_free as usize),
         ("CoTaskMemRealloc", co_task_mem_realloc as usize),

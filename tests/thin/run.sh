@@ -628,4 +628,95 @@ t2="$("$RT" "$OUT/thr2.exe" 2>/dev/null || true)"
 echo "--- thr2"; echo "$t2"
 echo "$t2" | grep -q '^thr exit ok=1 code=42$' || ok=0
 
+
+# ---- Win32 metadata arity/behavior contract probes -------------------------
+cat > "$OUT/sig.c" <<'C'
+#include <stdio.h>
+#include <windows.h>
+#include <string.h>
+
+static BOOL WINAPI init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    *ctx = (PVOID)((uintptr_t)param + 1);
+    return TRUE;
+}
+static LONG init_calls = 0;
+static BOOL WINAPI init_cb2(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param;
+    InterlockedIncrement(&init_calls);
+    *ctx = (PVOID)(uintptr_t)0x1234;
+    return TRUE;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    // CompareStringEx has 9 params; Win32 returns CSTR_* constants (1/2/3).
+    int c1 = CompareStringEx(L"en-US", 0, L"abc", 3, L"abd", 3, NULL, NULL, 0);
+    int c2 = CompareStringEx(L"en-US", 0, L"abc", 3, L"abc", 3, NULL, NULL, 0);
+    // CompareStringW 6 params, same CSTR_* values.
+    int cw = CompareStringW(LOCALE_INVARIANT, 0, L"b", 1, L"a", 1);
+    // LCMapStringEx 9 params vs LCMapStringW 6 params.
+    WCHAR out[16] = {0};
+    int lx = LCMapStringEx(L"en-US", LCMAP_UPPERCASE, L"abc", 3, out, 16, NULL, NULL, 0);
+    WCHAR out2[16] = {0};
+    int lw = LCMapStringW(LOCALE_INVARIANT, LCMAP_LOWERCASE, L"ABC", 3, out2, 16);
+    // GetStringTypeW 4 params (crashed when the wrapper read two extra args).
+    WORD ct[4] = {0};
+    BOOL gs = GetStringTypeW(CT_CTYPE1, L"aZ1 ", 4, ct);
+    printf("cmp %d %d %d lcmap %d %ls %d %ls gst %d low=%d up=%d digit=%d\n",
+        c1, c2, cw, lx, out, lw, out2, gs, (ct[0] & 2) != 0, (ct[1] & 1) != 0, (ct[2] & 4) != 0);
+    // InitOnceBeginInitialize/ExecuteOnce (4 params each) and context round-trip.
+    INIT_ONCE io = INIT_ONCE_STATIC_INIT;
+    BOOL pending = 0; PVOID ctx = NULL;
+    BOOL b1 = InitOnceBeginInitialize(&io, 0, &pending, &ctx);
+    BOOL b2 = InitOnceComplete(&io, 0, (PVOID)(uintptr_t)0x77);
+    BOOL b3 = InitOnceBeginInitialize(&io, INIT_ONCE_CHECK_ONLY, &pending, &ctx);
+    INIT_ONCE io2 = INIT_ONCE_STATIC_INIT;
+    PVOID ctx2 = NULL;
+    BOOL e1 = InitOnceExecuteOnce(&io2, init_cb2, (PVOID)0, &ctx2);
+    BOOL e2 = InitOnceExecuteOnce(&io2, init_cb2, (PVOID)0, &ctx2);
+    printf("initonce %d %d %d %d ctx=%llx %d %d calls=%ld\n",
+        b1, b2 == TRUE, b3, pending == 0, (unsigned long long)(uintptr_t)ctx,
+        e1, e2, (long)init_calls);
+    // FindFirstFileExW has 6 params.
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(L"Z:\\no_such_file_xyz", FindExInfoBasic, &fd,
+        FindExSearchNameMatch, NULL, 0);
+    printf("ffex missing=%d\n", h == INVALID_HANDLE_VALUE);
+    // GetConsoleScreenBufferInfoEx has 2 params and fills cbSize/dwSize.
+    CONSOLE_SCREEN_BUFFER_INFOEX cbi; memset(&cbi, 0, sizeof cbi);
+    cbi.cbSize = sizeof cbi;
+    BOOL gc = GetConsoleScreenBufferInfoEx(GetStdHandle(STD_OUTPUT_HANDLE), &cbi);
+    printf("cbi %d size=%lu %ux%u\n", gc, (unsigned long)cbi.cbSize,
+        cbi.dwSize.X, cbi.dwSize.Y);
+    // GetLogicalProcessorInformationEx: 3 params; group record consistent with
+    // GetSystemInfo's processor count and affinity mask.
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    DWORD len = 0;
+    BOOL q = GetLogicalProcessorInformationEx(RelationGroup, NULL, &len);
+    BYTE buf[128]; DWORD blen = sizeof buf;
+    BOOL g = GetLogicalProcessorInformationEx(RelationGroup,
+        (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &blen);
+    PGROUP_RELATIONSHIP gr = (PGROUP_RELATIONSHIP)(buf + 8);
+    printf("lpie %d %lu %d %lu %u %d\n", q, (unsigned long)GetLastError(), g,
+        (unsigned long)((PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf)->Size,
+        gr->GroupInfo[0].ActiveProcessorCount,
+        gr->GroupInfo[0].ActiveProcessorMask == (KAFFINITY)si.dwActiveProcessorMask);
+    // SetThreadStackGuarantee takes a single PULONG.
+    ULONG sg = 0;
+    BOOL sts = SetThreadStackGuarantee(&sg);
+    printf("stack %d %lu\n", sts, (unsigned long)sg);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/sig.c" -o "$OUT/sig.exe"
+sg="$( "$RT" "$OUT/sig.exe" 2>/dev/null || true )"
+echo "--- sig"; echo "$sg"
+echo "$sg" | grep -q '^cmp 1 2 3 lcmap 3 ABC 3 abc gst 1 low=1 up=1 digit=1$' || ok=0
+echo "$sg" | grep -q '^initonce 1 1 1 1 ctx=77 1 1 calls=1$' || ok=0
+echo "$sg" | grep -q '^ffex missing=1$' || ok=0
+echo "$sg" | grep -q '^cbi 1 size=104 120x30$' || ok=0
+echo "$sg" | grep -q '^lpie 0 122 1 80 [1-9][0-9]* 1$' || ok=0
+echo "$sg" | grep -q '^stack 1 1048576$' || ok=0
+
 if [ "$ok" -eq 1 ]; then echo "PHASE_M15_THIN_ABI_PASS"; else echo "PHASE_M15_THIN_ABI_FAIL"; exit 1; fi

@@ -1523,6 +1523,23 @@ fn tls_map() -> &'static Mutex<HashMap<std::thread::ThreadId, Vec<u64>>> {
 }
 
 #[no_mangle]
+pub extern "win64" fn crt_fls_alloc(_cb: usize) -> DWORD { crt_tls_alloc() }
+#[no_mangle]
+pub unsafe extern "win64" fn crt_rtl_raise_exception(record: *mut c_void) -> ! {
+    // RtlRaiseException(ExceptionRecord*) - raise using the record's
+    // code/flags/parameters at the caller site.
+    if record.is_null() {
+        crt_raise_exception(0xC000_000D, 0, 0, core::ptr::null());
+    }
+    let er = record as *const ExceptionRecord;
+    let code = (*er).code;
+    let flags = (*er).flags;
+    let nargs = (*er).num_params.min(15);
+    let mut local = [0u64; 15];
+    for i in 0..nargs as usize { local[i] = (*er).info[i]; }
+    crt_raise_exception(code, flags, nargs, local.as_ptr());
+}
+#[no_mangle]
 pub extern "win64" fn crt_tls_alloc() -> DWORD {
     TLS_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
@@ -2183,12 +2200,12 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("RtlAddVectoredExceptionHandler", crt_rtl_add_vectored_exception_handler as usize),
         ("RtlRemoveVectoredExceptionHandler", crt_rtl_remove_vectored_exception_handler as usize),
         ("RaiseException", crt_raise_exception as usize),
-        ("RtlRaiseException", crt_raise_exception as usize),
+        ("RtlRaiseException", crt_rtl_raise_exception as usize),
         ("TlsAlloc", crt_tls_alloc as usize),
         ("TlsGetValue", crt_tls_get_value as usize),
         ("TlsSetValue", crt_tls_set_value as usize),
         ("TlsFree", crt_tls_free as usize),
-        ("FlsAlloc", crt_tls_alloc as usize),
+        ("FlsAlloc", crt_fls_alloc as usize),
         ("FlsGetValue", crt_tls_get_value as usize),
         ("FlsSetValue", crt_tls_set_value as usize),
         ("FlsFree", crt_tls_free as usize),

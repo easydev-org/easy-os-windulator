@@ -965,7 +965,7 @@ extern "win64" fn u32_get_sub_menu(menu: u64, pos: i32) -> u64 {
     k().lock().unwrap().menu_items.get(&menu).and_then(|v| v.get(pos.max(0) as usize)).map(|m| m.submenu).unwrap_or(0)
 }
 extern "win64" fn u32_track_popup_menu_ex(menu: u64, flags: u32, x: i32, y: i32, hwnd: HWND, rc: *const c_void) -> i32 {
-    u32_track_popup_menu(menu, flags, x, y, hwnd, rc)
+    u32_track_popup_menu(menu, flags, x, y, hwnd, rc, core::ptr::null_mut())
 }
 extern "win64" fn u32_call_window_proc_w(prev: u64, hwnd: HWND, msg: u32, wparam: u64, lparam: i64) -> i64 {
     if prev == 0 { return def_window_proc_inner(hwnd as u64, msg, wparam, lparam); }
@@ -1229,7 +1229,7 @@ extern "win64" fn u32_remove_menu(menu: u64, item: u32, flags: u32) -> i32 {
 }
 extern "win64" fn u32_delete_menu(menu: u64, item: u32, flags: u32) -> i32 { u32_remove_menu(menu, item, flags) }
 extern "win64" fn u32_draw_menu_bar(_hwnd: HWND) -> i32 { 1 }
-extern "win64" fn u32_track_popup_menu(_menu: u64, _flags: u32, _x: i32, _y: i32, _hwnd: HWND, _rc: *const c_void) -> i32 { 0 }
+extern "win64" fn u32_track_popup_menu(_menu: u64, _flags: u32, _x: i32, _y: i32, _hwnd: HWND, _rc: *const c_void, _reserved: *mut c_void) -> i32 { 0 }
 extern "win64" fn u32_get_parent(hwnd: HWND) -> HWND {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.parent as HWND).unwrap_or(core::ptr::null_mut())
 }
@@ -1498,7 +1498,10 @@ extern "win64" fn u32_load_image_a(inst: u64, name: *const u8, typ: u32, cx: i32
 extern "win64" fn u32_draw_text_w(_dc: HDC, _text: *const u16, _len: i32, _rc: *mut i32, _flags: u32) -> i32 { 0 }
 extern "win64" fn u32_get_dlg_item_text_a(_dlg: HWND, _id: i64, _buf: *mut u8, _max: i32) -> i32 { 0 }
 extern "win64" fn u32_post_thread_message(_tid: u32, _msg: u32, _w: u64, _l: i64) -> i32 { 1 }
-extern "win64" fn u32_send_message_timeout_w(_hwnd: HWND, _msg: u32, _w: u64, _l: i64, _flags: u32, _timeout: u32) -> i64 { 0 }
+extern "win64" fn u32_send_message_timeout_w(_hwnd: HWND, _msg: u32, _w: u64, _l: i64, _flags: u32, _timeout: u32, result: *mut usize) -> i64 {
+    if !result.is_null() { unsafe { *result = 0; } }
+    0
+}
 extern "win64" fn u32_is_iconic(hwnd: HWND) -> i32 {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| if w.visible { 0 } else { 1 }).unwrap_or(0)
 }
@@ -1707,7 +1710,7 @@ extern "win64" fn gdi_bit_blt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC
     flush_dc_bitmap(&mut g, dst as u64);
     1
 }
-extern "win64" fn gdi_stretch_blt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, sw: i32, sh: i32, _rop: u32, _mode: u32) -> i32 {
+extern "win64" fn gdi_stretch_blt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, sw: i32, sh: i32, _rop: u32) -> i32 {
     let mut g = k().lock().unwrap();
     let sp = match g.dcs.get(&(src as u64)) { Some(d) => (d.w, d.h, d.px.clone()), None => return 0 };
     if let Some(d) = g.dcs.get_mut(&(dst as u64)) {
@@ -1839,7 +1842,15 @@ extern "win64" fn gdi_create_bitmap(w: i32, h: i32, _planes: u32, _bpp: u32, bit
     g.bitmaps.insert(hb, Bitmap { w, h, px, dib: None, top_down: true });
     hb
 }
-extern "win64" fn gdi_move_to_ex(dc: HDC, x: i32, y: i32) -> u32 { let mut g = k().lock().unwrap(); if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.cursor_x; d.cursor_x = x; d.cursor_y = y; o as u32 } else { 0 } }
+extern "win64" fn gdi_move_to_ex(dc: HDC, x: i32, y: i32, prev: *mut u32) -> u32 {
+    let mut g = k().lock().unwrap();
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) {
+        let ox = d.cursor_x; let oy = d.cursor_y;
+        d.cursor_x = x; d.cursor_y = y;
+        if !prev.is_null() { unsafe { *(prev as *mut i32) = ox; *(prev as *mut i32).add(1) = oy; } }
+        1
+    } else { 0 }
+}
 extern "win64" fn gdi_line_to(dc: HDC, x: i32, y: i32) -> i32 { let mut g = k().lock().unwrap(); let (cx, cy, pen) = match g.dcs.get(&(dc as u64)) { Some(d) => (d.cursor_x, d.cursor_y, d.sel_pen), None => return 0 }; let col = g.gdi.get(&pen).map(|o| o.color).unwrap_or(0); if let Some(d) = g.dcs.get_mut(&(dc as u64)) { line(d, cx, cy, x, y, col); d.cursor_x = x; d.cursor_y = y; } flush_dc_bitmap(&mut g, dc as u64); 1 }
 extern "win64" fn gdi_ellipse(dc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32 {
     let mut g = k().lock().unwrap();
@@ -1925,7 +1936,7 @@ fn comdlg_fill(ofn: *mut u8, save: bool) -> i32 {
 }
 extern "win64" fn comdlg_get_open_file_name_w(ofn: *mut u8) -> i32 { comdlg_fill(ofn, false) }
 extern "win64" fn comdlg_get_save_file_name_w(ofn: *mut u8) -> i32 { comdlg_fill(ofn, true) }
-extern "win64" fn comdlg_commdlg_extended_error(_ofn: *mut u8) -> u32 { 0 }
+extern "win64" fn comdlg_commdlg_extended_error() -> u32 { 0 }
 
 // ---- exposed symbol table --------------------------------------------------
 

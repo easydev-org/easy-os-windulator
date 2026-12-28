@@ -875,7 +875,10 @@ pub extern "win64" fn shell_get_path_from_id_list_w(pidl: *const c_void, path: *
     unsafe { core::ptr::copy_nonoverlapping(p, path, n); *path.add(n) = 0; }
     1
 }
-pub extern "win64" fn shell_extract_icon_w(_file: *const u16, _index: i32) -> usize { 0 }
+pub extern "win64" fn shell_extract_icon_w(_file: *const u16, _index: i32, _large: *mut u16) -> usize {
+    if !_large.is_null() { unsafe { *_large = 0; } }
+    0
+}
 /// SHFILEINFOW x64: hIcon@0, iIcon@8, dwAttributes@12, szDisplayName@16[260],
 /// szTypeName@536[80].  Returns nonzero on success; fills attributes/name.
 pub extern "win64" fn shell_get_file_info_w(path: *const u16, flags: u32, info: *mut u8, cb: u32, _flags2: u32) -> usize {

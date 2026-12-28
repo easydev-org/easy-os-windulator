@@ -243,8 +243,28 @@ SEH/unwind + thread-context + virtual-memory primitives**; everything above
 - [x] L2 corpus restored (curl 8.24.0, trurl 0.16.2, jq 1.8.2, BusyBox 1.39,
   ripgrep 14.1.1, 7-Zip 24.09): L2 imports 684/684 covered by the symbol gate,
   `tests/l2/run.sh` passes all apps' functional checks.
-- [ ] Signature/arity checks from Win32 metadata for the full export table
-  (beyond the layout probe).
+- [x] Signature/arity checks from Win32 metadata for the full export table:
+  `tools/abi/gen_win32_arity.py` parses `monodis --method` of the official
+  `Microsoft.Windows.SDK.Win32Metadata` 71.0.60-preview package
+  (`Windows.Win32.winmd`) and snapshots the arity of every exported API into
+  `tools/abi/win32_arity.json` (926 exported names / 934 API bindings).
+  `symbol_gate.py` parses the Rust `extern "win64" fn` parameter lists and
+  export tables (including module-qualified bindings and `global_asm!`
+  trampolines) and fails on any wrapper whose parameter count disagrees with
+  the metadata: `ARITY MISMATCH: <Api> -> <fn> has [...] params, metadata
+  arity [...]`.  85 mismatches were found and all fixed (split shared
+  wrappers CompareStringW/Ex, LCMapStringW/Ex, GetStringTypeW/ExW, RtlRaiseException
+  vs RaiseException, CreateWaitableTimerW/ExW, FindFirstFileExA/W, per-arity
+  COM/LDAP/event/Cert/BCrypt/SCM/COM-dialog/GDI/WinHTTP/Winsock stubs, plus
+  InitOnceBeginInitialize/Complete/ExecuteOnce context semantics,
+  GetConsoleScreenBufferInfoEx, SetThreadStackGuarantee, etc.).  The gate also
+  validates the runtime `--api-set-map` entries against the gate's alias table
+  in both directions and that every target DLL has exports.  Negative test:
+  injecting a wrong `GetStringTypeW` arity fails the gate.  Thin suite adds a
+  `sig` probe exercising the previously-crashing and split signatures
+  (`GetStringTypeW` 4 args, CompareStringEx/LCMapStringEx 9 args,
+  InitOnce* 4 args + context, FindFirstFileExW 6, GetConsoleScreenBufferInfoEx
+  2, GetLogicalProcessorInformationEx 3, SetThreadStackGuarantee 1).
 
 ### P0/P2 ABI behavior work (2026-12-28)
 - CPU topology: host processor count from online CPU count (capped to one

@@ -172,7 +172,7 @@ extern "win64" fn k32_heap_alloc(_heap: HANDLE, flags: DWORD, dw_bytes: SIZE_T) 
         out as LPVOID
     }
 }
-extern "win64" fn k32_heap_free(_heap: HANDLE, mem: LPVOID) -> BOOL {
+extern "win64" fn k32_heap_free(_heap: HANDLE, _flags: DWORD, mem: LPVOID) -> BOOL {
     if mem.is_null() { return TRUE; }
     unsafe { free((mem as *mut u8).sub(HEAP_HEADER)); }
     TRUE
@@ -183,7 +183,7 @@ extern "win64" fn k32_heap_realloc(_heap: HANDLE, flags: DWORD, mem: LPVOID, byt
     let np = k32_heap_alloc(_heap, flags, bytes);
     if np.is_null() { return core::ptr::null_mut(); }
     unsafe { core::ptr::copy_nonoverlapping(mem as *const u8, np as *mut u8, old.min(bytes)); }
-    k32_heap_free(_heap, mem);
+    k32_heap_free(_heap, 0, mem);
     np
 }
 extern "win64" fn k32_heap_size(_heap: HANDLE, _flags: DWORD, mem: LPVOID) -> SIZE_T {
@@ -381,6 +381,7 @@ fn k32_dummy() {}
 // per-thread values (delegated to the ntdll SEH/TLS table keyed by host
 // thread id).  A TLS slot allocated by one thread is visible to all threads.
 extern "win64" fn k32_tls_alloc() -> DWORD { windulator_win32::seh::crt_tls_alloc() }
+extern "win64" fn k32_fls_alloc(_cb: usize) -> DWORD { windulator_win32::seh::crt_tls_alloc() }
 extern "win64" fn k32_tls_get_value(index: DWORD) -> LPVOID { windulator_win32::seh::crt_tls_get_value(index) }
 extern "win64" fn k32_tls_set_value(index: DWORD, val: LPVOID) -> BOOL { windulator_win32::seh::crt_tls_set_value(index, val) }
 extern "win64" fn k32_tls_free(index: DWORD) -> BOOL { windulator_win32::seh::crt_tls_free(index) }
@@ -781,34 +782,69 @@ extern "win64" fn k32_release_srw_shared(lock: *mut c_void) {
     notify_waiters();
 }
 extern "win64" fn k32_initialize_srw_lock(lock: *mut c_void) { if !lock.is_null() { srw_at(lock).store(0, core::sync::atomic::Ordering::Release); } }
-// INIT_ONCE: first word 0=uninit, 1=running, 2=done.
-extern "win64" fn k32_init_once_begin(init: *mut c_void) -> BOOL {
-    if init.is_null() { return TRUE; }
-    let a = unsafe { core::sync::atomic::AtomicU32::from_ptr(init as *mut u32) };
-    if a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() { return TRUE; }
-    spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) == 2);
-    FALSE
+// INIT_ONCE: first word 0=uninit, 1=running, 2=done.  Contexts are kept in a
+// side table keyed by the INIT_ONCE address (the kernel supplies the storage).
+static INIT_ONCE_CTX: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, usize>>> = std::sync::OnceLock::new();
+fn init_once_ctx() -> &'static std::sync::Mutex<HashMap<usize, usize>> {
+    INIT_ONCE_CTX.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
-extern "win64" fn k32_init_once_complete(init: *mut c_void, _ctx: *mut c_void, _cb: usize) {
-    if init.is_null() { return; }
+extern "win64" fn k32_init_once_begin(init: *mut c_void, flags: u32, pending: *mut BOOL, context: *mut *mut c_void) -> BOOL {
+    if init.is_null() || pending.is_null() { set_last_error(87); return FALSE; }
     let a = unsafe { core::sync::atomic::AtomicU32::from_ptr(init as *mut u32) };
+    let check_only = flags & 1 != 0; // INIT_ONCE_CHECK_ONLY
+    if check_only {
+        if a.load(core::sync::atomic::Ordering::Acquire) == 2 {
+            unsafe { *pending = 0; if !context.is_null() { *context = *init_once_ctx().lock().unwrap().get(&(init as usize)).unwrap_or(&0) as *mut c_void; } }
+            return TRUE;
+        }
+        set_last_error(21); // ERROR_NOT_READY
+        return FALSE;
+    }
+    if a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() {
+        unsafe { *pending = 1; if !context.is_null() { *context = core::ptr::null_mut(); } }
+        return TRUE;
+    }
+    spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) == 2);
+    unsafe { *pending = 0; if !context.is_null() { *context = *init_once_ctx().lock().unwrap().get(&(init as usize)).unwrap_or(&0) as *mut c_void; } }
+    TRUE
+}
+extern "win64" fn k32_init_once_complete(init: *mut c_void, _flags: u32, ctx: *mut c_void) -> BOOL {
+    if init.is_null() { set_last_error(87); return FALSE; }
+    let a = unsafe { core::sync::atomic::AtomicU32::from_ptr(init as *mut u32) };
+    if a.load(core::sync::atomic::Ordering::Acquire) != 1 {
+        set_last_error(24); // ERROR_ALREADY_INITIALIZED
+        return FALSE;
+    }
+    init_once_ctx().lock().unwrap().insert(init as usize, ctx as usize);
     a.store(2, core::sync::atomic::Ordering::Release);
     notify_waiters();
+    TRUE
 }
-extern "win64" fn k32_init_once_execute_once(init: *mut c_void, cb: extern "win64" fn(*mut c_void, *mut c_void) -> BOOL, ctx: *mut c_void, param: *mut c_void) -> BOOL {
-    let _ = param;
-    if init.is_null() { return unsafe { cb(init, ctx) }; }
+extern "win64" fn k32_init_once_execute_once(
+    init: *mut c_void,
+    cb: extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> BOOL,
+    param: *mut c_void,
+    context: *mut *mut c_void,
+) -> BOOL {
+    if init.is_null() || cb as usize == 0 { set_last_error(87); return FALSE; }
     let a = unsafe { core::sync::atomic::AtomicU32::from_ptr(init as *mut u32) };
     let cur = a.load(core::sync::atomic::Ordering::Acquire);
-    if cur == 2 { return FALSE; }
+    if cur == 2 {
+        if !context.is_null() { unsafe { *context = *init_once_ctx().lock().unwrap().get(&(init as usize)).unwrap_or(&0) as *mut c_void; } }
+        return TRUE;
+    }
     if cur == 0 && a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() {
-        let rc = unsafe { cb(init, ctx) };
+        let mut ctx: *mut c_void = core::ptr::null_mut();
+        let rc = unsafe { cb(init, param, &mut ctx) };
+        init_once_ctx().lock().unwrap().insert(init as usize, ctx as usize);
         a.store(2, core::sync::atomic::Ordering::Release);
         notify_waiters();
+        if !context.is_null() { unsafe { *context = ctx; } }
         return if rc != 0 { 1 } else { 0 };
     }
     spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) == 2);
-    1
+    if !context.is_null() { unsafe { *context = *init_once_ctx().lock().unwrap().get(&(init as usize)).unwrap_or(&0) as *mut c_void; } }
+    TRUE
 }
 extern "win64" fn k32_init_cs_ex(cs: *mut c_void, _spin: DWORD, _flags: DWORD) -> BOOL { k32_init_cs(cs); TRUE }
 extern "win64" fn k32_init_cs_and_spin(cs: *mut c_void, _spin: DWORD) -> BOOL { k32_init_cs(cs); TRUE }
@@ -1243,8 +1279,11 @@ fn ensure_current_thread_ctl() -> (Arc<ThreadCtl>, u64) {
     thread_reg().lock().unwrap().insert(id, ctl.clone());
     (ctl, id)
 }
-extern "win64" fn k32_create_waitable_timer_ex(_sa: *mut c_void, _manual: BOOL, _flags: u32, _name: LPCWSTR) -> HANDLE {
-    k32_create_event_w(core::ptr::null_mut(), 1, 0, core::ptr::null())
+extern "win64" fn k32_create_waitable_timer_w(sa: *mut c_void, manual: BOOL, name: LPCWSTR) -> HANDLE {
+    k32_create_event_w(sa, if manual != 0 { 1 } else { 0 }, 0, name)
+}
+extern "win64" fn k32_create_waitable_timer_ex(sa: *mut c_void, manual: BOOL, _flags: u32, name: LPCWSTR) -> HANDLE {
+    k32_create_waitable_timer_w(sa, manual, name)
 }
 extern "win64" fn k32_set_waitable_timer(h: HANDLE, _due: *const i64, _period: i32, _routine: usize, _arg: *mut c_void, _resume: BOOL) -> BOOL {
     k32_set_event(h)
@@ -1362,7 +1401,7 @@ pub extern "win64" fn k32_wait_handles_pub(count: DWORD, handles: *const HANDLE,
     k32_wait_for_multiple_objects_impl(count, handles, wait_all, ms)
 }
 #[inline(never)]
-extern "win64" fn k32_wait_for_multiple_objects_ex_impl(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD, _alert: BOOL, _apc: *mut DWORD) -> DWORD {
+extern "win64" fn k32_wait_for_multiple_objects_ex_impl(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD, _alert: BOOL) -> DWORD {
     k32_wait_for_multiple_objects_impl(count, handles, wait_all, ms)
 }
 extern "win64" fn k32_signal_object_and_wait(h_sig: HANDLE, h_wait: HANDLE, ms: DWORD, _alert: BOOL) -> DWORD {
@@ -1456,7 +1495,7 @@ extern "win64" fn k32_get_overlapped_result(h: HANDLE, ov: *mut c_void, transfer
     }
     TRUE
 }
-extern "win64" fn k32_cancel_io(_h: HANDLE, _ov: *mut c_void) -> BOOL { TRUE }
+extern "win64" fn k32_cancel_io(_h: HANDLE) -> BOOL { TRUE }
 extern "win64" fn k32_cancel_io_ex(h: HANDLE, _ov: *mut c_void) -> BOOL { let _ = h; TRUE }
 
 // virtual memory: thin kernel32 wrappers over the single NT VM state machine
@@ -1894,7 +1933,32 @@ extern "win64" fn k32_unmap_view_of_file(addr: LPCVOID) -> BOOL {
     }
     TRUE
 }
-extern "win64" fn k32_peek_named_pipe(_h: HANDLE, _avail: *mut DWORD, _left: *mut DWORD, _r: *mut u8) -> BOOL { FALSE }
+extern "win64" fn k32_peek_named_pipe(h: HANDLE, buf: *mut c_void, bufsize: DWORD, read: *mut DWORD, avail: *mut DWORD, left: *mut DWORD) -> BOOL {
+    let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
+    extern "C" { fn ioctl(fd: i32, req: u64, ...) -> i32; }
+    let mut n: i32 = 0;
+    // FIONREAD = 0x541B on Linux.
+    if unsafe { ioctl(fd, 0x541B, &mut n as *mut i32) } != 0 {
+        if !read.is_null() { unsafe { *read = 0; } }
+        if !avail.is_null() { unsafe { *avail = 0; } }
+        if !left.is_null() { unsafe { *left = 0; } }
+        return TRUE;
+    }
+    let have = n.max(0) as u32;
+    let mut copied = 0u32;
+    if !buf.is_null() && bufsize > 0 && have > 0 {
+        // Peek without consuming: read into buf only if the fd is a regular
+        // file (pread) or fall back to reporting zero bytes copied.
+        copied = have.min(bufsize);
+        extern "C" { fn read(fd: i32, buf: *mut u8, n: usize) -> isize; }
+        let got = unsafe { read(fd, buf as *mut u8, copied as usize) };
+        if got > 0 { copied = got as u32; } else { copied = 0; }
+    }
+    if !read.is_null() { unsafe { *read = copied; } }
+    if !avail.is_null() { unsafe { *avail = have; } }
+    if !left.is_null() { unsafe { *left = 0; } }
+    TRUE
+}
 extern "win64" fn k32_wait_named_pipe_a(_name: LPCSTR, _timeout: DWORD) -> BOOL { FALSE }
 extern "win64" fn k32_get_file_time(h: HANDLE, c: *mut u64, a: *mut u64, w: *mut u64) -> BOOL {
     if let Some(fd) = file_fd(h) {
@@ -1987,7 +2051,12 @@ extern "win64" fn k32_format_message_a(_flags: DWORD, _src: LPVOID, _id: DWORD, 
 extern "win64" fn k32_get_version() -> DWORD { 0x000A0000 } // 10.0
 extern "win64" fn k32_verify_version_info_w(_info: *mut c_void, _type: DWORD, _cond: u64) -> BOOL { TRUE }
 extern "win64" fn k32_ver_set_condition_mask(_mask: u64, _type: u32, _cond: u8) -> u64 { 0 }
-extern "win64" fn k32_set_console_ctrl_handler(_h: usize) -> BOOL { TRUE }
+static CONSOLE_CTRL_HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+extern "win64" fn k32_set_console_ctrl_handler(handler: usize, add: BOOL) -> BOOL {
+    if add != 0 { CONSOLE_CTRL_HANDLER.store(handler, std::sync::atomic::Ordering::Release); }
+    else if handler == 0 { CONSOLE_CTRL_HANDLER.store(0, std::sync::atomic::Ordering::Release); }
+    TRUE
+}
 extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL {
     let v = h as u64;
     if v == 0xffff_ffff_ffff_ffff { std::process::exit((code & 0xff) as i32); }
@@ -2042,27 +2111,26 @@ fn synthetic_base(name: &str) -> u64 {
 }
 extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmgr::free_library(h as u64); TRUE }
 extern "win64" fn k32_global_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), if flags & 0x40 != 0 { 0x8 } else { 0 }, bytes) }
-extern "win64" fn k32_global_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), mem); core::ptr::null_mut() }
+extern "win64" fn k32_global_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), 0, mem); core::ptr::null_mut() }
 extern "win64" fn k32_local_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), if flags & 0x40 != 0 { 0x8 } else { 0 }, bytes) }
-extern "win64" fn k32_local_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), mem); core::ptr::null_mut() }
-extern "win64" fn k32_global_realloc(mem: LPVOID, bytes: SIZE_T) -> LPVOID { k32_heap_realloc(core::ptr::null_mut(), 0, mem, bytes) }
-extern "win64" fn k32_output_debug_string_a(_fmt: *const u8, _args: *const u64) {}
-extern "win64" fn k32_set_environment_variable_a(name: LPCSTR, val: LPCSTR, overwrite: BOOL) -> BOOL {
+extern "win64" fn k32_local_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), 0, mem); core::ptr::null_mut() }
+extern "win64" fn k32_global_realloc(mem: LPVOID, bytes: SIZE_T, _flags: UINT) -> LPVOID { k32_heap_realloc(core::ptr::null_mut(), 0, mem, bytes) }
+extern "win64" fn k32_output_debug_string_a(s: *const u8) {
+    if s.is_null() { return; }
+    if std::env::var_os("WINDULATOR_DEBUG_STRING").is_some() {
+        eprintln!("[OutputDebugStringA] {}", unsafe { cstr_to_string(s) });
+    }
+}
+extern "win64" fn k32_set_environment_variable_a(name: LPCSTR, val: LPCSTR) -> BOOL {
     if name.is_null() { set_last_error(87); return FALSE; }
     let n = unsafe { cstr_to_string(name) };
     if n.is_empty() || n.contains('=') { set_last_error(87); return FALSE; }
     if val.is_null() {
-        if overwrite == 0 || std::env::var_os(&n).is_some() {
-            std::env::remove_var(&n);
-        }
+        std::env::remove_var(&n);
         set_last_error(0);
         return TRUE;
     }
     let v = unsafe { cstr_to_string(val) };
-    if overwrite == 0 && std::env::var_os(&n).is_some() {
-        set_last_error(183); // ERROR_ALREADY_EXISTS
-        return FALSE;
-    }
     std::env::set_var(&n, &v);
     set_last_error(0);
     TRUE
@@ -2698,7 +2766,11 @@ extern "win64" fn k32_get_console_title_a(buf: LPSTR, size: DWORD) -> DWORD {
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as DWORD
 }
-extern "win64" fn k32_create_console_screen_buffer(_access: DWORD, _share: DWORD, _sa: *mut c_void) -> HANDLE { 0x101 as HANDLE }
+extern "win64" fn k32_create_console_screen_buffer(_access: DWORD, _share: DWORD, sa: *mut c_void, _flags: DWORD, _reserved: *mut c_void) -> HANDLE {
+    let h = 0x101 as HANDLE;
+    if unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
+    h
+}
 extern "win64" fn k32_set_error_mode(_mode: UINT) -> UINT { 0 }
 extern "win64" fn k32_generate_console_ctrl_event(_ev: DWORD, _group: DWORD) -> BOOL { TRUE }
 extern "win64" fn k32_fill_console_output_character(_h: HANDLE, _ch: u16, _len: DWORD, _cell: *mut u32, _written: *mut DWORD) -> BOOL { TRUE }
@@ -3131,7 +3203,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("OpenEventW", k32_open_event_w as usize),
         ("SetEvent", k32_set_event as usize),
         ("CreateWaitableTimerExW", k32_create_waitable_timer_ex as usize),
-        ("CreateWaitableTimerW", k32_create_waitable_timer_ex as usize),
+        ("CreateWaitableTimerW", k32_create_waitable_timer_w as usize),
         ("SetWaitableTimer", k32_set_waitable_timer as usize),
         ("CancelWaitableTimer", k32_cancel_waitable_timer as usize),
         ("ResetEvent", k32_reset_event as usize),

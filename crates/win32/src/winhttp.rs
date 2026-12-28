@@ -72,7 +72,7 @@ pub extern "win64" fn wh_open_request(conn: usize, verb: *const u16, path: *cons
         status: 0, resp_headers: Vec::new(), resp_body: Vec::new(), body_pos: 0, have_response: false,
     }))
 }
-pub extern "win64" fn wh_add_request_headers(req: usize, headers: *const u16, len: i32) -> i32 {
+pub extern "win64" fn wh_add_request_headers(req: usize, headers: *const u16, len: i32, _modifiers: u32) -> i32 {
     let s = if len >= 0 && !headers.is_null() {
         String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(headers, len as usize) })
     } else { wstr(headers) };
@@ -88,7 +88,7 @@ pub extern "win64" fn wh_add_request_headers(req: usize, headers: *const u16, le
     0
 }
 pub extern "win64" fn wh_send_request(req: usize, headers: *const u16, hlen: i32, opt: *mut c_void, olen: u32, total: u32, _ctx: usize) -> i32 {
-    if !headers.is_null() && hlen != 0 { wh_add_request_headers(req, headers, hlen); }
+    if !headers.is_null() && hlen != 0 { wh_add_request_headers(req, headers, hlen, 0); }
     let mut g = objs().lock().unwrap();
     let Some(Obj::Request(r)) = g.get_mut(&req) else { return 0; };
     if !opt.is_null() && olen > 0 {
@@ -184,7 +184,7 @@ pub extern "win64" fn wh_read_data(req: usize, buf: *mut u8, len: u32, read: *mu
     if !read.is_null() { unsafe { *read = n as u32; } }
     1
 }
-pub extern "win64" fn wh_query_headers(req: usize, info_level: u32, name: *const u16, buf: *mut c_void, buflen: u32, out_len: *mut u32, _index: u32) -> i32 {
+pub extern "win64" fn wh_query_headers(req: usize, info_level: u32, name: *const u16, buf: *mut c_void, buflen: u32, out_len: *mut u32) -> i32 {
     let mut g = objs().lock().unwrap();
     let Some(Obj::Request(r)) = g.get_mut(&req) else { return 0; };
     let flag_num = info_level & 0x2000_0000 != 0;

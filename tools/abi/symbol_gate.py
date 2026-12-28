@@ -17,6 +17,7 @@ Two tiers are checked:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ RT = os.path.join(ROOT, "target", "release", "windulator-rt")
 BASELINE = os.path.join(ROOT, "tests", "abi", "gap_baseline.json")
 REQUIRED = os.path.join(ROOT, "tests", "abi", "required.json")
 CORPUS = os.path.join(ROOT, "tests", "abi", "corpus")
+ARITY = os.path.join(ROOT, "tools", "abi", "win32_arity.json")
 
 # Mirrors windulator-rt's API_SET_MAP (contract prefix -> implementation DLL).
 DLL_ALIASES = {
@@ -182,6 +184,148 @@ def split_gaps(imp, exports):
     return win, rt
 
 
+RUST_SRCS = [
+    "crates/kernel32/src/lib.rs",
+    "crates/win32/src/lib.rs",
+    "crates/win32/src/seh.rs",
+    "crates/win32/src/ntdll.rs",
+    "crates/win32/src/com.rs",
+    "crates/win32/src/shell.rs",
+    "crates/win32/src/winhttp.rs",
+    "crates/win32/src/rsrc.rs",
+    "crates/win32/src/win32k.rs",
+    "crates/win32/src/scm.rs",
+]
+
+
+def _split_top_level(s):
+    """Split a Rust parameter list at top-level commas (nested ()[]<> and
+    quoted strings are skipped)."""
+    parts, cur, depth = [], [], 0
+    quote = None
+    for ch in s:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in '"\'':
+            quote = ch
+            cur.append(ch)
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        parts.append("".join(cur))
+    return [p for p in parts if p.strip()]
+
+
+def rust_fn_arities():
+    """Parse `extern "win64" fn name(params)` definitions in the Rust export
+    implementation crates -> {fn_name: [param_count, ...]}."""
+    defs = defaultdict(set)
+    for rel in RUST_SRCS:
+        path = os.path.join(ROOT, rel)
+        if not os.path.isfile(path):
+            continue
+        src = open(path, errors="replace").read()
+        for m in re.finditer(r'(?:pub\s+)?(?:unsafe\s+)?extern\s+"(?:win64|C)"\s+fn\s+(\w+)\s*\(', src):
+            name = m.group(1)
+            i = m.end() - 1
+            depth = 0
+            while i < len(src):
+                if src[i] == "(":
+                    depth += 1
+                elif src[i] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            params = src[m.end():i]
+            params = re.sub(r"//[^\n]*", "", params)
+            defs[name].add(len(_split_top_level(params)))
+    return defs
+
+
+def export_bindings():
+    """Map exported Win32 name -> Rust impl function from the export tables
+    (`("Name", fn_name as usize)` / `("Name", module::fn as usize)`) ->
+    {win32_name: {fn_name, ...}}."""
+    out = defaultdict(set)
+    for rel in RUST_SRCS:
+        path = os.path.join(ROOT, rel)
+        if not os.path.isfile(path):
+            continue
+        src = open(path, errors="replace").read()
+        for m in re.finditer(
+                r'\("([A-Za-z_][\w@?$]*)",\s*(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)\s+as\s+usize\)',
+                src):
+            out[m.group(1)].add(m.group(2))
+    return out
+
+
+def trampoline_impls():
+    """Map raw `global_asm!` trampoline symbols (used for thread entry/exit
+    bookkeeping) to the Rust implementation they forward to: the asm blocks
+    label a symbol `name_tramp:` and end with `real = sym <impl>`."""
+    out = {}
+    for rel in RUST_SRCS:
+        path = os.path.join(ROOT, rel)
+        if not os.path.isfile(path):
+            continue
+        src = open(path, errors="replace").read()
+        for m in re.finditer(r'global_asm!\s*\((.*?)\n\);', src, re.S):
+            block = m.group(1)
+            labels = re.findall(r'"\s*(\w+_tramp):"', block)
+            real = re.search(r'real\s*=\s*sym\s+(?:[A-Za-z_]\w*::)*(\w+)', block)
+            if real:
+                for lab in labels:
+                    out[lab] = real.group(1)
+    return out
+
+
+def arity_gaps(exports):
+    """Win32-metadata signature/arity gate.
+
+    For every exported API present in tools/abi/win32_arity.json, compare the
+    Rust wrapper's parameter count against the official Win32 metadata arity.
+    Returns (checked_count, [mismatch strings])."""
+    if not os.path.isfile(ARITY):
+        return 0, [f"missing metadata arity snapshot {ARITY}"]
+    arity = json.load(open(ARITY))
+    defs = rust_fn_arities()
+    binds = export_bindings()
+    tramp = trampoline_impls()
+    exported = set()
+    for syms in exports.values():
+        exported.update(syms)
+    checked = 0
+    gaps = []
+    seen = set()
+    for api, want in sorted(arity.items()):
+        if api not in exported:
+            continue
+        fns = binds.get(api, ())
+        if not fns:
+            continue
+        for fn in sorted(fns):
+            fn = tramp.get(fn, fn)
+            if fn not in defs or (api, fn) in seen:
+                continue
+            seen.add((api, fn))
+            checked += 1
+            if want and not (defs[fn] & set(want)):
+                gaps.append(f"{api} -> {fn} has {sorted(defs[fn])} params, metadata arity {want}")
+    return checked, gaps
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--update-baseline", action="store_true")
@@ -190,12 +334,34 @@ def main():
 
     exports = load_exports()
     api_set_gaps = []
+    runtime_map = {}
     r_map = run([RT, "--api-set-map"])
-    if r_map.returncode == 0:
+    if r_map.returncode != 0:
+        api_set_gaps.append(f"cannot read --api-set-map: {r_map.stderr.strip()}")
+    else:
         for line in r_map.stdout.splitlines():
             parts = line.split()
-            if len(parts) == 2 and not exports.get(parts[1].lower()):
-                api_set_gaps.append(f"{parts[0]} -> {parts[1]} (no exports)")
+            if len(parts) != 2:
+                api_set_gaps.append(f"malformed api-set-map line: {line!r}")
+                continue
+            prefix, target = parts
+            runtime_map[prefix] = target
+            if not exports.get(target.lower()):
+                api_set_gaps.append(f"{prefix} -> {target} (no exports)")
+        # The gate's alias table (contract prefixes without the trailing '-')
+        # must match the runtime's API_SET_MAP entries (prefixes ending in '-')
+        # exactly, in both directions.
+        runtime_prefixes = {p[:-1] if p.endswith("-") else p: t for p, t in runtime_map.items()}
+        for prefix, target in DLL_ALIASES.items():
+            rt_target = runtime_prefixes.get(prefix)
+            if rt_target is None:
+                api_set_gaps.append(f"{prefix}: runtime map missing (gate expects {target})")
+            elif rt_target.lower() != target.lower():
+                api_set_gaps.append(f"{prefix}: runtime maps to {rt_target}, gate expects {target}")
+        for prefix in runtime_prefixes:
+            if prefix not in DLL_ALIASES:
+                api_set_gaps.append(f"{prefix}: runtime map entry not mirrored in gate DLL_ALIASES")
+    arity_checked, arity_gap_list = arity_gaps(exports)
     imports, probe_errors = collect_source_imports()
     l2 = collect_l2_imports()
     dn = collect_dotnet_imports()
@@ -239,6 +405,8 @@ def main():
         "dotnet_imports": dn_total,
         "dotnet_covered": dn_cov,
         "missing_required": missing_required,
+        "arity_checked": arity_checked,
+        "arity_gaps": arity_gap_list,
     }
     # API-set map gate: every contract prefix the runtime advertises must map
     # to a DLL that actually has exports (no dead contract).
@@ -248,7 +416,8 @@ def main():
     else:
         print(f"symbol gate: SDK probes {sdk_cov}/{sdk_total} covered, "
               f"L2 binary imports {l2_cov}/{l2_total} covered, "
-              f".NET host imports {dn_cov}/{dn_total} covered")
+              f".NET host imports {dn_cov}/{dn_total} covered, "
+              f"metadata arity {arity_checked} exported APIs checked")
         for e in probe_errors:
             print(f"  PROBE ERROR: {e}")
         for dll, syms in sorted(win_gaps.items()):
@@ -265,8 +434,12 @@ def main():
             print(f"  MISSING REQUIRED: {m}")
         for m in api_set_gaps:
             print(f"  API-SET GAP: {m}")
+        for m in arity_gap_list:
+            print(f"  ARITY MISMATCH: {m}")
 
-    gate_failed = bool(missing_required or api_set_gaps or probe_errors) or bool(new_gaps) or bool(l2_gaps) or bool(dn_gaps)
+    gate_failed = (bool(missing_required or api_set_gaps or probe_errors)
+                   or bool(new_gaps) or bool(l2_gaps) or bool(dn_gaps)
+                   or bool(arity_gap_list))
     if gate_failed and not args.update_baseline:
         sys.exit(1)
     if args.update_baseline:
@@ -276,7 +449,7 @@ def main():
               f"({sum(len(v) for v in win_gaps.values())} Win32 gaps, "
               f"{sum(len(v) for v in l2_gaps.values())} L2 gaps)")
 
-    if probe_errors or missing_required:
+    if probe_errors or missing_required or arity_gap_list:
         sys.exit(1)
     if new_gaps and not args.update_baseline:
         sys.exit(1)

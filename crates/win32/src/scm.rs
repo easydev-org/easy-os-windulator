@@ -301,7 +301,7 @@ extern "win64" fn scm_query_service_status_name_w(sc: usize, name: *const u16, o
     let w = wide(name); let c = to_cstr(&w);
     scm_query_service_status_name_a(sc, c.as_ptr(), out)
 }
-extern "win64" fn scm_enum_services_status_ex_w(_sc: usize, _level: u32, _type: u32, _state: u32, out: *mut u8, len: u32, need: *mut u32, ret: *mut u32, _resume: *mut u32) -> i32 {
+extern "win64" fn scm_enum_services_status_ex_w(_sc: usize, _info_class: u32, _type: u32, _state: u32, out: *mut u8, len: u32, need: *mut u32, ret: *mut u32, _resume: *mut u32, _group: *const u16) -> i32 {
     // Fill 0 services (empty list) — enough for "sc query" style enumerations
     // to succeed; real services are queried by name.
     if !need.is_null() { unsafe { *need = 0; } }

@@ -881,7 +881,7 @@ pub unsafe extern "win64" fn crt_rtl_init_ansi_string(dst: *mut UnicodeString, s
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_rtl_ansi_string_to_unicode_string(
-    dst: *mut UnicodeString, src: *const UnicodeString,
+    dst: *mut UnicodeString, src: *const UnicodeString, _allocate: u8,
 ) -> u32 {
     if dst.is_null() || src.is_null() { return STATUS_INVALID_PARAMETER; }
     let len = (*src).length as usize;
@@ -898,7 +898,7 @@ pub unsafe extern "win64" fn crt_rtl_ansi_string_to_unicode_string(
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_rtl_unicode_string_to_ansi_string(
-    dst: *mut UnicodeString, src: *const UnicodeString,
+    dst: *mut UnicodeString, src: *const UnicodeString, _allocate: u8,
 ) -> u32 {
     if dst.is_null() || src.is_null() { return STATUS_INVALID_PARAMETER; }
     let n = ((*src).length / 2) as usize;
@@ -1206,7 +1206,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtResetEvent", crt_nt_reset_event as usize),
         ("NtClose", crt_nt_close as usize),
         ("NtRaiseException", crate::seh::crt_raise_exception as usize),
-        ("RtlRaiseException", crate::seh::crt_raise_exception as usize),
+        ("RtlRaiseException", crate::seh::crt_rtl_raise_exception as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
