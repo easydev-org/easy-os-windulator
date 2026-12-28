@@ -1,0 +1,555 @@
+//! GDI software rasterizer and gdi32 exports (split from win32k.rs).
+use super::*;
+
+// ---- drawing primitives ----------------------------------------------------
+
+pub(crate) fn colref(c: u32) -> u32 { ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff) }
+pub(crate) fn plot(dc: &mut Dc, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || x >= dc.w || y >= dc.h { return; }
+    dc.px[(y * dc.w + x) as usize] = color & 0x00ff_ffff;
+}
+pub(crate) fn fill_rect(dc: &mut Dc, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+    let (xa, xb) = (x0.min(x1), x0.max(x1));
+    let (ya, yb) = (y0.min(y1), y0.max(y1));
+    for y in ya..yb {
+        if y < 0 || y >= dc.h { continue; }
+        for x in xa..xb {
+            if x < 0 || x >= dc.w { continue; }
+            dc.px[(y * dc.w + x) as usize] = color & 0x00ff_ffff;
+        }
+    }
+}
+pub(crate) fn rect_outline(dc: &mut Dc, x0: i32, y0: i32, x1: i32, y1: i32, color: u32, w: i32) {
+    let w = w.max(1);
+    for t in 0..w {
+        fill_rect(dc, x0 + t, y0 + t, x1 - t, y0 + t + 1, color);
+        fill_rect(dc, x0 + t, y1 - t - 1, x1 - t, y1 - t, color);
+        fill_rect(dc, x0 + t, y0 + t, x0 + t + 1, y1 - t, color);
+        fill_rect(dc, x1 - t - 1, y0 + t, x1 - t, y1 - t, color);
+    }
+}
+pub(crate) fn line(dc: &mut Dc, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: u32) {
+    let dx = (x1 - x0).abs(); let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 }; let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        plot(dc, x0, y0, color);
+        if x0 == x1 && y0 == y1 { break; }
+        let e2 = 2 * err;
+        if e2 >= dy { err += dy; x0 += sx; }
+        if e2 <= dx { err += dx; y0 += sy; }
+    }
+}
+
+/// Built-in 8x8 bitmap font for ASCII 0x20..0x7e (GLCD-style subset rendered
+/// as codepoint-indexed glyph rows).
+pub(crate) fn glyph(c: char) -> [u8; 8] {
+    match c {
+        ' ' => [0,0,0,0,0,0,0,0],
+        '!' => [0x18,0x3c,0x3c,0x18,0x18,0x00,0x18,0x00],
+        '0'..='9' => {
+            let pats: [[u8; 8]; 10] = [
+                [0x3c,0x66,0x6e,0x76,0x66,0x66,0x3c,0], [0x18,0x38,0x18,0x18,0x18,0x18,0x7e,0],
+                [0x3c,0x66,0x06,0x1c,0x30,0x60,0x7e,0], [0x3c,0x66,0x06,0x1c,0x06,0x66,0x3c,0],
+                [0x0c,0x1c,0x3c,0x6c,0x7e,0x0c,0x0c,0], [0x7e,0x60,0x7c,0x06,0x06,0x66,0x3c,0],
+                [0x3c,0x66,0x60,0x7c,0x66,0x66,0x3c,0], [0x7e,0x66,0x0c,0x18,0x18,0x18,0x18,0],
+                [0x3c,0x66,0x66,0x3c,0x66,0x66,0x3c,0], [0x3c,0x66,0x66,0x3e,0x06,0x66,0x3c,0],
+            ];
+            pats[(c as u8 - b'0') as usize]
+        }
+        'A'..='Z' | 'a'..='z' => {
+            let up = c.to_ascii_uppercase();
+            let pats: [[u8; 8]; 26] = [
+                [0x18,0x3c,0x66,0x66,0x7e,0x66,0x66,0], [0x7c,0x66,0x66,0x7c,0x66,0x66,0x7c,0],
+                [0x3c,0x66,0x60,0x60,0x60,0x66,0x3c,0], [0x78,0x6c,0x66,0x66,0x66,0x6c,0x78,0],
+                [0x7e,0x60,0x60,0x78,0x60,0x60,0x7e,0], [0x7e,0x60,0x60,0x78,0x60,0x60,0x60,0],
+                [0x3c,0x66,0x60,0x6e,0x66,0x66,0x3e,0], [0x66,0x66,0x66,0x7e,0x66,0x66,0x66,0],
+                [0x3c,0x18,0x18,0x18,0x18,0x18,0x3c,0], [0x1e,0x0c,0x0c,0x0c,0x0c,0x6c,0x38,0],
+                [0x66,0x6c,0x78,0x70,0x78,0x6c,0x66,0], [0x60,0x60,0x60,0x60,0x60,0x60,0x7e,0],
+                [0x63,0x77,0x7f,0x6b,0x63,0x63,0x63,0], [0x66,0x76,0x7e,0x7e,0x6e,0x66,0x66,0],
+                [0x3c,0x66,0x66,0x66,0x66,0x66,0x3c,0], [0x7c,0x66,0x66,0x7c,0x60,0x60,0x60,0],
+                [0x3c,0x66,0x66,0x66,0x6a,0x6c,0x36,0], [0x7c,0x66,0x66,0x7c,0x6c,0x66,0x66,0],
+                [0x3c,0x66,0x60,0x3c,0x06,0x66,0x3c,0], [0x7e,0x18,0x18,0x18,0x18,0x18,0x18,0],
+                [0x66,0x66,0x66,0x66,0x66,0x66,0x3c,0], [0x66,0x66,0x66,0x66,0x66,0x3c,0x18,0],
+                [0x63,0x63,0x63,0x6b,0x7f,0x77,0x63,0], [0x66,0x66,0x3c,0x18,0x3c,0x66,0x66,0],
+                [0x66,0x66,0x66,0x3c,0x18,0x18,0x18,0], [0x7e,0x06,0x0c,0x18,0x30,0x60,0x7e,0],
+            ];
+            pats[(up as u8 - b'A') as usize]
+        }
+        '.' => [0,0,0,0,0,0,0x18,0x18],
+        ',' => [0,0,0,0,0,0x18,0x18,0x30],
+        ':' => [0,0x18,0x18,0,0x18,0x18,0,0],
+        '-' => [0,0,0,0x7e,0,0,0,0],
+        '_' => [0,0,0,0,0,0,0,0x7e],
+        '/' => [0x06,0x0c,0x18,0x30,0x60,0xc0,0,0],
+        '\\' => [0x60,0x30,0x18,0x0c,0x06,0x03,0,0],
+        '(' => [0x0c,0x18,0x30,0x30,0x30,0x18,0x0c,0],
+        ')' => [0x30,0x18,0x0c,0x0c,0x0c,0x18,0x30,0],
+        '[' => [0x3c,0x30,0x30,0x30,0x30,0x30,0x3c,0],
+        ']' => [0x3c,0x0c,0x0c,0x0c,0x0c,0x0c,0x3c,0],
+        '=' => [0,0,0x7e,0,0x7e,0,0,0],
+        '+' => [0,0x18,0x18,0x7e,0x18,0x18,0,0],
+        '*' => [0,0x66,0x3c,0xff,0x3c,0x66,0,0],
+        '?' => [0x3c,0x66,0x06,0x0c,0x18,0,0x18,0],
+        '#' => [0x66,0xff,0x66,0x66,0xff,0x66,0,0],
+        '%' => [0x63,0x66,0x0c,0x18,0x30,0x66,0x63,0],
+        _ => [0x7e,0x42,0x42,0x42,0x42,0x42,0x7e,0],
+    }
+}
+/// Text drawing: use the TrueType rasterizer when a system font is available
+/// (DejaVu/Liberation via `crate::font`), otherwise the built-in 8x8 font.
+pub(crate) fn draw_text(dc: &mut Dc, x: i32, y: i32, text: &str, color: u32, bg: Option<u32>, scale: i32) {
+    if crate::font::font().is_some() && scale <= 1 {
+        if let Some(bgc) = bg {
+            let (tw, _th) = crate::font::measure(text, 16);
+            fill_rect(dc, x, y, x + tw.max(1), y + 19, bgc);
+        }
+        let mut line_y = y;
+        for line in text.split('\n') {
+            // Collect glyph pixels first to avoid borrowing `dc` twice.
+            let mut ops: Vec<(i32, i32, u32)> = Vec::new();
+            let _ = crate::font::draw(line, x, line_y, 16, color, None,
+                |px, py, c| ops.push((px, py, c)), |_a, _b, _c, _d, _col| {});
+            for (px, py, c) in ops {
+                if px >= 0 && py >= 0 && px < dc.w && py < dc.h {
+                    dc.px[(py * dc.w + px) as usize] = c & 0x00ff_ffff;
+                }
+            }
+            line_y += 19;
+        }
+        return;
+    }
+    let s = scale.max(1);
+    let mut cx = x;
+    for ch in text.chars() {
+        if ch == '\n' { continue; }
+        let g = glyph(ch);
+        if let Some(bg) = bg { fill_rect(dc, cx, y, cx + 8 * s, y + 8 * s, bg); }
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..8 {
+                if bits & (0x80 >> col) != 0 {
+                    fill_rect(dc, cx + col * s, y + row as i32 * s, cx + (col + 1) * s, y + (row as i32 + 1) * s, color);
+                }
+            }
+        }
+        cx += 8 * s;
+    }
+}
+
+
+// ---- GDI32 ----------------------------------------------------------------
+
+pub(crate) extern "win64" fn gdi_create_compatible_dc(_dc: HDC) -> HDC {
+    let mut g = k().lock().unwrap();
+    let (w, h) = g.dcs.get(&0).map(|_| (SCREEN_W, SCREEN_H)).unwrap_or((SCREEN_W, SCREEN_H));
+    let d = g.new_dc(w, h, 0);
+    d as HDC
+}
+pub(crate) extern "win64" fn gdi_create_compatible_bitmap(dc: HDC, w: i32, h: i32) -> u64 {
+    let _ = dc;
+    let mut g = k().lock().unwrap();
+    let hb = g.new_obj(GdiObj { kind: 4, color: 0, width: 0, face: format!("{}x{}", w, h) });
+    let (w, h) = (w.max(1), h.max(1));
+    g.bitmaps.insert(hb, Bitmap { w, h, px: vec![0xffffff; (w * h) as usize], dib: None, top_down: true });
+    hb
+}
+pub(crate) extern "win64" fn gdi_create_solid_brush(color: u32) -> u64 {
+    let mut g = k().lock().unwrap();
+    g.new_obj(GdiObj { kind: 1, color: colref(color), width: 0, face: String::new() })
+}
+pub(crate) extern "win64" fn gdi_create_pen(_style: i32, width: i32, color: u32) -> u64 {
+    let mut g = k().lock().unwrap();
+    g.new_obj(GdiObj { kind: 2, color: colref(color), width: width.max(1), face: String::new() })
+}
+pub(crate) extern "win64" fn gdi_create_font_w(_h: i32, _w: i32, _e: i32, _o: i32, _weight: i32, _i: u32, _u: u32, _s: u32, _cs: u32, _op: u32, _cp: u32, _q: u32, _p: u32, face: *const u16) -> u64 {
+    let f = win64_wstr(face);
+    let mut g = k().lock().unwrap();
+    g.new_obj(GdiObj { kind: 3, color: 0, width: 0, face: f })
+}
+pub(crate) fn flush_dc_bitmap(g: &mut K, dcid: u64) {
+    let (prev, snap) = match g.dcs.get(&dcid) {
+        Some(d) => (d.sel_bitmap, (d.w, d.h, d.px.clone())),
+        None => return,
+    };
+    if prev == 0 { return; }
+    let (dw, dh, dpx) = snap;
+    if let Some(bm) = g.bitmaps.get_mut(&prev) {
+        let w = dw.min(bm.w); let h = dh.min(bm.h);
+        for y in 0..h { for x in 0..w {
+            let c = dpx[(y * dw + x) as usize];
+            bm.px[(y * bm.w + x) as usize] = c;
+            if let Some(raw) = bm.dib {
+                let ry = if bm.top_down { y } else { bm.h - 1 - y };
+                let o = ((ry * bm.w + x) * 4) as usize;
+                unsafe {
+                    let p = raw as *mut u8;
+                    *p.add(o) = (c & 0xff) as u8;
+                    *p.add(o + 1) = ((c >> 8) & 0xff) as u8;
+                    *p.add(o + 2) = ((c >> 16) & 0xff) as u8;
+                    *p.add(o + 3) = 0xff;
+                }
+            }
+        } }
+    }
+}
+pub(crate) extern "win64" fn gdi_select_object(dc: HDC, obj: u64) -> u64 {
+    let mut g = k().lock().unwrap();
+    let dcid = dc as u64;
+    if !g.dcs.contains_key(&dcid) { return 0; }
+    let kind = g.gdi.get(&obj).map(|o| o.kind).unwrap_or(0);
+    match kind {
+        1 => { let d = g.dcs.get_mut(&dcid).unwrap(); let o = d.sel_brush; d.sel_brush = obj; o }
+        2 => { let d = g.dcs.get_mut(&dcid).unwrap(); let o = d.sel_pen; d.sel_pen = obj; o }
+        3 => { let d = g.dcs.get_mut(&dcid).unwrap(); let o = d.sel_font; d.sel_font = obj; o }
+        4 => {
+            let prev = g.dcs.get(&dcid).unwrap().sel_bitmap;
+            flush_dc_bitmap(&mut g, dcid);
+            // For DIB sections, refresh from the caller-writable pixel buffer.
+            if let Some(bm) = g.bitmaps.get(&obj) {
+                if let Some(raw) = bm.dib {
+                    let (w, h, td) = (bm.w, bm.h, bm.top_down);
+                    let p = raw as *const u8;
+                    let mut px = vec![0u32; (w * h) as usize];
+                    for i in 0..(w * h) as usize {
+                        unsafe {
+                            let b = *p.add(i * 4) as u32; let gg = *p.add(i * 4 + 1) as u32; let r = *p.add(i * 4 + 2) as u32;
+                            let x = i as i32 % w;
+                            let y = i as i32 / w;
+                            let dy = if td { y } else { h - 1 - y };
+                            px[(dy * w + x) as usize] = (r << 16) | (gg << 8) | b;
+                        }
+                    }
+                    g.bitmaps.get_mut(&obj).unwrap().px = px;
+                }
+            }
+            let new_px = match g.bitmaps.get(&obj) {
+                Some(b) => (b.w, b.h, b.px.clone()),
+                None => { let d = g.dcs.get(&dcid).unwrap(); (d.w, d.h, vec![0xffffff; (d.w * d.h) as usize]) }
+            };
+            let d = g.dcs.get_mut(&dcid).unwrap();
+            for y in 0..new_px.1.min(d.h) { for x in 0..new_px.0.min(d.w) {
+                d.px[(y * d.w + x) as usize] = new_px.2[(y * new_px.0 + x) as usize];
+            } }
+            d.sel_bitmap = if kind == 4 { obj } else { 0 };
+            prev
+        }
+        _ => {
+            // Selecting a non-bitmap object (or NULL) deselects the bitmap.
+            let prev = g.dcs.get(&dcid).unwrap().sel_bitmap;
+            flush_dc_bitmap(&mut g, dcid);
+            g.dcs.get_mut(&dcid).unwrap().sel_bitmap = 0;
+            prev
+        }
+    }
+}
+pub(crate) extern "win64" fn gdi_delete_object(obj: u64) -> i32 { k().lock().unwrap().gdi.remove(&obj); 1 }
+pub(crate) extern "win64" fn gdi_delete_dc(dc: HDC) -> i32 { k().lock().unwrap().dcs.remove(&(dc as u64)); 1 }
+pub(crate) extern "win64" fn gdi_rectangle(dc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let (brush, pen) = match g.dcs.get(&(dc as u64)) { Some(d) => (d.sel_brush, d.sel_pen), None => return 0 };
+    let (bcol, pcol, pw) = (g.gdi.get(&brush).map(|o| o.color).unwrap_or(0xffffff), g.gdi.get(&pen).map(|o| o.color).unwrap_or(0), g.gdi.get(&pen).map(|o| o.width).unwrap_or(1));
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) {
+        fill_rect(d, l + 1, t + 1, r, b, bcol);
+        rect_outline(d, l, t, r, b, pcol, pw);
+    }
+    flush_dc_bitmap(&mut g, dc as u64);
+    1
+}
+pub(crate) extern "win64" fn gdi_fill_rect(dc: HDC, rc: *const i32, brush: u64) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] FillRect dc={:p} rc={:?} brush={:#x}", dc, if rc.is_null() { None } else { Some(unsafe { [*rc, *rc.add(1), *rc.add(2), *rc.add(3)] }) }, brush); }
+    if rc.is_null() { return 0; }
+    let (l, t, r, b) = unsafe { (*rc, *rc.add(1), *rc.add(2), *rc.add(3)) };
+    let mut g = k().lock().unwrap();
+    let col = g.gdi.get(&brush).map(|o| o.color).unwrap_or(0xffffff);
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { fill_rect(d, l, t, r, b, col); }
+    flush_dc_bitmap(&mut g, dc as u64);
+    1
+}
+pub(crate) extern "win64" fn gdi_text_out_w(dc: HDC, x: i32, y: i32, text: *const u16, len: i32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] TextOutW dc={:p} x={} y={} len={}", dc, x, y, len); }
+    let s = if len >= 0 && !text.is_null() {
+        String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, len as usize) })
+    } else { win64_wstr(text) };
+    let mut g = k().lock().unwrap();
+    let (tc, bk, bkm) = match g.dcs.get(&(dc as u64)) { Some(d) => (d.text_color, d.bk_color, d.bk_mode), None => return 0 };
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) {
+        draw_text(d, x, y, &s, tc, if bkm == 2 { Some(bk) } else { None }, 1);
+    }
+    flush_dc_bitmap(&mut g, dc as u64);
+    1
+}
+pub(crate) extern "win64" fn gdi_set_text_color(dc: HDC, color: u32) -> u32 {
+    let mut g = k().lock().unwrap();
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_color; d.text_color = colref(color); o } else { 0 }
+}
+pub(crate) extern "win64" fn gdi_set_bk_color(dc: HDC, color: u32) -> u32 {
+    let mut g = k().lock().unwrap();
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.bk_color; d.bk_color = colref(color); o } else { 0 }
+}
+pub(crate) extern "win64" fn gdi_set_bk_mode(dc: HDC, mode: i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.bk_mode; d.bk_mode = mode; o } else { 0 }
+}
+pub(crate) extern "win64" fn gdi_bit_blt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32) -> i32 {
+    let mut g = k().lock().unwrap();
+    if rop == 0x00ff_0062 { // WHITENESS
+        if let Some(d) = g.dcs.get_mut(&(dst as u64)) { fill_rect(d, x, y, x + w, y + h, 0xffffff); }
+        flush_dc_bitmap(&mut g, dst as u64);
+        return 1;
+    }
+    if rop == 0x0000_0042 { // BLACKNESS
+        if let Some(d) = g.dcs.get_mut(&(dst as u64)) { fill_rect(d, x, y, x + w, y + h, 0x000000); }
+        flush_dc_bitmap(&mut g, dst as u64);
+        return 1;
+    }
+    let src_px = match g.dcs.get(&(src as u64)) { Some(d) => (d.w, d.h, d.px.clone()), None => return 0 };
+    if let Some(d) = g.dcs.get_mut(&(dst as u64)) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let (sxx, syy) = (sx + xx, sy + yy);
+                if sxx < 0 || syy < 0 || sxx >= src_px.0 || syy >= src_px.1 { continue; }
+                let c = src_px.2[(syy * src_px.0 + sxx) as usize];
+                if rop == 0x0066_0046 { // SRCINVERT (XOR)
+                    let dx = x + xx; let dy = y + yy;
+                    if dx >= 0 && dy >= 0 && dx < d.w && dy < d.h {
+                        let old = d.px[(dy * d.w + dx) as usize];
+                        d.px[(dy * d.w + dx) as usize] = (old ^ c) & 0x00ff_ffff;
+                    }
+                } else {
+                    plot(d, x + xx, y + yy, c);
+                }
+            }
+        }
+    }
+    flush_dc_bitmap(&mut g, dst as u64);
+    1
+}
+pub(crate) extern "win64" fn gdi_stretch_blt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, sw: i32, sh: i32, _rop: u32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let sp = match g.dcs.get(&(src as u64)) { Some(d) => (d.w, d.h, d.px.clone()), None => return 0 };
+    if let Some(d) = g.dcs.get_mut(&(dst as u64)) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let sx2 = sx + xx * sw / w.max(1);
+                let sy2 = sy + yy * sh / h.max(1);
+                if sx2 < 0 || sy2 < 0 || sx2 >= sp.0 || sy2 >= sp.1 { continue; }
+                plot(d, x + xx, y + yy, sp.2[(sy2 * sp.0 + sx2) as usize]);
+            }
+        }
+    }
+    flush_dc_bitmap(&mut g, dst as u64);
+    1
+}
+pub(crate) extern "win64" fn gdi_get_text_extent_point_32_w(_dc: HDC, text: *const u16, len: i32, size: *mut i32) -> i32 {
+    if size.is_null() { return 0; }
+    let s = if len >= 0 && !text.is_null() {
+        String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, len as usize) })
+    } else { win64_wstr(text) };
+    if crate::font::font().is_some() {
+        let (w, h) = crate::font::measure(&s, 16);
+        unsafe { *size = w; *size.add(1) = h; }
+    } else {
+        unsafe { *size = s.chars().count() as i32 * 8; *size.add(1) = 12; }
+    }
+    1
+}
+pub(crate) extern "win64" fn gdi_draw_text_w(dc: HDC, text: *const u16, len: i32, rc: *mut i32, _flags: u32) -> i32 {
+    if rc.is_null() { return 0; }
+    let (l, t) = unsafe { (*rc, *rc.add(1)) };
+    gdi_text_out_w(dc, l + 2, t + 2, text, len)
+}
+pub(crate) extern "win64" fn gdi_create_dib_section(_dc: HDC, bmih: *const c_void, _usage: u32, bits: *mut *mut c_void, _h: u64, _off: *mut u32) -> u64 {
+    if bmih.is_null() { return 0; }
+    let p = bmih as *const u8;
+    let w = unsafe { *(p.add(4) as *const i32) };
+    let h = unsafe { *(p.add(8) as *const i32) }.abs();
+    let bpp = unsafe { *(p.add(14) as *const u16) } as i32;
+    let (w, h) = (w.max(1), h.max(1));
+    let mut g = k().lock().unwrap();
+    let hb = g.new_obj(GdiObj { kind: 4, color: 0, width: 0, face: format!("{}x{}", w, h) });
+    let bi_height = unsafe { *(p.add(8) as *const i32) };
+    let top_down = bi_height < 0;
+    let bytes = if bpp == 32 { (w * h * 4) as usize } else if bpp == 24 { ((w * 3 + 3) & !3) as usize * h as usize } else { ((w * bpp + 31) / 32 * 4) as usize * h as usize };
+    let buf = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(bytes.max(4), 4).unwrap()) };
+    let mut px = vec![0u32; (w * h) as usize];
+    if bpp == 32 {
+        let src = unsafe { core::slice::from_raw_parts(buf as *const u32, (w * h) as usize) };
+        for i in 0..(w * h) as usize {
+            let c = src[i];
+            let rgb = ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff);
+            let y = if top_down { i as i32 / w } else { h - 1 - i as i32 / w };
+            px[(y * w + i as i32 % w) as usize] = rgb;
+        }
+    }
+    g.bitmaps.insert(hb, Bitmap { w, h, px, dib: Some(buf as usize), top_down });
+    if !bits.is_null() { unsafe { *bits = buf as *mut c_void; } }
+    hb
+}
+/// GetDIBits(hdc, hbm, start, lines, bits, bmi, usage): copy bitmap pixels out.
+pub(crate) extern "win64" fn gdi_get_dib_bits(_dc: HDC, hbm: u64, start: u32, lines: u32, bits: *mut c_void, bmi: *mut u8, _usage: u32) -> i32 {
+    let g = k().lock().unwrap();
+    let Some(bm) = g.bitmaps.get(&hbm) else { return 0; };
+    let (w, h) = (bm.w, bm.h);
+    // If this is a DIB section, copy from the caller-visible pixel buffer.
+    if let Some(raw) = bm.dib {
+        let (bw, bh) = (bm.w, bm.h);
+        if bmi.is_null() || bits.is_null() { return bh; }
+        let bi_height = unsafe { *(bmi.add(8) as *const i32) };
+        let bi_bpp = unsafe { *(bmi.add(14) as *const u16) } as i32;
+        let n = if lines == 0 { bh } else { lines.min(bh as u32) as i32 };
+        let top_down = bi_height < 0;
+        let out = bits as *mut u8;
+        for row in 0..n {
+            let y = if top_down { start as i32 + row } else { bh - 1 - (start as i32 + row) };
+            if y < 0 || y >= bh { continue; }
+            let ry = if bm.top_down { y } else { bh - 1 - y };
+            for x in 0..bw {
+                let c = unsafe { *(raw as *const u32).add((ry * bw + x) as usize) };
+                let (r, gr, b) = ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+                if bi_bpp == 32 {
+                    let o = ((row * bw + x) * 4) as usize;
+                    unsafe { *out.add(o) = b as u8; *out.add(o + 1) = gr as u8; *out.add(o + 2) = r as u8; *out.add(o + 3) = 0xff; }
+                } else if bi_bpp == 24 {
+                    let stride = ((bw * 3 + 3) & !3) as usize;
+                    let o = row as usize * stride + x as usize * 3;
+                    unsafe { *out.add(o) = b as u8; *out.add(o + 1) = gr as u8; *out.add(o + 2) = r as u8; }
+                }
+            }
+        }
+        return n;
+    }
+    if bmi.is_null() || bits.is_null() { return h; }
+    let bi_height = unsafe { *(bmi.add(8) as *const i32) };
+    let bi_bpp = unsafe { *(bmi.add(14) as *const u16) } as i32;
+    let n = if lines == 0 { h } else { lines.min(h as u32) as i32 };
+    let top_down = bi_height < 0;
+    let bits = bits as *mut u8;
+    for row in 0..n {
+        let y = if top_down { start as i32 + row } else { h - 1 - (start as i32 + row) };
+        if y < 0 || y >= h { continue; }
+        for x in 0..w {
+            let c = bm.px[(y * w + x) as usize];
+            let (r, gr, b) = ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff);
+            if bi_bpp == 32 {
+                let o = ((row * w + x) * 4) as usize;
+                unsafe { *bits.add(o) = b as u8; *bits.add(o + 1) = gr as u8; *bits.add(o + 2) = r as u8; *bits.add(o + 3) = 0; }
+            } else if bi_bpp == 24 {
+                let stride = ((w * 3 + 3) & !3) as usize;
+                let o = row as usize * stride + x as usize * 3;
+                unsafe { *bits.add(o) = b as u8; *bits.add(o + 1) = gr as u8; *bits.add(o + 2) = r as u8; }
+            }
+        }
+    }
+    n
+}
+pub(crate) extern "win64" fn gdi_rectangle2(_dc: HDC, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 1 }
+pub(crate) extern "win64" fn gdi_get_stock_object(obj: i32) -> u64 { let mut g = k().lock().unwrap(); g.new_obj(GdiObj { kind: if obj == 0 { 1 } else { 2 }, color: 0xffffff, width: 1, face: String::new() }) }
+pub(crate) extern "win64" fn gdi_create_bitmap(w: i32, h: i32, _planes: u32, _bpp: u32, bits: *const c_void) -> u64 {
+    let mut g = k().lock().unwrap();
+    let hb = g.new_obj(GdiObj { kind: 4, color: 0, width: 0, face: format!("{w}x{h}") });
+    let (w, h) = (w.max(1), h.max(1));
+    let mut px = vec![0u32; (w * h) as usize];
+    if !bits.is_null() {
+        let src = unsafe { core::slice::from_raw_parts(bits as *const u32, (w * h) as usize) };
+        for (i, &c) in src.iter().enumerate() { px[i] = c & 0x00ff_ffff; }
+    }
+    g.bitmaps.insert(hb, Bitmap { w, h, px, dib: None, top_down: true });
+    hb
+}
+pub(crate) extern "win64" fn gdi_move_to_ex(dc: HDC, x: i32, y: i32, prev: *mut u32) -> u32 {
+    let mut g = k().lock().unwrap();
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) {
+        let ox = d.cursor_x; let oy = d.cursor_y;
+        d.cursor_x = x; d.cursor_y = y;
+        if !prev.is_null() { unsafe { *(prev as *mut i32) = ox; *(prev as *mut i32).add(1) = oy; } }
+        1
+    } else { 0 }
+}
+pub(crate) extern "win64" fn gdi_line_to(dc: HDC, x: i32, y: i32) -> i32 { let mut g = k().lock().unwrap(); let (cx, cy, pen) = match g.dcs.get(&(dc as u64)) { Some(d) => (d.cursor_x, d.cursor_y, d.sel_pen), None => return 0 }; let col = g.gdi.get(&pen).map(|o| o.color).unwrap_or(0); if let Some(d) = g.dcs.get_mut(&(dc as u64)) { line(d, cx, cy, x, y, col); d.cursor_x = x; d.cursor_y = y; } flush_dc_bitmap(&mut g, dc as u64); 1 }
+pub(crate) extern "win64" fn gdi_ellipse(dc: HDC, l: i32, t: i32, r: i32, b: i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let (bcol, pen) = match g.dcs.get(&(dc as u64)) { Some(d) => (d.sel_brush, d.sel_pen), None => return 0 };
+    let bcol = g.gdi.get(&bcol).map(|o| o.color).unwrap_or(0xffffff);
+    let pcol = g.gdi.get(&pen).map(|o| o.color).unwrap_or(0);
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { fill_ellipse(d, l, t, r, b, bcol, pcol); }
+    flush_dc_bitmap(&mut g, dc as u64);
+    1
+}
+pub(crate) fn fill_ellipse(dc: &mut Dc, l: i32, t: i32, r: i32, b: i32, bcol: u32, pcol: u32) {
+    let (cx, cy) = ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
+    let (rx, ry) = ((r - l).abs() as f64 / 2.0, (b - t).abs() as f64 / 2.0);
+    if rx < 1.0 || ry < 1.0 { return; }
+    for y in t..b {
+        for x in l..r {
+            let nx = (x as f64 - cx) / rx; let ny = (y as f64 - cy) / ry;
+            let dd = nx * nx + ny * ny;
+            if dd <= 1.0 {
+                let edge = dd > 0.85;
+                plot(dc, x, y, if edge { pcol } else { bcol });
+            }
+        }
+    }
+}
+pub(crate) extern "win64" fn gdi_polygon(dc: HDC, pts: *const i32, n: i32) -> i32 {
+    if pts.is_null() || n < 3 { return 0; }
+    let mut g = k().lock().unwrap();
+    let pen = g.dcs.get(&(dc as u64)).map(|d| d.sel_pen).unwrap_or(0);
+    let col = g.gdi.get(&pen).map(|o| o.color).unwrap_or(0);
+    let v: Vec<(i32, i32)> = (0..n as usize).map(|i| unsafe { (*pts.add(i * 2), *pts.add(i * 2 + 1)) }).collect();
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) {
+        for i in 0..v.len() { let j = (i + 1) % v.len(); line(d, v[i].0, v[i].1, v[j].0, v[j].1, col); }
+    }
+    flush_dc_bitmap(&mut g, dc as u64);
+    1
+}
+pub(crate) extern "win64" fn gdi_get_dc_org(_dc: HDC, pt: *mut i32) -> i32 { if !pt.is_null() { unsafe { *pt = 0; *pt.add(1) = 0; } } 1 }
+pub(crate) extern "win64" fn gdi_set_bk_mode2(dc: HDC, m: i32) -> i32 { gdi_set_bk_mode(dc, m) }
+pub(crate) extern "win64" fn gdi_get_sys_color(idx: i32) -> u32 {
+    match idx { 0 => 0x000000, 1 => 0x800000, 2 => 0x008000, 3 => 0x808000, 4 => 0x000080, 5 => 0x800080, 6 => 0x008080, 7 => 0xc0c0c0, 8 => 0x808080, 15 => 0xffffff, _ => 0xd4d0c8 }
+}
+
+
+// ---- COMCTL32 / COMDLG32 stubs --------------------------------------------
+
+pub(crate) extern "win64" fn comctl_init_common_controls_ex(_icc: *const c_void) -> i32 { 1 }
+/// OPENFILENAMEW (x64): ... lpstrFile@48, nMaxFile@56, lpstrFileTitle@64,
+/// nMaxFileTitle@72.  A real file dialog is replaced by the sandbox's first
+/// regular file under C:\\Users\\user\\Documents (or a .txt in the cwd).
+pub(crate) fn comdlg_fill(ofn: *mut u8, save: bool) -> i32 {
+    if ofn.is_null() { return 0; }
+    let file_ptr = unsafe { *(ofn.add(48) as *const *mut u16) };
+    let max = unsafe { *(ofn.add(56) as *const u32) } as usize;
+    if file_ptr.is_null() || max == 0 { return 0; }
+    let dir = windulator_desktop::host_path("C:/Users/user/Documents");
+    let mut chosen: Option<String> = None;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut names: Vec<String> = rd.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        chosen = names.into_iter().next();
+    }
+    if chosen.is_none() {
+        if let Ok(rd) = std::fs::read_dir(".") {
+            let mut names: Vec<String> = rd.flatten().filter(|e| e.path().is_file() && e.path().extension().map(|x| x == "txt").unwrap_or(false)).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            chosen = names.into_iter().next();
+        }
+    }
+    let name = chosen.unwrap_or_else(|| if save { "untitled.txt".into() } else { String::new() });
+    if name.is_empty() { return 0; }
+    let path = format!("C:\\Users\\user\\Documents\\{name}");
+    let w: Vec<u16> = path.encode_utf16().collect();
+    let c = w.len().min(max.saturating_sub(1));
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), file_ptr, c); *file_ptr.add(c) = 0; }
+    let title_ptr = unsafe { *(ofn.add(64) as *const *mut u16) };
+    let title_max = unsafe { *(ofn.add(72) as *const u32) } as usize;
+    if !title_ptr.is_null() && title_max > 0 {
+        let tw: Vec<u16> = name.encode_utf16().collect();
+        let tc = tw.len().min(title_max - 1);
+        unsafe { core::ptr::copy_nonoverlapping(tw.as_ptr(), title_ptr, tc); *title_ptr.add(tc) = 0; }
+    }
+    1
+}
+pub(crate) extern "win64" fn comdlg_get_open_file_name_w(ofn: *mut u8) -> i32 { comdlg_fill(ofn, false) }
+pub(crate) extern "win64" fn comdlg_get_save_file_name_w(ofn: *mut u8) -> i32 { comdlg_fill(ofn, true) }
+pub(crate) extern "win64" fn comdlg_commdlg_extended_error() -> u32 { 0 }
+

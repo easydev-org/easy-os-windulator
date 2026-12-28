@@ -2152,7 +2152,7 @@ fn synthetic_base(name: &str) -> u64 {
         "kernel32.dll" | "kernelbase.dll" => 0x7ff800000000,
         "msvcrt.dll" | "ucrtbase.dll" => 0x7ff800010000,
         "ntdll.dll" => 0x7ff800000000,
-        _ => 0x7ff800020000u64 + ((g.len() as u64) + 1) * 0x10000,
+        _ => 0x7ff8_1000_0000u64 + ((g.len() as u64) + 1) * 0x10000,
     };
     g.push((base, name.to_string()));
     base

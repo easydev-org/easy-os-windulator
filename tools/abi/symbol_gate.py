@@ -193,7 +193,9 @@ RUST_SRCS = [
     "crates/win32/src/shell.rs",
     "crates/win32/src/winhttp.rs",
     "crates/win32/src/rsrc.rs",
-    "crates/win32/src/win32k.rs",
+    "crates/win32/src/win32k/mod.rs",
+    "crates/win32/src/win32k/gdi.rs",
+    "crates/win32/src/win32k/controls.rs",
     "crates/win32/src/scm.rs",
     "crates/win32/src/autostub.rs",
 ]

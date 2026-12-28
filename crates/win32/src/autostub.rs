@@ -82,8 +82,17 @@ pub extern "win64" fn __windulator_auto_stub_dispatch(index: u32) -> u64 {
 }
 
 /// Return a unique callable stub address for `dll!name`.
+///
+/// The symbol tables are rebuilt on demand (e.g. every `GetProcAddress` call),
+/// so thunks are memoised per `dll!name`: the same symbol always resolves to
+/// the same code address and the 1 MiB thunk page is never exhausted by
+/// repeated table construction.
 pub fn autostub_thunk(dll: &str, name: &str) -> u64 {
-    unsafe {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let key = format!("{dll}!{name}");
+    if let Some(a) = cache.lock().unwrap().get(&key).copied() { return a; }
+    let addr = unsafe {
         if PAGE.is_none() {
             let base = mmap(core::ptr::null_mut(), 0x100000, 7, 0x22, -1, 0);
             if base == !0usize as *mut u8 || base.is_null() { return 0; }
@@ -93,7 +102,7 @@ pub fn autostub_thunk(dll: &str, name: &str) -> u64 {
         if page.next >= (0x100000 / 32) - 1 { return 0; }
         let mut g = state().lock().unwrap();
         let idx = g.labels.len();
-        g.labels.push(format!("{dll}!{name}"));
+        g.labels.push(key.clone());
         let code = page.base.add(page.next * 32);
         page.next += 1;
         // mov r10d, idx ; mov rax, entry ; jmp rax
@@ -104,7 +113,9 @@ pub fn autostub_thunk(dll: &str, name: &str) -> u64 {
         core::ptr::write_unaligned(code.add(8) as *mut u64, __windulator_auto_stub_entry as usize as u64);
         code.add(16).write(0xff); code.add(17).write(0xe0);
         code as usize as u64
-    }
+    };
+    if addr != 0 { cache.lock().unwrap().insert(key, addr); }
+    addr
 }
 
 pub fn total_hits() -> u64 {
