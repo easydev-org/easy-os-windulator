@@ -727,6 +727,8 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     // Sync objects (events/mutexes/semaphores) are released by dropping state.
     sync_types().lock().unwrap().remove(&v);
     sync_events().lock().unwrap().remove(&v);
+    sync_sems().lock().unwrap().remove(&v);
+    mutex_m().lock().unwrap().remove(&v);
     sync_threads().lock().unwrap().remove(&v);
     TRUE
 }
@@ -1254,15 +1256,52 @@ extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
     TRUE
 }
 extern "win64" fn k32_reset_event(h: HANDLE) -> BOOL { sync_events().lock().unwrap().insert(h as u64, false); TRUE }
-extern "win64" fn k32_create_mutex_a(_attr: *mut c_void, _initial: BOOL, name: LPCSTR) -> HANDLE {
-    let _ = name;
-    new_sync(2)
+fn create_mutex_common(attr: *mut c_void, initial: BOOL, name: Option<String>) -> HANDLE {
+    if let Some(n) = &name {
+        if let Some(&h) = named_events_m().lock().unwrap().get(n) { return h as HANDLE; }
+    }
+    let h = new_sync(2);
+    if unsafe { sa_inherit(attr) } { set_handle_inherit(h as u64, true); }
+    mutex_m().lock().unwrap().insert(h as u64, (if initial != 0 { current_tid() } else { 0 }, if initial != 0 { 1 } else { 0 }));
+    if let Some(n) = name { named_events_m().lock().unwrap().insert(n, h as u64); }
+    h
 }
-extern "win64" fn k32_create_mutex_w(_attr: *mut c_void, _initial: BOOL, name: LPCWSTR) -> HANDLE {
-    let _ = name;
-    new_sync(2)
+extern "win64" fn k32_create_mutex_a(attr: *mut c_void, initial: BOOL, name: LPCSTR) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { cstr_to_string(name) }) };
+    create_mutex_common(attr, initial, n)
 }
-extern "win64" fn k32_release_mutex(_h: HANDLE) -> BOOL { TRUE }
+extern "win64" fn k32_create_mutex_w(attr: *mut c_void, initial: BOOL, name: LPCWSTR) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
+    create_mutex_common(attr, initial, n)
+}
+static MUTEX_M: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (u32, u32)>>> = std::sync::OnceLock::new();
+fn mutex_m() -> &'static std::sync::Mutex<HashMap<u64, (u32, u32)>> {
+    MUTEX_M.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+/// Try to acquire a mutex handle: (owner_tid, recursion).  Owner 0 = free.
+fn mutex_try_acquire(h: u64) -> bool {
+    let tid = current_tid();
+    let mut g = mutex_m().lock().unwrap();
+    let e = g.entry(h).or_insert((0, 0));
+    if e.0 == 0 || e.0 == tid {
+        e.0 = tid;
+        e.1 += 1;
+        true
+    } else {
+        false
+    }
+}
+extern "win64" fn k32_release_mutex(h: HANDLE) -> BOOL {
+    let tid = current_tid();
+    let mut g = mutex_m().lock().unwrap();
+    let Some(e) = g.get_mut(&(h as u64)) else { set_last_error(6); return FALSE; };
+    if e.0 != tid { set_last_error(288); return FALSE; }
+    if e.1 > 0 { e.1 -= 1; }
+    if e.1 == 0 { e.0 = 0; }
+    drop(g);
+    notify_waiters();
+    TRUE
+}
 #[inline(never)]
 extern "win64" fn k32_wait_for_single_object_impl(h: HANDLE, ms: DWORD) -> DWORD {
     k32_wait_for_multiple_objects_impl(1, &h as *const HANDLE, TRUE, ms)
@@ -1292,7 +1331,7 @@ extern "win64" fn k32_wait_for_multiple_objects_impl(count: DWORD, handles: *con
             let sig = match kind {
                 1 | 11 => event_take(h),
                 4 => sync_threads().lock().unwrap().get(&h).map(|t| t.finished.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(true),
-                2 => true, // mutex: single-threaded approximation always acquire
+                2 => mutex_try_acquire(h),
                 6 => {
                     // Semaphore: acquire one count if available.
                     let mut g = sync_sems().lock().unwrap();
@@ -1476,9 +1515,33 @@ extern "win64" fn k32_get_system_info(si: *mut u8) -> () {
         *(si.add(40) as *mut u32) = 0x10000; // dwAllocationGranularity
     }
 }
+fn cpuid_leaf(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    unsafe {
+        core::arch::asm!("mov {0:e}, eax", "mov {1:e}, ebx", "mov {2:e}, ecx", "mov {3:e}, edx",
+            out(reg) a, out(reg) b, out(reg) c, out(reg) d,
+            inlateout("eax") leaf => _, inlateout("ecx") sub => _, options(nostack));
+    }
+    (a, b, c, d)
+}
 extern "win64" fn k32_is_processor_feature_present(feature: DWORD) -> BOOL {
-    let _ = feature;
-    FALSE
+    // PF_* values (winnt.h) -> CPUID feature bits on x64.
+    let (_, _, c, d) = cpuid_leaf(1, 0);
+    let present = match feature {
+        10 /* PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2) */ => (d >> 26) & 1 != 0,
+        6  /* PF_MMX_INSTRUCTIONS_AVAILABLE */ => (d >> 23) & 1 != 0,
+        9  /* PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE) */ => (d >> 25) & 1 != 0,
+        13 /* PF_NX_ENABLED */ => (d >> 20) & 1 != 0,
+        17 /* PF_SSE3_INSTRUCTIONS_AVAILABLE */ => c & 1 != 0,
+        36 /* PF_SSSE3_INSTRUCTIONS_AVAILABLE */ => (c >> 9) & 1 != 0,
+        37 /* PF_SSE4_1_INSTRUCTIONS_AVAILABLE */ => (c >> 19) & 1 != 0,
+        38 /* PF_SSE4_2_INSTRUCTIONS_AVAILABLE */ => (c >> 20) & 1 != 0,
+        12 /* PF_COMPARE_EXCHANGE_DOUBLE (CMPXCHG8B) */ => d & (1 << 8) != 0,
+        23 /* PF_FASTFAIL_AVAILABLE */ => true,
+        28 /* PF_SAVE_XSTATE */ => false,
+        _ => false,
+    };
+    if present { TRUE } else { FALSE }
 }
 
 // files
@@ -1964,9 +2027,10 @@ fn synthetic_base(name: &str) -> u64 {
 }
 extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmgr::free_library(h as u64); TRUE }
 extern "win64" fn k32_global_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), if flags & 0x40 != 0 { 0x8 } else { 0 }, bytes) }
-extern "win64" fn k32_global_free(_mem: LPVOID) -> LPVOID { core::ptr::null_mut() }
+extern "win64" fn k32_global_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), mem); core::ptr::null_mut() }
 extern "win64" fn k32_local_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), if flags & 0x40 != 0 { 0x8 } else { 0 }, bytes) }
-extern "win64" fn k32_local_free(_mem: LPVOID) -> LPVOID { core::ptr::null_mut() }
+extern "win64" fn k32_local_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), mem); core::ptr::null_mut() }
+extern "win64" fn k32_global_realloc(mem: LPVOID, bytes: SIZE_T) -> LPVOID { k32_heap_realloc(core::ptr::null_mut(), 0, mem, bytes) }
 extern "win64" fn k32_output_debug_string_a(_fmt: *const u8, _args: *const u64) {}
 extern "win64" fn k32_set_environment_variable_a(_name: LPCSTR, _val: LPCSTR, _overwrite: BOOL) -> BOOL { FALSE }
 extern "win64" fn k32_get_command_line_w() -> LPWSTR {
@@ -3060,6 +3124,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("FreeLibrary", k32_free_library as usize),
         ("GlobalAlloc", k32_global_alloc as usize),
         ("GlobalFree", k32_global_free as usize),
+        ("GlobalReAlloc", k32_global_realloc as usize),
         ("LocalAlloc", k32_local_alloc as usize),
         ("LocalFree", k32_local_free as usize),
         ("OutputDebugStringA", k32_output_debug_string_a as usize),

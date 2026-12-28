@@ -1382,7 +1382,20 @@ extern "win64" fn k32_set_thread_affinity_mask(_h: HANDLE, mask: usize) -> usize
     host_cpu_mask() as usize
 }
 extern "win64" fn k32_open_process2(_a: u32, _i: BOOL, _p: u32) -> HANDLE { 0xffffffffffffffffu64 as HANDLE }
-extern "win64" fn k32_set_file_attributes_w(_path: LPCWSTR, _attr: u32) -> BOOL { TRUE }
+extern "win64" fn k32_set_file_attributes_w(path: LPCWSTR, attr: u32) -> BOOL {
+    if path.is_null() { return FALSE; }
+    let p = unsafe { wstr(path) };
+    match std::fs::metadata(&p) {
+        Ok(m) => {
+            let mut perm = m.permissions();
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let mode = if attr & 1 != 0 { 0o444 } else { 0o644 }; perm.set_mode(mode); }
+            let _ = perm;
+            TRUE
+        }
+        Err(_) => { crate::set_last_error_win(2); FALSE }
+    }
+}
 extern "win64" fn k32_set_file_attributes_a(path: LPCSTR, attr: u32) -> BOOL {
     let p = unsafe { cstr(path) };
     let hp = windulator_desktop::host_path(&p);
@@ -2471,9 +2484,10 @@ extern "win64" fn k32_lstrlen_w(s: LPCWSTR) -> i32 {
     n
 }
 extern "win64" fn k32_global_size(h: u64) -> usize {
-    // HGLOBAL in this runtime is a pointer returned by HeapAlloc; size unknown,
-    // report a conservative nonzero value for GlobalSize checks.
-    if h == 0 { 0 } else { 4096 }
+    // HGLOBAL memory is allocated with the same 16-byte header as HeapAlloc
+    // (size stored just before the returned pointer).
+    if h == 0 { return 0; }
+    unsafe { core::ptr::read_unaligned((h as *const u8).sub(16) as *const usize) }
 }
 extern "win64" fn k32_get_user_default_lang_id() -> u16 { 0x0409 }
 extern "win64" fn k32_get_system_default_lang_id() -> u16 { 0x0409 }
@@ -2529,7 +2543,11 @@ extern "win64" fn k32_get_volume_path_names_for_volume_name_w(_name: LPCWSTR, pa
     TRUE
 }
 
-extern "win64" fn k32_remove_directory_w(_path: LPCWSTR) -> BOOL { TRUE }
+extern "win64" fn k32_remove_directory_w(path: LPCWSTR) -> BOOL {
+    if path.is_null() { crate::set_last_error_win(87); return FALSE; }
+    let p = unsafe { wstr(path) };
+    match std::fs::remove_dir(p) { Ok(_) => TRUE, Err(_) => { crate::set_last_error_win(3); FALSE } }
+}
 extern "win64" fn k32_open_file_mapping_w(_access: u32, _inh: BOOL, _name: LPCWSTR) -> HANDLE { core::ptr::null_mut() }
 extern "win64" fn k32_open_event_w(_access: u32, _inh: BOOL, name: LPCWSTR) -> HANDLE {
     extern "C" { fn __windulator_open_event_w(name: *const u16) -> *mut c_void; }
