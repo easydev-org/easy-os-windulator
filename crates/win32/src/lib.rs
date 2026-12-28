@@ -1355,8 +1355,11 @@ extern "win64" fn k32_write_process_memory(_p: HANDLE, dst: *mut u8, src: *const
     unsafe { core::ptr::copy_nonoverlapping(src, dst, size); if !written.is_null() { *written = size; } }
     TRUE
 }
-extern "win64" fn k32_virtual_alloc_ex(_p: HANDLE, addr: *mut c_void, size: usize, _t: u32, _pr: u32) -> *mut c_void {
-    unsafe { let p = libc_mmap(addr as *mut u8, (size + 0xfff) & !0xfff, 3, 0x22, -1, 0); p as *mut c_void }
+extern "win64" fn k32_virtual_alloc_ex(_p: HANDLE, addr: *mut c_void, size: usize, t: u32, pr: u32) -> *mut c_void {
+    match crate::ntdll::nt_allocate(addr as usize, size, t, pr) {
+        Ok((b, _)) => b as *mut c_void,
+        Err(_) => core::ptr::null_mut(),
+    }
 }
 
 // ---- user32/advapi32/kernel32 breadth for 7-Zip (phase 4/M4) -----------------
@@ -1842,8 +1845,11 @@ extern "win64" fn k32_get_user_preferred_ui_languages(_flags: u32, num: *mut u32
     unsafe { core::ptr::copy_nonoverlapping(lang.as_ptr(), buf, lang.len()); *size = lang.len() as u32; }
     TRUE
 }
-extern "win64" fn k32_virtual_alloc_ex_numa(_p: HANDLE, addr: *mut c_void, size: usize, _t: u32, _pr: u32, _node: u32) -> *mut c_void {
-    unsafe { libc_mmap(addr as *mut u8, (size + 0xfff) & !0xfff, 3, 0x22, -1, 0) as *mut c_void }
+extern "win64" fn k32_virtual_alloc_ex_numa(_p: HANDLE, addr: *mut c_void, size: usize, t: u32, pr: u32, _node: u32) -> *mut c_void {
+    match crate::ntdll::nt_allocate(addr as usize, size, t, pr) {
+        Ok((b, _)) => b as *mut c_void,
+        Err(_) => core::ptr::null_mut(),
+    }
 }
 extern "win64" fn k32_virtual_unlock(_addr: *mut c_void, _size: usize) -> BOOL { TRUE }
 extern "win64" fn k32_create_semaphore_ex_w(sa: *mut c_void, init: i32, max: i32, name: LPCWSTR, _flags: u32, _access: u32) -> HANDLE {

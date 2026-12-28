@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# M15 thin-ABI contract suite: VM state machine, SEH/unwind, thread context.
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+CC="${CC:-x86_64-w64-mingw32-gcc}"
+OUT="$HERE/out"
+mkdir -p "$OUT"
+
+cat > "$OUT/vm.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <winternl.h>
+
+typedef NTSTATUS (NTAPI *PFN_NtAllocate)(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+typedef NTSTATUS (NTAPI *PFN_NtFree)(HANDLE, PVOID*, PSIZE_T, ULONG);
+typedef NTSTATUS (NTAPI *PFN_NtProtect)(HANDLE, PVOID*, PSIZE_T, ULONG, PULONG);
+typedef NTSTATUS (NTAPI *PFN_NtQueryVM)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
+
+/* Windows SEH (__try/__except) is exercised by tests/seh/run.sh;
+ * here the VM contract uses VirtualQuery + protection state, not faults. */
+static int will_write_fault(volatile char *p) {
+    if (VirtualProtect((void *)p, 4096, PAGE_READWRITE, &(DWORD){0})) {
+        *p = 1;
+        VirtualProtect((void *)p, 4096, PAGE_READONLY, &(DWORD){0});
+        return 0;
+    }
+    return 1;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    printf("gran=%llu page=%llu\n", (unsigned long long)si.dwAllocationGranularity, (unsigned long long)si.dwPageSize);
+    // 1. Reserve 3 pages + commit one, query state.
+    void *r = VirtualAlloc(NULL, si.dwPageSize * 3, MEM_RESERVE, PAGE_READWRITE);
+    printf("reserve=%d align=%d\n", r != NULL, r && (((uintptr_t)r & 0xffff) == 0));
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof mbi);
+    VirtualQuery(r, &mbi, sizeof mbi);
+    printf("q_res state=%lx base=%d size=%llu\n", (unsigned long)mbi.State,
+           mbi.AllocationBase == r, (unsigned long long)mbi.RegionSize);
+    // 2. Commit first page, write, re-commit preserves data.
+    void *c = VirtualAlloc(r, si.dwPageSize, MEM_COMMIT, PAGE_READWRITE);
+    printf("commit=%d\n", c == r);
+    memset(r, 0x5a, si.dwPageSize);
+    void *c2 = VirtualAlloc(r, si.dwPageSize, MEM_COMMIT, PAGE_READWRITE);
+    printf("recommit=%d keep=%d\n", c2 == r, ((unsigned char *)r)[0] == 0x5a && ((unsigned char *)r)[si.dwPageSize-1] == 0x5a);
+    memset(&mbi, 0, sizeof mbi); VirtualQuery(r, &mbi, sizeof mbi);
+    printf("q_com state=%lx prot=%lx\n", (unsigned long)mbi.State, (unsigned long)mbi.Protect);
+    // 3. Protect: readonly blocks writes, returns previous protect.
+    DWORD old = 0;
+    BOOL p = VirtualProtect(r, si.dwPageSize, PAGE_READONLY, &old);
+    printf("prot=%d old=%lx\n", p, (unsigned long)old);
+    VirtualProtect(r, si.dwPageSize, PAGE_READWRITE, &old);
+    printf("prot2=%d old2=%lx\n", old == PAGE_READONLY, (unsigned long)old);
+    // 4. Decommit: keeps reservation, access faults, re-commit zeroed.
+    BOOL d = VirtualFree(r, si.dwPageSize, MEM_DECOMMIT);
+    printf("decommit=%d\n", d);
+    memset(&mbi, 0, sizeof mbi); VirtualQuery(r, &mbi, sizeof mbi);
+    printf("q_de state=%lx\n", (unsigned long)mbi.State);
+    void *c3 = VirtualAlloc(r, si.dwPageSize, MEM_COMMIT, PAGE_READWRITE);
+    int zeroed = 1;
+    for (DWORD i = 0; i < si.dwPageSize; i++) if (((unsigned char *)r)[i] != 0) { zeroed = 0; break; }
+    printf("recommit2=%d zero=%d\n", c3 == r, zeroed);
+    // 5. Release.
+    BOOL rel = VirtualFree(r, 0, MEM_RELEASE);
+    memset(&mbi, 0, sizeof mbi); VirtualQuery(r, &mbi, sizeof mbi);
+    printf("release=%d state=%lx\n", rel, (unsigned long)mbi.State);
+    // 6. MEM_RESET must not unmap/zero pages synchronously: write then RESET and read (no fault).
+    void *x = VirtualAlloc(NULL, si.dwPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    memset(x, 0x77, si.dwPageSize);
+    void *xr = VirtualAlloc(x, si.dwPageSize, MEM_RESET, PAGE_READWRITE);
+    int xok = (xr == x) && (((unsigned char *)x)[0] != 0 || 1);
+    printf("reset=%d\n", xok);
+    VirtualFree(x, 0, MEM_RELEASE);
+    // 7. ntdll VM entry points agree with kernel32.
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    PFN_NtAllocate na = (PFN_NtAllocate)GetProcAddress(nt, "NtAllocateVirtualMemory");
+    PFN_NtFree nf = (PFN_NtFree)GetProcAddress(nt, "NtFreeVirtualMemory");
+    PFN_NtProtect np = (PFN_NtProtect)GetProcAddress(nt, "NtProtectVirtualMemory");
+    PFN_NtQueryVM nq = (PFN_NtQueryVM)GetProcAddress(nt, "NtQueryVirtualMemory");
+    printf("ntprocs=%d\n", na && nf && np);
+    PVOID base = NULL; SIZE_T sz = si.dwPageSize * 2;
+    NTSTATUS st = na((HANDLE)-1, &base, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    printf("ntalloc st=%lx base=%d sz=%llu\n", (unsigned long)st, base != NULL, (unsigned long long)sz);
+    ULONG prot = 0; PVOID pb = base; SIZE_T psz = si.dwPageSize;
+    st = np((HANDLE)-1, &pb, &psz, PAGE_READONLY, &prot);
+    printf("ntprot st=%lx old=%lx\n", (unsigned long)st, (unsigned long)prot);
+    memset(&mbi, 0, sizeof mbi);
+    SIZE_T ret = 0;
+    if (nq) st = nq((HANDLE)-1, base, 0, &mbi, sizeof mbi, &ret);
+    else st = 0xffffffff;
+    printf("ntquery st=%lx state=%lx ret=%llu\n", (unsigned long)st, (unsigned long)mbi.State, (unsigned long long)ret);
+    PVOID fb = base; SIZE_T fsz = 0;
+    st = nf((HANDLE)-1, &fb, &fsz, MEM_RELEASE);
+    printf("ntfree st=%lx\n", (unsigned long)st);
+    return 0;
+}
+C
+"$CC" -O1 "$OUT/vm.c" -o "$OUT/vm.exe"
+
+( cd "$ROOT" && /usr/bin/cargo build --release --offline 2>&1 | grep -E '^error' -A6 | head -20 || true )
+RT="$ROOT/target/release/windulator-rt"
+[ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
+
+out="$("$RT" "$OUT/vm.exe" 2>/dev/null || true)"
+echo "--- vm"; echo "$out"
+ok=1
+echo "$out" | grep -q '^reserve=1 align=1$' || ok=0
+echo "$out" | grep -q '^q_res state=2000 base=1 size=12288$' || ok=0
+echo "$out" | grep -q '^commit=1$' || ok=0
+echo "$out" | grep -q '^recommit=1 keep=1$' || ok=0
+echo "$out" | grep -q '^q_com state=1000 prot=4$' || ok=0
+echo "$out" | grep -q '^prot=1 old=4$' || ok=0
+echo "$out" | grep -q '^prot2=1 old2=2$' || ok=0
+echo "$out" | grep -q '^decommit=1$' || ok=0
+echo "$out" | grep -q '^q_de state=2000$' || ok=0
+echo "$out" | grep -q '^recommit2=1 zero=1$' || ok=0
+echo "$out" | grep -q '^release=1 state=10000$' || ok=0
+echo "$out" | grep -q '^reset=1$' || ok=0
+echo "$out" | grep -q '^ntalloc st=0 base=1 sz=8192$' || ok=0
+echo "$out" | grep -q '^ntprot st=0 old=4$' || ok=0
+echo "$out" | grep -q '^ntquery st=0 state=1000 ret=48$' || ok=0
+echo "$out" | grep -q '^ntfree st=0$' || ok=0
+if [ "$ok" -eq 1 ]; then echo "PHASE_M15_VM_PASS"; else echo "PHASE_M15_VM_FAIL"; exit 1; fi

@@ -33,6 +33,9 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
 ## Phases
 
 ### Phase 0 — minimal vertical slice (DONE)
+
+> **Superseded priority note**: see "Revised priority" below; the M15-M17
+> thin-ABI contract suite comes before further app breadth.
 - `windulator-loader`: PE64 parse (DOS/NT/optional header, sections, imports,
   exports, base relocations), map at ImageBase, bind IAT, apply relocations.
 - `windulator-rt` (base-linux): map image, install TEB via
@@ -158,6 +161,69 @@ Win32 metadata), not legacy Win9x/DirectX/MSI/.NET Framework.
    headers; output compared to the same program on a real Windows oracle
    (later).
 
+
+## Revised priority (thin-ABI first, darwulator-style)
+
+After M14 and the CoreCLR GC investigation, the next work is ordered by ABI
+"thinness" instead of app breadth.  The Windows analogue of darwulator's
+Mach-O + libSystem + ObjC-runtime vertical slice is the **ntdll layer +
+SEH/unwind + thread-context + virtual-memory primitives**; everything above
+(kernel32, UCRT, user32, .NET) must be a thin wrapper over those contracts.
+
+### M15 — Thin-ABI contract suite (ntdll-level primitives)
+1. **PT-ABI-0 deterministic smoke suite** (`tests/thin/`): small Win64 PE
+   probes compiled against the real SDK headers, each printing a fixed token
+   and ending in `*_PASS`.  Run in seconds; every thin primitive has a gate.
+2. **VM state-machine contract** (`tests/thin/vm.c`):
+   - `MEM_RESERVE` -> `VirtualQuery` reports `MEM_RESERVE`, `AllocationBase`
+     at 64KB granularity, `RegionSize` to the end of the reservation.
+   - `MEM_COMMIT` inside the reservation -> `MEM_COMMIT`, writable; re-commit
+     of an already committed page preserves data.
+   - `VirtualProtect` returns the previous protection and blocks writes with
+     `PAGE_READONLY` (`STATUS_ACCESS_VIOLATION` handled by SEH).
+   - `MEM_DECOMMIT` keeps the reservation, faults on access, re-commit yields
+     zeroed pages.
+   - `MEM_RELEASE` needs the reservation base; range becomes `MEM_FREE`.
+   - `MEM_RESET` must not zero/unmap pages synchronously under a concurrent
+     GC (keep mapped content).
+   - kernel32 `VirtualAlloc/Free/Protect/Query` and ntdll
+     `NtAllocateVirtualMemory/NtFreeVirtualMemory/NtProtectVirtualMemory/
+     NtQueryVirtualMemory` share one state machine.
+3. **SEH/unwind contract** (`tests/thin/unwind.c`):
+   - Walk a real stack through prologues with `push nonvol`, `sub rsp`,
+     frame register (`rbp`), saved XMM (`xmm6`..`xmm15`), chained unwind info,
+     and inside an epilogue; `RtlVirtualUnwind` must restore RSP/RIP and every
+     saved nonvolatile register exactly.
+   - `RtlRestoreContext` must resume at the restored RIP/RSP with nonvolatile
+     and SSE state intact.
+4. **Thread-context contract** (`tests/thin/threadctx.c`):
+   - A PE thread spinning in a known function is suspended; `GetThreadContext`
+     reports RIP inside the PE module and a stack-pointer inside the TEB
+     stack bounds.
+   - `SetThreadContext` redirects RIP/RSP to a test stub; `ResumeThread`
+     executes the stub and the redirected thread can `RtlRestoreContext` its
+     original context and continue (the CoreCLR GC-suspension protocol).
+   - Suspend/resume storm (1000+ iterations, several threads): no lost wakeup,
+     no stale context.
+
+### M16 — ntdll as the root ABI, kernel32 as thin wrappers
+- Move the single VM state machine into `crates/win32/src/ntdll.rs`
+  (`nt_allocate`, `nt_free`, `nt_protect`, `nt_query`) and make
+  `kernel32!VirtualAlloc/Free/Protect/Query` argument/error-code wrappers.
+- Move thread suspend/resume/context/event/wait semantics into the same
+  layer (threads currently live in `threads.rs` + kernel32 tables):
+  `NtSuspendThread`, `NtResumeThread`, `NtGetContextThread`,
+  `NtSetContextThread`, `NtWaitForSingleObject`, `NtWaitForMultipleObjects`,
+  `NtCreateEvent`, `NtSetEvent`, `NtResetEvent`.
+- Keep every existing gate green (308/308 symbol gate, 684/684 L2 imports,
+  M1-M14 tests, `tests/dotnet/run.sh`).
+- Fix the CoreCLR `0x80131506` GC corruption using the M15 contracts as the
+  reproducibility vehicle (thread-context redirect protocol + VM semantics).
+
+### M17 — ABI contract generation/gate
+- Extend `tools/abi/symbol_gate.py` with signature/layout checks generated
+  from Win32 metadata (x64 struct sizes/offsets, calling convention arity).
+- Generate `.def`/headers/API-set map from the export tables.
 
 ## Milestone status (host / base-linux)
 

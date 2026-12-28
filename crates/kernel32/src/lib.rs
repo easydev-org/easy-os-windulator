@@ -481,52 +481,6 @@ extern "win64" fn k32_widechar_to_multibyte(cp: UINT, _flags: DWORD, src: LPCWST
     n as INT
 }
 
-// Virtual memory stubs.
-extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T) -> SIZE_T {
-    if !buf.is_null() && len >= 48 {
-        unsafe {
-            let p = buf as *mut u8;
-            *(p as *mut u64) = addr as u64;            // BaseAddress
-            *(p.add(8) as *mut u64) = addr as u64;     // AllocationBase
-            *(p.add(16) as *mut u32) = 0;              // AllocationProtect
-            *(p.add(24) as *mut u64) = 0x10000;        // RegionSize
-            *(p.add(32) as *mut u32) = 0x1000;         // State = MEM_COMMIT
-            *(p.add(36) as *mut u32) = 0x04;           // Protect = PAGE_READWRITE
-            *(p.add(40) as *mut u32) = 0x20000;        // Type = MEM_PRIVATE
-        }
-        48
-    } else { 0 }
-}
-extern "win64" fn k32_virtual_protect(addr: LPVOID, size: SIZE_T, newprot: DWORD, old: *mut DWORD) -> BOOL {
-    if addr.is_null() || size == 0 { set_last_error(87); return FALSE; }
-    if !old.is_null() { unsafe { *old = 0x04; } }
-    // Windows protection -> host PROT_* bits (R=1,W=2,X=4).  Guard/noaccess
-    // map to no access; execute-only is not representable portably.
-    let base = newprot & 0xff;
-    let prot = match base {
-        0x01 => 0,       // PAGE_NOACCESS
-        0x02 => 1,       // PAGE_READONLY
-        0x04 => 3,       // PAGE_READWRITE
-        0x08 => 2,       // PAGE_WRITECOPY
-        0x10 => 5,       // PAGE_EXECUTE
-        0x20 => 5,       // PAGE_EXECUTE_READ
-        0x40 => 7,       // PAGE_EXECUTE_READWRITE
-        0x80 => 6,       // PAGE_EXECUTE_WRITECOPY
-        _ => 3,
-    };
-    extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; }
-    let ps = 4096usize;
-    let start = (addr as usize) & !(ps - 1);
-    let end = ((addr as usize) + size + ps - 1) & !(ps - 1);
-    let r = unsafe { mprotect(start as *mut u8, end - start, prot) };
-    if r != 0 {
-        // Address range may not be page-mapped here (e.g. scratch); report
-        // the requested change without failing the caller.
-        return TRUE;
-    }
-    TRUE
-}
-
 // ---- Phase 1c: kernel32 breadth needed by real CLI apps (curl, ...) ---------
 
 use std::collections::HashMap as Map2;
@@ -1447,191 +1401,35 @@ extern "win64" fn k32_get_overlapped_result(h: HANDLE, ov: *mut c_void, transfer
 extern "win64" fn k32_cancel_io(_h: HANDLE, _ov: *mut c_void) -> BOOL { TRUE }
 extern "win64" fn k32_cancel_io_ex(h: HANDLE, _ov: *mut c_void) -> BOOL { let _ = h; TRUE }
 
-// virtual memory
-static VALLOC_RESERVATIONS: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
-fn valloc_res() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
-    VALLOC_RESERVATIONS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-fn win_prot_to_host(prot: DWORD) -> i32 {
-    match prot & 0xff {
-        0x01 => 0, 0x02 => 1, 0x04 | 0x08 => 3,
-        0x10 | 0x20 => 5, 0x40 | 0x80 => 7,
-        _ => 3,
-    }
-}
-extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; fn munmap(a: *mut u8, l: usize) -> i32; fn madvise(a: *mut u8, l: usize, adv: i32) -> i32; }
-/// Allocate a mapping whose base is 64KB aligned, like Windows VirtualAlloc
-/// (allocation granularity).  CoreCLR's GC derives segment descriptors from
-/// `addr & ~0xffff`, so non-aligned bases corrupt its lookups.
-fn mmap_aligned_zero(sz: usize, prot: i32, map_prot: i32) -> *mut u8 {
-    let total = sz + 0x10000;
-    let raw = unsafe { mmap(core::ptr::null_mut(), total, map_prot, 0x22, -1, 0) };
-    if raw == !0usize as *mut u8 || raw.is_null() { return core::ptr::null_mut(); }
-    let base = (raw as usize + 0xffff) & !0xffffusize;
-    let head = base - raw as usize;
-    let tail = total - head - sz;
-    if head > 0 { unsafe { munmap(raw, head); } }
-    if tail > 0 { unsafe { munmap((base + sz) as *mut u8, tail); } }
-    if prot != 3 { unsafe { mprotect(base as *mut u8, sz, prot); } }
-    base as *mut u8
-}
+// virtual memory: thin kernel32 wrappers over the single NT VM state machine
+// in windulator_win32::ntdll.
 extern "win64" fn k32_virtual_alloc(addr: LPVOID, size: SIZE_T, alloc_type: DWORD, protect: DWORD) -> LPVOID {
-    let sz = (size + 0xfff) & !0xfff;
-    if sz == 0 { set_last_error(87); return core::ptr::null_mut(); }
-    const MEM_COMMIT: DWORD = 0x1000;
-    const MEM_RESERVE: DWORD = 0x2000;
-    const MEM_RELEASE: DWORD = 0x8000;
-    const MEM_RESET: DWORD = 0x80000;
-    let req = addr as usize;
-    // MEM_RESET: pages remain committed but contents are no longer of interest;
-    // discard them so subsequent reads return zero (MADV_DONTNEED).
-    if alloc_type & MEM_RESET != 0 && req != 0 {
-        unsafe { madvise(req as *mut u8, sz, 4 /* MADV_DONTNEED */); }
-        return req as LPVOID;
-    }
-    let want_reserve = alloc_type & MEM_RESERVE != 0;
-    let want_commit = alloc_type & MEM_COMMIT != 0;
-    let want_release = alloc_type & MEM_RELEASE != 0;
-    let host_prot = win_prot_to_host(protect);
-
-    if want_release {
-        if req == 0 { set_last_error(87); return core::ptr::null_mut(); }
-        let mut res = valloc_res().lock().unwrap();
-        if let Some(i) = res.iter().position(|&(a, _)| a == req) {
-            let (a, l) = res.remove(i);
-            unsafe { munmap(a as *mut u8, l); }
-            TRUE_PTR()
-        } else {
-            let l = if sz != 0 { sz } else { 0x1000 };
-            unsafe { munmap(req as *mut u8, l); }
-            TRUE_PTR()
+    match windulator_win32::ntdll::nt_allocate(addr as usize, size, alloc_type, protect) {
+        Ok((b, _)) => b as LPVOID,
+        Err(st) => {
+            if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[va] FAIL st={:#x}", st); }
+            set_last_error(windulator_win32::ntdll::rtl_ntstatus_to_dos(st)); core::ptr::null_mut()
         }
-    } else if want_reserve {
-        let mut res = valloc_res().lock().unwrap();
-        // Huge reservations (e.g. CoreCLR's GC reserve of 256GB) cannot be
-        // backed as a single host mapping under strict virtual-memory limits.
-        // Record the range only and map individual pages lazily on commit.
-        const HUGE_RESERVE: usize = 0x4000_0000; // 1GB
-        if sz > HUGE_RESERVE {
-            let mut base = if req != 0 { req & !0xffffusize } else {
-                // Bump-allocate from a private region away from host mappings.
-                static NEXT_HUGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000_0000_0000);
-                let b = NEXT_HUGE.fetch_add(sz, std::sync::atomic::Ordering::SeqCst);
-                b & !0xffffusize
-            };
-            res.push((base, sz));
-            if want_commit {
-                let p = unsafe { mmap(base as *mut u8, sz, host_prot, 0x22 | 0x4000 | 0x100000, -1, 0) };
-                if p == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
-                return p as LPVOID;
-            }
-            return base as LPVOID;
-        }
-        // Address must be 64KB aligned on Windows; reserve at the requested
-        // address if possible, else let the host pick a free range.
-        let base = if req != 0 {
-            // Fixed-address reservation: must fail (not relocate) when the
-            // range is already occupied, like Windows.
-            let aligned_down = req & !0xffffusize;
-            let p = unsafe { mmap(aligned_down as *mut u8, sz, 3, 0x22 | 0x4000 /* MAP_NORESERVE */ | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0) };
-            if p == !0usize as *mut u8 { set_last_error(487); return core::ptr::null_mut(); }
-            p
-        } else {
-            let p = mmap_aligned_zero(sz, if want_commit { host_prot } else { 3 }, 0x22 | 0x4000 /* MAP_NORESERVE */);
-            if p.is_null() { set_last_error(8); return core::ptr::null_mut(); }
-            p
-        };
-        res.push((base as usize, sz));
-        if want_commit { unsafe { mprotect(base, sz, host_prot); } }
-        base as LPVOID
-    } else if want_commit {
-        if req == 0 {
-            // MEM_COMMIT without an address: pick a 64KB-aligned range.
-            let p = mmap_aligned_zero(sz, host_prot, 0x22);
-            if p.is_null() { set_last_error(8); return core::ptr::null_mut(); }
-            return p as LPVOID;
-        }
-        // If the range is inside a reservation we own, back the pages (lazy
-        // reservations are not mapped yet) and apply protection.
-        let res = valloc_res().lock().unwrap();
-        let in_res = res.iter().any(|&(a, l)| req >= a && req + sz <= a + l);
-        drop(res);
-        if in_res {
-            let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x4000 | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0) };
-            if p == !0usize as *mut u8 {
-                // The range partially overlaps pages already committed (or
-                // host mappings): map only the holes page-by-page, then apply
-                // protection to the whole range.  A whole-range mmap would
-                // fail completely on any overlap, leaving new pages unmapped.
-                let mut a = req;
-                let end = req + sz;
-                while a < end {
-                    let mp = unsafe { mmap(a as *mut u8, 0x1000, host_prot, 0x22 | 0x4000 | 0x100000, -1, 0) };
-                    if mp == !0usize as *mut u8 {
-                        unsafe { mprotect(a as *mut u8, 0x1000, host_prot); }
-                    }
-                    a += 0x1000;
-                }
-                unsafe { mprotect(req as *mut u8, sz, host_prot); }
-            }
-            return req as LPVOID;
-        }
-        // Commit at a fixed address outside (or straddling) a tracked
-        // reservation.  Never use MAP_FIXED here: a range that partially
-        // overlaps already-committed pages would silently replace them with
-        // fresh zero pages and destroy live GC heap objects.  Instead map only
-        // the unmapped holes page-by-page and apply protection to the rest.
-        let hostp = if (protect & 0xff) >= 0x10 { 7 } else { host_prot };
-        let mut a = req;
-        let end = req + sz;
-        while a < end {
-            let mp = unsafe { mmap(a as *mut u8, 0x1000, hostp, 0x22 | 0x4000 | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0) };
-            if mp == !0usize as *mut u8 {
-                // Already mapped (previous commit / file view): keep contents,
-                // only update protection.
-                unsafe { mprotect(a as *mut u8, 0x1000, hostp); }
-            }
-            a += 0x1000;
-        }
-        if hostp != 3 { unsafe { mprotect(req as *mut u8, sz, hostp); } }
-        req as LPVOID
-    } else {
-        // No flags: plain Private mapping (Windows treats 0 as MEM_COMMIT).
-        if req != 0 {
-            let p = unsafe { mmap(req as *mut u8, sz, host_prot, 0x22 | 0x100000, -1, 0) };
-            if p == !0usize as *mut u8 { set_last_error(8); return core::ptr::null_mut(); }
-            return p as LPVOID;
-        }
-        let p = mmap_aligned_zero(sz, host_prot, 0x22);
-        if p.is_null() { set_last_error(8); return core::ptr::null_mut(); }
-        p as LPVOID
     }
 }
-// Small helper to produce a non-null BOOL-like sentinel for the release path.
-fn TRUE_PTR() -> LPVOID { 1 as LPVOID }
 extern "win64" fn k32_virtual_free(addr: LPVOID, size: SIZE_T, free_type: DWORD) -> BOOL {
-    if addr.is_null() { set_last_error(87); return FALSE; }
-    let req = addr as usize;
-    let mut res = valloc_res().lock().unwrap();
-    if free_type & 0x8000 != 0 {
-        if let Some(i) = res.iter().position(|&(a, _)| a == req) {
-            let (a, l) = res.remove(i);
-            unsafe { munmap(a as *mut u8, l); }
-            return TRUE;
-        }
-        let l = if size > 0 { (size + 0xfff) & !0xfff } else { 0x1000 };
-        unsafe { munmap(req as *mut u8, l); }
-    } else if free_type & 0x4000 != 0 {
-        // MEM_DECOMMIT: keep the reservation but release the pages.  Windows
-        // guarantees recommitting decommitted pages yields zeroed memory;
-        // MADV_DONTNEED discards backing pages so they fault in as zero.
-        let l = if size > 0 { (size + 0xfff) & !0xfff } else { 0x1000 };
-        unsafe {
-            madvise(req as *mut u8, l, 4 /* MADV_DONTNEED */);
-            mprotect(req as *mut u8, l, 0);
-        }
+    match windulator_win32::ntdll::nt_free(addr as usize, size, free_type) {
+        Ok(_) => TRUE,
+        Err(st) => { set_last_error(windulator_win32::ntdll::rtl_ntstatus_to_dos(st)); FALSE }
     }
-    TRUE
+}
+extern "win64" fn k32_virtual_protect(addr: LPVOID, size: SIZE_T, newprot: DWORD, old: *mut DWORD) -> BOOL {
+    match windulator_win32::ntdll::nt_protect(addr as usize, size, newprot, old) {
+        Ok(_) => TRUE,
+        Err(st) => { set_last_error(windulator_win32::ntdll::rtl_ntstatus_to_dos(st)); FALSE }
+    }
+}
+extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T) -> SIZE_T {
+    let n = core::mem::size_of::<windulator_win32::ntdll::MemoryBasicInformation>();
+    if buf.is_null() || len < n { return 0; }
+    let mbi = windulator_win32::ntdll::nt_query(addr as usize);
+    unsafe { *(buf as *mut windulator_win32::ntdll::MemoryBasicInformation) = mbi; }
+    n
 }
 extern "win64" fn k32_get_system_info(si: *mut u8) -> () {
     if si.is_null() { return; }

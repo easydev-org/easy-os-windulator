@@ -349,60 +349,421 @@ pub unsafe extern "win64" fn crt_nt_set_information_file(
     STATUS_NOT_IMPLEMENTED
 }
 
+// ---- shared NT virtual-memory state machine ------------------------------
+//
+// Single implementation of the NT/Win32 virtual-memory model used by both the
+// ntdll Nt*VirtualMemory entry points and the kernel32 Virtual* wrappers.
+// kernel32 stays a thin argument/error-code layer over these functions.
+//
+// The host mapping strategy preserves the behaviour CoreCLR's GC relies on:
+//  - reservations are 64KB aligned; large (>1GB) reservations stay lazy
+//    (recorded only, pages mapped on demand at commit);
+//  - commit at a fixed address maps only missing holes and never replaces
+//    existing pages (existing data is preserved);
+//  - commit honours execute protection;
+//  - decommit discards the backing pages (re-commit yields zeroes) while
+//    keeping the reservation.
+use core::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const MEM_DECOMMIT: u32 = 0x4000;
+const MEM_RELEASE: u32 = 0x8000;
+const MEM_RESET: u32 = 0x80000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VmState { Reserved, Committed }
+
+#[derive(Clone, Copy)]
+struct VmRange {
+    base: usize,      // page aligned
+    end: usize,
+    alloc_base: usize, // reservation base (== base for untracked fixed commits)
+    state: VmState,
+    protect: u32,
+}
+
+static VM_TABLE: OnceLock<Mutex<Vec<VmRange>>> = OnceLock::new();
+fn vm_table() -> &'static Mutex<Vec<VmRange>> { VM_TABLE.get_or_init(|| Mutex::new(Vec::new())) }
+static NEXT_HUGE: AtomicUsize = AtomicUsize::new(0x1000_0000_0000);
+
+fn raw_mmap(addr: usize, len: usize, prot: i32, flags: i32) -> *mut u8 {
+    sys_mmap(addr as *mut u8, len, prot, flags, -1, 0)
+}
+fn raw_mprotect(addr: usize, len: usize, prot: i32) -> i32 { sys_mprotect(addr as *mut u8, len, prot) }
+fn raw_munmap(addr: usize, len: usize) -> i32 { sys_munmap(addr as *mut u8, len) }
+fn raw_madvise(addr: usize, len: usize, adv: i32) -> i64 {
+    unsafe { raw_syscall6(28, addr as u64, len as u64, adv as u64, 0, 0, 0) }
+}
+fn align_down(v: usize, a: usize) -> usize { v & !(a - 1) }
+fn align_up(v: usize, a: usize) -> usize { (v + a - 1) & !(a - 1) }
+fn win_prot_to_host(prot: u32) -> i32 {
+    match prot & 0xff {
+        0x01 => 0, 0x02 => 1, 0x04 | 0x08 => 3,
+        0x10 | 0x20 => 5, 0x40 | 0x80 => 7,
+        _ => 3,
+    }
+}
+/// Execute pages need host W as well for some codepaths (matches historical
+/// host behaviour); read-only/execute protection still faults on write only
+/// when PAGE_READONLY (0x02) is requested.
+fn host_prot_for_write(prot: u32) -> i32 { win_prot_to_host(prot) }
+
+fn mmap_aligned_zero(sz: usize, prot: i32, map_prot: i32) -> *mut u8 {
+    let total = sz + 0x10000;
+    let raw = unsafe { sys_mmap(core::ptr::null_mut(), total, map_prot, 0x22, -1, 0) };
+    if raw == !0usize as *mut u8 || raw.is_null() { return core::ptr::null_mut(); }
+    let base = (raw as usize + 0xffff) & !0xffffusize;
+    let head = base - raw as usize;
+    let tail = total - head - sz;
+    if head > 0 { raw_munmap(raw as usize, head); }
+    if tail > 0 { raw_munmap(base + sz, tail); }
+    if prot != 3 { raw_mprotect(base, sz, prot); }
+    base as *mut u8
+}
+
+/// Rebuild/merge the range table after changing [base,end): remove/trim
+/// overlapping pieces then insert `piece` if Some.
+fn vm_replace(base: usize, end: usize, piece: Option<VmRange>) {
+    let mut g = vm_table().lock().unwrap();
+    let mut out: Vec<VmRange> = Vec::with_capacity(g.len() + 4);
+    for r in g.drain(..) {
+        if r.end <= base || r.base >= end { out.push(r); continue; }
+        if r.base < base { out.push(VmRange { end: base, ..r }); }
+        if r.end > end { out.push(VmRange { base: end, ..r }); }
+    }
+    if let Some(p) = piece { out.push(p); }
+    // keep sorted by base for predictable lookups
+    out.sort_by_key(|r| r.base);
+    *g = out;
+}
+
+/// Record committed pages without disturbing existing entries (used for
+/// fixed-address commits outside tracked reservations).
+fn vm_mark_committed(base: usize, end: usize, protect: u32) {
+    let mut g = vm_table().lock().unwrap();
+    // avoid duplicate exact entries
+    g.retain(|r| !(r.base >= base && r.end <= end && r.state == VmState::Committed));
+    g.push(VmRange { base, end, alloc_base: base, state: VmState::Committed, protect });
+    g.sort_by_key(|r| r.base);
+}
+
+/// Core Windows VirtualAlloc / NtAllocateVirtualMemory semantics.
+/// Returns (base, size) or NTSTATUS.
+pub fn nt_allocate(addr_in: usize, size_in: usize, alloc_type: u32, protect: u32) -> Result<(usize, usize), u32> {
+    if std::env::var_os("WINDULATOR_VMLOG2").is_some() { eprintln!("[vma] addr={:#x} size={:#x} type={:#x} prot={:#x}", addr_in, size_in, alloc_type, protect); }
+    if size_in == 0 { return Err(STATUS_INVALID_PARAMETER); }
+    let sz = align_up(size_in, 0x1000);
+    if alloc_type & MEM_RESET != 0 && addr_in != 0 {
+        // MEM_RESET: pages stay committed and mapped; data is no longer of
+        // interest but must NOT be unmapped/zeroed synchronously (a GC may
+        // still be reading them).
+        let base = align_down(addr_in, 0x1000);
+        let end = align_up(addr_in + sz, 0x1000);
+        let mut g = vm_table().lock().unwrap();
+        for r in g.iter_mut() {
+            if r.base >= base && r.end <= end && r.state == VmState::Committed {
+                r.protect = protect;
+            }
+        }
+        return Ok((base, end - base));
+    }
+    let want_reserve = alloc_type & MEM_RESERVE != 0;
+    let want_commit = alloc_type & MEM_COMMIT != 0;
+    let want_release = alloc_type & MEM_RELEASE != 0;
+    let host_prot = win_prot_to_host(protect);
+    if want_release {
+        if addr_in == 0 { return Err(STATUS_INVALID_PARAMETER); }
+        return nt_free(addr_in, 0, MEM_RELEASE).map(|_| (addr_in, 0));
+    }
+    if want_reserve {
+        const HUGE_RESERVE: usize = 0x4000_0000; // 1GB
+        // Windows rounds the allocation size to page granularity; the
+        // reservation *base* is what must be 64KB aligned.
+        let len = align_up(size_in, 0x1000);
+        let base = if len > HUGE_RESERVE && addr_in == 0 {
+            align_up(NEXT_HUGE.fetch_add(len, AOrd::SeqCst), 0x10000)
+        } else if addr_in != 0 {
+            let aligned = align_down(addr_in, 0x10000);
+            let p = unsafe { sys_mmap(aligned as *mut u8, len, 3, 0x22 | 0x4000 | 0x100000, -1, 0) };
+            if p == !0usize as *mut u8 { return Err(0xC000_0018); }
+            if p as usize != aligned { return Err(0xC000_0018); }
+            aligned
+        } else {
+            let p = mmap_aligned_zero(len, if want_commit { host_prot } else { 3 }, 0x22 | 0x4000);
+            if p.is_null() { return Err(STATUS_NO_MEMORY); }
+            p as usize
+        };
+        // For small reservations mapped above we already have backing pages
+        // (host RW when reserve-only, host_prot when reserve+commit); for huge
+        // lazy reservations nothing is mapped yet.
+        let lazy_huge = len > HUGE_RESERVE && base >= 0x1000_0000_0000 && addr_in == 0;
+        vm_replace(base, base + len, Some(VmRange {
+            base, end: base + len, alloc_base: base,
+            state: if want_commit && !lazy_huge { VmState::Committed } else { VmState::Reserved },
+            protect: if want_commit { protect } else { protect },
+        }));
+        if want_commit && !lazy_huge {
+            let _ = raw_mprotect(base, len, host_prot);
+        }
+        return Ok((base, len));
+    }
+    if want_commit {
+        if addr_in == 0 {
+            let p = mmap_aligned_zero(sz, host_prot, 0x22);
+            if p.is_null() { return Err(STATUS_NO_MEMORY); }
+            let base = p as usize;
+            vm_replace(base, base + sz, Some(VmRange { base, end: base + sz, alloc_base: base, state: VmState::Committed, protect }));
+            return Ok((base, sz));
+        }
+        let req = addr_in;
+        let in_res = {
+            let g = vm_table().lock().unwrap();
+            g.iter().any(|r| req >= r.base && req + sz <= r.end && r.alloc_base != req)
+                || g.iter().any(|r| r.alloc_base <= req && req + sz <= r.end && r.alloc_base != 0 && r.state == VmState::Reserved)
+        };
+        let _ = in_res;
+        // Map only holes page by page (never replace committed pages);
+        // this matches the historical implementation and preserves GC heaps.
+        let hostp = if (protect & 0xff) >= 0x10 { 7 } else { host_prot };
+        let mut a = align_down(req, 0x1000);
+        let end = align_up(req + sz, 0x1000);
+        while a < end {
+            let mp = unsafe { sys_mmap(a as *mut u8, 0x1000, hostp, 0x22 | 0x4000 | 0x100000, -1, 0) };
+            if mp == !0usize as *mut u8 {
+                let _ = raw_mprotect(a, 0x1000, hostp);
+            }
+            a += 0x1000;
+        }
+        if hostp != 3 { let _ = raw_mprotect(align_down(req, 0x1000), end - align_down(req, 0x1000), hostp); }
+        // Mark the committed subrange in the table, splitting a covering
+        // reservation if present so VirtualQuery reports MEM_COMMIT.
+        let alloc_base = {
+            let g = vm_table().lock().unwrap();
+            g.iter().find(|r| req >= r.base && req < r.end).map(|r| r.alloc_base).unwrap_or(align_down(req, 0x1000))
+        };
+        let cbase = align_down(req, 0x1000);
+        vm_replace(cbase, end, Some(VmRange { base: cbase, end, alloc_base, state: VmState::Committed, protect }));
+        // For a reservation tracked as Reserved that was split, the split
+        // helper above trimmed the original entry; merge adjacent same-state
+        // entries later if needed (query handles multiple pieces).
+        return Ok((align_down(req, 0x1000), sz));
+    }
+    Ok((align_down(addr_in, 0x1000), sz))
+}
+
+
+/// Core Windows VirtualFree / NtFreeVirtualMemory semantics.
+pub fn nt_free(addr_in: usize, size_in: usize, free_type: u32) -> Result<usize, u32> {
+    if addr_in == 0 { return Err(STATUS_INVALID_PARAMETER); }
+    if free_type & MEM_RELEASE != 0 {
+        return release_region(addr_in, size_in);
+    }
+    if free_type & MEM_DECOMMIT != 0 {
+        let l = if size_in > 0 { align_up(size_in, 0x1000) } else { 0x1000 };
+        let req = align_down(addr_in, 0x1000);
+        let end = align_up(req + l, 0x1000);
+        let _ = raw_madvise(req, end - req, 4);
+        let _ = raw_mprotect(req, end - req, 0);
+        let mut g = vm_table().lock().unwrap();
+        let mut out = Vec::with_capacity(g.len() + 2);
+        for r in g.drain(..) {
+            if r.end <= req || r.base >= end { out.push(r); continue; }
+            if r.base < req { out.push(VmRange { end: req, ..r }); }
+            let a = r.base.max(req); let b = r.end.min(end);
+            if a < b { out.push(VmRange { base: a, end: b, alloc_base: r.alloc_base, state: VmState::Reserved, protect: protect_none() }); }
+            if r.end > end { out.push(VmRange { base: end, ..r }); }
+        }
+        out.sort_by_key(|r| r.base);
+        *g = out;
+        return Ok(0);
+    }
+    Ok(0)
+}
+fn protect_none() -> u32 { 0x01 }
+
+fn release_region(addr_in: usize, size_in: usize) -> Result<usize, u32> {
+    let g = vm_table().lock().unwrap();
+    let found = g.iter().find(|r| r.base == addr_in || r.alloc_base == addr_in).copied();
+    drop(g);
+    if let Some(r) = found {
+        let ab = r.alloc_base;
+        let mut g = vm_table().lock().unwrap();
+        // remove all entries belonging to this allocation and find extent
+        let mut lo = usize::MAX; let mut hi = 0usize;
+        g.retain(|x| {
+            if x.alloc_base == ab {
+                lo = lo.min(x.base); hi = hi.max(x.end); false
+            } else { true }
+        });
+        drop(g);
+        if lo < hi { let _ = raw_munmap(lo, hi - lo); }
+        return Ok(0);
+    }
+    let l = if size_in > 0 { align_up(size_in, 0x1000) } else { 0x1000 };
+    let _ = raw_munmap(align_down(addr_in, 0x1000), l);
+    Ok(0)
+}
+
+/// Core Windows VirtualProtect / NtProtectVirtualMemory semantics.
+pub fn nt_protect(addr_in: usize, size_in: usize, new_protect: u32, old_out: *mut u32) -> Result<(), u32> {
+    if size_in == 0 { return Err(STATUS_INVALID_PARAMETER); }
+    let base = align_down(addr_in, 0x1000);
+    let end = align_up(addr_in + size_in, 0x1000);
+    if base == 0 { return Err(STATUS_INVALID_PARAMETER); }
+    let mut g = vm_table().lock().unwrap();
+    let mut old = 0u32;
+    let mut found = false;
+    for r in g.iter_mut() {
+        if r.end <= base || r.base >= end { continue; }
+        old = r.protect;
+        found = true;
+        r.protect = new_protect;
+    }
+    let committed = g.iter().any(|r| r.base < end && r.end > base && r.state == VmState::Committed);
+    // apply host protection even when not tracked (loader/image pages use
+    // VirtualProtect too), but only for the requested range
+    let hp = win_prot_to_host(new_protect);
+    drop(g);
+    let _ = raw_mprotect(base, end - base, hp);
+    if !old_out.is_null() { if found { unsafe { *old_out = old; } } else { unsafe { *old_out = 0x04; } } }
+    Ok(())
+}
+
+/// Core Windows VirtualQuery / NtQueryVirtualMemory (MemoryBasicInformation = 0).
+pub fn nt_query(addr_in: usize) -> MemoryBasicInformation {
+    let addr = align_down(addr_in, 0x1000);
+    let g = vm_table().lock().unwrap();
+    if let Some(r) = g.iter().find(|r| addr >= r.base && addr < r.end) {
+        return MemoryBasicInformation {
+            base_address: addr,
+            allocation_base: r.alloc_base,
+            allocation_protect: 0x04,
+            _pad: 0,
+            region_size: r.end - addr,
+            state: if r.state == VmState::Committed { MEM_COMMIT } else { MEM_RESERVE },
+            protect: r.protect,
+            kind: 0x20000,
+            _pad2: 0,
+        };
+    }
+    drop(g);
+    // Untracked address: consult the host process map so stack/image/heap
+    // pages report MEM_COMMIT (and genuinely unmapped ranges report MEM_FREE).
+    if let Some((b, e, prot)) = host_map_for(addr) {
+        return MemoryBasicInformation {
+            base_address: addr,
+            allocation_base: b,
+            allocation_protect: 0x04,
+            _pad: 0,
+            region_size: e - addr,
+            state: MEM_COMMIT,
+            protect: prot,
+            kind: 0x20000,
+            _pad2: 0,
+        };
+    }
+    MemoryBasicInformation {
+        base_address: addr, allocation_base: 0, allocation_protect: 0, _pad: 0,
+        region_size: 0x10000, state: 0x10000, protect: 0x01, kind: 0, _pad2: 0,
+    }
+}
+
+/// Look up `addr` in /proc/self/maps and return (start, end, win_protect).
+fn host_map_for(addr: usize) -> Option<(usize, usize, u32)> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let mut it = line.split_whitespace();
+        let range = it.next()?;
+        let perms = it.next()?;
+        let (a, b) = range.split_once('-')?;
+        let a = usize::from_str_radix(a, 16).ok()?;
+        let b = usize::from_str_radix(b, 16).ok()?;
+        if addr >= a && addr < b {
+            let p = if perms.starts_with("---") { 0x01 }
+                else if perms.starts_with("rwx") { 0x40 }
+                else if perms.starts_with("r-x") { 0x20 }
+                else if perms.starts_with("rw-") { 0x04 }
+                else if perms.starts_with("r--") { 0x02 }
+                else { 0x04 };
+            return Some((a, b, p));
+        }
+    }
+    None
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemoryBasicInformation {
+    pub base_address: usize,
+    pub allocation_base: usize,
+    pub allocation_protect: u32,
+    pub _pad: u32,
+    pub region_size: usize,
+    pub state: u32,
+    pub protect: u32,
+    pub kind: u32,
+    pub _pad2: u32,
+}
+
+pub fn vm_protect(addr: usize, size: usize, newprot: u32) -> Result<u32, u32> {
+    let mut old = 0u32;
+    nt_protect(addr, size, newprot, &mut old as *mut u32)?;
+    Ok(old)
+}
+pub fn vm_alloc(addr: usize, size: usize, alloc_type: u32, protect: u32) -> Result<(usize, usize), u32> {
+    nt_allocate(addr, size, alloc_type, protect)
+}
+pub fn vm_free(addr: usize, size: usize, free_type: u32) -> Result<(), u32> {
+    nt_free(addr, size, free_type).map(|_| ())
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_allocate_virtual_memory(
-    process: *mut c_void, base: *mut *mut c_void, zero_bits: usize, size: *mut usize,
+    _process: *mut c_void, base: *mut *mut c_void, _zero_bits: usize, size: *mut usize,
     alloc_type: u32, protect: u32,
 ) -> u32 {
-    let _ = (process, zero_bits);
     if base.is_null() || size.is_null() { return STATUS_INVALID_PARAMETER; }
-    let len = (*size + 0xfff) & !0xfff;
-    if len == 0 { return STATUS_INVALID_PARAMETER; }
-    let req = *base as usize;
-    // Windows allocation granularity is 64KB; CoreCLR derives heap-segment
-    // descriptors from the high bits of the returned address.
-    let p = if req != 0 {
-        let p = sys_mmap((req & !0xfff) as *mut u8, len, 3, 0x22 | 0x100000, -1, 0);
-        if p == !0usize as *mut u8 { return STATUS_NO_MEMORY; }
-        p
-    } else {
-        let total = len + 0x10000;
-        let raw = sys_mmap(core::ptr::null_mut(), total, 3, 0x22, -1, 0);
-        if raw == !0usize as *mut u8 || raw.is_null() { return STATUS_NO_MEMORY; }
-        let base_a = (raw as usize + 0xffff) & !0xffffusize;
-        let head = base_a - raw as usize;
-        let tail = total - head - len;
-        if head > 0 { sys_munmap(raw, head); }
-        if tail > 0 { sys_munmap((base_a + len) as *mut u8, tail); }
-        base_a as *mut u8
-    };
-    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[ntA] base={req:#x} len={len:#x} type={alloc_type:#x} prot={protect:#x} -> {p:p}"); }
-    *base = p as *mut c_void;
-    *size = len;
-    let _ = (alloc_type, protect);
-    STATUS_SUCCESS
+    if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[ntA] base={:#x} size={:#x} type={:#x} prot={:#x}", *base as u64, *size, alloc_type, protect); }
+    match nt_allocate(*base as usize, *size, alloc_type, protect) {
+        Ok((b, l)) => { *base = b as *mut c_void; *size = l; STATUS_SUCCESS }
+        Err(st) => st,
+    }
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_free_virtual_memory(
-    process: *mut c_void, base: *mut *mut c_void, size: *mut usize, free_type: u32,
+    _process: *mut c_void, base: *mut *mut c_void, size: *mut usize, free_type: u32,
 ) -> u32 {
-    let _ = (process, free_type);
     if base.is_null() { return STATUS_INVALID_PARAMETER; }
-    let len = if size.is_null() { 0 } else { (*size + 0xfff) & !0xfff };
-    let _ = sys_munmap(*base as *mut u8, len.max(0x1000));
-    STATUS_SUCCESS
+    let sz = if size.is_null() { 0 } else { *size };
+    match nt_free(*base as usize, sz, free_type) {
+        Ok(_) => STATUS_SUCCESS,
+        Err(st) => st,
+    }
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_protect_virtual_memory(
-    process: *mut c_void, base: *mut *mut c_void, size: *mut usize, new_protect: u32,
+    _process: *mut c_void, base: *mut *mut c_void, size: *mut usize, new_protect: u32,
     old_protect: *mut u32,
 ) -> u32 {
-    let _ = process;
     if base.is_null() || size.is_null() { return STATUS_INVALID_PARAMETER; }
-    let prot = match new_protect & 0xff { 0x01 => 1, 0x02 => 1, 0x04 => 3, 0x10 => 5, 0x20 => 5, 0x40 => 7, _ => 3 };
-    let len = (*size + 0xfff) & !0xfff;
-    sys_mprotect(*base as *mut u8, len, prot);
-    if !old_protect.is_null() { *old_protect = 0x04; }
+    match nt_protect(*base as usize, *size, new_protect, old_protect) {
+        Ok(_) => STATUS_SUCCESS,
+        Err(st) => st,
+    }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_query_virtual_memory(
+    _process: *mut c_void, base: *mut c_void, class: u32, info: *mut c_void, length: usize, ret_len: *mut usize,
+) -> u32 {
+    let n = core::mem::size_of::<MemoryBasicInformation>();
+    if class != 0 || info.is_null() || length < n {
+        if !ret_len.is_null() { *ret_len = n; }
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    let mbi = nt_query(base as usize);
+    *(info as *mut MemoryBasicInformation) = mbi;
+    if !ret_len.is_null() { *ret_len = n; }
     STATUS_SUCCESS
 }
 
@@ -564,6 +925,20 @@ pub unsafe extern "win64" fn crt_rtl_free_unicode_string(s: *mut UnicodeString) 
     (*s).maximum_length = 0;
 }
 #[no_mangle]
+/// NTSTATUS -> Win32 error code for kernel32 thin wrappers.
+pub fn rtl_ntstatus_to_dos(status: u32) -> u32 {
+    match status {
+        0 => 0,
+        0xC000_0005 => 5,
+        0xC000_0008 => 6,
+        0xC000_000D => 87,
+        0xC000_0017 => 8,
+        0xC000_0018 => 487,
+        0xC000_0034 => 2,
+        0xC000_003A => 3,
+        _ => 1,
+    }
+}
 pub extern "win64" fn crt_rtl_nt_status_to_dos_error(status: u32) -> u32 {
     match status {
         0 => 0,
@@ -676,6 +1051,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtAllocateVirtualMemory", crt_nt_allocate_virtual_memory as usize),
         ("NtFreeVirtualMemory", crt_nt_free_virtual_memory as usize),
         ("NtProtectVirtualMemory", crt_nt_protect_virtual_memory as usize),
+        ("NtQueryVirtualMemory", crt_nt_query_virtual_memory as usize),
         ("NtQueryInformationProcess", crt_nt_query_information_process as usize),
         ("NtQueryInformationThread", crt_nt_query_information_thread as usize),
         ("NtQuerySystemTime", crt_nt_query_system_time as usize),
