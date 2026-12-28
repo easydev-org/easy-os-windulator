@@ -17,9 +17,11 @@ OUT="$HERE/out"; mkdir -p "$OUT"
 INC="-imsvc $SDK/crt/include -imsvc $SDK/sdk/include/ucrt -imsvc $SDK/sdk/include/shared -imsvc $SDK/sdk/include/um"
 LIBS="-Xlinker /libpath:$SDK/crt/lib/x86_64 -Xlinker /libpath:$SDK/sdk/lib/ucrt/x86_64 -Xlinker /libpath:$SDK/sdk/lib/um/x86_64 -fuse-ld=lld"
 CC=(clang-cl --target=x86_64-pc-windows-msvc -O1 /MT /std:c++17 /EHsc $INC $LIBS)
+CCMD=(clang-cl --target=x86_64-pc-windows-msvc -O1 /MD /std:c++17 /EHsc $INC $LIBS)
 ok=1
 "${CC[@]}" "$HERE/std.cpp" -o "$OUT/std.exe" 2>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
 "${CC[@]}" "$HERE/io.cpp" -o "$OUT/io.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
+"${CCMD[@]}" "$HERE/std_md.cpp" -o "$OUT/std_md.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
 if [ "$ok" -eq 1 ]; then
   so="$("$RT" "$OUT/std.exe" 2>/dev/null | tr -d '\r' || true)"
   echo "--- std"; echo "$so"
@@ -29,6 +31,13 @@ if [ "$ok" -eq 1 ]; then
   echo "$io" | grep -q '^cout val=42 neg=-7$' || ok=0
   echo "$io" | grep -q '^in=file line 1 argv0=1$' || ok=0
   rm -f /tmp/windulator_cpp_io.txt
+  # Dynamic CRT (/MD): imports std::iostream/thread/etc. from MSVCP140.dll.
+  md="$("$RT" "$OUT/std_md.exe" 2>/dev/null | tr -d '\r' || true)"
+  mderr="$("$RT" "$OUT/std_md.exe" 2>&1 >/dev/null | tr -d '\r' || true)"
+  echo "--- std_md"; echo "$md"
+  echo "$md" | grep -qF 'md x7' || ok=0
+  echo "$mderr" | grep -qF 'err 5' || ok=0
+  echo "$md" | grep -qF 'std=hello:1297 a=12 sum=15 tc=7 p=shared fn=42 caught=1 fmt=ff|42|   7 tls=41' || ok=0
   # Thread-teardown stress: 50 iterations of std::thread spawn/join.
   f=0
   for i in $(seq 1 50); do
@@ -36,5 +45,12 @@ if [ "$ok" -eq 1 ]; then
   done
   echo "stress fails=$f/50"
   [ "$f" -eq 0 ] || ok=0
+  # /MD thread-teardown stress.
+  g=0
+  for i in $(seq 1 20); do
+    timeout 10 "$RT" "$OUT/std_md.exe" >/dev/null 2>&1 || g=$((g+1))
+  done
+  echo "md stress fails=$g/20"
+  [ "$g" -eq 0 ] || ok=0
 fi
 if [ "$ok" -eq 1 ]; then echo "MSVC_CPP_PASS"; else echo "MSVC_CPP_FAIL"; exit 1; fi

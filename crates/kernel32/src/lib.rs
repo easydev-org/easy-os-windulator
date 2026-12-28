@@ -2119,6 +2119,48 @@ fn synthetic_base(name: &str) -> u64 {
     }
 }
 extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmgr::free_library(h as u64); TRUE }
+extern "win64" fn k32_free_library_when_callback_returns(_m: *mut c_void, _r: u32) {}
+extern "win64" fn k32_disable_thread_library_calls(_h: HMODULE) -> BOOL { TRUE }
+extern "win64" fn k32_query_depth_slist(_h: *mut c_void) -> u16 { 0 }
+extern "win64" fn k32_close_threadpool_work(_p: *mut c_void) {}
+extern "win64" fn k32_close_threadpool_timer(_p: *mut c_void) {}
+extern "win64" fn k32_close_threadpool_wait(_p: *mut c_void) {}
+extern "win64" fn k32_submit_threadpool_work(_p: *mut c_void) {}
+extern "win64" fn k32_wait_for_threadpool_work(_p: *mut c_void, _cancel: BOOL) {}
+extern "win64" fn k32_wait_for_threadpool_timer_callbacks(_t: *mut c_void, _cancel: BOOL) {}
+extern "win64" fn k32_set_threadpool_wait(_w: *mut c_void, _h: HANDLE, _t: *const i64) {}
+extern "win64" fn k32_set_threadpool_timer(_t: *mut c_void, _due: *const i64, _period: u32, _cb: usize) {}
+extern "win64" fn k32_create_threadpool_work(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void {
+    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
+    let _ = (cb, ctx);
+    unsafe { __windulator_new_sync(5) }
+}
+extern "win64" fn k32_create_threadpool_timer(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void {
+    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
+    let _ = (cb, ctx);
+    unsafe { __windulator_new_sync(5) }
+}
+extern "win64" fn k32_create_threadpool_wait(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void {
+    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
+    let _ = (cb, ctx);
+    unsafe { __windulator_new_sync(5) }
+}
+extern "win64" fn k32_copy_file_w(a: LPCWSTR, b: LPCWSTR, fail: BOOL) -> BOOL {
+    let sa = unsafe { wstr_to_string(a) }; let sb = unsafe { wstr_to_string(b) };
+    match std::fs::copy(kpath(&sa), kpath(&sb)) { Ok(_) => TRUE, Err(_) => { if fail == 0 { set_last_error(2); } FALSE } }
+}
+extern "win64" fn k32_create_symbolic_link_w(newp: LPCWSTR, oldp: LPCWSTR, flags: DWORD) -> BOOL {
+    let n = kpath(&unsafe { wstr_to_string(newp) });
+    let o = kpath(&unsafe { wstr_to_string(oldp) });
+    #[cfg(unix)]
+    {
+        let r = if flags & 1 != 0 { std::os::unix::fs::symlink(&o, &n) } else { std::os::unix::fs::symlink(&o, &n) };
+        if r.is_ok() { return TRUE; }
+    }
+    let _ = (n, o);
+    set_last_error(1); FALSE
+}
+
 extern "win64" fn k32_free_library_and_exit_thread(h: HMODULE, code: DWORD) -> ! {
     windulator_win32::dllmgr::free_library(h as u64);
     exit_current_os_thread(code)
@@ -3308,6 +3350,22 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("LoadLibraryA", k32_load_library_a as usize),
         ("LoadLibraryW", k32_load_library_w as usize),
         ("FreeLibrary", k32_free_library as usize),
+        ("FreeLibraryWhenCallbackReturns", k32_free_library_when_callback_returns as usize),
+        ("DisableThreadLibraryCalls", k32_disable_thread_library_calls as usize),
+        ("QueryDepthSList", k32_query_depth_slist as usize),
+        ("CloseThreadpoolWork", k32_close_threadpool_work as usize),
+        ("CloseThreadpoolTimer", k32_close_threadpool_timer as usize),
+        ("CloseThreadpoolWait", k32_close_threadpool_wait as usize),
+        ("SubmitThreadpoolWork", k32_submit_threadpool_work as usize),
+        ("WaitForThreadpoolWorkCallbacks", k32_wait_for_threadpool_work as usize),
+        ("WaitForThreadpoolTimerCallbacks", k32_wait_for_threadpool_timer_callbacks as usize),
+        ("SetThreadpoolWait", k32_set_threadpool_wait as usize),
+        ("SetThreadpoolTimer", k32_set_threadpool_timer as usize),
+        ("CreateThreadpoolWork", k32_create_threadpool_work as usize),
+        ("CreateThreadpoolTimer", k32_create_threadpool_timer as usize),
+        ("CreateThreadpoolWait", k32_create_threadpool_wait as usize),
+        ("CopyFileW", k32_copy_file_w as usize),
+        ("CreateSymbolicLinkW", k32_create_symbolic_link_w as usize),
         ("FreeLibraryAndExitThread", k32_free_library_and_exit_thread as usize),
         ("EnumSystemLocalesW", k32_enum_system_locales_w as usize),
         ("IsValidLocale", k32_is_valid_locale as usize),
@@ -4149,6 +4207,9 @@ pub extern "C" fn __windulator_nt_write(h: *mut c_void, buf: *const c_void, n: u
     if !out.is_null() { unsafe { *out = r as u32; } }
     1
 }
+#[no_mangle]
+#[no_mangle]
+pub extern "C" fn __windulator_exit_thread(code: u32) -> ! { exit_current_os_thread(code) }
 #[no_mangle]
 pub extern "C" fn __windulator_new_sync(kind: u32) -> *mut c_void {
     new_sync(kind)

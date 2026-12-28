@@ -21,6 +21,7 @@ pub mod winhttp;
 pub mod com;
 pub mod font;
 pub mod shell;
+pub mod msvcp;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }
@@ -2931,6 +2932,8 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
     dlls.insert("comctl32.dll".into(), win32k::comctl32_table());
     dlls.insert("comdlg32.dll".into(), win32k::comdlg32_table());
+    dlls.insert("msvcp140.dll".into(), msvcp::msvcp140_table());
+    dlls.insert("concrt140.dll".into(), msvcp::concrt140_table());
     let mut adv = table(vec![
         ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),
         ("RegCreateKeyExW", adv_reg_create_key_ex_w as usize),
