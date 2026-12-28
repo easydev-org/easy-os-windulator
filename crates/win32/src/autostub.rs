@@ -136,4 +136,4 @@ pub fn emit_report_if_enabled() {
 }
 
 #[no_mangle]
-pub extern "C" fn __windulator_autostub_report() { emit_report_if_enabled(); }
+pub extern "C" fn __windulator_autostub_report() { crate::win32k::dump_windows(); emit_report_if_enabled(); }

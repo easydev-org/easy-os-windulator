@@ -63,6 +63,7 @@ struct Window {
     enabled: bool,
     userdata: u64,
     dlg_id: i32,
+    dirty: bool,
 }
 #[derive(Clone)]
 struct MenuItem { id: u32, text: String, flags: u32, submenu: u64, state: u32, ftype: u32, data: u64 }
@@ -181,8 +182,8 @@ impl K {
         }
     }
     fn composite_window(&mut self, hwnd: u64, ox: i32, oy: i32) {
-        let (visible, rect, dc_h, children, is_child, cls, title) = match self.windows.get(&hwnd) {
-            Some(w) => (w.visible, w.rect, w.dc, w.children.clone(), w.parent != 0, w.class.clone(), w.title.clone()),
+        let (visible, rect, dc_h, children, is_child, cls, title, id) = match self.windows.get(&hwnd) {
+            Some(w) => (w.visible, w.rect, w.dc, w.children.clone(), w.parent != 0, w.class.clone(), w.title.clone(), w.id),
             None => return,
         };
         if !visible && !is_child { return; }
@@ -222,7 +223,8 @@ impl K {
                                 if c.lv_sel.contains(&i) || it.state & 2 != 0 {
                                     fill_rect(dc, 1, y, w - 1, y + 16, 0x003399ff);
                                 }
-                                draw_text(dc, 20, y + 4, &it.text, 0x000000, None, 1);
+                                let display = if !it.cells.is_empty() { it.cells.join("  ") } else { it.text.clone() };
+                                draw_text(dc, 20, y + 4, &display, 0x000000, None, 1);
                                 y += 18;
                             }
                         }
@@ -425,7 +427,7 @@ fn create_window_common(
         parent, visible: style & 0x1000_0000 != 0, /* WS_VISIBLE */
         style, proc, id: (menu as u32) & 0x7fff_ffff, menu,
         dc: Some(dc), children: Vec::new(), destroyed: false,
-        enabled: true, userdata: 0, dlg_id: (menu as u32 & 0xffff) as i32,
+        enabled: true, userdata: 0, dlg_id: (menu as u32 & 0xffff) as i32, dirty: false,
     };
     g.windows.insert(hwnd, win);
     if parent != 0 {
@@ -459,7 +461,7 @@ fn create_window_common(
         send_message_inner(hwnd, 0x0081 /* WM_NCCREATE */, 0, csp);
         send_message_inner(hwnd, 0x0001 /* WM_CREATE */, 0, csp);
     }
-    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] CreateWindow cls={:?} title={:?} style={:#x}", cls_trace, title, style); }
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] CreateWindow cls={:?} title={:?} style={:#x} rect=({},{},{},{}) parent={:#x} id={:#x}", cls_trace, title, style, ax, ay, ax+cw, ay+ch, parent, menu); }
     hwnd as HWND
 }
 
@@ -595,6 +597,16 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
         let ev = MsgEvent { hwnd, msg: 0x0113, wparam: id as u64, lparam: 0, time: now, pt: g.cursor };
         g.queue.push_back(ev);
     }
+    // Deliver WM_PAINT for invalidated windows (one per pump call, top-level
+    // or child, mimicking the Windows message loop).
+    if !g.quit {
+        let dirty: Option<u64> = g.windows.iter().find(|(_, w)| w.dirty && w.visible).map(|(h, _)| *h);
+        if let Some(h) = dirty {
+            if let Some(w) = g.windows.get_mut(&h) { w.dirty = false; }
+            let t = g.tick; let cur = g.cursor;
+            g.queue.push_back(MsgEvent { hwnd: h, msg: 0x000f, wparam: 0, lparam: 0, time: t, pt: cur });
+        }
+    }
     // Synthetic input script.
     if !g.quit && g.input_pos < g.input_script.len() {
         let ev = g.input_script[g.input_pos].clone();
@@ -623,20 +635,32 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
                 if let Some(w) = g.windows.get(&h) {
                     if w.visible && x >= w.client.0 && x < w.client.2 && y >= w.client.1 && y < w.client.3 {
                         target = h;
-                        for c in w.children.clone() {
-                            if let Some(cw) = g.windows.get(&c) {
-                                if cw.visible && x >= cw.client.0 && x < cw.client.2 && y >= cw.client.1 && y < cw.client.3 {
-                                    target = c;
-                                    local_x = x - cw.rect.0;
-                                    local_y = y - cw.rect.1;
+                        // Descend into children repeatedly (nested containers:
+                        // panel -> rebar -> toolbar / combobox).
+                        let mut parent_h = h;
+                        loop {
+                            let mut found = 0u64;
+                            if let Some(pw) = g.windows.get(&parent_h) {
+                                for c in pw.children.clone() {
+                                    if let Some(cw) = g.windows.get(&c) {
+                                        if cw.visible && x >= cw.rect.0 && x < cw.rect.2 && y >= cw.rect.1 && y < cw.rect.3 {
+                                            found = c;
+                                            local_x = x - cw.rect.0;
+                                            local_y = y - cw.rect.1;
+                                        }
+                                    }
                                 }
                             }
+                            if found == 0 { break; }
+                            target = found;
+                            parent_h = found;
                         }
                     }
                 }
             }
             let lparam = ((local_y as i64 & 0xffff) << 16) | (local_x as i64 & 0xffff);
             let t = g.tick;
+            if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] click ({},{}) -> target={:#x} local=({},{})", x, y, target, local_x, local_y); }
             if target != 0 { g.focus = target; }
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0201, wparam: 1, lparam, time: t, pt: (x, y) });
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0202, wparam: 0, lparam, time: t + 1, pt: (x, y) });
@@ -691,6 +715,7 @@ extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> i64 {
     send_message_inner(m.hwnd, m.message, m.wParam, m.lParam)
 }
 extern "win64" fn u32_begin_paint(hwnd: HWND, ps: *mut u8) -> HDC {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] BeginPaint hwnd={:p}", hwnd); }
     let mut g = k().lock().unwrap();
     let h = hwnd as u64;
     let dc = g.windows.get(&h).and_then(|w| w.dc).unwrap_or(0);
@@ -766,18 +791,40 @@ extern "win64" fn u32_get_window_text_w(hwnd: HWND, buf: *mut u16, max: i32) -> 
 }
 extern "win64" fn u32_set_window_pos(hwnd: HWND, _after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 {
     let mut g = k().lock().unwrap();
+    // For child windows, x/y are relative to the parent's client area.
+    let parent = g.windows.get(&(hwnd as u64)).map(|w| w.parent).unwrap_or(0);
+    let (px, py) = if parent != 0 { g.windows.get(&parent).map(|p| (p.client.0, p.client.1)).unwrap_or((0, 0)) } else { (0, 0) };
+    let mut dc_resize: Option<(u64, i32, i32)> = None;
     if let Some(w) = g.windows.get_mut(&(hwnd as u64)) {
         if flags & 0x0002 != 0 { // SWP_NOMOVE
-        } else { let dx = x - w.rect.0; let dy = y - w.rect.1; w.rect.0 = x; w.rect.1 = y; w.rect.2 += dx; w.rect.3 += dy; w.client.0 += dx; w.client.1 += dy; w.client.2 += dx; w.client.3 += dy; }
+        } else {
+            let abs_x = px + x; let abs_y = py + y;
+            let dx = abs_x - w.rect.0; let dy = abs_y - w.rect.1;
+            w.rect.0 = abs_x; w.rect.1 = abs_y; w.rect.2 += dx; w.rect.3 += dy;
+            w.client.0 += dx; w.client.1 += dy; w.client.2 += dx; w.client.3 += dy;
+        }
         if flags & 0x0001 == 0 { // !SWP_NOSIZE
             let dw = cx - (w.rect.2 - w.rect.0); let dh = cy - (w.rect.3 - w.rect.1);
             w.rect.2 += dw; w.rect.3 += dh; w.client.2 += dw; w.client.3 += dh;
+            // Resize backing DC (deferred to avoid a second mutable borrow)
+            dc_resize = w.dc.map(|dc_h| (dc_h, (w.rect.2 - w.rect.0).max(1), (w.rect.3 - w.rect.1).max(1)));
         }
         // SWP_SHOWWINDOW (0x40) / SWP_HIDEWINDOW (0x80).
         if flags & 0x40 != 0 { w.visible = true; }
         if flags & 0x80 != 0 { w.visible = false; }
     }
-    g.composite();
+    if let Some((dc_h, nw, nh)) = dc_resize {
+        if let Some(dc) = g.dcs.get_mut(&dc_h) { dc.w = nw; dc.h = nh; dc.px.resize((nw * nh) as usize, 0x00c0c0c0); }
+    }
+    // Notify the window of its new size (WM_SIZE) only after the lock is
+    // released so handlers can query geometry / create children.
+    let do_size = flags & 0x0001 == 0;
+    let (wc, hc) = if do_size { (cx, cy) } else { (0, 0) };
+    drop(g);
+    if do_size && hc != 0 {
+        send_message_inner(hwnd as u64, 0x0005 /* WM_SIZE */, 0, ((hc as i64 & 0xffff) << 16) | (wc as i64 & 0xffff));
+    }
+    k().lock().unwrap().composite();
     1
 }
 extern "win64" fn u32_move_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32 {
@@ -788,8 +835,12 @@ extern "win64" fn u32_is_window_visible(hwnd: HWND) -> i32 {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.visible as i32).unwrap_or(0)
 }
 extern "win64" fn u32_enable_window(_hwnd: HWND, _enable: i32) -> i32 { 1 }
-extern "win64" fn u32_invalidate_rect(hwnd: HWND, _rc: *const c_void, _erase: i32) -> i32 {
-    let _ = hwnd; 1
+extern "win64" fn u32_invalidate_rect(hwnd: HWND, _rc: *const c_void, erase: i32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] InvalidateRect hwnd={:p} erase={}", hwnd, erase); }
+    let mut g = k().lock().unwrap();
+    let h = hwnd as u64;
+    if let Some(w) = g.windows.get_mut(&h) { w.dirty = true; }
+    1
 }
 extern "win64" fn u32_get_desktop_window() -> HWND { 0x100 as HWND }
 extern "win64" fn u32_get_foreground_window() -> HWND {
@@ -1523,6 +1574,23 @@ extern "win64" fn u32_msg_wait_for_multiple_objects(count: u32, handles: *const 
         if r != 0x102 { return r; }
         if let Some(d) = deadline { if std::time::Instant::now() >= d { return 0x102; } }
         std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Dump the current window tree (class, rect, id, visibility) to stderr when
+/// `WINDULATOR_WINDOWS_DUMP` is set.  Used by GUI E2E gates to assert the real
+/// application created its control hierarchy.
+pub fn dump_windows() {
+    if std::env::var_os("WINDULATOR_WINDOWS_DUMP").is_none() { return; }
+    eprintln!("[window] dump-begin");
+    let g = k().lock().unwrap();
+    let mut hs: Vec<(u64, &Window)> = g.windows.iter().map(|(h, w)| (*h, w)).collect();
+    hs.sort_by_key(|(h, _)| *h);
+    for (h, w) in hs {
+        let ctl = controls::control_summary(h, &w.class);
+        eprintln!("[window] hwnd={:#x} cls={:?} title={:?} parent={:#x} id={:#x} rect=({},{},{},{}) visible={}",
+            h, w.class, w.title, w.parent, w.id, w.rect.0, w.rect.1, w.rect.2, w.rect.3, w.visible);
+        if !ctl.is_empty() { eprintln!("[window]   ctl hwnd={:#x} {}", h, ctl); }
     }
 }
 

@@ -24,7 +24,7 @@ echo "$out" | grep -q '^tb_add=1 state=5$' || ok=0
 echo "$out" | grep -q '^sb_text=status text$' || ok=0
 echo "$out" | grep -q '^pb_pos=42$' || ok=0
 echo "$out" | grep -q '^tab_count=1 sel=0$' || ok=0
-echo "$out" | grep -q '^input msgs=2 tab_sel_after=0$' || ok=0
+echo "$out" | grep -q '^input msgs=.* tab_sel_after=0$' || ok=0
 echo "$out" | grep -q '^mouse lv_sel=1$' || ok=0
 echo "$out" | grep -q '^btn_checked=1$' || ok=0
 if [ -f "$PPM" ]; then

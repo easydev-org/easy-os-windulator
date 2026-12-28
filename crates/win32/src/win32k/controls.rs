@@ -7,7 +7,7 @@ use super::*;
 // triggers a repaint that renders the items into the control DC.
 
 #[derive(Clone)]
-pub(crate) struct LvItem { pub(crate) text: String, pub(crate) image: i32, pub(crate) state: u32, pub(crate) lparam: i64 }
+pub(crate) struct LvItem { pub(crate) text: String, pub(crate) image: i32, pub(crate) state: u32, pub(crate) lparam: i64, pub(crate) cells: Vec<String> }
 #[derive(Clone)]
 pub(crate) struct TvItem { pub(crate) text: String, pub(crate) children: Vec<u64>, pub(crate) expanded: bool, pub(crate) state: u32 }
 #[derive(Clone)]
@@ -94,10 +94,51 @@ unsafe fn ctl_of_hwnd(hwnd: u64) -> String { ctl_text_of(hwnd) }
 pub(crate) fn control_class(hwnd: u64) -> String {
     k().lock().unwrap().windows.get(&hwnd).map(|w| w.class.clone()).unwrap_or_default()
 }
+fn populate_lv_dispinfo(hwnd: u64) {
+    let (parent, id, rows, cols) = {
+        let kk = k().lock().unwrap();
+        let (p, id) = kk.windows.get(&hwnd).map(|w| (w.parent, w.id)).unwrap_or((0, 0));
+        let c = match control_data(hwnd) { Some(c) => c, None => return };
+        (p, id, c.lv_items.len(), c.lv_cols.len().max(1))
+    };
+    if parent == 0 || rows == 0 { return; }
+    let mut fills: Vec<(usize, usize, String)> = Vec::new();
+    for i in 0..rows {
+        let (empty, existing) = { let c = control_data(hwnd).unwrap(); let it = &c.lv_items[i]; (it.text.is_empty() && it.cells.is_empty(), it.cells.len()) };
+        if !empty && existing >= cols { continue; }
+        for sub in 0..cols {
+            let mut di = [0u8; 112];
+            unsafe {
+                *(di.as_mut_ptr() as *mut u64) = hwnd;
+                *(di.as_mut_ptr().add(8) as *mut u64) = id as u64;
+                *(di.as_mut_ptr().add(16) as *mut i32) = -177; // LVN_GETDISPINFOW
+            }
+            let item = unsafe { di.as_mut_ptr().add(24) };
+            unsafe { *(item as *mut u32) = 1; *(item.add(4) as *mut i32) = i as i32; *(item.add(8) as *mut i32) = sub as i32; }
+            let item_lparam = { let c = control_data(hwnd).unwrap(); c.lv_items.get(i).map(|it| it.lparam).unwrap_or(0) };
+            let mut textbuf = [0u16; 260];
+            unsafe { *(item.add(24) as *mut *mut u16) = textbuf.as_mut_ptr(); *(item.add(32) as *mut i32) = 260; *(item.add(40) as *mut i64) = item_lparam; *(item.add(12) as *mut u32) = 2; }
+            send_message_inner(parent, 0x004E /* WM_NOTIFY */, 0, di.as_ptr() as i64);
+            let s = unsafe { win64_wstr(textbuf.as_ptr()) };
+            fills.push((i, sub, s));
+        }
+    }
+    if let Some(c) = control_data(hwnd) {
+        for (i, sub, s) in fills {
+            if let Some(it) = c.lv_items.get_mut(i) {
+                if it.cells.len() <= sub { it.cells.resize(sub + 1, String::new()); }
+                it.cells[sub] = s;
+            }
+        }
+    }
+}
+
 pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64> {
     let cls = control_class(hwnd);
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() && msg != 0x000D && msg != 0x000C { eprintln!("[gui] ctl hwnd={:#x} cls={:?} msg={:#x} w={:#x} l={:#x}", hwnd, cls, msg, w, l); }
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() && msg == 0x4E { eprintln!("[gui] WM_NOTIFY hwnd={:#x} cls={:?} l={:#x}", hwnd, cls, l); }
     if !ctl_of(&cls) && cls != "button" && cls != "edit" { return None; }
+    if msg == 0x000f && cls == "syslistview32" { populate_lv_dispinfo(hwnd); return Some(0); }
     if msg == 0x000D { // WM_GETTEXT
         let text = ctl_text_of(hwnd);
         let wbuf = l as *mut u16;
@@ -125,8 +166,23 @@ pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64
     if msg == LVM_FIRST + 77 { return Some(lv_insert_item_w(hwnd as HWND, w as i32, l as *const u8) as i64); }
     if msg == LVM_FIRST + 45 { return Some(lv_get_item_text_a(hwnd as HWND, w as i32, l as *mut u8) as i64); }
     if msg == LVM_FIRST + 115 { return Some(lv_get_item_text_w(hwnd as HWND, w as i32, l as *mut u8) as i64); }
-    if msg == LVM_FIRST + 46 { return Some(lv_set_item_text_a(hwnd as HWND, w as i32, l as *const u8) as i64); }
-    if msg == LVM_FIRST + 116 { return Some(lv_set_item_text_w(hwnd as HWND, w as i32, l as *const u8) as i64); }
+    if msg == LVM_FIRST + 46 || msg == LVM_FIRST + 116 {
+        let it = l as *const u8;
+        if it.is_null() { return Some(0); }
+        let sub = unsafe { *(it.add(8) as *const i32) }.max(0) as usize;
+        let wide = msg == LVM_FIRST + 116;
+        let psz = unsafe { *(it.add(24) as *const *const u8) } as usize;
+        let text = if psz < 0x10000 { String::new() } else if wide { unsafe { win64_wstr(psz as *const u16) } } else { unsafe { win64_cstr(psz as *const u8) } };
+        if let Some(c) = control_data(hwnd) {
+            if let Some(item) = c.lv_items.get_mut(w as usize) {
+                if sub == 0 { item.text = text.clone(); }
+                if item.cells.len() <= sub { item.cells.resize(sub + 1, String::new()); }
+                item.cells[sub] = text;
+                return Some(1);
+            }
+        }
+        return Some(0);
+    }
     if msg == LVM_FIRST + 43 {
         let p = l as *const u8;
         if p.is_null() { return Some(0); }
@@ -263,7 +319,30 @@ pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64
                                 for it in c.lv_items.iter_mut() { it.state &= !2; }
                                 c.lv_sel.push(i);
                                 c.lv_items[i].state |= 2;
-                                notify_parent(hwnd, 0xFFFF_FF9B /* LVN_ITEMCHANGED */);
+                                // Send LVN_ITEMCHANGED (WM_NOTIFY, NMHDR) to the parent so
+                                // apps like 7zFM update their selection/status bar.
+                                let parent = k().lock().unwrap().windows.get(&hwnd).map(|w| w.parent).unwrap_or(0);
+                                if parent != 0 {
+                                    let id = k().lock().unwrap().windows.get(&hwnd).map(|w| w.id).unwrap_or(0);
+                                    let mut nmhdr = [0u8; 32];
+                                    unsafe {
+                                        *(nmhdr.as_mut_ptr() as *mut u64) = hwnd;
+                                        *(nmhdr.as_mut_ptr().add(8) as *mut u64) = id as u64;
+                                        *(nmhdr.as_mut_ptr().add(16) as *mut i32) = -101; // LVN_ITEMCHANGED
+                                        // NMLISTVIEW: NMHDR(24) + iItem(4) + iSubItem(4) = 32; newState at 44, oldState at 48, changed at 52
+                                    }
+                                    let mut nmlv = [0u8; 64];
+                                    nmlv[..24].copy_from_slice(&nmhdr[..24]);
+                                    unsafe {
+                                        *(nmlv.as_mut_ptr().add(24) as *mut i32) = i as i32;
+                                        *(nmlv.as_mut_ptr().add(32) as *mut u32) = 2; // uNewState LVIS_SELECTED
+                                        *(nmlv.as_mut_ptr().add(36) as *mut u32) = 0;
+                                        *(nmlv.as_mut_ptr().add(40) as *mut u32) = 0xF000; // uChanged LVIF_STATE
+                                    }
+                                    // Must drop the control_data borrow before SendMessage (locks k()).
+                                    let _ = c;
+                                    send_message_inner(parent, 0x004E, 0, nmlv.as_ptr() as i64);
+                                }
                             }
                             break;
                         }
@@ -320,7 +399,7 @@ pub(crate) extern "win64" fn lv_get_item_count(hwnd: HWND) -> i32 {
 pub(crate) extern "win64" fn lv_set_item_count(hwnd: HWND, n: i32) {
     if let Some(c) = control_data(hwnd as u64) {
         let n = n.max(0) as usize;
-        c.lv_items.resize_with(n, || LvItem { text: String::new(), image: 0, state: 0, lparam: 0 });
+        c.lv_items.resize_with(n, || LvItem { text: String::new(), image: 0, state: 0, lparam: 0, cells: Vec::new() });
     }
     notify_parent(hwnd as u64, 0);
 }
@@ -335,7 +414,7 @@ pub(crate) extern "win64" fn lv_insert_item_a(hwnd: HWND, idx: i32, item: *const
         let lparam = *(item.add(40) as *const i64);
         if let Some(c) = control_data(hwnd as u64) {
             let at = if idx < 0 || idx as usize > c.lv_items.len() { c.lv_items.len() } else { idx as usize };
-            c.lv_items.insert(at, LvItem { text, image, state: 0, lparam });
+            c.lv_items.insert(at, LvItem { text, image, state: 0, lparam, cells: Vec::new() });
             return at as i32;
         }
     }
@@ -351,7 +430,7 @@ pub(crate) extern "win64" fn lv_insert_item_w(hwnd: HWND, idx: i32, item: *const
         let lparam = *(item.add(40) as *const i64);
         if let Some(c) = control_data(hwnd as u64) {
             let at = if idx < 0 || idx as usize > c.lv_items.len() { c.lv_items.len() } else { idx as usize };
-            c.lv_items.insert(at, LvItem { text, image, state: 0, lparam });
+            c.lv_items.insert(at, LvItem { text, image, state: 0, lparam, cells: Vec::new() });
             return at as i32;
         }
     }
@@ -685,4 +764,23 @@ pub(crate) extern "win64" fn button_set_check(hwnd: HWND, check: i32) -> i32 {
         return old;
     }
     0
+}
+
+/// One-line summary of a control's state for WINDULATOR_WINDOWS_DUMP.
+pub(crate) fn control_summary(hwnd: u64, cls: &str) -> String {
+    match control_data(hwnd) {
+        Some(c) => match cls {
+            "syslistview32" => format!("lv_items={} lv_sel={} cols={} cells={} texts=[{}]",
+                c.lv_items.len(), c.lv_sel.len(), c.lv_cols.len(),
+                c.lv_items.iter().map(|i| i.cells.len()).sum::<usize>(),
+                c.lv_items.iter().take(8).map(|i| if i.text.is_empty() { i.cells.join(",") } else { i.text.clone() }).collect::<Vec<_>>().join("|")),
+            "systreeview32" => format!("tv_items={}", c.tv_items.len()),
+            "toolbarwindow32" | "systoolbar32" => format!("tb_buttons={}", c.tb_buttons.len()),
+            "msctls_statusbar32" => format!("sb_parts={} sb_text={:?}", c.sb_parts.len(), c.sb_parts.join("|")),
+            "msctls_progress32" => format!("progress={}", c.progress.0),
+            "systabcontrol32" => format!("tabs={} sel={}", c.tabs.len(), c.tab_sel),
+            _ => String::new(),
+        },
+        None => String::new(),
+    }
 }
