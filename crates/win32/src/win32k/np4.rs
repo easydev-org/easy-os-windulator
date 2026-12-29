@@ -328,6 +328,37 @@ extern "win64" fn shlw_str_format_byte_size_w(size: i64, buf: *mut u16, _chars: 
 }
 extern "win64" fn shell_set_app_user_model_id(_id: *const u16) -> i32 { 0 }
 
+// ---- path helpers (Notepad4 file open path) --------------------------------
+
+extern "win64" fn shlw_path_is_unc_w(path: *const u16) -> i32 {
+    let s = win64_wstr(path);
+    if s.starts_with("\\\\") || s.starts_with("//") { 1 } else { 0 }
+}
+extern "win64" fn shlw_path_get_drive_number_w(path: *const u16) -> i32 {
+    let s = win64_wstr(path);
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        (b[0].to_ascii_uppercase() - b'A') as i32
+    } else { -1 }
+}
+extern "win64" fn shlw_path_is_root_w(path: *const u16) -> i32 {
+    let s = win64_wstr(path);
+    let b = s.as_bytes();
+    let root = (b.len() == 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || (b.len() == 1 && (b[0] == b'\\' || b[0] == b'/'))
+        || s == "\\";
+    if root { 1 } else { 0 }
+}
+extern "win64" fn k32_get_long_path_name_w(short: *const u16, long: *mut u16, size: u32) -> u32 {
+    let s = win64_wstr(short);
+    if long.is_null() || size == 0 { return (s.encode_utf16().count() + 1) as u32; }
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    let n = w.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), long, n); *long.add(n) = 0; }
+    n as u32
+}
+extern "win64" fn shell_add_to_recent_docs(_flags: u32, _data: *const c_void) {}
+
 /// Direct2D / DirectWrite / D3D11 / DXGI: report failure (E_FAIL) instead of
 /// leaving an auto-stub's S_OK + null factory behind.  Scintilla (Notepad4)
 /// checks SUCCEEDED(hr) and then dereferences the factory pointer, so a
@@ -490,5 +521,10 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("user32.dll", "GetUpdateRgn", u32_get_update_rgn as usize),
         ("shlwapi.dll", "StrFormatByteSizeW", shlw_str_format_byte_size_w as usize),
         ("shell32.dll", "SetCurrentProcessExplicitAppUserModelID", shell_set_app_user_model_id as usize),
+        ("shlwapi.dll", "PathIsUNCW", shlw_path_is_unc_w as usize),
+        ("shlwapi.dll", "PathGetDriveNumberW", shlw_path_get_drive_number_w as usize),
+        ("shlwapi.dll", "PathIsRootW", shlw_path_is_root_w as usize),
+        ("kernel32.dll", "GetLongPathNameW", k32_get_long_path_name_w as usize),
+        ("shell32.dll", "SHAddToRecentDocs", shell_add_to_recent_docs as usize),
     ]
 }

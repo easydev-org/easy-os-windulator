@@ -197,6 +197,15 @@ impl K {
         if let Some(dc_h) = dc_h {
             if is_child {
                 if let Some(dc) = self.dcs.get_mut(&dc_h) {
+                    // Only the built-in control classes are repainted by the
+                    // window manager.  Application-defined child windows (e.g.
+                    // Scintilla) paint their own DC during WM_PAINT; wiping it
+                    // here would erase everything the app drew.
+                    let builtin = matches!(cls.as_str(),
+                        "button" | "static" | "msctls_statusbar32" | "toolbarwindow32" | "systoolbar32"
+                        | "edit" | "syslistview32" | "systreeview32" | "msctls_trackbar32"
+                        | "msctls_progress32" | "systabcontrol32" | "combobox" | "comboboxex32"
+                        | "rebarwindow32" | "scrollbar" | "listbox");
                     let bg = match cls.as_str() {
                         "button" | "static" | "msctls_statusbar32" | "toolbarwindow32" | "systoolbar32" => 0x00d4d0c8,
                         "edit" => 0x00ffffff,
@@ -205,6 +214,7 @@ impl K {
                         "msctls_trackbar32" => 0x00d4d0c8,
                         _ => 0x00ffffff,
                     };
+                    if builtin {
                     for p in dc.px.iter_mut() { *p = bg; }
                     let (w, h) = (dc.w, dc.h);
                     if (cls == "button" || cls == "static") && !title.is_empty() {
@@ -288,6 +298,7 @@ impl K {
                         }
                     } else if cls == "edit" && !title.is_empty() {
                         draw_text(dc, 4, (h - 8) / 2, &title, 0x000000, None, 1);
+                    }
                     }
                 }
             }
@@ -507,7 +518,18 @@ extern "win64" fn u32_show_window(hwnd: HWND, cmd: i32) -> i32 {
         else { return 0; }
         g.composite();
     }
-    send_message_inner(hwnd as u64, 0x0005, show as u64, 0); // WM_SIZE minimal
+    // WM_SIZE with the window's real client size (LOWORD=width, HIWORD=height)
+    // and wParam = SIZE_RESTORED (0) / SIZE_MAXIMIZED (2) / SIZE_MINIMIZED (1).
+    let (cw, ch, wparam) = {
+        let g = k().lock().unwrap();
+        match g.windows.get(&(hwnd as u64)) {
+            Some(w) => (w.client.2 - w.client.0, w.client.3 - w.client.1,
+                        if !show { 1 } else if cmd == 3 /* SW_MAXIMIZE */ { 2 } else { 0 }),
+            None => (0, 0, 0),
+        }
+    };
+    let lparam = (((ch as u32 & 0xffff) << 16) | (cw as u32 & 0xffff)) as i64;
+    send_message_inner(hwnd as u64, 0x0005, wparam as u64, lparam);
     let proc = k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.proc).unwrap_or(0);
     if proc != 0 { send_message_inner(hwnd as u64, 0x000f, 0, 0); } // WM_PAINT
     1
@@ -683,6 +705,9 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
 
         } else if ev == "timer" {
             g.timers.push((focus, 1, 16, now));
+            // Also mark the focused window dirty so WM_PAINT is delivered
+            // again after idle work (Scintilla styles/paints on its timer).
+            if focus != 0 { if let Some(w) = g.windows.get_mut(&focus) { w.dirty = true; } }
         } else if ev == "quit" {
             g.quit = true;
         }
@@ -734,12 +759,23 @@ extern "win64" fn u32_begin_paint(hwnd: HWND, ps: *mut u8) -> HDC {
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] BeginPaint hwnd={:p}", hwnd); }
     let mut g = k().lock().unwrap();
     let h = hwnd as u64;
-    let dc = g.windows.get(&h).and_then(|w| w.dc).unwrap_or(0);
+    let (dc, rc) = match g.windows.get(&h) {
+        Some(w) => (w.dc.unwrap_or(0), (w.client.0, w.client.1, w.client.2, w.client.3)),
+        None => (0, (0, 0, 0, 0)),
+    };
     if !ps.is_null() {
+        // PAINTSTRUCT (x64): hdc@0, fErase@8, rcPaint@12 (4 ints), fRestore@28,
+        // fIncUpdate@32, rgbReserved@36.  rcPaint must cover the whole client
+        // area: Scintilla's WndPaint uses ps.rcPaint as the paint rectangle and
+        // draws nothing when it is empty.
         unsafe {
+            core::ptr::write_bytes(ps, 0, 72);
             *(ps as *mut u64) = dc as u64;
-            *((ps as *mut u64).add(1)) = 0;
-            *(ps.add(16) as *mut u32) = 0;
+            *(ps.add(8) as *mut i32) = 0;
+            *(ps.add(12) as *mut i32) = rc.0;
+            *(ps.add(16) as *mut i32) = rc.1;
+            *(ps.add(20) as *mut i32) = rc.2;
+            *(ps.add(24) as *mut i32) = rc.3;
         }
     }
     dc as HDC
@@ -747,7 +783,19 @@ extern "win64" fn u32_begin_paint(hwnd: HWND, ps: *mut u8) -> HDC {
 extern "win64" fn u32_end_paint(hwnd: HWND, _ps: *mut u8) -> i32 {
     let mut g = k().lock().unwrap();
     let h = hwnd as u64;
-    let _ = h;
+    if std::env::var_os("WINDULATOR_PAINT_DUMP").is_some() {
+        if let Some(w) = g.windows.get(&h) {
+            let (w_, h_, dc_h) = (w.rect.2 - w.rect.0, w.rect.3 - w.rect.1, w.dc);
+            let mut nonwhite = 0usize;
+            let mut dark = 0usize;
+            if let Some(dc) = dc_h.and_then(|d| g.dcs.get(&d)) {
+                nonwhite = dc.px.iter().filter(|&&p| (p & 0x00ff_ffff) != 0x00ff_ffff).count();
+                dark = dc.px.iter().filter(|&&p| (p & 0x00ff_ffff) < 0x00404040).count();
+                let first = dc.px.iter().enumerate().find(|(_, &p)| (p & 0x00ff_ffff) < 0x00404040).map(|(i, _)| (i as i32 % dc.w, i as i32 / dc.w));
+                eprintln!("[paint] EndPaint hwnd={:#x} cls={:?} size={}x{} dc={:?} nonwhite={} dark={} first_dark={:?} rect=({},{},{},{})", h, w.class, w_, h_, dc_h, nonwhite, dark, first, w.rect.0, w.rect.1, w.rect.2, w.rect.3);
+            }
+        }
+    }
     g.composite();
     1
 }

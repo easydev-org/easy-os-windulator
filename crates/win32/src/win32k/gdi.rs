@@ -303,6 +303,7 @@ pub(crate) extern "win64" fn gdi_set_bk_mode(dc: HDC, mode: i32) -> i32 {
     if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.bk_mode; d.bk_mode = mode; o } else { 0 }
 }
 pub(crate) extern "win64" fn gdi_bit_blt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, rop: u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] BitBlt dst={:p} ({},{},{},{}) src={:p} ({},{}) rop={:#x}", dst, x, y, w, h, src, sx, sy, rop); }
     let mut g = k().lock().unwrap();
     if rop == 0x00ff_0062 { // WHITENESS
         if let Some(d) = g.dcs.get_mut(&(dst as u64)) { fill_rect(d, x, y, x + w, y + h, 0xffffff); }
@@ -368,14 +369,25 @@ pub(crate) extern "win64" fn gdi_get_text_extent_point_32_w(_dc: HDC, text: *con
 /// ExtTextOutW(dc, x, y, options, lprc, text, count, lpDx): draw text with an
 /// optional opaque clip rect; lpDx (inter-character spacing) is ignored.
 pub(crate) extern "win64" fn gdi_ext_text_out_w(dc: HDC, x: i32, y: i32, options: u32, lprc: *const i32, text: *const u16, count: u32, _dx: *const i32) -> i32 {
-    if count == 0 || text.is_null() { return 1; }
-    let s = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, count as usize) });
+    // Scintilla's SurfaceGDI fills rectangles with ExtTextOut(hdc, ..., ETO_OPAQUE,
+    // &rc, "", 0, nullptr): an ETO_OPAQUE call with count == 0 is a fill.
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] ExtTextOutW dc={:p} x={} y={} opt={:#x} count={}", dc, x, y, options, count); }
     let mut g = k().lock().unwrap();
     let (tc, bk, bkm) = match g.dcs.get(&(dc as u64)) { Some(d) => (d.text_color, d.bk_color, d.bk_mode), None => return 0 };
     if !lprc.is_null() && options & 0x0002 != 0 { // ETO_OPAQUE
         let (l, t, r, b) = unsafe { (*lprc, *lprc.add(1), *lprc.add(2), *lprc.add(3)) };
-        if let Some(d) = g.dcs.get_mut(&(dc as u64)) { fill_rect(d, l, t, r, b, bk); }
+        // ETO_OPAQUE fills the rect with the current background colour, but
+        // only when a background mode is OPAQUE (bkm == 2); in TRANSPARENT
+        // mode Windows still fills the rect for ETO_OPAQUE?  Actually MSDN:
+        // ETO_OPAQUE = "Fills the rectangle with the current background color
+        // before writing the text" regardless of BkMode.  Scintilla relies on
+        // this for its surface fills.
+        let fillc = if bkm == 2 || count == 0 { bk } else { bk };
+        if let Some(d) = g.dcs.get_mut(&(dc as u64)) { fill_rect(d, l, t, r, b, fillc); }
+        flush_dc_bitmap(&mut g, dc as u64);
     }
+    if count == 0 || text.is_null() { return 1; }
+    let s = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, count as usize) });
     if let Some(d) = g.dcs.get_mut(&(dc as u64)) {
         let (dx, dy) = text_align_offset(d, x, y, &s);
         draw_text(d, dx, dy, &s, tc, if bkm == 2 { Some(bk) } else { None }, 1);
@@ -384,15 +396,20 @@ pub(crate) extern "win64" fn gdi_ext_text_out_w(dc: HDC, x: i32, y: i32, options
     1
 }
 fn text_align_offset(d: &Dc, x: i32, y: i32, s: &str) -> (i32, i32) {
+    // TA_NOUPDATECP(0) | TA_LEFT(0) | TA_TOP(0) | TA_UPDATECP(1) |
+    // TA_RIGHT(2) | TA_CENTER(6) | TA_BOTTOM(8) | TA_BASELINE(24).
     let (w, h) = crate::font::measure(s, 16);
     let mut ox = x; let mut oy = y;
-    if d.text_align & 1 != 0 { ox -= w; } else if d.text_align & 2 != 0 { ox -= w / 2; }
-    if d.text_align & 8 != 0 { oy -= h; } else if d.text_align & 4 != 0 { oy -= h / 2; }
+    let horiz = d.text_align & 0x6;
+    if horiz == 2 { ox -= w; } else if horiz == 6 { ox -= w / 2; }
+    let vert = d.text_align & 0x18;
+    if vert == 0x18 { oy -= (h * 3) / 4; }        // TA_BASELINE: baseline at y
+    else if vert == 8 { oy -= h; }                // TA_BOTTOM
     (ox, oy)
 }
 pub(crate) extern "win64" fn gdi_set_text_align(dc: HDC, mode: u32) -> u32 {
     let mut g = k().lock().unwrap();
-    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_align; d.text_align = mode & 0x17; o } else { 0 }
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_align; d.text_align = mode & 0x1F; o } else { 0 }
 }
 /// GetObjectW(h, cb, out): LOGFONTW (92 bytes) for fonts, BITMAP (32 bytes)
 /// for bitmaps, DIBSECTION (104) for DIB sections, else 0.
@@ -636,7 +653,43 @@ pub(crate) extern "win64" fn gdi_polygon(dc: HDC, pts: *const i32, n: i32) -> i3
 pub(crate) extern "win64" fn gdi_get_dc_org(_dc: HDC, pt: *mut i32) -> i32 { if !pt.is_null() { unsafe { *pt = 0; *pt.add(1) = 0; } } 1 }
 pub(crate) extern "win64" fn gdi_set_bk_mode2(dc: HDC, m: i32) -> i32 { gdi_set_bk_mode(dc, m) }
 pub(crate) extern "win64" fn gdi_get_sys_color(idx: i32) -> u32 {
-    match idx { 0 => 0x000000, 1 => 0x800000, 2 => 0x008000, 3 => 0x808000, 4 => 0x000080, 5 => 0x800080, 6 => 0x008080, 7 => 0xc0c0c0, 8 => 0x808080, 15 => 0xffffff, _ => 0xd4d0c8 }
+    // COLOR_* indices (winuser.h) with classic Windows colours.  Notably
+    // COLOR_WINDOW (5) is white and COLOR_HIGHLIGHT (13) is the selection
+    // blue: Scintilla's default text background comes from GetSysColor(5).
+    match idx {
+        0 => 0xc0c0c0,  // COLOR_SCROLLBAR
+        1 => 0x008080,  // COLOR_BACKGROUND (desktop)
+        2 => 0x000080,  // COLOR_ACTIVECAPTION
+        3 => 0x808080,  // COLOR_INACTIVECAPTION
+        4 => 0xc0c0c0,  // COLOR_MENU
+        5 => 0xffffff,  // COLOR_WINDOW
+        6 => 0x000000,  // COLOR_WINDOWFRAME
+        7 => 0x000000,  // COLOR_MENUTEXT
+        8 => 0x000000,  // COLOR_WINDOWTEXT
+        9 => 0xffffff,  // COLOR_CAPTIONTEXT
+        10 => 0xc0c0c0, // COLOR_ACTIVEBORDER
+        11 => 0xc0c0c0, // COLOR_INACTIVEBORDER
+        12 => 0x800000, // COLOR_APPWORKSPACE
+        13 => 0x0078d7, // COLOR_HIGHLIGHT
+        14 => 0xffffff, // COLOR_HIGHLIGHTTEXT
+        15 => 0xc0c0c0, // COLOR_BTNFACE
+        16 => 0x808080, // COLOR_BTNSHADOW
+        17 => 0x808080, // COLOR_GRAYTEXT
+        18 => 0x000000, // COLOR_BTNTEXT
+        19 => 0xc0c0c0, // COLOR_INACTIVECAPTIONTEXT
+        20 => 0xffffff, // COLOR_BTNHIGHLIGHT
+        21 => 0x696969, // COLOR_3DDKSHADOW
+        22 => 0xe3e3e3, // COLOR_3DLIGHT
+        23 => 0x000000, // COLOR_INFOTEXT
+        24 => 0xe1ffff, // COLOR_INFOBK
+        25 => 0x0066cc, // COLOR_HOTLIGHT
+        26 => 0x99b4d1, // COLOR_GRADIENTACTIVECAPTION
+        27 => 0xc4d6e4, // COLOR_GRADIENTINACTIVECAPTION
+        28 => 0x3399ff, // COLOR_MENUHILIGHT
+        29 => 0xf0f0f0, // COLOR_MENUBAR
+        30 => 0x008080, // COLOR_DESKTOP
+        _ => 0xd4d0c8,
+    }
 }
 
 
