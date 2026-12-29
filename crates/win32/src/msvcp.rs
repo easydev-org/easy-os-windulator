@@ -46,7 +46,7 @@ extern "C" {
     fn __windulator_crt_fopen(name: *const u8, mode: *const u8) -> *mut c_void;
 }
 
-unsafe fn fatal(msg: &str) -> ! {
+pub(crate) unsafe fn fatal(msg: &str) -> ! {
     let mut b = msg.as_bytes().to_vec();
     b.push(0);
     __windulator_crt_abort_msg(b.as_ptr());
@@ -1727,6 +1727,7 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
         if name.is_empty() { continue; }
         t.entry(name.to_string()).or_insert(generic_stub as usize as u64);
     }
+    for (n, a) in crate::seh::exception_ptr_symbols() { t.insert(n.to_string(), a as u64); }
     t
 }
 

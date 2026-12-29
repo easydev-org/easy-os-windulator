@@ -850,6 +850,9 @@ thread_local! {
     /// used by RtlUnwindEx when called from the MSVC C++ personality.
     static ORIG_EXC: std::cell::RefCell<Option<(Context, ExceptionRecord)>> = const { std::cell::RefCell::new(None) };
     static RETHROW_REC: std::cell::RefCell<Option<ExceptionRecord>> = const { std::cell::RefCell::new(None) };
+    /// Currently-handled C++ exception (ExceptionRecord + thrown object +
+    /// ThrowInfo) for std::current_exception() / exception_ptr support.
+    static CURRENT_CXX: std::cell::RefCell<Option<(ExceptionRecord, u64, u64)>> = const { std::cell::RefCell::new(None) };
     /// Throw-site register state captured by the naked `_CxxThrowException`
     /// thunk (guest RIP/RSP/callee-saved registers).
     static PENDING_RAISE: std::cell::RefCell<Option<SavedRegs>> = const { std::cell::RefCell::new(None) };
@@ -923,7 +926,6 @@ pub unsafe extern "win64" fn crt_throw_from_site(object: *mut c_void, throw_info
         eprintln!("[cxx] _CxxThrowException obj={object:p} info={throw_info:p} site_rip={:#x} site_rsp={:#x}", st.rip, st.rsp);
     }
     crt_raise_exception(CXX_EXCEPTION_CODE, 1, 4, args.as_ptr());
-    loop {}
 }
 
 #[no_mangle]
@@ -2096,9 +2098,17 @@ unsafe extern "win64" fn cxx_call_catch_block(rec: *mut ExceptionRecord, _frame_
     let frame = er.info[1];
     let descr = er.info[2];
     let handler = er.info[5];
+    // Restore the current-exception state for std::current_exception(): the
+    // catch body runs inside the funclet and may query it.
+    let orig_rec = er.info[6] as *const ExceptionRecord;
+    if !orig_rec.is_null() {
+        let r = *orig_rec;
+        CURRENT_CXX.with(|c| *c.borrow_mut() = Some((r, r.info[1], r.info[2])));
+    }
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
     if debug { eprintln!("[cxx] calling catch funclet {handler:#x} frame={frame:#x}"); }
     let cont = call_funclet(handler, frame);
+    CURRENT_CXX.with(|c| *c.borrow_mut() = None);
     let fi = read_func_info(descr as *const u8);
     let uh = (frame as i64 + fi.unwind_help as i64) as *mut i32;
     *uh = -2; *uh.add(1) = -1;
@@ -2204,6 +2214,7 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
         if debug { eprintln!("[cxx] matched catch handler={handler:#x} start_level={start_level} pc={control_pc:#x}"); }
         RETHROW_CATCH.with(|c| *c.borrow_mut() = handler);
         RETHROW_FROM.with(|r| *r.borrow_mut() = 0);
+        CURRENT_CXX.with(|c| *c.borrow_mut() = Some((*rec, rec.info[1], rec.info[2])));
         let mut catch_rec = ExceptionRecord {
             code: STATUS_UNWIND_CONSOLIDATE,
             flags: 1,
@@ -2238,8 +2249,217 @@ pub extern "win64" fn crt_cxx_frame_handler3_impl_wrapper(a: *mut c_void, b: u64
     unsafe { crt_cxx_frame_handler3(a as *mut ExceptionRecord, b, c as *mut Context, d as *mut u64) }
 }
 
+// ---- std::exception_ptr (msvcp140 __ExceptionPtr*) -------------------------
+
+/// __ExceptionPtrCreate(this): zero the two-word exception_ptr.
+extern "win64" fn exc_ptr_create(this: *mut u64) { if !this.is_null() { unsafe { *this = 0; *this.add(1) = 0; } } }
+extern "win64" fn exc_ptr_destroy(this: *mut u64) { if !this.is_null() { unsafe { *this = 0; *this.add(1) = 0; } } }
+extern "win64" fn exc_ptr_copy(dst: *mut u64, src: *const u64) { if !dst.is_null() && !src.is_null() { unsafe { *dst = *src; *dst.add(1) = *src.add(1); } } }
+extern "win64" fn exc_ptr_assign(dst: *mut u64, src: *const u64) { exc_ptr_copy(dst, src) }
+extern "win64" fn exc_ptr_swap(a: *mut u64, b: *mut u64) {
+    if a.is_null() || b.is_null() { return; }
+    unsafe { let (x, y) = (*a, *a.add(1)); *a = *b; *a.add(1) = *b.add(1); *b = x; *b.add(1) = y; }
+}
+extern "win64" fn exc_ptr_compare(a: *const u64, b: *const u64) -> bool {
+    if a.is_null() || b.is_null() { return false; }
+    unsafe { *a == *b && *a.add(1) == *b.add(1) }
+}
+extern "win64" fn exc_ptr_to_bool(this: *const u64) -> bool {
+    if this.is_null() { return false; }
+    unsafe { *this != 0 || *this.add(1) != 0 }
+}
+/// __ExceptionPtrCurrentException(this): capture the exception being handled.
+/// We store the ExceptionRecord copy in _Data1 and the thrown object pointer
+/// in _Data2 (matching MSVC's two-word exception_ptr layout).
+extern "win64" fn exc_ptr_current(this: *mut u64) {
+    if this.is_null() { return; }
+    unsafe {
+        *this = 0; *this.add(1) = 0;
+        let cur = CURRENT_CXX.with(|c| *c.borrow());
+        if let Some((rec, obj, _ti)) = cur {
+            let boxed = libc_malloc(core::mem::size_of::<ExceptionRecord>()) as *mut ExceptionRecord;
+            if !boxed.is_null() {
+                core::ptr::write(boxed, rec);
+                *this = boxed as u64;
+                *this.add(1) = obj;
+            }
+        }
+    }
+}
+extern "win64" fn exc_ptr_copy_exception(dst: *mut u64, except: *mut c_void, ti: *const c_void) {
+    // _Copy_exception(_Except, _ThrowInfo): _Except is the thrown object (the
+    // object pointer passed to _CxxThrowException), _ThrowInfo describes it.
+    // Store ThrowInfo in _Data1 and the object in _Data2.
+    if dst.is_null() { return; }
+    unsafe { *dst = ti as u64; *dst.add(1) = except as u64; }
+}
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".globl windulator_exc_ptr_rethrow",
+    "windulator_exc_ptr_rethrow:",
+    // rcx = exception_ptr*. Capture the guest throw-site context (return
+    // address, post-return RSP, callee-saved registers) and forward to Rust.
+    "sub rsp, 0xa8",
+    "mov rax, [rsp + 0xa8]",
+    "mov [rsp + 0x20], rax",
+    "lea rax, [rsp + 0xb0]",
+    "mov [rsp + 0x28], rax",
+    "mov [rsp + 0x30], rbx",
+    "mov [rsp + 0x38], rbp",
+    "mov [rsp + 0x40], rsi",
+    "mov [rsp + 0x48], rdi",
+    "mov [rsp + 0x50], r12",
+    "mov [rsp + 0x58], r13",
+    "mov [rsp + 0x60], r14",
+    "mov [rsp + 0x68], r15",
+    "lea rdx, [rsp + 0x20]",
+    "call windulator_exc_ptr_rethrow_impl",
+    "ud2",
+);
+extern "C" { fn windulator_exc_ptr_rethrow(this: *const u64) -> !; }
+#[no_mangle]
+pub unsafe extern "win64" fn windulator_exc_ptr_rethrow_impl(this: *const u64, site: *const SavedRegs) -> ! {
+    let rec_box = if this.is_null() { 0 } else { *this };
+    let obj = if this.is_null() { 0 } else { *this.add(1) };
+    if rec_box != 0 {
+        // _Data1 holds the ThrowInfo* for a copied exception (from
+        // __ExceptionPtrCopyException) or an ExceptionRecord* (from
+        // __ExceptionPtrCurrentException).  Distinguish by the magic: the
+        // ExceptionRecord has code 0xe06d7363 at offset 0, while ThrowInfo
+        // starts with attributes (0).
+        let first = *(rec_box as *const u32);
+        if first == CXX_EXCEPTION_CODE {
+            let rec = &*(rec_box as *const ExceptionRecord);
+            crt_throw_from_site(obj as *mut c_void, rec.info[2] as *mut c_void, site);
+        } else {
+            crt_throw_from_site(obj as *mut c_void, rec_box as *mut c_void, site);
+        }
+    }
+    let orig = RETHROW_REC.with(|r| *r.borrow());
+    if let Some(rec) = orig {
+        crt_throw_from_site(rec.info[1] as *mut c_void, rec.info[2] as *mut c_void, site);
+    }
+    crt_throw_from_site(core::ptr::null_mut(), core::ptr::null_mut(), site);
+}
+extern "win64" fn exc_ptr_rethrow_catch(this: *const u64) -> ! { unsafe { windulator_exc_ptr_rethrow(this) } }
+extern "win64" fn exc_ptr_copy_exception_2(dst: *mut u64, except: *mut c_void, ti: *const c_void) { exc_ptr_copy_exception(dst, except, ti) }
+extern "win64" fn x_regex_error(_t: i32) -> ! { unsafe { crate::msvcp::fatal("std::regex_error") } }
+extern "win64" fn x_throw_future_error(_ec: *const c_void) -> ! { unsafe { crate::msvcp::fatal("std::future_error") } }
+extern "win64" fn throw_cpp_error(_code: i32) -> ! { unsafe { crate::msvcp::fatal("std::system_error") } }
+extern "win64" fn rethrow_future_exception(_ep: *const u64) -> ! { unsafe { crate::msvcp::fatal("future exception") } }
+extern "win64" fn exc_ptr_copy_exception_dummy() {}
+extern "win64" fn libc_malloc(n: usize) -> *mut u8 { extern "C" { fn malloc(n: usize) -> *mut u8; } unsafe { malloc(n) } }
+
+// ---- RTTI helpers (vcruntime140 __RTtypeid / __std_type_info_name) --------
+
+/// __std_type_info_name(_Data*, _RootNode*): return the (undecorated, or
+/// failing that the decorated) type name.  `info` points at
+/// __std_type_info_data inside the type_info object: _UndecoratedName@0,
+/// _DecoratedName[]@8.
+extern "win64" fn vcrt_std_type_info_name(info: *const u8, _root: *mut u8) -> *const u8 {
+    if info.is_null() { return core::ptr::null(); }
+    unsafe {
+        let undec = *(info as *const *const u8);
+        if !undec.is_null() { return undec; }
+        info.add(8)
+    }
+}
+
+/// __RTtypeid(void* obj): TypeDescriptor* for a polymorphic object.  The
+/// vftable's slot at -8 is a pointer to the RTTICompleteObjectLocator (x64):
+/// {signature, offset, cdOffset, pTypeDescriptor(RVA), pClassHierarchy, pSelf}.
+/// pTypeDescriptor is an RVA relative to the module base of the object.
+extern "win64" fn vcrt_rt_typeid(obj: *const u8) -> *const u8 {
+    if obj.is_null() { return core::ptr::null(); }
+    unsafe {
+        let vft = *(obj as *const *const u8);
+        let dbg = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+        if dbg { eprintln!("[rtti] typeid obj={obj:p} vft={vft:p} mod={:?}", crate::dllmgr::find_module_by_addr(vft as u64).map(|m| (m.base, m.size))); }
+        if vft.is_null() || crate::dllmgr::find_module_by_addr(vft as u64).is_none() { return core::ptr::null(); }
+        // x64 RTTI: vftable[-1] is a pointer to the RTTICompleteObjectLocator.
+        // Layout: signature@0 (1), offset@4, cdOffset@8, pTypeDescriptor@12
+        // (RVA), pClassDescriptor@16, pSelf@20.  In some builds (e.g. the
+        // compiler's own vftable for a locally-defined class) the value is
+        // directly the TypeDescriptor pointer; accept both.
+        let col = *(vft.sub(8) as *const *const u8);
+        if col.is_null() { return core::ptr::null(); }
+        let col_addr = col as u64;
+        let col_mod = crate::dllmgr::find_module_by_addr(col_addr);
+        if col_mod.is_none() {
+            // Not a module address: treat it as a TypeDescriptor pointer if
+            // it looks readable.
+            return col;
+        }
+        let base = col_mod.unwrap().base;
+        let sig = *(col as *const u32);
+        if sig == 1 {
+            let td_rva = *(col.add(12) as *const u32) as u64;
+            (base + td_rva) as *const u8
+        } else {
+            // The slot holds the TypeDescriptor directly.
+            col
+        }
+    }
+}
+
+/// __RTDynamicCast(obj, vfDelta, SrcType, TargetType, isReference): single-
+/// inheritance dynamic_cast.  The object's vftable[-1] points at the
+/// RTTICompleteObjectLocator {signature, offset, cdOffset, pTypeDescriptor(RVA),
+/// ...}; compare that TypeDescriptor with TargetType (by pointer or by the
+/// mangled name at +16).  Multiple inheritance is not handled.
+extern "win64" fn vcrt_rt_dynamic_cast(obj: *mut c_void, _vf_delta: i32, _src_type: *const c_void, dst_type: *const c_void, _is_ref: i32) -> *mut c_void {
+    if obj.is_null() || dst_type.is_null() { return core::ptr::null_mut(); }
+    unsafe {
+        let vft = *(obj as *const *const u8);
+        if vft.is_null() || crate::dllmgr::find_module_by_addr(vft as u64).is_none() { return core::ptr::null_mut(); }
+        let col = *(vft.sub(8) as *const *const u8);
+        if col.is_null() { return core::ptr::null_mut(); }
+        let col_addr = col as u64;
+        let base = crate::dllmgr::find_module_by_addr(col_addr).map(|m| m.base).unwrap_or(0);
+        let td_rva = *(col.add(12) as *const u32) as u64;
+        let td = (base + td_rva) as *const u8;
+        if td == dst_type as *const u8 { return obj; }
+        let n1 = *(td.add(8) as *const *const u8);
+        let n1 = if n1.is_null() { td.add(16) } else { n1 };
+        let dt = dst_type as *const u8;
+        let n2 = *(dt.add(8) as *const *const u8);
+        let n2 = if n2.is_null() { dt.add(16) } else { n2 };
+        let mut i = 0usize;
+        loop {
+            let a = *n1.add(i); let b = *n2.add(i);
+            if a != b { return core::ptr::null_mut(); }
+            if a == 0 { break; }
+            i += 1;
+            if i > 512 { break; }
+        }
+        obj
+    }
+}
+
+pub fn exception_ptr_symbols() -> Vec<(&'static str, usize)> {
+    vec![
+        ("?__ExceptionPtrCreate@@YAXPEAX@Z", exc_ptr_create as usize),
+        ("?__ExceptionPtrDestroy@@YAXPEAX@Z", exc_ptr_destroy as usize),
+        ("?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", exc_ptr_copy as usize),
+        ("?__ExceptionPtrAssign@@YAXPEAXPEBX@Z", exc_ptr_assign as usize),
+        ("?__ExceptionPtrSwap@@YAXPEAX0@Z", exc_ptr_swap as usize),
+        ("?__ExceptionPtrCompare@@YA_NPEBX0@Z", exc_ptr_compare as usize),
+        ("?__ExceptionPtrToBool@@YA_NPEBX@Z", exc_ptr_to_bool as usize),
+        ("?__ExceptionPtrCurrentException@@YAXPEAX@Z", exc_ptr_current as usize),
+        ("?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z", exc_ptr_copy_exception as usize),
+        ("?__ExceptionPtrRethrow@@YAXPEBX@Z", windulator_exc_ptr_rethrow as usize),
+        ("?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", x_regex_error as usize),
+        ("?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z", x_throw_future_error as usize),
+        ("?_Throw_Cpp_error@std@@YAXH@Z", throw_cpp_error as usize),
+        ("?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z", rethrow_future_exception as usize),
+    ]
+}
+
 pub fn symbol_table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
+        ("__RTtypeid", vcrt_rt_typeid as usize),
+        ("__RTDynamicCast", vcrt_rt_dynamic_cast as usize),
+        ("__std_type_info_name", vcrt_std_type_info_name as usize),
         ("__C_specific_handler", crt_c_specific_handler as usize),
         ("RtlLookupFunctionEntry", crt_rtl_lookup_function_entry as usize),
         ("RtlCaptureContext", crt_rtl_capture_context as usize),

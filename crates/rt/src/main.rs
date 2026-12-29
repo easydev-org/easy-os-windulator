@@ -157,7 +157,11 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     // surface (mingw binaries import __C_specific_handler from msvcrt.dll,
     // modern MSVC ones from vcruntime/ucrtbase).
     let mut crt = windulator_msvcrt::symbol_table();
-    for (n, a) in windulator_win32::seh::symbol_table() { crt.entry(n).or_insert(a); }
+    for (n, a) in windulator_win32::seh::symbol_table() {
+        // The win32 SEH/RTTI implementations are authoritative over the
+        // msvcrt placeholders (e.g. __RTDynamicCast).
+        if n == "__RTDynamicCast" { crt.insert(n, a); } else { crt.entry(n).or_insert(a); }
+    }
     dlls.insert("msvcrt.dll".into(), crt.clone());
     dlls.insert("vcruntime140.dll".into(), crt.clone());
     dlls.insert("vcruntime140_1.dll".into(), crt.clone());

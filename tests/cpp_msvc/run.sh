@@ -24,6 +24,7 @@ ok=1
 "${CC[@]}" "$HERE/io.cpp" -o "$OUT/io.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
 "${CCMD[@]}" "$HERE/std_md.cpp" -o "$OUT/std_md.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
 "${CCMD[@]}" "$HERE/stl20.cpp" -o "$OUT/stl20.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
+"${CCMD[@]}" "$HERE/except.cpp" -o "$OUT/except.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
 if [ "$ok" -eq 1 ]; then
   so="$("$RT" "$OUT/std.exe" 2>/dev/null | tr -d '\r' || true)"
   echo "--- std"; echo "$so"
@@ -52,6 +53,10 @@ if [ "$ok" -eq 1 ]; then
   s20="$("$RT" "$OUT/stl20.exe" 2>/dev/null | tr -d '\r' || true)"
   echo "--- stl20"; echo "$s20"
   echo "$s20" | grep -q '^stl20 root=1 time=1 re=10 rnd=1 shared=42 async=7 fmt=ff|0007|3.5 sum=15$' || ok=0
+  # Exception / RTTI breadth: exception_ptr, nested exceptions, dynamic_cast.
+  ex="$("$RT" "$OUT/except.exe" 2>/dev/null | tr -d '\r' || true)"
+  echo "--- except"; echo "$ex"
+  echo "$ex" | grep -q '^except rethrown=7 nested=1 rtti=1 any=1 ep=1$' || ok=0
   # /MD thread-teardown stress.
   g=0
   for i in $(seq 1 20); do
