@@ -93,6 +93,21 @@ extern "win64" fn blend(dst: u32, color: u32, a: u32) -> u32 { crate::font::blen
 pub(crate) enum TargetSurface {
     Hwnd(u64),
     Dc(u64),
+    /// Off-screen bitmap buffer (ID2D1BitmapRenderTarget), id into BITMAP_BUFS.
+    Bitmap(u64),
+}
+
+/// Off-screen render-target pixel buffers (id -> w, h, pixels).
+extern "win64" fn bitmap_bufs() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (i32, i32, Vec<u32>)>> {
+    static BUFS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (i32, i32, Vec<u32>)>>> = std::sync::OnceLock::new();
+    BUFS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+extern "win64" fn new_bitmap_buf(w: i32, h: i32) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x6000_0000);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (w, h) = (w.max(1), h.max(1));
+    bitmap_bufs().lock().unwrap().insert(id, (w, h, vec![0u32; (w * h) as usize]));
+    id
 }
 
 #[derive(Clone)]
@@ -152,17 +167,25 @@ extern "win64" fn with_target_dc<R>(t: &D2dTarget, f: impl FnOnce(&mut Dc) -> R)
             }
         }
         TargetSurface::Dc(dc) => dc,
+        TargetSurface::Bitmap(id) => {
+            // Borrow the buffer into a scratch DC, run f, write the pixels back.
+            drop(g);
+            let mut bufs = bitmap_bufs().lock().unwrap();
+            let (w, h, px) = bufs.get_mut(&id)?;
+            let (w, h) = (*w, *h);
+            let mut dc = Dc { w, h, px: core::mem::take(px),
+                sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0, bk_color: 0, bk_mode: 1,
+                window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() };
+            let r = f(&mut dc);
+            *px = core::mem::take(&mut dc.px);
+            return Some(r);
+        }
     };
     let r = { let dc_ref = g.dcs.get_mut(&dcid)?; f(dc_ref) };
     // DC targets bound to a selected bitmap: flush pixels into the bitmap object
     // so GetDIBits reads the same surface.
     if let TargetSurface::Dc(_) = t.surface {
         super::gdi::flush_dc_bitmap(&mut g, dcid);
-    }
-    // Commit Hwnd targets to the composited frame immediately (matches D2D
-    // flipping the swap chain on EndDraw, but visible even before EndDraw).
-    if let TargetSurface::Hwnd(_) = t.surface {
-        g.composite();
     }
     Some(r)
 }
@@ -173,6 +196,7 @@ extern "win64" fn target_dims(t: &D2dTarget) -> (i32, i32) {
     match t.surface {
         TargetSurface::Hwnd(hwnd) => g.windows.get(&(hwnd as u64)).map(|w| ((w.client.2 - w.client.0).max(1), (w.client.3 - w.client.1).max(1))).unwrap_or((t.w.max(1), t.h.max(1))),
         TargetSurface::Dc(dc) => g.dcs.get(&dc).map(|d| (d.w, d.h)).unwrap_or((t.w, t.h)),
+        TargetSurface::Bitmap(id) => bitmap_bufs().lock().unwrap().get(&id).map(|b| (b.0, b.1)).unwrap_or((t.w, t.h)),
     }
 }
 
@@ -373,6 +397,42 @@ extern "win64" fn rt_draw_bitmap(this: *mut D2dObj, bmp: *mut D2dObj, dst: *cons
     });
 }
 
+/// DrawTextLayout(rt, origin D2D1_POINT_2F (packed u64), IDWriteTextLayout,
+/// brush, options): draws the DirectWrite layout's text at `origin` with the
+/// brush colour, honouring the layout's size/alignment/wrapping.
+extern "win64" fn rt_draw_text_layout(this: *mut D2dObj, origin: u64, layout: *mut crate::win32k::dwrite::DwObj, brush: *mut D2dObj, _options: u32) {
+    let Some(col) = brush_color(brush) else { return };
+    let Some(f) = crate::win32k::dwrite::fmt_state(layout) else { return; };
+    let ox = f32::from_bits(origin as u32); let oy = f32::from_bits((origin >> 32) as u32);
+    let px_size = crate::win32k::dwrite::text_px_size(f);
+    let df = f.clone();
+    let lw = if df.max_width > 0.0 { df.max_width } else { 0.0 };
+    let r = crate::win32k::dwrite::layout_of(&df, lw);
+    let tgt = rt_target(this);
+    let (rgb, a) = col.rgb();
+    let (bx, by) = target_apply(&tgt, ox, oy);
+    let lh = r.line_height;
+    with_target_dc(&tgt, |dc| {
+        let mut line_y = by as f32;
+        for line in &r.lines {
+            let lw_px = crate::font::measure(line, px_size).0;
+            let xoff = match df.text_align {
+                1 => if df.max_width > 0.0 { (df.max_width - lw_px as f32).max(0.0) as i32 } else { 0 },
+                2 => if df.max_width > 0.0 { ((df.max_width - lw_px as f32) / 2.0).max(0.0) as i32 } else { 0 },
+                _ => 0,
+            };
+            let mut ops: Vec<(i32, i32, u32)> = Vec::new();
+            let _ = crate::font::draw_cov(line, bx + xoff, line_y.round() as i32, px_size, None, |x, y, cov| ops.push((x, y, cov)), &mut |_a, _b, _c, _d, _e| {});
+            for (x, y, cov) in ops {
+                if x < 0 || y < 0 || x >= dc.w || y >= dc.h { continue; }
+                let i = (y * dc.w + x) as usize;
+                dc.px[i] = blend(dc.px[i], rgb, cov * a / 255);
+            }
+            line_y += lh;
+        }
+    });
+}
+
 /// DrawText(rt, string, len, textFormat, layoutRect, brush, options, measuring).
 /// We ignore the DWrite text format object and draw with a 16px (or format
 /// height, if it is one of ours) face using the brush colour.
@@ -478,15 +538,19 @@ extern "win64" fn rt_clear(this: *mut D2dObj, color: *const u8) {
     let tgt = rt_target(this);
     with_target_dc(&tgt, |dc| { for p in dc.px.iter_mut() { *p = rgb; } });
 }
-extern "win64" fn rt_get_size(this: *mut D2dObj) -> u64 {
+extern "win64" fn rt_get_size(this: *mut D2dObj, out: *mut u64) -> *mut u64 {
     let t = rt_target(this);
     let (w, h) = target_dims(&t);
-    ((w as f32).to_bits() as u64) | (((h as f32).to_bits() as u64) << 32)
+    let v = ((w as f32).to_bits() as u64) | (((h as f32).to_bits() as u64) << 32);
+    if !out.is_null() { unsafe { *(out as *mut u64) = v; } }
+    out
 }
-extern "win64" fn rt_get_pixel_size(this: *mut D2dObj) -> u64 {
+extern "win64" fn rt_get_pixel_size(this: *mut D2dObj, out: *mut u64) -> *mut u64 {
     let t = rt_target(this);
     let (w, h) = target_dims(&t);
-    ((w.max(0) as u32) as u64) | (((h.max(0) as u32) as u64) << 32)
+    let v = ((w.max(0) as u32) as u64) | (((h.max(0) as u32) as u64) << 32);
+    if !out.is_null() { unsafe { *(out as *mut u64) = v; } }
+    out
 }
 extern "win64" fn rt_get_dpi(this: *mut D2dObj, dx: *mut f32, dy: *mut f32) {
     let t = rt_target(this);
@@ -518,14 +582,19 @@ extern "win64" fn rt_push_clip(this: *mut D2dObj, rc: *const u8, _aa: u32) {
     });
 }
 extern "win64" fn rt_pop_clip(this: *mut D2dObj) { rt_target_mut(this, |t| { t.clip = t.clip_stack.pop().unwrap_or(None); }); }
-extern "win64" fn rt_get_pixel_format(this: *mut D2dObj) -> u64 {
+/// D2D1_PIXEL_FORMAT { DXGI_FORMAT format; D2D1_ALPHA_MODE alphaMode; }.
+/// MSVC C++ ABI: a member function returning a struct takes a hidden return
+/// pointer in RDX and returns it in RAX (sret).  Real d2d1.dll is MSVC-built,
+/// so callers (Notepad4) pass the buffer in RDX — match that ABI.
+extern "win64" fn rt_get_pixel_format(this: *mut D2dObj, out: *mut u64) -> *mut u64 {
     let t = rt_target(this);
-    // D2D1_PIXEL_FORMAT { DXGI_FORMAT format; D2D1_ALPHA_MODE alphaMode; } -> 8 bytes
-    ((t.pixel_format as u64) & 0xffff) | ((1u64 /* PREMULTIPLIED */) << 32)
+    let v = ((t.pixel_format as u64) & 0xffff) | ((1u64 /* PREMULTIPLIED */) << 32);
+    if !out.is_null() { unsafe { *(out as *mut u64) = v; return out; } }
+    out
 }
 extern "win64" fn rt_begin_draw(_this: *mut D2dObj) {}
 extern "win64" fn rt_end_draw(this: *mut D2dObj) -> i32 {
-    // Make sure composited output is up to date for Hwnd targets.
+    // Flip the swap chain: composite Hwnd targets into the framebuffer.
     let t = rt_target(this);
     if let TargetSurface::Hwnd(_) = t.surface { let mut g = k().lock().unwrap(); g.composite(); }
     0
@@ -601,15 +670,20 @@ extern "win64" fn ellipsegeom_get_ellipse(this: *mut D2dObj, out: *mut u8) {
 
 // ---- bitmap implementation --------------------------------------------------
 
-extern "win64" fn bmp_get_size(this: *mut D2dObj) -> u64 {
+extern "win64" fn bmp_get_size(this: *mut D2dObj, out: *mut u64) -> *mut u64 {
     let (w, h) = obj_payload::<D2dBitmap, _>(this, |b| (b.w as f32, b.h as f32)).unwrap_or((0.0, 0.0));
-    (w.to_bits() as u64) | ((h.to_bits() as u64) << 32)
+    if !out.is_null() { unsafe { *(out as *mut u64) = (w.to_bits() as u64) | ((h.to_bits() as u64) << 32); } }
+    out
 }
-extern "win64" fn bmp_get_pixel_size(this: *mut D2dObj) -> u64 {
+extern "win64" fn bmp_get_pixel_size(this: *mut D2dObj, out: *mut u64) -> *mut u64 {
     let (w, h) = obj_payload::<D2dBitmap, _>(this, |b| (b.w, b.h)).unwrap_or((0, 0));
-    (w as u64) | ((h as u64) << 32)
+    if !out.is_null() { unsafe { *(out as *mut u64) = (w as u64) | ((h as u64) << 32); } }
+    out
 }
-extern "win64" fn bmp_get_pixel_format(_this: *mut D2dObj) -> u64 { (87u64) | (1u64 << 32) }
+extern "win64" fn bmp_get_pixel_format(_this: *mut D2dObj, out: *mut u64) -> *mut u64 {
+    if !out.is_null() { unsafe { *(out as *mut u64) = (87u64) | (1u64 << 32); } }
+    out
+}
 extern "win64" fn bmp_get_dpi(this: *mut D2dObj, dx: *mut f32, dy: *mut f32) {
     let d = obj_payload::<D2dBitmap, _>(this, |b| b.dpi).unwrap_or(96.0);
     unsafe { if !dx.is_null() { *dx = d; } if !dy.is_null() { *dy = d; } }
@@ -675,13 +749,34 @@ extern "win64" fn vt_factory() -> *const usize {
 /// (CreateBitmap .. IsSupported) + target-specific extras.
 /// Slot map: 0-2 IUnknown, 3 GetFactory, 4 CreateBitmap, ... 28 DrawGlyphRun,
 /// 30 SetTransform, ..., 38 Clear, 39 BeginDraw, 40 EndDraw, ...
-extern "win64" fn vt_render_target(hwnd: bool) -> *const usize {
+extern "win64" fn vt_render_target(kind: u32) -> *const usize {
+    // kind: 0 = DC target, 1 = Hwnd target, 2 = Bitmap render target
     static VT_HWND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     static VT_DC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cell = if hwnd { &VT_HWND } else { &VT_DC };
+    static VT_BMP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let hwnd = kind == 1;
+    let cell = if hwnd { &VT_HWND } else if kind == 2 { &VT_BMP } else { &VT_DC };
     *cell.get_or_init(|| {
-        let mut b: Vec<usize> = Vec::with_capacity(48);
-        b.resize(48, rt_noop1 as usize);
+        // Exact ID2D1RenderTarget vtable (57 slots):
+        //  0..2 IUnknown, 3 GetFactory, 4 CreateBitmap, 5 CreateBitmapFromWicBitmap,
+        //  6 CreateSharedBitmap, 7 CreateBitmapBrush, 8 CreateSolidColorBrush,
+        //  9 CreateGradientStopCollection, 10 CreateLinearGradientBrush,
+        //  11 CreateRadialGradientBrush, 12 CreateCompatibleRenderTarget,
+        //  13 CreateLayer, 14 CreateMesh, 15 DrawLine, 16 DrawRectangle,
+        //  17 FillRectangle, 18 DrawRoundedRectangle, 19 FillRoundedRectangle,
+        //  20 DrawEllipse, 21 FillEllipse, 22 DrawGeometry, 23 FillGeometry,
+        //  24 FillMesh, 25 FillOpacityMask, 26 DrawBitmap, 27 DrawText,
+        //  28 DrawTextLayout, 29 DrawGlyphRun, 30 SetTransform, 31 GetTransform,
+        //  32 SetAntialiasMode, 33 GetAntialiasMode, 34 SetTextAntialiasMode,
+        //  35 GetTextAntialiasMode, 36 SetTextRenderingParams,
+        //  37 GetTextRenderingParams, 38 SetTags, 39 GetTags, 40 PushLayer,
+        //  41 PopLayer, 42 Flush, 43 SaveDrawingState, 44 RestoreDrawingState,
+        //  45 PushAxisAlignedClip, 46 PopAxisAlignedClip, 47 Clear, 48 BeginDraw,
+        //  49 EndDraw, 50 GetPixelFormat, 51 SetDpi, 52 GetDpi, 53 GetSize,
+        //  54 GetPixelSize, 55 GetMaximumBitmapSize, 56 IsSupported.
+        // Target extras: Hwnd 57 CheckWindowState, 58 Resize, 59 GetHwnd;
+        //                DC   57 BindDC.
+        let mut b: Vec<usize> = vec![rt_noop1 as usize; 57];
         b[0] = common_query_interface as usize;
         b[1] = common_add_ref as usize;
         b[2] = common_release as usize;
@@ -690,6 +785,8 @@ extern "win64" fn vt_render_target(hwnd: bool) -> *const usize {
         b[8] = rt_create_solid_brush as usize;
         b[9] = rt_create_gradient_stops as usize;
         b[10] = rt_create_linear_gradient as usize;
+        b[7] = rt_create_bitmap_brush as usize;
+        b[12] = rt_create_compatible_render_target as usize;
         b[15] = rt_draw_line as usize;
         b[16] = rt_draw_rectangle as usize;
         b[17] = rt_fill_rectangle as usize;
@@ -701,6 +798,7 @@ extern "win64" fn vt_render_target(hwnd: bool) -> *const usize {
         b[23] = rt_fill_geometry as usize;
         b[26] = rt_draw_bitmap as usize;
         b[27] = rt_draw_text as usize;
+        b[28] = rt_draw_text_layout as usize;
         b[30] = rt_set_transform as usize;
         b[31] = rt_get_transform as usize;
         b[32] = rt_set_antialias_mode as usize;
@@ -713,29 +811,75 @@ extern "win64" fn vt_render_target(hwnd: bool) -> *const usize {
         b[39] = rt_get_tags as usize;
         b[40] = rt_push_layer as usize;
         b[41] = rt_pop_layer as usize;
-        b[42] = rt_save_state as usize;
-        b[43] = rt_restore_state as usize;
-        b[44] = rt_push_clip as usize;
-        b[45] = rt_pop_clip as usize;
-        b[46] = rt_clear as usize;
-        b[47] = rt_begin_draw as usize;
-        b.push(rt_end_draw as usize);          // 48
-        b.push(rt_get_pixel_format as usize);  // 49
-        b.push(rt_set_dpi as usize);           // 50
-        b.push(rt_get_dpi as usize);           // 51
-        b.push(rt_get_size as usize);          // 52
-        b.push(rt_get_pixel_size as usize);    // 53
-        b.push(rt_get_max_bitmap_size as usize); // 54
-        b.push(rt_is_supported as usize);      // 55
+        b[42] = rt_flush as usize;
+        b[43] = rt_save_state as usize;
+        b[44] = rt_restore_state as usize;
+        b[45] = rt_push_clip as usize;
+        b[46] = rt_pop_clip as usize;
+        b[47] = rt_clear as usize;
+        b[48] = rt_begin_draw as usize;
+        b[49] = rt_end_draw as usize;
+        b[50] = rt_get_pixel_format as usize;
+        b[51] = rt_set_dpi as usize;
+        b[52] = rt_get_dpi as usize;
+        b[53] = rt_get_size as usize;
+        b[54] = rt_get_pixel_size as usize;
+        b[55] = rt_get_max_bitmap_size as usize;
+        b[56] = rt_is_supported as usize;
         if hwnd {
-            b.push(hrt_check_window_state as usize); // 56
-            b.push(hrt_resize as usize);             // 57
-            b.push(hrt_get_hwnd as usize);           // 58
+            b.push(hrt_check_window_state as usize); // 57
+            b.push(hrt_resize as usize);             // 58
+            b.push(hrt_get_hwnd as usize);           // 59
+        } else if kind == 2 {
+            b.push(brt_get_bitmap as usize);         // 57
         } else {
-            b.push(dcrt_bind_dc as usize);           // 56
+            b.push(dcrt_bind_dc as usize);           // 57
         }
         Box::leak(b.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
+}
+extern "win64" fn rt_flush(_this: *mut D2dObj, _t1: *mut u64, _t2: *mut u64) -> i32 { 0 }
+
+/// ID2D1BitmapRenderTarget::GetBitmap(out): snapshot the off-screen buffer.
+extern "win64" fn brt_get_bitmap(this: *mut D2dObj, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let t = rt_target(this);
+    let id = match t.surface { TargetSurface::Bitmap(id) => id, _ => { unsafe { *out = core::ptr::null_mut(); } return e_invalidarg(); } };
+    let (w, h, px) = match bitmap_bufs().lock().unwrap().get(&id) { Some(v) => (v.0 as u32, v.1 as u32, v.2.clone()), None => { unsafe { *out = core::ptr::null_mut(); } return e_invalidarg(); } };
+    let o = new_obj(vt_bitmap(), K_BITMAP, this as *const u8, Box::into_raw(Box::new(D2dBitmap { w, h, px, dpi: t.dpi_x })) as *mut u8);
+    unsafe { *out = o; }
+    0
+}
+
+/// ID2D1RenderTarget::CreateCompatibleRenderTarget(desiredSize, desiredPixelSize,
+/// desiredFormat, options, out): an off-screen bitmap render target (used by
+/// Scintilla for buffered painting / measurements).
+extern "win64" fn rt_create_compatible_render_target(this: *mut D2dObj, size: *const u8, pxsize: *const u8, _fmt: *const u8, _opts: u32, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let t = rt_target(this);
+    let (tw, th) = target_dims(&t);
+    let mut w = tw; let mut h = th;
+    if !pxsize.is_null() { let pw = u32_at(pxsize, 0) as i32; let ph = u32_at(pxsize, 4) as i32; if pw > 0 && ph > 0 { w = pw; h = ph; } }
+    else if !size.is_null() { let fw = f32_at(size, 0); let fh = f32_at(size, 4); if fw > 0.0 && fh > 0.0 { w = fw.round() as i32; h = fh.round() as i32; } }
+    let id = new_bitmap_buf(w, h);
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let tgt = D2dTarget { surface: TargetSurface::Bitmap(id), w, h, dpi_x: t.dpi_x, dpi_y: t.dpi_y,
+        transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], clip: None, clip_stack: Vec::new(), antialias: 0,
+        pixel_format: 87, tag1: 0, tag2: 0, factory: fac };
+    let o = new_obj(vt_render_target(2), K_BITMAP_RT, fac, Box::into_raw(Box::new(tgt)) as *mut u8);
+    unsafe { *out = o; }
+    0
+}
+extern "win64" fn rt_create_bitmap_brush(this: *mut D2dObj, bmp: *mut D2dObj, _bprops: *const u8, _props: *const u8, out: *mut *mut D2dObj) -> i32 {
+    // Simplified: a bitmap brush paints the first pixel colour of the bitmap.
+    if out.is_null() { return e_invalidarg(); }
+    let (k, p) = if bmp.is_null() { (0u32, core::ptr::null_mut()) } else { obj_kind_payload(bmp) };
+    let _ = k;
+    let col = if !p.is_null() { let b = unsafe { &*(p as *const D2dBitmap) }; let c = b.px.first().copied().unwrap_or(0); ColorF { r: ((c >> 16) & 0xff) as f32 / 255.0, g: ((c >> 8) & 0xff) as f32 / 255.0, b: (c & 0xff) as f32 / 255.0, a: 1.0 } } else { ColorF { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } };
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let o = new_obj(vt_solid_brush(), K_SOLID_BRUSH, fac, Box::into_raw(Box::new(D2dBrush { color: col, opacity: 1.0, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] })) as *mut u8);
+    unsafe { *out = o; }
+    0
 }
 extern "win64" fn vt_solid_brush() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -818,6 +962,7 @@ pub(crate) const K_GRADIENT_STOPS: u32 = 8;
 pub(crate) const K_LINEAR: u32 = 9;
 pub(crate) const K_STROKE_STYLE: u32 = 10;
 pub(crate) const K_TEXTFORMAT: u32 = 11;
+pub(crate) const K_BITMAP_RT: u32 = 12;
 
 extern "win64" fn new_obj(vtbl: *const usize, kind: u32, factory: *const u8, payload: *mut u8) -> *mut D2dObj {
     Box::into_raw(Box::new(D2dObj { vtbl, refs: std::sync::atomic::AtomicU32::new(1), factory, payload, kind }))
@@ -834,7 +979,10 @@ extern "win64" fn common_release(this: *mut D2dObj) -> u32 {
             if !o.payload.is_null() {
                 match o.kind {
                     K_FACTORY => drop(Box::from_raw(o.payload as *mut u8)),
-                    K_HWND_RT | K_DC_RT => drop(Box::from_raw(o.payload as *mut D2dTarget)),
+                    K_HWND_RT | K_DC_RT | K_BITMAP_RT => {
+                        let t = Box::from_raw(o.payload as *mut D2dTarget);
+                        if let TargetSurface::Bitmap(id) = t.surface { bitmap_bufs().lock().unwrap().remove(&id); }
+                    }
                     K_SOLID_BRUSH => drop(Box::from_raw(o.payload as *mut D2dBrush)),
                     K_BITMAP => drop(Box::from_raw(o.payload as *mut D2dBitmap)),
                     K_RECT => drop(Box::from_raw(o.payload as *mut D2dRectGeom)),
@@ -1066,7 +1214,7 @@ extern "win64" fn factory_create_hwnd_render_target(this: *mut D2dObj, rtp: *con
     }
     let fac = this as *const u8;
     let t = D2dTarget { surface: TargetSurface::Hwnd(hwnd), w, h, dpi_x, dpi_y, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], clip: None, clip_stack: Vec::new(), antialias: 0, pixel_format: 87, tag1: 0, tag2: 0, factory: fac };
-    let o = new_obj(vt_render_target(true), K_HWND_RT, fac, Box::into_raw(Box::new(t)) as *mut u8);
+    let o = new_obj(vt_render_target(1), K_HWND_RT, fac, Box::into_raw(Box::new(t)) as *mut u8);
     unsafe { *out = o; }
     0
 }
@@ -1076,7 +1224,7 @@ extern "win64" fn factory_create_dc_render_target(this: *mut D2dObj, rtp: *const
     if !rtp.is_null() { let dx = f32_at(rtp, 12); let dy = f32_at(rtp, 16); if dx > 0.0 { dpi_x = dx; } if dy > 0.0 { dpi_y = dy; } }
     let fac = this as *const u8;
     let t = D2dTarget { surface: TargetSurface::Dc(0), w: 0, h: 0, dpi_x, dpi_y, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], clip: None, clip_stack: Vec::new(), antialias: 0, pixel_format: 87, tag1: 0, tag2: 0, factory: fac };
-    let o = new_obj(vt_render_target(false), K_DC_RT, fac, Box::into_raw(Box::new(t)) as *mut u8);
+    let o = new_obj(vt_render_target(0), K_DC_RT, fac, Box::into_raw(Box::new(t)) as *mut u8);
     unsafe { *out = o; }
     0
 }

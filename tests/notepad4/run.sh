@@ -14,6 +14,18 @@ NP4="${NP4_EXE:-$WTMP/notepad4/Notepad4.exe}"
 if [ ! -f "$NP4" ]; then echo "SKIP (Notepad4.exe not present)"; exit 0; fi
 OUT="$HERE/out"; mkdir -p "$OUT"
 export WINDULATOR_ROOT="$(mktemp -d "$WTMP/windulator_np4_root.XXXXXX")"
+# Run a private copy of Notepad4 with a portable UTF-16LE Notepad4.ini that
+# pins RenderingTechnology=0 (GDI).  The D2D/DirectWrite path is exercised by
+# tests/d2d and tests/dwrite; the editor gate targets the GDI text path.
+NP4DIR="$(mktemp -d "$WTMP/windulator_np4_app.XXXXXX")"
+cp "$NP4" "$NP4DIR/Notepad4.exe"
+[ -f "$(dirname "$NP4")/matepath.exe" ] && cp "$(dirname "$NP4")/matepath.exe" "$NP4DIR/"
+python3 - "$NP4DIR/Notepad4.ini" <<'PYI'
+import sys
+ini = "[Notepad4]\r\n[Settings]\r\nRenderingTechnology=0\r\n[Settings2]\r\n"
+open(sys.argv[1], "wb").write(b"\xff\xfe" + ini.encode("utf-16-le"))
+PYI
+NP4="$NP4DIR/Notepad4.exe"
 PPM="$OUT/notepad4.ppm"; DUMP="$OUT/notepad4.windows"; LOG="$OUT/notepad4.log"
 rm -f "$PPM" "$DUMP" "$LOG"
 # Open a text file so the Scintilla editor has content to paint; the GDI
@@ -106,5 +118,5 @@ PYT
     echo "typed framebuffer missing"; ok=0
   fi
 fi
-rm -rf "$WINDULATOR_ROOT"
+rm -rf "$WINDULATOR_ROOT" "$NP4DIR"
 if [ "$ok" -eq 1 ]; then echo "PHASE_P7_NOTEPAD4_PASS"; else echo "PHASE_P7_NOTEPAD4_FAIL"; exit 1; fi

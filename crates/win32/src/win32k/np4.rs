@@ -189,6 +189,20 @@ fn np4_win_path(p: &str) -> String {
     }
     s
 }
+/// Read an INI file as text, decoding UTF-16LE (with BOM) the way Windows
+/// profile functions do.  Notepad4 ships its config as UTF-16LE.
+fn read_ini_text(path: &str) -> Result<String, i32> {
+    let bytes = windulator_sys::fs::read(path).map_err(|e| e.raw_os_error().unwrap_or(2))?;
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Ok(String::from_utf16_lossy(&units))
+    } else if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        Ok(String::from_utf16_lossy(&units))
+    } else {
+        String::from_utf8(bytes).map_err(|_| 22)
+    }
+}
 fn read_ini(path: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Ok(t) = windulator_sys::fs::read_to_string(path) {
@@ -207,7 +221,7 @@ extern "win64" fn k32_get_private_profile_section_w(app: *const u16, buf: *mut u
     let path = np4_win_path(&win64_wstr(file));
     let sec = win64_wstr(app);
     let mut data = String::new();
-    if let Ok(t) = windulator_sys::fs::read_to_string(&path) {
+    if let Ok(t) = read_ini_text(&path) {
         let mut in_sec = false;
         for line in t.lines() {
             let l = line.trim();
@@ -234,7 +248,7 @@ extern "win64" fn k32_get_private_profile_string_w(app: *const u16, key: *const 
     let sec = win64_wstr(app);
     let key_s = win64_wstr(key);
     let mut found: Option<String> = None;
-    if let Ok(t) = windulator_sys::fs::read_to_string(&path) {
+    if let Ok(t) = read_ini_text(&path) {
         let mut in_sec = false;
         for line in t.lines() {
             let l = line.trim();
@@ -259,7 +273,7 @@ extern "win64" fn k32_get_private_profile_string_a(app: *const u8, key: *const u
     let sec = win64_cstr(app);
     let key_s = win64_cstr(key);
     let mut found: Option<String> = None;
-    if let Ok(t) = windulator_sys::fs::read_to_string(&path) {
+    if let Ok(t) = read_ini_text(&path) {
         let mut in_sec = false;
         for line in t.lines() {
             let l = line.trim();

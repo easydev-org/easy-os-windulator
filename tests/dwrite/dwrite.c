@@ -83,7 +83,7 @@ typedef struct {
     void *draw_ellipse, *fill_ellipse, *draw_geometry, *fill_geometry, *fill_mesh, *fill_opacity_mask;
     void *draw_bitmap, *draw_text, *draw_text_layout, *draw_glyph_run;
     void *set_transform, *get_transform, *set_aa, *get_aa, *set_text_aa, *get_text_aa;
-    void *set_text_params, *get_text_params, *set_tags, *get_tags, *push_layer, *pop_layer;
+    void *set_text_params, *get_text_params, *set_tags, *get_tags, *push_layer, *pop_layer, *flush;
     void *save_state, *restore_state, *push_clip, *pop_clip, *clear, *begin_draw, *end_draw;
     void *get_pixel_format, *set_dpi, *get_dpi, *get_size, *get_pixel_size, *get_max_bitmap, *is_supported;
     void *extra0, *extra1, *extra2;

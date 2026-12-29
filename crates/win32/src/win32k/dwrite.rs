@@ -559,6 +559,7 @@ extern "win64" fn vt_text_layout() -> *const usize {
         v.push(lay_hit_test_point as usize);
         v.push(lay_hit_test_text_position as usize);
         v.push(lay_hit_test_text_range as usize);
+        v.push(lay_get_cluster_metrics as usize);
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -594,18 +595,30 @@ extern "win64" fn vt_family() -> *const usize {
 extern "win64" fn vt_font() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
+        // IDWriteFont (14 slots): QI AddRef Release GetFontFamily GetWeight
+        // GetStretch GetStyle IsSymbolFont GetFaceNames GetInformationalStrings
+        // GetSimulations GetMetrics HasCharacter CreateFontFace
         let v: Vec<usize> = vec![
             common_qi as usize, common_add_ref as usize, common_release as usize,
-            font_get_metrics as usize, font_get_simulations as usize, font_get_family_name as usize,
-            font_get_weight as usize, font_get_style as usize, font_get_stretch as usize,
-            font_create_face as usize, font_has_character as usize,
+            font_get_family as usize, font_get_weight as usize, font_get_stretch as usize,
+            font_get_style as usize, font_is_symbol_font as usize, font_get_face_names as usize,
+            font_get_informational_strings as usize, font_get_simulations as usize,
+            font_get_metrics as usize, font_has_character as usize, font_create_face as usize,
         ];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
-extern "win64" fn font_get_metrics(_this: *mut DwObj, out: *mut u8) -> i32 { if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 80); *(out as *mut u32) = 16; *(out.add(4) as *mut u32) = 1900; *(out.add(8) as *mut u32) = 400; *(out.add(12) as *mut u32) = 16; } } 0 }
-extern "win64" fn font_get_simulations(_this: *mut DwObj, out: *mut u8) -> i32 { if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 16); } } 0 }
-extern "win64" fn font_get_family_name(_this: *mut DwObj, _buf: *mut u16, _len: u32) -> i32 { 0 }
+extern "win64" fn font_get_family(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    unsafe { *out = new_obj(vt_family(), K_DW_FAMILY, fac, Box::into_raw(Box::new(0u8)) as *mut u8); }
+    0
+}
+extern "win64" fn font_is_symbol_font(_this: *mut DwObj) -> i32 { 0 }
+extern "win64" fn font_get_face_names(_this: *mut DwObj, out: *mut *mut DwObj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
+extern "win64" fn font_get_informational_strings(_this: *mut DwObj, _id: u32, out: *mut *mut DwObj, exists: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } if !exists.is_null() { unsafe { *exists = 0; } } e_notimpl() }
+extern "win64" fn font_get_metrics(_this: *mut DwObj, out: *mut u8) -> i32 { if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 80); *(out as *mut u16) = 2048; *(out.add(2) as *mut u16) = 1493; *(out.add(4) as *mut u16) = 409; *(out.add(6) as *mut u16) = 16; } } 0 }
+extern "win64" fn font_get_simulations(_this: *mut DwObj, out: *mut u32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 0 }
 extern "win64" fn font_get_weight(_this: *mut DwObj) -> u32 { 400 }
 extern "win64" fn font_get_style(_this: *mut DwObj) -> u32 { 0 }
 extern "win64" fn font_get_stretch(_this: *mut DwObj) -> u32 { 5 }
@@ -656,3 +669,33 @@ pub(crate) fn dll_exports() -> Vec<(&'static str, usize)> {
 pub(crate) extern "win64" fn fmt_state(o: *mut DwObj) -> Option<&'static mut DwTextFormat> { obj_fmt(o) }
 pub(crate) extern "win64" fn layout_of(f: &DwTextFormat, maxw: f32) -> DwLayoutResult { layout_text(f, maxw) }
 pub(crate) extern "win64" fn text_px_size(f: &DwTextFormat) -> i32 { px_size(f) }
+
+
+/// GetClusterMetrics(metrics, maxClusterCount, actualClusterCount) -> DWRITE_CLUSTER_METRICS[count]
+/// DWRITE_CLUSTER_METRICS = { FLOAT width; UINT16 length; UINT16 flags; } = 8 bytes.
+extern "win64" fn lay_get_cluster_metrics(this: *mut DwObj, out: *mut u8, max_count: u32, actual: *mut u32) -> i32 {
+    let Some(f) = obj_fmt(this) else { return e_invalidarg(); };
+    let px = px_size(f);
+    let text: Vec<char> = f.text.chars().collect();
+    let n = (text.len() as u32).min(max_count);
+    if !out.is_null() {
+        let mut x = 0i32;
+        let mut pos = 0usize;
+        for i in 0..n as usize {
+            let ch = text.get(i).copied().unwrap_or(' ');
+            let adv = crate::font::advance(ch as u32, px);
+            let w = if ch == '\n' { 0.0 } else { adv as f32 };
+            let p = unsafe { out.add(i * 8) };
+            unsafe {
+                *(p as *mut f32) = w;
+                *(p.add(4) as *mut u16) = 1;
+                *(p.add(6) as *mut u16) = 0;
+            }
+            x += adv;
+            pos += ch.len_utf8();
+            let _ = (x, pos);
+        }
+    }
+    if !actual.is_null() { unsafe { *actual = text.len() as u32; } }
+    0
+}

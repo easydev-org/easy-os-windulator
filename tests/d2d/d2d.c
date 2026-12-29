@@ -35,7 +35,7 @@ typedef struct {
     void *draw_ellipse, *fill_ellipse, *draw_geometry, *fill_geometry, *fill_mesh, *fill_opacity_mask;
     void *draw_bitmap, *draw_text, *draw_text_layout, *draw_glyph_run;
     void *set_transform, *get_transform, *set_aa, *get_aa, *set_text_aa, *get_text_aa;
-    void *set_text_params, *get_text_params, *set_tags, *get_tags, *push_layer, *pop_layer;
+    void *set_text_params, *get_text_params, *set_tags, *get_tags, *push_layer, *pop_layer, *flush;
     void *save_state, *restore_state, *push_clip, *pop_clip, *clear, *begin_draw, *end_draw;
     void *get_pixel_format, *set_dpi, *get_dpi, *get_size, *get_pixel_size, *get_max_bitmap, *is_supported;
     /* target-specific EXTRA methods start at slot 56: DC bind_dc, or Hwnd check/resize/get_hwnd */
@@ -174,7 +174,8 @@ int main(void) {
     D2dBmp *dib = NULL;
     hr = ((HRESULT(*)(Rt*,SizeU,const void*,UINT32,BmpProps*,D2dBmp**))dcrt->vt->create_bitmap)(dcrt, bsz, bmp_px, 16, &bp, &dib);
     printf("bitmap hr=%08lx ok=%d\n", (unsigned long)hr, dib != NULL);
-    SizeF bszf = ((SizeF(*)(D2dBmp*))dib->vt->get_size)(dib);
+    UINT64 bszf_raw = 0; ((void*(*)(D2dBmp*,UINT64*))dib->vt->get_size)(dib, &bszf_raw);
+    SizeF bszf = {*(float*)&bszf_raw, *(float*)((char*)&bszf_raw+4)};
     printf("bitmap size=%.0fx%.0f\n", bszf.width, bszf.height);
     ((void(*)(Rt*))dcrt->vt->begin_draw)(dcrt);
     ((void(*)(Rt*,ColorF*))dcrt->vt->clear)(dcrt, &cw);
@@ -193,11 +194,14 @@ int main(void) {
     }
     printf("drawn bitmap=%06lx text_px=%d\n", p_bmp, text_px);
 
-    SizeF sz = ((SizeF(*)(Rt*))dcrt->vt->get_size)(dcrt);
-    SizeU psz = ((SizeU(*)(Rt*))dcrt->vt->get_pixel_size)(dcrt);
+    UINT64 sz_raw = 0, psz_raw = 0;
+    ((void*(*)(Rt*,UINT64*))dcrt->vt->get_size)(dcrt, &sz_raw);
+    ((void*(*)(Rt*,UINT64*))dcrt->vt->get_pixel_size)(dcrt, &psz_raw);
+    SizeF sz = {*(float*)&sz_raw, *(float*)((char*)&sz_raw+4)};
+    SizeU psz = {*(UINT32*)&psz_raw, *(UINT32*)((char*)&psz_raw+4)};
     float gx = 0, gy = 0;
     ((void(*)(Rt*,float*,float*))dcrt->vt->get_dpi)(dcrt, &gx, &gy);
-    UINT64 pf = ((UINT64(*)(Rt*))dcrt->vt->get_pixel_format)(dcrt);
+    UINT64 pf = 0; ((void*(*)(Rt*,UINT64*))dcrt->vt->get_pixel_format)(dcrt, &pf);
     printf("size=%.0fx%.0f pixel=%ux%u dpi=%.0f fmt=%u/%u max=%u\n",
            sz.width, sz.height, psz.width, psz.height, gx, (unsigned)(pf & 0xffff), (unsigned)(pf >> 32),
            (unsigned)((UINT32(*)(Rt*))dcrt->vt->get_max_bitmap)(dcrt));
@@ -214,7 +218,8 @@ int main(void) {
     hr = ((HRESULT(*)(Factory*,Rtp*,Hrtp*,Rt**))fac->vt->create_hwnd_rt)(fac, &rtp, &hrtp, &hrt);
     printf("hrt hr=%08lx ok=%d hwnd=%d\n", (unsigned long)hr, hrt != NULL, hrt ? (((HWND(*)(Rt*))hrt->vt->extra2)(hrt) == hw) : 0);
     if (hrt) {
-        SizeF hs = ((SizeF(*)(Rt*))hrt->vt->get_size)(hrt);
+        UINT64 hs_raw = 0; ((void*(*)(Rt*,UINT64*))hrt->vt->get_size)(hrt, &hs_raw);
+        SizeF hs = {*(float*)&hs_raw, *(float*)((char*)&hs_raw+4)};
         ((void(*)(Rt*))hrt->vt->begin_draw)(hrt);
         ((void(*)(Rt*,ColorF*))hrt->vt->clear)(hrt, &cb);
         RectF hr2 = {10,10,60,40};
