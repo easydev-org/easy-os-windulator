@@ -392,6 +392,7 @@ extern "win64" fn crt_fclose(f: *mut c_void) -> i32 {
 extern "win64" fn crt_fread(buf: *mut u8, size: SIZE_T, count: SIZE_T, f: *mut c_void) -> SIZE_T {
     if f.is_null() || buf.is_null() { return 0; }
     let total = size * count;
+
     use std::io::Read;
     if let Some(fd) = stdio_fd(f) {
         if fd != 0 { return 0; }
@@ -405,10 +406,14 @@ extern "win64" fn crt_fread(buf: *mut u8, size: SIZE_T, count: SIZE_T, f: *mut c
         if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
         let mut n = 0usize;
         if (*fo).pushback >= 0 && total > 0 {
-            *buf = (*fo).pushback as u8;
+            // The pushed-back byte was already consumed from the underlying fd
+            // and must be re-read: seek the fd back one byte.
+            use std::io::Seek;
+            let mut fh = from_raw_fd_dup((*fo).fd);
+            if let Ok(p) = fh.stream_position() {
+                if p > 0 { let _ = fh.seek(std::io::SeekFrom::Start(p - 1)); }
+            }
             (*fo).pushback = -1;
-            n = 1;
-            if n >= total { return if size > 0 { n / size } else { 0 }; }
         }
         let mut fh = from_raw_fd_dup((*fo).fd);
         while n < total { match fh.read(&mut core::slice::from_raw_parts_mut(buf.add(n), total - n)) { Ok(0) => { (*fo).eof = true; break; }, Ok(k) => n += k, Err(_) => { (*fo).err = true; break; } } }
@@ -475,6 +480,7 @@ extern "win64" fn crt_fgets(buf: *mut u8, n: i32, f: *mut c_void) -> *mut u8 {
     buf
 }
 extern "win64" fn crt_fseek(f: *mut c_void, off: i32, whence: i32) -> i32 {
+
     if stdio_fd(f).is_some() { return -1; }
     unsafe {
         use std::io::Seek;
@@ -492,6 +498,8 @@ extern "win64" fn crt_ftell(f: *mut c_void) -> i32 {
         let fo = f as *mut FileObj;
         if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
         let mut fh = from_raw_fd_dup((*fo).fd);
+        // MSVC ftell reports the underlying file position (ungetc does not
+        // change it).
         fh.stream_position().map(|p| p as i32).unwrap_or(-1)
     }
 }
@@ -3439,14 +3447,24 @@ static mut STREAM_BUFS: Option<std::collections::HashMap<usize, *mut StreamBuf>>
 }
 #[no_mangle] pub extern "win64" fn crt_ceilf(x: f32) -> f32 { x.ceil() }
 #[no_mangle] pub extern "win64" fn crt_fgetpos(f: *mut c_void, pos: *mut i64) -> i32 {
-    let r = crt_ftell(f);
-    if r < 0 { return -1; }
-    if !pos.is_null() { unsafe { *pos = r as i64; } }
-    0
+    // MSVC x64 fpos_t is 8 bytes: the file offset (64-bit).  Use the 64-bit
+    // position: crt_ftell truncates to i32.
+    if pos.is_null() { return -1; }
+    if stdio_fd(f).is_some() { unsafe { *pos = 0; } return 0; }
+    unsafe {
+        use std::io::Seek;
+        let fo = f as *mut FileObj;
+        if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return -1; }
+        let mut fh = from_raw_fd_dup((*fo).fd);
+        match fh.stream_position() {
+            Ok(p) => { *pos = p as i64; 0 }
+            Err(_) => -1,
+        }
+    }
 }
 #[no_mangle] pub extern "win64" fn crt_fsetpos(f: *mut c_void, pos: *const i64) -> i32 {
-    let p = if pos.is_null() { 0 } else { unsafe { *pos as i32 } };
-    crt_fseek(f, p, 0)
+    let p = if pos.is_null() { 0 } else { unsafe { *pos } };
+    crt_fseeki64(f, p, 0)
 }
 // Returns a pointer to an array of 5 locale-name pointers (LC_ALL..LC_TIME),
 // matching UCRT's ___lc_locale_name_func contract.
