@@ -575,3 +575,135 @@ pub mod libc {
     }
     pub use super::{syscall6, FUTEX_WAIT, FUTEX_WAKE};
 }
+
+// ---- minimal handle-based file layer (replaces std::fs::File) ---------------
+//
+// HostFile is a plain fd wrapper built on the raw syscall helpers above, so
+// the portable Win32 code never depends on std::fs::File.  A microkernel
+// backend can swap the fd for a channel endpoint without touching callers.
+
+/// A host file descriptor with Read/Write/Seek (same shape as std::fs::File).
+#[derive(Debug)]
+pub struct HostFile { fd: i32 }
+impl HostFile {
+    pub fn open(path: &str) -> Result<HostFile, i32> {
+        let fd = file_open(path, OpenFlags { read: true, ..Default::default() }, 0)?;
+        Ok(HostFile { fd })
+    }
+    pub fn create(path: &str) -> Result<HostFile, i32> {
+        let fd = file_open(path, OpenFlags { write: true, create: true, truncate: true, ..Default::default() }, 0o644)?;
+        Ok(HostFile { fd })
+    }
+    pub fn fd(&self) -> i32 { self.fd }
+    pub fn into_raw_fd(self) -> i32 { let fd = self.fd; core::mem::forget(self); fd }
+    /// SAFETY: `fd` must be a valid open host fd; ownership is transferred.
+    pub unsafe fn from_raw_fd(fd: i32) -> HostFile { HostFile { fd } }
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+        let n = file_read(self.fd, buf);
+        if n < 0 { Err(take_last_errno().max(1)) } else { Ok(n as usize) }
+    }
+    pub fn read_at(&mut self, buf: &mut [u8], off: i64) -> Result<usize, i32> {
+        let n = file_pread(self.fd, buf, off);
+        if n < 0 { Err(take_last_errno().max(1)) } else { Ok(n as usize) }
+    }
+    pub fn write(&mut self, buf: &[u8]) -> Result<usize, i32> {
+        let n = file_write(self.fd, buf);
+        if n < 0 { Err(take_last_errno().max(1)) } else { Ok(n as usize) }
+    }
+    pub fn write_at(&mut self, buf: &[u8], off: i64) -> Result<usize, i32> {
+        let n = file_pwrite(self.fd, buf, off);
+        if n < 0 { Err(take_last_errno().max(1)) } else { Ok(n as usize) }
+    }
+    pub fn seek_to(&mut self, off: i64, whence: i32) -> Result<i64, i32> {
+        let r = file_seek(self.fd, off, whence);
+        if r < 0 { Err(take_last_errno().max(1)) } else { Ok(r) }
+    }
+    pub fn sync_all(&mut self) -> Result<(), i32> {
+        if file_sync(self.fd) < 0 { Err(take_last_errno().max(1)) } else { Ok(()) }
+    }
+    pub fn set_len(&mut self, len: u64) -> Result<(), i32> {
+        if file_truncate(self.fd, len as i64) < 0 { Err(take_last_errno().max(1)) } else { Ok(()) }
+    }
+}
+impl Drop for HostFile {
+    fn drop(&mut self) { let _ = file_close(self.fd); }
+}
+impl std::io::Read for HostFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        HostFile::read(self, buf).map_err(|e| std::io::Error::from_raw_os_error(e))
+    }
+}
+impl std::io::Write for HostFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        HostFile::write(self, buf).map_err(|e| std::io::Error::from_raw_os_error(e))
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+impl std::io::Seek for HostFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::SeekFrom;
+        let (off, whence) = match pos {
+            SeekFrom::Start(n) => (n as i64, SEEK_SET),
+            SeekFrom::Current(n) => (n, SEEK_CUR),
+            SeekFrom::End(n) => (n, SEEK_END),
+        };
+        HostFile::seek_to(self, off, whence).map(|v| v as u64).map_err(|e| std::io::Error::from_raw_os_error(e))
+    }
+}
+
+/// File metadata (pure host stat): permissions bits, type, size, mtime.
+#[derive(Clone, Copy, Debug)]
+pub struct Meta { pub len: u64, pub is_dir: bool, pub readonly: bool, pub mode: u32, pub mtime: i64, pub atime: i64, pub ctime: i64 }
+impl Meta {
+    pub fn is_file(&self) -> bool { !self.is_dir }
+    pub fn is_dir(&self) -> bool { self.is_dir }
+    pub fn len(&self) -> u64 { self.len }
+    pub fn permissions(&self) -> Perm { Perm { mode: self.mode } }
+    pub fn modified(&self) -> std::io::Result<std::time::SystemTime> { Ok(std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.mtime.max(0) as u64)) }
+    pub fn accessed(&self) -> std::io::Result<std::time::SystemTime> { Ok(std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.atime.max(0) as u64)) }
+    pub fn created(&self) -> std::io::Result<std::time::SystemTime> { Ok(std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.ctime.max(0) as u64)) }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Perm { pub mode: u32 }
+impl Perm {
+    pub fn readonly(&self) -> bool { self.mode & 0o200 == 0 }
+    pub fn set_readonly(&mut self, ro: bool) { if ro { self.mode &= !0o222; } else { self.mode |= 0o200; } }
+}
+fn stat_meta(st: &[u8; 144]) -> Meta {
+    let u32_at = |o: usize| u32::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3]]);
+    let i64_at = |o: usize| i64::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3], st[o+4], st[o+5], st[o+6], st[o+7]]);
+    let mode = u32_at(24);
+    let len = i64_at(48).max(0) as u64;
+    let is_dir = (mode & 0o170000) == 0o040000;
+    Meta { len, is_dir, readonly: mode & 0o200 == 0, mode, mtime: i64_at(88), atime: i64_at(72), ctime: i64_at(80) }
+}
+/// stat(2) via open+fstat; follows symlinks.
+pub fn stat(path: &str) -> Option<Meta> {
+    let fd = file_open(path, OpenFlags { read: true, ..Default::default() }, 0).ok()?;
+    let mut st = [0u8; 144];
+    let r = unsafe { syscall6(SYS_fstat, fd as u64, st.as_mut_ptr() as u64, 0, 0, 0, 0) };
+    let _ = file_close(fd);
+    if r < 0 { return None; }
+    Some(stat_meta(&st))
+}
+/// Full stat(2) info for an open fd (matches the Linux struct stat fields the
+/// C runtime exposes in _stat64).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatInfo { pub dev: u64, pub ino: u64, pub nlink: u32, pub uid: u32, pub gid: u32, pub rdev: u64, pub len: u64, pub mtime: i64, pub atime: i64, pub ctime: i64 }
+pub fn stat_fd(fd: i32) -> Option<StatInfo> {
+    let mut st = [0u8; 144];
+    let r = unsafe { syscall6(SYS_fstat, fd as u64, st.as_mut_ptr() as u64, 0, 0, 0, 0) };
+    if r < 0 { return None; }
+    let u64_at = |o: usize| u64::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3], st[o+4], st[o+5], st[o+6], st[o+7]]);
+    let u32_at = |o: usize| u32::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3]]);
+    Some(StatInfo {
+        dev: u64_at(0), ino: u64_at(8), nlink: u64_at(16) as u32, uid: u32_at(28), gid: u32_at(32),
+        rdev: u64_at(40), len: u64_at(48), atime: u64_at(72) as i64, mtime: u64_at(88) as i64, ctime: u64_at(80) as i64,
+    })
+}
+/// chmod(2) on a path.
+pub fn set_mode(path: &str, mode: u32) -> i32 {
+    let mut c = path.as_bytes().to_vec(); c.push(0);
+    let r = unsafe { syscall6(90 /* chmod */, c.as_ptr() as u64, mode as u64, 0, 0, 0, 0) };
+    if r < 0 { set_last_errno(neg(r) as i32); -1 } else { 0 }
+}

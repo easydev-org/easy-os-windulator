@@ -34,7 +34,7 @@
       "std_fs": 0,
       "std_io": 6,
       "std_net": 0,
-      "std_os_unix": 5,
+      "std_os_unix": 4,
       "std_process": 0,
       "std_thread": 0,
       "std_time": 0
@@ -60,7 +60,7 @@
       "std_fs": 0,
       "std_io": 5,
       "std_net": 0,
-      "std_os_unix": 9,
+      "std_os_unix": 3,
       "std_process": 0,
       "std_thread": 0,
       "std_time": 0
@@ -282,7 +282,7 @@
     "std_fs": 63,
     "std_io": 13,
     "std_net": 0,
-    "std_os_unix": 16,
+    "std_os_unix": 9,
     "std_process": 35,
     "std_thread": 11,
     "std_time": 5

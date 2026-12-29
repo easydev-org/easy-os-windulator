@@ -333,31 +333,29 @@ fn flush_fd(fd: i32) {
 struct FileObj { fd: i32, eof: bool, err: bool, closed: bool, magic: u32, pushback: i32 }
 static mut FILES: Vec<u32> = Vec::new();
 
-fn from_raw_fd_dup(fd: i32) -> windulator_sys::fs::File {
-    use std::os::unix::io::FromRawFd;
-    
-    let d = unsafe { dup(fd) };
-    unsafe { windulator_sys::fs::File::from_raw_fd(d) }
+fn from_raw_fd_dup(fd: i32) -> windulator_sys::HostFile {
+    let d = unsafe { windulator_sys::libc::dup(fd) };
+    unsafe { windulator_sys::HostFile::from_raw_fd(d) }
 }
 
 extern "win64" fn crt_fopen(path: *const u8, mode: *const u8) -> *mut c_void {
     let p = win_path(&unsafe { read_cstr(path) });
     let m = unsafe { read_cstr(mode) };
-    let mut opts = windulator_sys::fs::OpenOptions::new();
     let rw = m.contains('+');
-    if m.starts_with('r') { opts.read(true); if rw { opts.write(true); } }
-    else if m.starts_with('w') { opts.write(true).create(true).truncate(true); if rw { opts.read(true); } }
-    else if m.starts_with('a') { opts.append(true).create(true); if rw { opts.read(true); } }
-    else { opts.read(true); }
-    match opts.open(&p) {
-        Ok(f) => {
-            use std::os::unix::io::IntoRawFd;
-            let fd = f.into_raw_fd();
+    let flags = windulator_sys::OpenFlags {
+        read: m.starts_with('r') || rw || !(m.starts_with('w') || m.starts_with('a')),
+        write: m.starts_with('w') || rw,
+        create: m.starts_with('w') || m.starts_with('a'),
+        truncate: m.starts_with('w'),
+        append: m.starts_with('a'),
+        exclusive: false,
+    };
+    match windulator_sys::file_open(&p, flags, 0o644) {
+        Ok(fd) => {
             let b = Box::new(FileObj { fd, eof: false, err: false, closed: false, magic: 0x5746_494c, pushback: -1 });
-            let ptr = Box::into_raw(b) as *mut c_void;
-            ptr
+            Box::into_raw(b) as *mut c_void
         }
-        Err(_) => { set_errno(2); core::ptr::null_mut() }
+        Err(e) => { set_errno(e); core::ptr::null_mut() }
     }
 }
 extern "win64" fn crt_wfopen(path: *const u16, mode: *const u16) -> *mut c_void {
@@ -374,7 +372,7 @@ extern "win64" fn crt_fclose(f: *mut c_void) -> i32 {
         let fo = f as *mut FileObj;
         if !(*fo).closed {
             use std::os::unix::io::FromRawFd;
-            drop(windulator_sys::fs::File::from_raw_fd((*fo).fd));
+            unsafe { windulator_sys::libc::close((*fo).fd); }
             (*fo).closed = true;
         }
     }
@@ -970,14 +968,14 @@ extern "win64" fn crt_chsize_s(fd: i32, size: i64) -> i32 {
 extern "win64" fn crt_sopen_s(pfd: *mut i32, path: *const u8, oflag: i32, _shflag: i32, _pmode: i32) -> i32 {
     let p = win_path(&unsafe { read_cstr(path) });
     let (rd, wr, cr) = (oflag & 0x8000 != 0, oflag & 0x0001 != 0 || oflag & 0x0002 != 0, oflag & 0x0100 != 0);
-    let mut o = windulator_sys::fs::OpenOptions::new();
-    o.read(oflag & 0x8000 != 0 || oflag & 0x0002 != 0 || rd);
-    if wr { o.write(true); }
-    if cr { o.create(true); }
-    if oflag & 0x0002 != 0 && oflag & 0x0001 == 0 { o.truncate(true); }
-    if oflag & 0x0008 != 0 { o.append(true); }
-    match o.open(&p) {
-        Ok(f) => { use std::os::unix::io::IntoRawFd; unsafe { *pfd = f.into_raw_fd(); } 0 }
+    let of = windulator_sys::OpenFlags {
+        read: oflag & 0x8000 != 0 || oflag & 0x0002 != 0 || rd,
+        write: wr, create: cr,
+        truncate: oflag & 0x0002 != 0 && oflag & 0x0001 == 0,
+        append: oflag & 0x0008 != 0, exclusive: false,
+    };
+    match windulator_sys::file_open(&p, of, 0o644) {
+        Ok(fd) => { unsafe { *pfd = fd; } 0 }
         Err(_) => { set_errno(2); 2 }
     }
 }
@@ -1424,25 +1422,21 @@ extern "win64" fn crt_stat64(path: *const u8, st: *mut Stat64) -> i32 {
 #[no_mangle]
 extern "win64" fn crt_fstat64(fd: i32, st: *mut Stat64) -> i32 {
     if st.is_null() { return 22; }
-    use std::os::unix::io::FromRawFd;
-    let f = unsafe { windulator_sys::fs::File::from_raw_fd(fd) };
-    let r = match f.metadata() {
-        Ok(m) => {
-            use std::os::unix::fs::MetadataExt;
+    let r = match windulator_sys::stat_fd(fd) {
+        Some(m) => {
             unsafe {
                 *st = Stat64 {
-                    st_dev: m.dev() as u32, st_ino: m.ino() as u16,
-                    st_mode: if m.is_dir() { 0x41ed } else { 0x81a4 },
-                    st_nlink: m.nlink() as i16, st_uid: m.uid() as i16, st_gid: m.gid() as i16,
-                    st_rdev: m.rdev() as u32, st_size: m.size() as i64,
-                    st_atime: m.atime(), st_mtime: m.mtime(), st_ctime: m.ctime(),
+                    st_dev: m.dev as u32, st_ino: m.ino as u16,
+                    st_mode: 0x81a4,
+                    st_nlink: m.nlink as i16, st_uid: m.uid as i16, st_gid: m.gid as i16,
+                    st_rdev: m.rdev as u32, st_size: m.len as i64,
+                    st_atime: m.atime, st_mtime: m.mtime, st_ctime: m.ctime,
                 };
             }
             0
         }
-        Err(_) => -1,
+        None => -1,
     };
-    core::mem::forget(f);
     r
 }
 #[no_mangle]
@@ -1601,7 +1595,7 @@ pub extern "win64" fn crt_modf(x: f64, i: *mut f64) -> f64 { unsafe { modf(x, i)
 #[no_mangle] pub extern "win64" fn crt_rand_s(out: *mut u32) -> i32 {
     if out.is_null() { return 22; }
     let mut b = [0u8; 4];
-    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::HostFile::open("/dev/urandom") {
         use std::io::Read;
         let _ = f.read_exact(&mut b);
     }
@@ -1693,14 +1687,14 @@ pub extern "win64" fn crt_mkgmtime64(tm: *const Tm) -> i64 { crt_mktime64(tm) }
 pub extern "win64" fn crt_open(path: *const u8, flags: i32, _mode: i32) -> i32 {
     // _open: O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x100, O_TRUNC=0x200, O_APPEND=0x400, O_BINARY=0x8000
     let p = win_path(&unsafe { read_cstr(path) });
-    let mut o = windulator_sys::fs::OpenOptions::new();
     let acc = flags & 3;
-    o.read(acc == 0 || acc == 2).write(acc == 1 || acc == 2);
-    if flags & 0x100 != 0 { o.create(true); }
-    if flags & 0x200 != 0 { o.truncate(true); }
-    if flags & 0x400 != 0 { o.append(true); }
-    match o.open(&p) {
-        Ok(f) => { use std::os::unix::io::IntoRawFd; f.into_raw_fd() }
+    let of = windulator_sys::OpenFlags {
+        read: acc == 0 || acc == 2, write: acc == 1 || acc == 2,
+        create: flags & 0x100 != 0, truncate: flags & 0x200 != 0,
+        append: flags & 0x400 != 0, exclusive: false,
+    };
+    match windulator_sys::file_open(&p, of, 0o644) {
+        Ok(fd) => fd,
         Err(_) => { set_errno(2); -1 }
     }
 }

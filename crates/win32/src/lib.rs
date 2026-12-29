@@ -638,7 +638,7 @@ extern "win64" fn wsa_select(_nfds: i32, readfds: *mut WinFdSet, writefds: *mut 
 
 extern "win64" fn bcrypt_gen_random(_alg: *mut c_void, buf: *mut u8, len: u32, _flags: u32) -> i32 {
     if buf.is_null() { return -1; }
-    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::HostFile::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 0; }
     }
@@ -1497,7 +1497,7 @@ extern "win64" fn adv_access_check(_sa: *mut c_void, _tok: usize, _desired: u32,
 extern "win64" fn adv_get_security_info(_h: usize, _cls: u32, _info: u32, _owner: *mut *mut c_void, _group: *mut *mut c_void, _dacl: *mut *mut c_void, _sacl: *mut *mut c_void, _sd: *mut *mut c_void) -> u32 { 0 }
 extern "win64" fn adv_system_function_036(buf: *mut u8, len: u32) -> i32 {
     if buf.is_null() { return 0; }
-    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::HostFile::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 1; }
     }
@@ -1510,7 +1510,7 @@ extern "win64" fn adv_crypt_acquire_context_a(prov: *mut usize, _cont: *const u8
 extern "win64" fn adv_crypt_gen_random(_h: usize, len: u32, buf: *mut u8) -> i32 {
     if buf.is_null() { return 0; }
     use std::io::Read;
-    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::HostFile::open("/dev/urandom") {
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 1; }
     }
     0
@@ -2971,7 +2971,7 @@ extern "win64" fn k32_wake_by_address_all(addr: *mut c_void) { wake_by_address(a
 extern "win64" fn k32_wake_by_address_single(addr: *mut c_void) { wake_by_address(addr, false); }
 extern "win64" fn k32_process_prng(buf: *mut u8, len: usize) -> BOOL {
     if buf.is_null() { return FALSE; }
-    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::HostFile::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len) }).is_ok() { return TRUE; }
     }

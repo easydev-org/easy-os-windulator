@@ -1651,29 +1651,24 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
     let want_read = access & 0x80000000 != 0 || access & 0x1 != 0 || access & 0x8 != 0 || access == 0
         || access & 0x0001_0000 != 0 || access & 0x80 != 0;
     let want_write = access & 0x40000000 != 0 || access & 0x2 != 0 || access & 0x4 != 0;
-    let mut o = windulator_sys::fs::OpenOptions::new();
     // Win32 CreateDisposition: 1=CREATE_NEW, 2=CREATE_ALWAYS, 3=OPEN_EXISTING,
     // 4=OPEN_ALWAYS, 5=TRUNCATE_EXISTING.
-    if want_read { o.read(true); }
-    if want_write { o.write(true); }
-    match disp {
-        1 => { o.write(true).create_new(true); }
-        2 => { o.write(true).create(true).truncate(true); }
-        3 => {}
-        4 => { o.write(true).create(true); }
-        5 => { o.write(true).truncate(true); }
-        _ => {}
-    }
-    match o.open(&p) {
-        Ok(f) => {
-            use std::os::unix::io::IntoRawFd;
-            let fd = f.into_raw_fd();
+    let flags = windulator_sys::OpenFlags {
+        read: want_read,
+        write: want_write || matches!(disp, 1 | 2 | 4 | 5),
+        create: matches!(disp, 2 | 4),
+        truncate: matches!(disp, 2 | 5),
+        append: false,
+        exclusive: disp == 1,
+    };
+    match windulator_sys::file_open(&p, flags, 0o644) {
+        Ok(fd) => {
             files_m().lock().unwrap().insert(fd as u64 + 0x10000, fd);
             file_paths().lock().unwrap().insert(fd as u64 + 0x10000, p.clone());
             register_handle(fd as u64 + 0x10000, HandleKind::File, false);
             (fd as u64 + 0x10000) as HANDLE
         }
-        Err(_) => { set_last_error(2); INVALID_HANDLE_VALUE }
+        Err(e) => { set_last_error(if e == 17 { 183 } else if e == 2 { 2 } else { e as u32 }); INVALID_HANDLE_VALUE }
     }
 }
 static FILE_PATHS: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
@@ -2708,7 +2703,7 @@ extern "win64" fn k32_get_temp_file_name_a(path: LPCSTR, prefix: LPCSTR, unique:
     let host_dir = kpath(&dir);
     let name = format!("{}{:04X}.TMP", pre, (n & 0xffff) as u16);
     let host = format!("{}/{}", host_dir.trim_end_matches('/'), name);
-    let _ = windulator_sys::fs::File::create(&host);
+    let _ = windulator_sys::HostFile::create(&host);
     let full = format!("{}{}{}", dir.trim_end_matches(['\\', '/']), '\\', name);
     let b = full.as_bytes();
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()); *out.add(b.len()) = 0; }
@@ -3272,7 +3267,7 @@ fn create_process_common(
     let (hin, hout, herr) = startup_std_handles(si);
     use std::os::unix::io::{FromRawFd, IntoRawFd};
     
-    let dup_fd = |fd: i32| -> Option<windulator_sys::fs::File> { let d = unsafe { dup(fd) }; if d < 0 { None } else { Some(unsafe { windulator_sys::fs::File::from_raw_fd(d) }) } };
+    let dup_fd = |fd: i32| -> Option<windulator_sys::HostFile> { let d = unsafe { windulator_sys::libc::dup(fd) }; if d < 0 { None } else { Some(unsafe { windulator_sys::HostFile::from_raw_fd(d) }) } };
     if let Some(fd) = hin { if let Some(f) = dup_fd(fd) { cmd.stdin(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
     if let Some(fd) = hout { if let Some(f) = dup_fd(fd) { cmd.stdout(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
     if let Some(fd) = herr { if let Some(f) = dup_fd(fd) { cmd.stderr(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
