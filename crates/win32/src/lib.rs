@@ -3440,6 +3440,10 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("shell32.dll".into(), shell::shell32_table());
     let _ = 0;
     dlls.insert("shlwapi.dll".into(), shell::shlwapi_table());
+    // P7: real helpers that modern GUI apps (Notepad4, ...) import at startup.
+    for (dll, name, addr) in win32k::compat_exports() {
+        dlls.entry(dll.to_string()).or_insert_with(HashMap::new).insert(name.to_string(), addr as u64);
+    }
     {
         let mut ole32 = com::table();
         for (n, a) in [
