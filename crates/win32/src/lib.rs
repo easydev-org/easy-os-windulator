@@ -2877,7 +2877,33 @@ extern "win64" fn k32_read_file_ex(h: HANDLE, buf: *mut c_void, n: DWORD, _ov: *
     let mut r = 0u32;
     unsafe { __windulator_read_file(h, buf, n, &mut r as *mut u32, core::ptr::null_mut()) }
 }
-extern "win64" fn k32_set_file_information_by_handle(_h: HANDLE, _cls: i32, _info: *mut c_void, _len: DWORD) -> BOOL { TRUE }
+extern "win64" fn k32_set_file_information_by_handle(h: HANDLE, cls: i32, info: *mut c_void, len: DWORD) -> BOOL {
+    if info.is_null() { set_last_error_win(87); return FALSE; }
+    extern "C" {
+        fn __windulator_delete_on_close(h: *mut c_void) -> i32;
+        fn __windulator_seek_file(h: *mut c_void, off: i64) -> i32;
+        fn __windulator_truncate_file(h: *mut c_void, size: i64) -> i32;
+    }
+    match cls {
+        4 => { // FileDispositionInfo: BOOLEAN DeleteFile
+            let del = unsafe { *(info as *const u8) } != 0;
+            if !del { return TRUE; }
+            if unsafe { __windulator_delete_on_close(h as *mut c_void) } != 0 { return TRUE; }
+            set_last_error_win(6); FALSE
+        }
+        14 => { // FilePositionInfo: LARGE_INTEGER CurrentByteOffset
+            if len < 8 { set_last_error_win(87); return FALSE; }
+            let off = unsafe { *(info as *const i64) };
+            if unsafe { __windulator_seek_file(h as *mut c_void, off) } != 0 { TRUE } else { set_last_error_win(6); FALSE }
+        }
+        21 => { // FileEndOfFileInfo: LARGE_INTEGER EndOfFile
+            if len < 8 { set_last_error_win(87); return FALSE; }
+            let size = unsafe { *(info as *const i64) };
+            if unsafe { __windulator_truncate_file(h as *mut c_void, size) } != 0 { TRUE } else { set_last_error_win(6); FALSE }
+        }
+        _ => TRUE,
+    }
+}
 extern "win64" fn k32_create_named_pipe_w(_name: LPCWSTR, _open: DWORD, _pmode: DWORD, _max: DWORD, _out: DWORD, _in: DWORD, _timeout: DWORD, _sa: *mut c_void) -> HANDLE { 0x7000 as HANDLE }
 extern "win64" fn k32_initialize_proc_thread_attribute_list(_list: *mut c_void, _count: u32, _flags: u32, size: *mut usize) -> BOOL {
     if !size.is_null() { unsafe { *size = 0x40 + 0x30 * _count as usize; } }

@@ -737,6 +737,7 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     if let Some(fd) = fd {
         extern "C" { fn close(fd: i32) -> i32; }
         unsafe { close(fd); }
+        let _ = file_paths().lock().unwrap().remove(&v);
         return TRUE;
     }
     // File mapping objects: drop the mapping object (views remain valid until
@@ -1639,7 +1640,9 @@ extern "win64" fn k32_create_file_w(path: LPCWSTR, access: DWORD, share: DWORD, 
 }
 fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
     let p = windulator_msvcrt::win_path(p);
-    let want_read = access & 0x80000000 != 0 || access & 0x1 != 0 || access & 0x8 != 0 || access == 0;
+    // DELETE (0x00010000) and FILE_READ_ATTRIBUTES need at least a readable handle.
+    let want_read = access & 0x80000000 != 0 || access & 0x1 != 0 || access & 0x8 != 0 || access == 0
+        || access & 0x0001_0000 != 0 || access & 0x80 != 0;
     let want_write = access & 0x40000000 != 0 || access & 0x2 != 0 || access & 0x4 != 0;
     let mut o = std::fs::OpenOptions::new();
     // Win32 CreateDisposition: 1=CREATE_NEW, 2=CREATE_ALWAYS, 3=OPEN_EXISTING,
@@ -1659,6 +1662,7 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
             use std::os::unix::io::IntoRawFd;
             let fd = f.into_raw_fd();
             files_m().lock().unwrap().insert(fd as u64 + 0x10000, fd);
+            file_paths().lock().unwrap().insert(fd as u64 + 0x10000, p.clone());
             register_handle(fd as u64 + 0x10000, HandleKind::File, false);
             (fd as u64 + 0x10000) as HANDLE
         }
@@ -1666,6 +1670,8 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
     }
 }
 static mut FILES: Option<Map2<u64, i32>> = None;
+static FILE_PATHS: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+fn file_paths() -> &'static Mutex<HashMap<u64, String>> { FILE_PATHS.get_or_init(|| Mutex::new(HashMap::new())) }
 fn file_fd(h: HANDLE) -> Option<i32> {
     let v = h as u64;
     if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) { return Some((v - STD_HANDLE_TAG) as i32); }
@@ -4434,4 +4440,32 @@ pub extern "C" fn __windulator_m16_get_context(h: *mut c_void, ctx: *mut c_void)
 #[no_mangle]
 pub extern "C" fn __windulator_m16_set_context(h: *mut c_void, ctx: *const c_void) -> i32 {
     k32_set_thread_context(h, ctx)
+}
+
+/// Delete a file/dir by handle (SetFileInformationByHandle FileDispositionInfo).
+#[no_mangle]
+pub extern "win64" fn __windulator_delete_on_close(h: *mut c_void) -> i32 {
+    let v = h as u64;
+    let Some(fd) = file_fd(h) else { return 0; };
+    extern "C" { fn close(fd: i32) -> i32; }
+    let path = file_paths().lock().unwrap().remove(&v);
+    files_m().lock().unwrap().remove(&v);
+    let _ = fd;
+    if let Some(p) = path {
+        let _ = std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p));
+        return 1;
+    }
+    0
+}
+#[no_mangle]
+pub extern "win64" fn __windulator_seek_file(h: *mut c_void, off: i64) -> i32 {
+    let Some(fd) = file_fd(h) else { return 0; };
+    extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+    if unsafe { lseek(fd, off, 0) } >= 0 { 1 } else { 0 }
+}
+#[no_mangle]
+pub extern "win64" fn __windulator_truncate_file(h: *mut c_void, size: i64) -> i32 {
+    let Some(fd) = file_fd(h) else { return 0; };
+    extern "C" { fn ftruncate(fd: i32, len: i64) -> i32; }
+    if unsafe { ftruncate(fd, size) } == 0 { 1 } else { 0 }
 }

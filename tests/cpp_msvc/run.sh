@@ -61,7 +61,7 @@ if [ "$ok" -eq 1 ]; then
   # std::fstream: ofstream/ifstream text + binary + append.
   fsout="$(cd "$WTMP" && "$RT" "$OUT/fs.exe" 2>/dev/null | tr -d '\r' || true)"
   echo "--- fs"; echo "$fsout"
-  echo "$fsout" | grep -q '^fs content=hello-fs+more bin=BIN123 size=13 fex=1 fsz=13 fremoved=0$' || ok=0
+  echo "$fsout" | grep -q '^fs content=hello-fs+more bin=BIN123 size=13 fex=1 fsz=13 fremoved=1 names=a.txt,b.txt, dirrm=1$' || ok=0
   # /MD thread-teardown stress.
   g=0
   for i in $(seq 1 20); do

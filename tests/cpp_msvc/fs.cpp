@@ -5,6 +5,8 @@
 #include <string>
 #include <cstdio>
 #include <filesystem>
+#include <vector>
+#include <algorithm>
 int main() {
     { std::ofstream f("fs_a.txt"); f << "hello-fs"; }
     { std::ofstream f("fs_a.txt", std::ios::app); f << "+more"; }
@@ -22,7 +24,21 @@ int main() {
     bool fex = std::filesystem::exists(fp2, ec);
     auto fsz = std::filesystem::file_size(fp2, ec);
     bool fremoved = std::filesystem::remove(std::filesystem::path("fs_a.txt"), ec);
+    // directory_iterator: create a dir with two files, list them, remove them
+    // and the directory.
+    std::filesystem::create_directories("fs_dir", ec);
+    { std::ofstream f("fs_dir/a.txt"); f << "a"; }
+    { std::ofstream f("fs_dir/b.txt"); f << "b"; }
+    std::vector<std::string> names;
+    for (auto& e : std::filesystem::directory_iterator("fs_dir", ec)) names.push_back(e.path().filename().string());
+    std::sort(names.begin(), names.end());
+    std::string joined;
+    for (auto& n : names) joined += n + ",";
+    bool d1 = std::filesystem::remove(std::filesystem::path("fs_dir/a.txt"), ec);
+    bool d2 = std::filesystem::remove(std::filesystem::path("fs_dir/b.txt"), ec);
+    bool d3 = std::filesystem::remove(std::filesystem::path("fs_dir"), ec);
     std::cout << "fs content=" << content << " bin=" << bin << " size=" << sz
-              << " fex=" << (fex ? 1 : 0) << " fsz=" << fsz << " fremoved=" << (fremoved ? 1 : 0) << std::endl;
+              << " fex=" << (fex ? 1 : 0) << " fsz=" << fsz << " fremoved=" << (fremoved ? 1 : 0)
+              << " names=" << joined << " dirrm=" << (d1 && d2 && d3 ? 1 : 0) << std::endl;
     return 0;
 }
