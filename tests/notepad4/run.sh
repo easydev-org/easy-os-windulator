@@ -59,5 +59,52 @@ PY
 else
   echo "framebuffer missing"; ok=0
 fi
+# ---- interactive editing: click into the Scintilla editor, type characters,
+# let the editor re-layout/paint, then assert the document was modified (title
+# gains the "* " marker) and the rendered text actually changed. ----
+if [ "$ok" -eq 1 ]; then
+  TYPED_PPM="$OUT/notepad4_typed.ppm"; TYPED_DUMP="$OUT/notepad4_typed.windows"
+  rm -f "$TYPED_PPM" "$TYPED_DUMP"
+  set +e
+  WINDULATOR_FRAMEBUFFER="$TYPED_PPM" WINDULATOR_WINDOWS_DUMP=1 \
+    WINDULATOR_INPUT=$'click:600,300\nchar:90\nchar:89\nchar:88\ntimer\ntimer\ntimer\ntimer\nquit' \
+    timeout 10 "$RT" "$NP4" "$DOC" > "$OUT/notepad4_typed.log" 2> "$TYPED_DUMP"
+  rc2=$?
+  set -e
+  [ "$rc2" -eq 0 ] || [ "$rc2" -eq 124 ] || ok=0
+  if grep -qE "unhandled hardware exception|panicked at|MISSING import" "$TYPED_DUMP" "$OUT/notepad4_typed.log" 2>/dev/null; then
+    echo "crash/panic during typing"; ok=0
+  fi
+  if ! grep -q 'cls="notepad4".*title="\* .* - Notepad4"' "$TYPED_DUMP"; then
+    echo "document was not modified (no '*' title marker after typing)"; ok=0
+  fi
+  if [ -f "$TYPED_PPM" ] && [ -f "$PPM" ]; then
+    python3 - "$PPM" "$TYPED_PPM" "$TYPED_DUMP" <<'PYT' || ok=0
+import sys, re
+W = 1024
+def load(p):
+    d = open(p, 'rb').read()
+    return d[d.index(b'255\n') + 4:]
+def dark(px, x0, y0, x1, y1):
+    n = 0
+    for y in range(y0, min(y1, 768)):
+        for x in range(x0, min(x1, W)):
+            o = (y * W + x) * 3
+            if px[o] < 80 and px[o+1] < 80 and px[o+2] < 80:
+                n += 1
+    return n
+m = re.search(r'cls="scintilla".*rect=\((\d+),(\d+),(\d+),(\d+)\)', open(sys.argv[3]).read())
+assert m, "scintilla rect missing after typing"
+x0, y0, x1, y1 = map(int, m.groups())
+before = dark(load(sys.argv[1]), x0, y0, x1, y1)
+after = dark(load(sys.argv[2]), x0, y0, x1, y1)
+print(f"notepad4 typed text pixels dark={after} (before={before})")
+assert after > before, f"typing did not add rendered text ({before} -> {after} dark pixels)"
+assert after > 500, f"typed text not rendered ({after} dark pixels)"
+PYT
+  else
+    echo "typed framebuffer missing"; ok=0
+  fi
+fi
 rm -rf "$WINDULATOR_ROOT"
 if [ "$ok" -eq 1 ]; then echo "PHASE_P7_NOTEPAD4_PASS"; else echo "PHASE_P7_NOTEPAD4_FAIL"; exit 1; fi
