@@ -27,6 +27,7 @@ if [ "$ok" -eq 1 ]; then
   so="$("$RT" "$OUT/std.exe" 2>/dev/null | tr -d '\r' || true)"
   echo "--- std"; echo "$so"
   echo "$so" | grep -q '^std=hello:1297 a=12 sum=15 tc=7 p=shared fn=42 ex=1 caught=1 tc2=10 tls=41/5$' || ok=0
+  export WINDULATOR_CPP_IO="$WTMP/windulator_cpp_io.txt"
   io="$("$RT" "$OUT/io.exe" 2>/dev/null | tr -d '\r' || true)"
   echo "--- io"; echo "$io"
   echo "$io" | grep -q '^cout val=42 neg=-7$' || ok=0

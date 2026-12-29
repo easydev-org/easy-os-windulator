@@ -2207,6 +2207,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("TlsFree", crt_tls_free as usize),
         ("FlsAlloc", crt_fls_alloc as usize),
         ("FlsGetValue", crt_tls_get_value as usize),
+        ("FlsGetValue2", crt_tls_get_value as usize),
         ("FlsSetValue", crt_tls_set_value as usize),
         ("FlsFree", crt_tls_free as usize),
         ("__CxxFrameHandler", crt_cxx_frame_handler3_impl_wrapper as usize),

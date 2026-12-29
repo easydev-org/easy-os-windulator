@@ -8,7 +8,7 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 RT="${RT:-$ROOT/target/release/windulator-rt}"
-APP="${DOTNET_APP:-/tmp/dnapp/out/hello.exe}"
+APP="${DOTNET_APP:-$WTMP/dnapp/out/hello.exe}"
 
 if [ ! -f "$APP" ]; then
   echo "SKIP .NET app not present"
