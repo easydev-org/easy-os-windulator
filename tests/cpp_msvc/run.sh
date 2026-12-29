@@ -25,6 +25,7 @@ ok=1
 "${CCMD[@]}" "$HERE/std_md.cpp" -o "$OUT/std_md.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
 "${CCMD[@]}" "$HERE/stl20.cpp" -o "$OUT/stl20.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
 "${CCMD[@]}" "$HERE/except.cpp" -o "$OUT/except.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
+"${CCMD[@]}" "$HERE/fs.cpp" -o "$OUT/fs.exe" 2>>"$OUT/build.log" || { cat "$OUT/build.log"; ok=0; }
 if [ "$ok" -eq 1 ]; then
   so="$("$RT" "$OUT/std.exe" 2>/dev/null | tr -d '\r' || true)"
   echo "--- std"; echo "$so"
@@ -57,6 +58,10 @@ if [ "$ok" -eq 1 ]; then
   ex="$("$RT" "$OUT/except.exe" 2>/dev/null | tr -d '\r' || true)"
   echo "--- except"; echo "$ex"
   echo "$ex" | grep -q '^except rethrown=7 nested=1 rtti=1 any=1 ep=1$' || ok=0
+  # std::fstream: ofstream/ifstream text + binary + append.
+  fsout="$(cd "$WTMP" && "$RT" "$OUT/fs.exe" 2>/dev/null | tr -d '\r' || true)"
+  echo "--- fs"; echo "$fsout"
+  echo "$fsout" | grep -q '^fs content=hello-fs+more bin=BIN123 size=13 fex=1 fsz=13 fremoved=0$' || ok=0
   # /MD thread-teardown stress.
   g=0
   for i in $(seq 1 20); do

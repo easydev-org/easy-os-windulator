@@ -1335,7 +1335,12 @@ static mut FACET_OBJ: [u8; 64] = [0; 64];
 static mut FACETVEC: [*mut u8; 256] = [core::ptr::null_mut(); 256];
 static mut NEXT_FACET_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-extern "win64" fn generic_facet_stub(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> u64 { 0 }
+/// Fallback facet virtual: return codecvt_base::noconv (3).  The inline
+/// basic_filebuf code calls _Pcvt->out(...) / in(...) and switches on the
+/// result; returning ok(0) without writing the out-parameter made it compute
+/// a garbage write length (uninitialized _Dest).  noconv makes it fall back
+/// to fputc/fgetc directly.
+extern "win64" fn generic_facet_stub(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> u64 { 3 }
 extern "win64" fn facet_decref(this: *mut u8) -> *mut u8 { this }
 extern "win64" fn facet_incref(this: *mut u8) -> *mut u8 { this }
 fn init_locale() {

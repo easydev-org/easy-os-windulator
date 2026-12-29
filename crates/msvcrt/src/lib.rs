@@ -339,7 +339,7 @@ fn flush_fd(fd: i32) {
 
 // ---- custom FILE* (fopen/fread/fwrite/...) ----------------------------------
 
-struct FileObj { fd: i32, eof: bool, err: bool, closed: bool, magic: u32 }
+struct FileObj { fd: i32, eof: bool, err: bool, closed: bool, magic: u32, pushback: i32 }
 static mut FILES: Vec<u32> = Vec::new();
 
 fn from_raw_fd_dup(fd: i32) -> std::fs::File {
@@ -362,7 +362,7 @@ extern "win64" fn crt_fopen(path: *const u8, mode: *const u8) -> *mut c_void {
         Ok(f) => {
             use std::os::unix::io::IntoRawFd;
             let fd = f.into_raw_fd();
-            let b = Box::new(FileObj { fd, eof: false, err: false, closed: false, magic: 0x5746_494c });
+            let b = Box::new(FileObj { fd, eof: false, err: false, closed: false, magic: 0x5746_494c, pushback: -1 });
             let ptr = Box::into_raw(b) as *mut c_void;
             ptr
         }
@@ -403,8 +403,14 @@ extern "win64" fn crt_fread(buf: *mut u8, size: SIZE_T, count: SIZE_T, f: *mut c
     unsafe {
         let fo = f as *mut FileObj;
         if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
-        let mut fh = from_raw_fd_dup((*fo).fd);
         let mut n = 0usize;
+        if (*fo).pushback >= 0 && total > 0 {
+            *buf = (*fo).pushback as u8;
+            (*fo).pushback = -1;
+            n = 1;
+            if n >= total { return if size > 0 { n / size } else { 0 }; }
+        }
+        let mut fh = from_raw_fd_dup((*fo).fd);
         while n < total { match fh.read(&mut core::slice::from_raw_parts_mut(buf.add(n), total - n)) { Ok(0) => { (*fo).eof = true; break; }, Ok(k) => n += k, Err(_) => { (*fo).err = true; break; } } }
         if size > 0 { n / size } else { 0 }
     }
@@ -476,7 +482,7 @@ extern "win64" fn crt_fseek(f: *mut c_void, off: i32, whence: i32) -> i32 {
         if (*fo).magic != 0x5746_494c || (*fo).fd < 0 || (*fo).fd > 65535 { return 0; }
         let mut fh = from_raw_fd_dup((*fo).fd);
         let pos = match whence { 1 => std::io::SeekFrom::Current(off as i64), 2 => std::io::SeekFrom::End(off as i64), _ => std::io::SeekFrom::Start(off as u64) };
-        if fh.seek(pos).is_ok() { (*fo).eof = false; 0 } else { -1 }
+        if fh.seek(pos).is_ok() { (*fo).eof = false; (*fo).pushback = -1; 0 } else { -1 }
     }
 }
 extern "win64" fn crt_ftell(f: *mut c_void) -> i32 {
@@ -989,7 +995,7 @@ extern "win64" fn crt_freopen_s(pf: *mut *mut c_void, path: *const u8, mode: *co
 }
 #[no_mangle]
 extern "win64" fn crt_fdopen(fd: i32, _mode: *const u8) -> *mut c_void {
-    Box::into_raw(Box::new(FileObj { fd, eof: false, err: false, closed: false, magic: 0x5746_494c })) as *mut c_void
+    Box::into_raw(Box::new(FileObj { fd, eof: false, err: false, closed: false, magic: 0x5746_494c, pushback: -1 })) as *mut c_void
 }
 #[no_mangle]
 extern "win64" fn crt_clearerr(f: *mut c_void) {
@@ -1000,7 +1006,16 @@ extern "win64" fn crt_rewind(f: *mut c_void) { crt_fseek(f, 0, 0); crt_clearerr(
 #[no_mangle]
 extern "win64" fn crt_setvbuf(_f: *mut c_void, _buf: *mut u8, _mode: i32, _size: usize) -> i32 { 0 }
 #[no_mangle]
-extern "win64" fn crt_ungetc(c: i32, _f: *mut c_void) -> i32 { c as u8 as i32 }
+extern "win64" fn crt_ungetc(c: i32, f: *mut c_void) -> i32 {
+    if c < 0 || f.is_null() || stdio_fd(f).is_some() { return -1; }
+    unsafe {
+        let fo = f as *mut FileObj;
+        if (*fo).magic != 0x5746_494c { return -1; }
+        (*fo).pushback = c & 0xff;
+        (*fo).eof = false;
+        c & 0xff
+    }
+}
 #[no_mangle]
 extern "win64" fn crt_getc(f: *mut c_void) -> i32 {
     let mut b = 0u8;
