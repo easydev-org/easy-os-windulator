@@ -541,10 +541,6 @@ extern "win64" fn shell_add_to_recent_docs(_flags: u32, _data: *const c_void) {}
 /// leaving an auto-stub's S_OK + null factory behind.  Scintilla (Notepad4)
 /// checks SUCCEEDED(hr) and then dereferences the factory pointer, so a
 /// "successful" null factory crashes; E_FAIL makes it fall back to GDI.
-extern "win64" fn d2d1_create_factory(_ft: u32, _riid: *const u8, _opts: *const u8, factory: *mut *mut u8) -> i32 {
-    if !factory.is_null() { unsafe { *factory = core::ptr::null_mut(); } }
-    0x8000_4005u32 as i32
-}
 extern "win64" fn dwrite_create_factory(_ft: u32, _iid: *const u8, factory: *mut *mut u8) -> i32 {
     if !factory.is_null() { unsafe { *factory = core::ptr::null_mut(); } }
     0x8000_4005u32 as i32
@@ -666,7 +662,7 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("uxtheme.dll", "IsDarkModeAllowedForApp", uxtheme_is_dark_mode_allowed_for_app as usize),
         ("uxtheme.dll", "OpenThemeData", uxtheme_open_theme_data as usize),
         ("uxtheme.dll", "CloseThemeData", uxtheme_close_theme_data as usize),
-        ("d2d1.dll", "D2D1CreateFactory", d2d1_create_factory as usize),
+        ("d2d1.dll", "D2D1CreateFactory", crate::win32k::d2d::d2d1_create_factory as usize),
         ("dwrite.dll", "DWriteCreateFactory", dwrite_create_factory as usize),
         ("d3d11.dll", "D3D11CreateDevice", d3d11_create_device as usize),
         ("dxgi.dll", "CreateDXGIFactory1", dxgi_create_factory1 as usize),
