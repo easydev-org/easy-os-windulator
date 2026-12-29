@@ -138,6 +138,7 @@ pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() && msg == 0x4E { eprintln!("[gui] WM_NOTIFY hwnd={:#x} cls={:?} l={:#x}", hwnd, cls, l); }
     if !ctl_of(&cls) && cls != "button" && cls != "edit" { return None; }
     if msg == 0x000f && cls == "syslistview32" { populate_lv_dispinfo(hwnd); return Some(0); }
+    if cls == "edit" { if let Some(r) = edit_message(hwnd, msg, w, l) { return Some(r); } }
     if msg == 0x000D { // WM_GETTEXT
         let text = ctl_text_of(hwnd);
         let wbuf = l as *mut u16;
@@ -790,4 +791,76 @@ pub(crate) fn control_summary(hwnd: u64, cls: &str) -> String {
         },
         None => String::new(),
     }
+}
+
+// ---- edit control: text editing + clipboard messages -----------------------
+
+/// Edit control state is stored in ControlData.edit_text; the window title
+/// mirrors it so GetWindowText/ctl_text_of keep working.
+fn edit_sync_title(hwnd: u64, text: &str) {
+    let mut kk = k().lock().unwrap();
+    if let Some(win) = kk.windows.get_mut(&hwnd) { win.title = text.to_string(); win.dirty = true; }
+}
+pub(crate) fn edit_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64> {
+    let ctl = control_data(hwnd)?;
+    if ctl.edit_text.is_empty() {
+        // initial text comes from the window title
+        ctl.edit_text = k().lock().unwrap().windows.get(&hwnd).map(|x| x.title.clone()).unwrap_or_default();
+    }
+    match msg {
+        0x0102 /* WM_CHAR */ => {
+            let ch = w as u32;
+            if ch >= 0x20 && ch != 0x7f {
+                let mut t = ctl.edit_text.clone();
+                let pos = ctl.caret.min(t.len());
+                t.insert(pos, ch as u8 as char);
+                ctl.caret = pos + 1;
+                ctl.edit_text = t.clone();
+                edit_sync_title(hwnd, &t);
+                // notify parent of change
+                notify_parent(hwnd, 0x0100 /* EN_CHANGE */);
+            } else if ch == 0x08 {
+                let pos = ctl.caret;
+                if pos > 0 { ctl.edit_text.remove(pos - 1); ctl.caret = pos - 1; let t = ctl.edit_text.clone(); edit_sync_title(hwnd, &t); notify_parent(hwnd, 0x0100); }
+            }
+            return Some(0);
+        }
+        0x0301 /* WM_COPY */ => {
+            let t = ctl.edit_text.clone();
+            let mut kk = k().lock().unwrap();
+            kk.clipboard = if ctl.caret > 0 { t } else { String::new() };
+            return Some(0);
+        }
+        0x0302 /* WM_PASTE */ => {
+            let clip = { k().lock().unwrap().clipboard.clone() };
+            let mut t = ctl.edit_text.clone();
+            let pos = ctl.caret.min(t.len());
+            t.insert_str(pos, &clip);
+            ctl.caret = pos + clip.len();
+            ctl.edit_text = t.clone();
+            edit_sync_title(hwnd, &t);
+            notify_parent(hwnd, 0x0100);
+            return Some(0);
+        }
+        0x0303 /* WM_CLEAR */ => {
+            ctl.edit_text.clear(); ctl.caret = 0;
+            edit_sync_title(hwnd, "");
+            notify_parent(hwnd, 0x0100);
+            return Some(0);
+        }
+        0x0304 /* WM_UNDO */ | 0x0305 /* WM_CUT */ => {
+            if msg == 0x0305 {
+                let t = ctl.edit_text.clone();
+                k().lock().unwrap().clipboard = t;
+                ctl.edit_text.clear(); ctl.caret = 0;
+                edit_sync_title(hwnd, "");
+                notify_parent(hwnd, 0x0100);
+            }
+            return Some(0);
+        }
+        _ => None,
+    }
+}
+pub(crate) fn edit_text_of(hwnd: u64) -> Option<String> {
+    control_data(hwnd).map(|c| c.edit_text.clone())
 }

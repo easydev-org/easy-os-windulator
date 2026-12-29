@@ -19,6 +19,7 @@
 mod gdi;
 mod controls;
 mod dialog;
+mod filedlg;
 mod np4;
 pub use np4::compat_exports;
 pub(crate) use dialog::u32_get_dlg_item;
@@ -72,6 +73,17 @@ struct Window {
 }
 #[derive(Clone)]
 struct MenuItem { id: u32, text: String, flags: u32, submenu: u64, state: u32, ftype: u32, data: u64 }
+#[derive(Clone)]
+struct PopupItem { id: u32, text: String, enabled: bool, checked: bool, sep: bool, submenu: u64 }
+#[derive(Clone)]
+struct MsgBoxState { hwnd: u64, owner: u64, x: i32, y: i32, w: i32, h: i32, text: String, caption: String, done: bool, result: i32 }
+#[derive(Clone)]
+struct PopupMenu {
+    menu: u64, owner: u64,
+    x: i32, y: i32, w: i32, h: i32,
+    sel: Option<usize>,
+    items: Vec<PopupItem>,
+}
 struct ImageList { w: i32, h: i32, count: usize, flags: u32, icons: Vec<u64> }
 #[derive(Clone)]
 struct MsgEvent { hwnd: u64, msg: u32, wparam: u64, lparam: i64, time: u64, pt: POINT }
@@ -126,6 +138,14 @@ struct K {
     dialog_result: i64,
     dialog_done: bool,
     modal_depth: u32,
+    popup: Option<PopupMenu>,
+    popup_result: u32,
+    popup_done: bool,
+    key_state: [u8; 256],     // low bit = down, high bit = toggled
+    key_async: [u8; 256],     // GetAsyncKeyState (down=0x80)
+    accel: HashMap<u64, Vec<(u32, u32, u32)>>, // accel handle -> (virt, cmd, flags)
+    msgbox: Option<MsgBoxState>,
+    filedlg: Option<filedlg::FileDlgState>,
 }
 struct Bitmap { w: i32, h: i32, px: Vec<u32>, dib: Option<usize>, top_down: bool }
 
@@ -146,6 +166,8 @@ impl K {
             monitors: vec![(0, 0, SCREEN_W, SCREEN_H)],
             input_script: Vec::new(), input_pos: 0, last_error: 0, mouse_down: false,
             bitmaps: HashMap::new(), props: HashMap::new(), dialog_result: 0, dialog_done: false, modal_depth: 0,
+            popup: None, popup_result: 0, popup_done: false,
+            key_state: [0; 256], key_async: [0; 256], accel: HashMap::new(), msgbox: None, filedlg: None,
         };
         // default system classes
         for name in ["button", "edit", "static", "listbox", "combobox", "scrollbar"] {
@@ -182,6 +204,10 @@ impl K {
         for hwnd in order {
             self.composite_window(hwnd, 0, 0);
         }
+        // Popup menu is composed on top of all windows (it is an owned popup
+        // window in Win32, drawn above the owner and its children).
+        if self.popup.is_some() { self.draw_popup(); }
+        if self.msgbox.is_some() { self.draw_msgbox(); }
         self.frame_dirty = true;
         present_backend().present(SCREEN_W, SCREEN_H, &self.frame);
     }
@@ -316,6 +342,47 @@ impl K {
         }
         for c in children { self.composite_window(c, ox, oy); }
     }
+    /// Paint the active popup menu into the composited frame.
+    fn draw_popup(&mut self) {
+        let Some(p) = self.popup.clone() else { return };
+        // Use a scratch DC the size of the screen backed by the frame.
+        let mut dc = Dc { w: SCREEN_W, h: SCREEN_H, px: core::mem::take(&mut self.frame),
+            sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0x000000, bk_color: 0x00ffffff,
+            bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0 };
+        // window background + 1px border (classic menu look)
+        fill_rect(&mut dc, p.x, p.y, p.x + p.w, p.y + p.h, 0x00f0f0f0);
+        rect_outline(&mut dc, p.x, p.y, p.x + p.w - 1, p.y + p.h - 1, 0x00a0a0a0, 1);
+        let mut row = p.y + 3;
+        for (i, it) in p.items.iter().enumerate() {
+            let y0 = row;
+            if it.sep {
+                fill_rect(&mut dc, p.x + 26, y0 + 8, p.x + p.w - 6, y0 + 9, 0x00c0c0c0);
+                row += 16;
+                continue;
+            }
+            let selected = p.sel == Some(i);
+            if selected {
+                fill_rect(&mut dc, p.x + 2, y0, p.x + p.w - 2, y0 + 20, 0x003399ff);
+            }
+            if it.checked {
+                draw_text(&mut dc, p.x + 8, y0 + 4, "\u{2713}", 0x000000, None, 1);
+            }
+            let color = if !it.enabled { 0x00808080 } else if selected { 0x00ffffff } else { 0x000000 };
+            draw_text(&mut dc, p.x + 26, y0 + 4, &it.text, color, None, 1);
+            if it.submenu != 0 {
+                draw_text(&mut dc, p.x + p.w - 18, y0 + 4, ">", color, None, 1);
+            }
+            row += 22;
+        }
+        self.frame = dc.px;
+        // Test hook: snapshot the composed frame while the popup is open.
+        if let Ok(path) = std::env::var("WINDULATOR_POPUP_DUMP") {
+            let mut buf: Vec<u8> = Vec::with_capacity(self.frame.len() * 3 + 16);
+            buf.extend_from_slice(format!("P6\n{} {} 255\n", SCREEN_W, SCREEN_H).as_bytes());
+            for &p in &self.frame { buf.push(((p >> 16) & 0xff) as u8); buf.push(((p >> 8) & 0xff) as u8); buf.push((p & 0xff) as u8); }
+            let _ = windulator_sys::fs::write(&path, &buf);
+        }
+    }
     fn post(&mut self, hwnd: u64, msg: u32, wparam: u64, lparam: i64) {
         self.queue.push_back(MsgEvent { hwnd, msg, wparam, lparam, time: self.tick, pt: self.cursor });
     }
@@ -396,6 +463,35 @@ extern "win64" fn u32_register_class_w(cls: *const u8) -> u16 {
     let mut g = k().lock().unwrap();
     g.classes.insert(name, Class { name: win64_wstr(wc.lpszClassName), proc: wc.lpfnWndProc, class_extra: wc.cbClsExtra, wnd_extra: wc.cbWndExtra });
     1
+}
+extern "win64" fn u32_register_class_a(cls: *const u8) -> u16 {
+    // WNDCLASSA x64: style@0, lpfnWndProc@8, cbClsExtra@16, cbWndExtra@20,
+    // hInstance@24, hIcon@32, hCursor@40, hbrBackground@48, lpszMenuName@56,
+    // lpszClassName@64 (0x40).
+    if cls.is_null() { return 0; }
+    let proc = unsafe { *(cls.add(8) as *const u64) };
+    let name_p = unsafe { *(cls.add(0x40) as *const *const u8) };
+    let name = win64_cstr(name_p).to_ascii_lowercase();
+    if name.is_empty() { return 0; }
+    let cb_wnd = unsafe { *(cls.add(0x14) as *const i32) };
+    let cb_cls = unsafe { *(cls.add(0x10) as *const i32) };
+    k().lock().unwrap().classes.insert(name, Class { name: win64_cstr(name_p), proc, class_extra: cb_cls, wnd_extra: cb_wnd });
+    1
+}
+extern "win64" fn u32_register_class_ex_a(cls: *const u8) -> u16 {
+    // WNDCLASSEXA: cbSize@0 + same fields as WNDCLASSEXW.
+    if cls.is_null() { return 0; }
+    let wc = unsafe { *(cls as *const WNDCLASSEXW) };
+    // lpszClassName is a char* in the A variant: read the pointer at offset 64.
+    let name_p = unsafe { *(cls.add(64) as *const *const u8) };
+    let name = win64_cstr(name_p).to_ascii_lowercase();
+    if name.is_empty() { return 0; }
+    k().lock().unwrap().classes.insert(name, Class { name: win64_cstr(name_p), proc: wc.lpfnWndProc, class_extra: wc.cbClsExtra, wnd_extra: wc.cbWndExtra });
+    1
+}
+extern "win64" fn u32_unregister_class_a(cls: *const u8, _hinst: u64) -> i32 {
+    let name = win64_cstr(cls).to_ascii_lowercase();
+    k().lock().unwrap().classes.remove(&name); 1
 }
 extern "win64" fn u32_register_class_w_old(cls: *const u8) -> u16 {
     // WNDCLASSW x64: style@0, lpfnWndProc@8, cbClsExtra@16, cbWndExtra@20,
@@ -614,6 +710,14 @@ fn def_window_proc_inner(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
 
 fn send_message_inner(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() && msg != 0x0100 && msg != 0x0102 { eprintln!("[gui] SendMessage hwnd={:#x} msg={:#x} w={:#x} l={:#x}", hwnd, msg, wparam, lparam); }
+    // Edit control text lives in ControlData; keep it in sync with WM_SETTEXT.
+    if msg == 0x000C {
+        let cls = k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.class.clone()).unwrap_or_default();
+        if cls == "edit" {
+            let s = if lparam == 0 { String::new() } else { win64_wstr(lparam as *const u16) };
+            if let Some(c) = controls::control_data(hwnd as u64) { c.edit_text = s.clone(); c.caret = s.len(); }
+        }
+    }
     if let Some(r) = control_message(hwnd, msg, wparam, lparam) { return r; }
     let proc = k().lock().unwrap().windows.get(&hwnd).map(|w| w.proc);
     match proc {
@@ -680,17 +784,26 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
     // scripted clicks reach the application window after the dialog closes.
     // If the app exited its message loop while the dialog was up, release the
     // remaining input right after the modal loop unwinds.
-    if !g.quit && (g.modal_depth == 0 || g.dialog_done) && g.input_pos < g.input_script.len() {
+    // Ordering: scripted input is only injected when the queue is empty, so a
+    // WM_CHAR generated by TranslateMessage for a previous keydown is
+    // delivered before the next keydown is injected.
+    if !g.quit && (g.modal_depth == 0 || g.dialog_done) && g.queue.is_empty() && g.input_pos < g.input_script.len() {
         let ev = g.input_script[g.input_pos].clone();
         g.input_pos += 1;
         let focus = if g.focus != 0 { g.focus } else { g.order.first().copied().unwrap_or(0) };
         if let Some(rest) = ev.strip_prefix("key:") {
             let vk: u32 = rest.trim().parse().unwrap_or(0);
             let cur = g.cursor; let t = g.tick;
-            g.queue.push_back(MsgEvent { hwnd: focus, msg: 0x0100, wparam: vk as u64, lparam: 1, time: t, pt: cur });
-            if vk >= 0x20 && vk < 0x7f {
-                g.queue.push_back(MsgEvent { hwnd: focus, msg: 0x0102, wparam: vk as u64, lparam: 1, time: t + 1, pt: cur });
-            }
+            if vk < 256 { g.key_state[vk as usize] |= 0x01; g.key_async[vk as usize] |= 0x80; }
+            // WM_KEYDOWN with repeat count 1 and scan code in the high byte.
+            let lparam = 1u64 | (((vk & 0xff) as u64) << 16);
+            g.queue.push_back(MsgEvent { hwnd: focus, msg: 0x0100, wparam: vk as u64, lparam: lparam as i64, time: t, pt: cur });
+        } else if let Some(rest) = ev.strip_prefix("keyup:") {
+            let vk: u32 = rest.trim().parse().unwrap_or(0);
+            let cur = g.cursor; let t = g.tick;
+            if vk < 256 { g.key_state[vk as usize] &= !0x01; g.key_async[vk as usize] &= !0x80; }
+            let lparam = 1u64 | (((vk & 0xff) as u64) << 16) | (1u64 << 30) | (1u64 << 31);
+            g.queue.push_back(MsgEvent { hwnd: focus, msg: 0x0101, wparam: vk as u64, lparam: lparam as i64, time: t, pt: cur });
         } else if let Some(rest) = ev.strip_prefix("char:") {
             let c: u64 = rest.trim().parse().unwrap_or(0);
             let cur = g.cursor; let t = g.tick;
@@ -783,7 +896,24 @@ extern "win64" fn u32_peek_message_w(msg: *mut WinMsg, _hwnd: HWND, _min: u32, _
         None => 0,
     }
 }
-extern "win64" fn u32_translate_message(_msg: *const WinMsg) -> i32 { 1 }
+extern "win64" fn u32_translate_message(msg: *const WinMsg) -> i32 {
+    if msg.is_null() { return 0; }
+    let m = unsafe { *msg };
+    // WM_KEYDOWN / WM_SYSKEYDOWN -> translate to WM_CHAR for printable keys.
+    if m.message == 0x0100 || m.message == 0x0104 {
+        let vk = m.wParam as u32 & 0xff;
+        let shift = { let g = k().lock().unwrap(); g.key_state[0x10] & 0x01 };
+        if let Some(ch) = vk_to_char(vk, shift) {
+            let mut g = k().lock().unwrap();
+            let lp = (1u64 << 24) | (1u64 << 29) | (1u64 << 31);
+            let target = if m.hwnd != 0 { m.hwnd } else { g.focus };
+            let (t, c) = (g.tick, g.cursor);
+            g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0102, wparam: ch as u64, lparam: lp as i64, time: t, pt: c });
+            return 1;
+        }
+    }
+    0
+}
 extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> i64 {
     if msg.is_null() { return 0; }
     let m = unsafe { *msg };
@@ -945,6 +1075,13 @@ extern "win64" fn u32_get_foreground_window() -> HWND {
     let g = k().lock().unwrap();
     g.order.last().map(|h| *h as HWND).unwrap_or(core::ptr::null_mut())
 }
+extern "win64" fn u32_set_active_window(hwnd: HWND) -> HWND {
+    let mut g = k().lock().unwrap();
+    let old = g.focus;
+    if hwnd as u64 != 0 { g.focus = hwnd as u64; }
+    old as HWND
+}
+extern "win64" fn u32_get_active_window() -> HWND { k().lock().unwrap().focus as HWND }
 extern "win64" fn u32_set_focus(hwnd: HWND) -> HWND {
     let mut g = k().lock().unwrap(); let old = g.focus; g.focus = hwnd as u64; old as HWND
 }
@@ -965,16 +1102,116 @@ extern "win64" fn u32_kill_timer(hwnd: HWND, id: u64) -> i32 {
     k().lock().unwrap().timers.retain(|t| !(t.0 == hwnd as u64 && t.1 == id)); 1
 }
 extern "win64" fn u32_register_window_message_w(_name: *const u16) -> u32 { 0xC000 }
-extern "win64" fn u32_message_box_w(_hwnd: HWND, text: *const u16, cap: *const u16, _typ: u32) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] MessageBoxW text={:?} cap={:?}", unsafe { win64_wstr(text) }, unsafe { win64_wstr(cap) }); }
-    eprintln!("{}: {}", win64_wstr(cap), win64_wstr(text));
-    1
+/// Draw the active message box into the composited frame (a real window:
+/// caption bar, text, OK button with focus ring).
+impl K {
+    fn draw_msgbox(&mut self) {
+        let Some(m) = self.msgbox.clone() else { return };
+        let mut dc = Dc { w: SCREEN_W, h: SCREEN_H, px: core::mem::take(&mut self.frame),
+            sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0x000000, bk_color: 0x00ffffff,
+            bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0 };
+        // window frame + title bar
+        fill_rect(&mut dc, m.x, m.y, m.x + m.w, m.y + m.h, 0x00f0f0f0);
+        rect_outline(&mut dc, m.x, m.y, m.x + m.w - 1, m.y + m.h - 1, 0x00808080, 1);
+        fill_rect(&mut dc, m.x + 1, m.y + 1, m.x + m.w - 1, m.y + 24, 0x00309ce6);
+        draw_text(&mut dc, m.x + 8, m.y + 5, &m.caption, 0x00ffffff, None, 1);
+        // text lines (wrap at ~ m.w - 32 px)
+        let mut y = m.y + 36;
+        for line in m.text.split('\n') {
+            draw_text(&mut dc, m.x + 16, y, line, 0x000000, None, 1);
+            y += 20;
+        }
+        // OK button
+        let bw = 78; let bh = 24;
+        let bx = m.x + (m.w - bw) / 2; let by = m.y + m.h - bh - 12;
+        fill_rect(&mut dc, bx, by, bx + bw, by + bh, 0x00e1e1e1);
+        rect_outline(&mut dc, bx, by, bx + bw - 1, by + bh - 1, 0x00808080, 1);
+        let (tw, _) = crate::font::measure("OK", 16);
+        draw_text(&mut dc, bx + (bw - tw) / 2, by + 4, "OK", 0x000000, None, 1);
+        self.frame = dc.px;
+        if let Ok(path) = std::env::var("WINDULATOR_POPUP_DUMP") {
+            let mut buf: Vec<u8> = Vec::with_capacity(self.frame.len() * 3 + 16);
+            buf.extend_from_slice(format!("P6\n{} {} 255\n", SCREEN_W, SCREEN_H).as_bytes());
+            for &p in &self.frame { buf.push(((p >> 16) & 0xff) as u8); buf.push(((p >> 8) & 0xff) as u8); buf.push((p & 0xff) as u8); }
+            let _ = windulator_sys::fs::write(&path, &buf);
+        }
+    }
 }
-extern "win64" fn u32_message_box_a(_hwnd: HWND, text: *const u8, cap: *const u8, _typ: u32) -> i32 {
-    eprintln!("{}: {}", win64_cstr(cap), win64_cstr(text));
-    1
+fn msgbox_modal_loop(owner: u64, text: &str, caption: &str, typ: u32) -> i32 {
+    // Estimate size from the text.
+    let widest = text.split('\n').map(|l| crate::font::measure(l, 16).0).max().unwrap_or(80);
+    let lines = text.split('\n').count() as i32;
+    let w = (widest + 48).clamp(140, 520);
+    let h = (48 + lines * 20 + 44).clamp(110, 420);
+    let (ox, oy) = if owner != 0 {
+        let g = k().lock().unwrap();
+        g.windows.get(&owner).map(|pw| ((pw.client.0 + pw.client.2) / 2 - w / 2, (pw.client.1 + pw.client.3) / 2 - h / 2)).unwrap_or(((SCREEN_W - w) / 2, (SCREEN_H - h) / 2))
+    } else { ((SCREEN_W - w) / 2, (SCREEN_H - h) / 2) };
+    let (x, y) = (ox.max(0), oy.max(0));
+    let state = MsgBoxState { hwnd: 0, owner, x, y, w, h, text: text.to_string(), caption: caption.to_string(), done: false, result: 1 };
+    {
+        let mut g = k().lock().unwrap();
+        g.msgbox = Some(state.clone());
+        g.composite();
+    }
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() {
+        eprintln!("[gui] MessageBoxW caption={:?} text={:?} type={:#x} at ({},{}) {}x{}", caption, text, typ, x, y, w, h);
+    }
+    // Modal loop: Enter / Escape / click on the OK button (or anywhere in the
+    // dialog) closes with IDOK (1).  Without scripted input the first timer /
+    // quit event dismisses it (headless apps should not hang).
+    let bx = x + (w - 78) / 2; let by = y + h - 24 - 12;
+    let mut result = 1;
+    loop {
+        let ev = {
+            let mut g = k().lock().unwrap();
+            if g.quit { g.msgbox = None; return 1; }
+            if g.input_pos >= g.input_script.len() {
+                // no more scripted input: close the dialog (like pressing OK)
+                g.msgbox = None; g.composite(); return 1;
+            }
+            let e = g.input_script[g.input_pos].clone();
+            g.input_pos += 1;
+            e
+        };
+        if let Some(rest) = ev.strip_prefix("click:") {
+            let mut it = rest.split(',');
+            let cx: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+            let cy: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+            if cx >= bx && cx < bx + 78 && cy >= by && cy < by + 24 { result = 1; break; }
+            if cx >= x && cx < x + w && cy >= y && cy < y + h { continue; } // click inside elsewhere
+            continue;
+        } else if let Some(rest) = ev.strip_prefix("key:") {
+            let vk: u32 = rest.trim().parse().unwrap_or(0);
+            if vk == 0x0d { result = 1; break; }      // VK_RETURN -> IDOK
+            if vk == 0x1b { result = 2; break; }      // VK_ESCAPE -> IDCANCEL
+            continue;
+        } else {
+            continue; // timer / char: ignored
+        }
+    }
+    {
+        let mut g = k().lock().unwrap();
+        g.msgbox = None;
+        g.composite();
+    }
+    result
 }
-extern "win64" fn u32_message_box_w2(_text: *const u16, _cap: *const u16, _typ: u32) -> i32 { 1 }
+extern "win64" fn u32_message_box_w(_hwnd: HWND, text: *const u16, cap: *const u16, typ: u32) -> i32 {
+    let t = win64_wstr(text);
+    let c = win64_wstr(cap);
+    eprintln!("{}: {}", c, t);
+    msgbox_modal_loop(_hwnd as u64, &t, &c, typ)
+}
+extern "win64" fn u32_message_box_a(_hwnd: HWND, text: *const u8, cap: *const u8, typ: u32) -> i32 {
+    let t = win64_cstr(text);
+    let c = win64_cstr(cap);
+    eprintln!("{}: {}", c, t);
+    msgbox_modal_loop(_hwnd as u64, &t, &c, typ)
+}
+extern "win64" fn u32_message_box_w2(text: *const u16, cap: *const u16, typ: u32) -> i32 {
+    u32_message_box_w(core::ptr::null_mut(), text, cap, typ)
+}
 extern "win64" fn u32_get_system_metrics(idx: i32) -> i32 {
     match idx {
         0 => SCREEN_W, 1 => SCREEN_H,          // SM_CXSCREEN / SM_CYSCREEN
@@ -1098,7 +1335,8 @@ extern "win64" fn u32_get_sub_menu(menu: u64, pos: i32) -> u64 {
     k().lock().unwrap().menu_items.get(&menu).and_then(|v| v.get(pos.max(0) as usize)).map(|m| m.submenu).unwrap_or(0)
 }
 extern "win64" fn u32_track_popup_menu_ex(menu: u64, flags: u32, x: i32, y: i32, hwnd: HWND, rc: *const c_void) -> i32 {
-    u32_track_popup_menu(menu, flags, x, y, hwnd, rc, core::ptr::null_mut())
+    // TrackPopupMenuEx(hMenu, uFlags, x, y, hWnd, lptpm) has no nReserved.
+    u32_track_popup_menu(menu, flags, x, y, 0, hwnd, rc)
 }
 extern "win64" fn u32_call_window_proc_w(prev: u64, hwnd: HWND, msg: u32, wparam: u64, lparam: i64) -> i64 {
     if prev == 0 { return def_window_proc_inner(hwnd as u64, msg, wparam, lparam); }
@@ -1120,15 +1358,82 @@ extern "win64" fn u32_get_class_info_w(_inst: u64, name: *const u16, wc: *mut u8
     1
 }
 extern "win64" fn u32_get_capture() -> HWND { k().lock().unwrap().capture as HWND }
+/// Map a virtual-key to a character (US layout, unshifted/shifted) the way
+/// TranslateMessage does for WM_CHAR.  Returns None for non-printable keys.
+fn vk_to_char(vk: u32, shift_down: u8) -> Option<char> {
+    let shift = shift_down & 0x01 != 0;
+    match vk {
+        0x30..=0x39 => { // '0'..'9' + shifted symbols
+            if !shift { Some((b'0' + (vk - 0x30) as u8) as char) }
+            else { Some(match vk { 0x30 => ')', 0x31 => '!', 0x32 => '@', 0x33 => '#', 0x34 => '$', 0x35 => '%', 0x36 => '^', 0x37 => '&', 0x38 => '*', _ => '(' }) }
+        }
+        0x41..=0x5a => { // 'A'..'Z'
+            let c = (b'a' + (vk - 0x41) as u8) as char;
+            Some(if shift { c.to_ascii_uppercase() } else { c })
+        }
+        0x20 => Some(' '),
+        0x0d => Some('\r'),
+        0x09 => Some('\t'),
+        0x08 => Some('\u{8}'),
+        _ => None,
+    }
+}
+
 extern "win64" fn u32_get_key_state(vk: i32) -> i16 {
-    let _ = vk;
+    if vk < 0 || vk > 255 { return 0; }
+    let g = k().lock().unwrap();
+    let st = g.key_state[vk as usize];
+    let mut r: i16 = 0;
+    if st & 0x01 != 0 { r |= 0x8000u16 as i16; }
+    if st & 0x02 != 0 { r |= 0x0001; }
+    r
+}
+extern "win64" fn u32_get_key_state2(vk: i32) -> i16 {
+    // internal helper for callers that need the raw state byte
+    if vk < 0 || vk > 255 { return 0; }
+    k().lock().unwrap().key_state[vk as usize] as i16
+}
+extern "win64" fn u32_get_async_key_state(vk: i32) -> i16 {
+    if vk < 0 || vk > 255 { return 0; }
+    let g = k().lock().unwrap();
+    if g.key_async[vk as usize] & 0x80 != 0 { 0x8000u16 as i16 } else { 0 }
+}
+extern "win64" fn u32_get_keyboard_state(out: *mut u8) -> i32 {
+    if out.is_null() { return 0; }
+    let g = k().lock().unwrap();
+    for i in 0..256 { unsafe { *out.add(i) = g.key_state[i]; } }
+    1
+}
+extern "win64" fn u32_set_key_state(vk: i32, down: bool) -> i32 {
+    if vk < 0 || vk > 255 { return 0; }
+    let mut g = k().lock().unwrap();
+    if down { g.key_state[vk as usize] |= 0x80; } else { g.key_state[vk as usize] &= !0x80; }
     0
 }
 extern "win64" fn u32_is_zoomed(hwnd: HWND) -> i32 {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| (w.style & 0x0100_0000 != 0) as i32).unwrap_or(0)
 }
-extern "win64" fn u32_load_accelerators_w(_inst: u64, _name: *const u16) -> u64 {
-    0x9001
+extern "win64" fn u32_load_accelerators_w(inst: u64, name: *const u16) -> u64 {
+    // RT_ACCELERATOR = 9: an array of ACCEL { fVirt(u8), key(u16), cmd(u16) }.
+    let mut handle = 0x9001u64;
+    if !name.is_null() {
+        if let Some((ptr, size)) = crate::rsrc::raw_resource(inst, 9, name) {
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, size as usize) };
+            let mut v = Vec::new();
+            for ch in bytes.chunks(6) {
+                if ch.len() < 6 { break; }
+                let fvirt = ch[0] as u32;
+                let key = u16::from_le_bytes([ch[2], ch[3]]) as u32;
+                let cmd = u16::from_le_bytes([ch[4], ch[5]]) as u32;
+                v.push((key, cmd, fvirt));
+            }
+            let mut g = k().lock().unwrap();
+            let h = g.accel.len() as u64 + 0x9001;
+            g.accel.insert(h, v);
+            handle = h;
+        }
+    }
+    handle
 }
 extern "win64" fn u32_send_dlg_item_message_w(dlg: HWND, id: i64, msg: u32, wparam: u64, lparam: i64) -> i64 {
     let h = u32_get_dlg_item(dlg, id);
@@ -1362,7 +1667,155 @@ extern "win64" fn u32_remove_menu(menu: u64, item: u32, flags: u32) -> i32 {
 }
 extern "win64" fn u32_delete_menu(menu: u64, item: u32, flags: u32) -> i32 { u32_remove_menu(menu, item, flags) }
 extern "win64" fn u32_draw_menu_bar(_hwnd: HWND) -> i32 { 1 }
-extern "win64" fn u32_track_popup_menu(_menu: u64, _flags: u32, _x: i32, _y: i32, _hwnd: HWND, _rc: *const c_void, _reserved: *mut c_void) -> i32 { 0 }
+/// Build the popup item list from the stored MenuItem list.
+fn popup_items_for(menu: u64) -> Vec<PopupItem> {
+    let g = k().lock().unwrap();
+    let items = g.menu_items.get(&menu).cloned().unwrap_or_default();
+    items.into_iter().map(|m| PopupItem {
+        id: m.id,
+        text: m.text,
+        enabled: m.state & 0x3 == 0 && m.flags & 0x3 == 0,
+        checked: m.state & 0x8 != 0 || m.flags & 0x8 != 0,
+        sep: m.flags & 0x800 != 0,
+        submenu: m.submenu,
+    }).collect()
+}
+/// Drive the popup modal loop: consume synthetic input events (clicks and
+/// keys) until an item is chosen or the popup is dismissed.
+fn popup_modal_loop(p: &mut PopupMenu, flags: u32) -> u32 {
+    // The popup runs its own modal loop, like a dialog: the owner's message
+    // loop is blocked until TrackPopupMenu returns.
+    {
+        let mut g = k().lock().unwrap();
+        g.popup = Some(p.clone());
+        g.popup_done = false;
+        g.popup_result = 0;
+        g.composite();   // paint the popup before the owner is notified
+    }
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() {
+        eprintln!("[gui] TrackPopupMenu menu={:#x} owner={:#x} at ({},{}) {}x{} items={}", p.menu, p.owner, p.x, p.y, p.w, p.h, p.items.len());
+    }
+    // Let the owner initialise the popup (WM_INITMENUPOPUP).
+    if p.owner != 0 { send_message_inner(p.owner, 0x0117 /* WM_INITMENUPOPUP */, p.menu, 0); }
+    let mut result: u32 = 0;
+    loop {
+        let (ev, done) = {
+            let mut g = k().lock().unwrap();
+            if g.popup_done { (None, true) }
+            else if g.quit { (None, true) }
+            else if g.input_pos < g.input_script.len() {
+                let e = g.input_script[g.input_pos].clone();
+                g.input_pos += 1;
+                (Some(e), false)
+            } else { (None, false) }
+        };
+        if done { break; }
+        let Some(ev) = ev else {
+            // Nothing left to script: dismiss the popup (cancel) so the app
+            // does not hang.
+            break;
+        };
+        if let Some(rest) = ev.strip_prefix("click:") {
+            let mut it = rest.split(',');
+            let x: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+            let y: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+            let inside = x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h;
+            if !inside { break; } // click outside cancels
+            let row = y - (p.y + 3);
+            let idx = (row / 22) as usize;
+            if let Some(item) = p.items.get(idx) {
+                if item.sep { continue; }
+                if !item.enabled { continue; }
+                if item.submenu != 0 {
+                    // Open the submenu in place of the current one.
+                    let sub = item.submenu;
+                    let mut subs = popup_items_for(sub);
+                    let sx = p.x + p.w;
+                    let sy = p.y + 3 + (idx as i32) * 22;
+                    let h = popup_height(&subs);
+                    let w = popup_width(&subs);
+                    let mut sp = PopupMenu { menu: sub, owner: p.owner, x: sx, y: sy, w, h, sel: None, items: subs.drain(..).collect() };
+                    // chain: store parent to return to? simplify: treat as new popup
+                    p.x = sp.x; p.y = sp.y; p.w = sp.w; p.h = sp.h; p.menu = sp.menu; p.items = sp.items;
+                    { let mut g = k().lock().unwrap(); g.popup = Some(p.clone()); g.composite(); }
+                    continue;
+                }
+                result = item.id;
+                break;
+            }
+            continue;
+        } else if let Some(rest) = ev.strip_prefix("key:") {
+            let vk: u32 = rest.trim().parse().unwrap_or(0);
+            if vk == 0x1b { break; } // VK_ESCAPE
+            if vk == 0x0d { // VK_RETURN: pick the highlighted item
+                if let Some(i) = p.sel {
+                    if let Some(item) = p.items.get(i) {
+                        if item.enabled && !item.sep { result = item.id; break; }
+                    }
+                }
+                continue;
+            }
+            if vk == 0x28 || vk == 0x26 { // VK_DOWN / VK_UP
+                let n = p.items.len();
+                if n == 0 { continue; }
+                let mut i = p.sel.unwrap_or(if vk == 0x28 { usize::MAX } else { 0 });
+                for _ in 0..n {
+                    i = if vk == 0x28 { (i + 1) % n } else { (i + n - 1) % n };
+                    if let Some(it) = p.items.get(i) { if !it.sep && it.enabled { break; } }
+                }
+                p.sel = Some(i % n);
+                { let mut g = k().lock().unwrap(); g.popup = Some(p.clone()); g.composite(); }
+                continue;
+            }
+            continue;
+        } else if ev == "timer" {
+            let mut g = k().lock().unwrap();
+            g.tick += 1;
+            continue;
+        }
+    }
+    // Dismiss the popup, show the selected item briefly? (not needed) and
+    // notify: with TPM_RETURNCMD (0x100) the id is returned to the caller;
+    // otherwise WM_COMMAND is posted to the owner.
+    {
+        let mut g = k().lock().unwrap();
+        g.popup = None;
+        g.popup_done = true;
+        g.popup_result = result;
+        if result != 0 && p.owner != 0 && flags & 0x0100 == 0 {
+            g.post(p.owner, 0x0111 /* WM_COMMAND */, result as u64, 0);
+        }
+        if result == 0 && p.owner != 0 && flags & 0x0100 == 0 {
+            // cancelled: nothing to notify (Windows sends nothing).
+        }
+        g.composite();
+        g.tick += 1;
+    }
+    if p.owner != 0 { send_message_inner(p.owner, 0x0118 /* WM_UNINITMENUPOPUP */, p.menu, 0); }
+    result
+}
+fn popup_height(items: &[PopupItem]) -> i32 {
+    6 + items.iter().map(|it| if it.sep { 16 } else { 22 }).sum::<i32>()
+}
+fn popup_width(items: &[PopupItem]) -> i32 {
+    let mut w = 80;
+    for it in items {
+        let (tw, _) = crate::font::measure(&it.text, 16);
+        w = w.max(26 + tw + 30 + 8);
+    }
+    w.min(400)
+}
+extern "win64" fn u32_track_popup_menu(menu: u64, flags: u32, x: i32, y: i32, _reserved: i32, hwnd: HWND, _rc: *const c_void) -> i32 {
+    if menu == 0 { return 0; }
+    let items = popup_items_for(menu);
+    if items.is_empty() { return 0; }
+    let (w, h) = (popup_width(&items), popup_height(&items));
+    // Clamp the popup inside the screen.
+    let x = x.min(SCREEN_W - w - 2).max(0);
+    let y = y.min(SCREEN_H - h - 2).max(0);
+    let mut p = PopupMenu { menu, owner: hwnd as u64, x, y, w, h, sel: None, items };
+    popup_modal_loop(&mut p, flags) as i32
+}
 extern "win64" fn u32_get_parent(hwnd: HWND) -> HWND {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.parent as HWND).unwrap_or(core::ptr::null_mut())
 }
@@ -1598,6 +2051,13 @@ extern "win64" fn u32_get_clipboard_data(fmt: u32) -> u64 {
         core::mem::forget(w);
         return p;
     }
+    if fmt == 1 && !g.clipboard.is_empty() { // CF_TEXT: ANSI (Latin-1/ASCII) copy
+        let mut b: Vec<u8> = g.clipboard.chars().map(|c| if (c as u32) < 0x80 { c as u8 } else { b'?' }).collect();
+        b.push(0);
+        let p = b.as_ptr() as u64;
+        core::mem::forget(b);
+        return p;
+    }
     g.clipboard_formats.get(&fmt).map(|v| v.as_ptr() as u64).unwrap_or(0)
 }
 extern "win64" fn u32_set_clipboard_data(fmt: u32, mem: u64) -> u64 {
@@ -1609,6 +2069,13 @@ extern "win64" fn u32_set_clipboard_data(fmt: u32, mem: u64) -> u64 {
         unsafe { while n < 65536 && *p.add(n) != 0 { n += 1; } }
         let s = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n) });
         k().lock().unwrap().clipboard = s;
+    } else if fmt == 1 {
+        // CF_TEXT: ANSI NUL-terminated string.
+        let p = mem as *const u8;
+        let mut n = 0usize;
+        unsafe { while n < 65536 && *p.add(n) != 0 { n += 1; } }
+        let bytes = unsafe { core::slice::from_raw_parts(p, n) };
+        k().lock().unwrap().clipboard = String::from_utf8_lossy(bytes).into_owned();
     } else {
         // Generic handle: treat as HGLOBAL pointer to bytes; copy up to 4 KiB.
         let p = mem as *const u8;
@@ -1618,6 +2085,45 @@ extern "win64" fn u32_set_clipboard_data(fmt: u32, mem: u64) -> u64 {
     mem
 }
 extern "win64" fn u32_open_clipboard2(_hwnd: HWND) -> i32 { 1 }
+extern "win64" fn u32_is_clipboard_format_available(fmt: u32) -> i32 {
+    let g = k().lock().unwrap();
+    if fmt == 13 { return (!g.clipboard.is_empty()) as i32; }
+    if fmt == 1 { return (!g.clipboard.is_empty()) as i32; } // CF_TEXT
+    g.clipboard_formats.contains_key(&fmt) as i32
+}
+extern "win64" fn u32_count_clipboard_formats() -> i32 {
+    let g = k().lock().unwrap();
+    let mut n = 0;
+    if !g.clipboard.is_empty() { n += 2; } // CF_TEXT + CF_UNICODETEXT
+    n + g.clipboard_formats.len() as i32
+}
+extern "win64" fn u32_enum_clipboard_formats(fmt: u32) -> u32 {
+    let g = k().lock().unwrap();
+    let mut list: Vec<u32> = Vec::new();
+    if !g.clipboard.is_empty() { list.push(1); list.push(13); }
+    list.extend(g.clipboard_formats.keys().cloned());
+    list.sort();
+    list.dedup();
+    for f in list { if f > fmt { return f; } }
+    0
+}
+extern "win64" fn u32_get_clipboard_format_name(fmt: u32, buf: *mut u16, max: i32) -> i32 {
+    let g = k().lock().unwrap();
+    let name = g.clipboard_names.iter().find(|(_, &id)| id == fmt).map(|(n, _)| n.clone());
+    let Some(name) = name else { return 0; };
+    if buf.is_null() || max <= 0 { return 0; }
+    let w: Vec<u16> = name.encode_utf16().collect();
+    let c = w.len().min(max as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, c); *buf.add(c) = 0; }
+    c as i32
+}
+extern "win64" fn u32_empty_clipboard2() -> i32 {
+    let mut g = k().lock().unwrap(); g.clipboard.clear(); g.clipboard_formats.clear(); 1
+}
+extern "win64" fn u32_get_clipboard_owner() -> HWND {
+    // Not tracked; report NULL.
+    core::ptr::null_mut()
+}
 // ---- comctl32: image lists, toolbar, status bar, property sheet ------------
 extern "win64" fn comctl_image_list_create(cx: i32, cy: i32, flags: u32, _init: i32, _grow: i32) -> u64 {
     let mut g = k().lock().unwrap();
@@ -1710,7 +2216,47 @@ extern "win64" fn u32_char_lower_w(p: *mut u16) -> *mut u16 {
     unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= 65 && c <= 90 { *p.add(i) = c + 32; } i += 1; } }
     p
 }
-extern "win64" fn u32_translate_accelerator_w(_hwnd: HWND, _accel: u64, _msg: *mut c_void) -> i32 { 0 }
+extern "win64" fn u32_create_accelerator_table_w(acc: *const u8, count: i32) -> u64 {
+    // ACCEL x64: fVirt(u8)@0, pad, key(u16)@2, cmd(u16)@4 -> 6 bytes each.
+    if acc.is_null() || count <= 0 { return 0; }
+    let mut v = Vec::new();
+    for i in 0..count as usize {
+        let base = unsafe { acc.add(i * 6) };
+        let fvirt = unsafe { *base } as u32;
+        let key = unsafe { *(base.add(2) as *const u16) } as u32;
+        let cmd = unsafe { *(base.add(4) as *const u16) } as u32;
+        v.push((key, cmd, fvirt));
+    }
+    let mut g = k().lock().unwrap();
+    let h = g.accel.len() as u64 + 0x9001;
+    g.accel.insert(h, v);
+    h
+}
+extern "win64" fn u32_destroy_accelerator_table(accel: u64) -> i32 { k().lock().unwrap().accel.remove(&accel); 1 }
+extern "win64" fn u32_translate_accelerator_w(hwnd: HWND, accel: u64, msg: *mut c_void) -> i32 {
+    if msg.is_null() { return 0; }
+    // MSG x64 layout: hwnd@0, message@8, wParam@16, lParam@24, time@32, pt@40.
+    let m = unsafe { *(msg as *const u64).add(1) as u32 };
+    let wparam = unsafe { *(msg as *const u64).add(2) };
+    if m != 0x0100 && m != 0x0104 { return 0; }
+    let vk = wparam as u32 & 0xff;
+    let modifiers = wparam as u32 >> 16;
+    let have_ctrl = modifiers & 0x0004 != 0 || { let g = k().lock().unwrap(); g.key_state[0x11] & 0x01 != 0 };
+    let have_alt = modifiers & 0x0001 != 0 || { let g = k().lock().unwrap(); g.key_state[0x12] & 0x01 != 0 };
+    let have_shift = modifiers & 0x0002 != 0 || { let g = k().lock().unwrap(); g.key_state[0x10] & 0x01 != 0 };
+    let entry = {
+        let g = k().lock().unwrap();
+        g.accel.get(&accel).and_then(|v| v.iter().find(|(a, _, f)| {
+            let f = *f;
+            let want_alt = f & 0x10 != 0; let want_ctrl = f & 0x08 != 0; let want_shift = f & 0x04 != 0;
+            (*a == vk) && (want_alt == have_alt) && (want_ctrl == have_ctrl) && (want_shift == have_shift)
+        }).copied())
+    };
+    let Some((_vk, cmd, _flags)) = entry else { return 0 };
+    let target = if hwnd.is_null() { k().lock().unwrap().focus } else { hwnd as u64 };
+    if target != 0 { send_message_inner(target, 0x0111 /* WM_COMMAND */, (cmd as u64) | (1u64 << 16), 0); }
+    1
+}
 extern "win64" fn u32_enum_windows(_proc: u64, _param: i64) -> i32 { 1 }
 extern "win64" fn u32_show_cursor(_show: i32) -> i32 { 1 }
 extern "win64" fn u32_set_cursor(_c: u64) -> u64 { 0 }
@@ -1757,6 +2303,9 @@ pub fn dump_windows() {
     if std::env::var_os("WINDULATOR_WINDOWS_DUMP").is_none() { return; }
     eprintln!("[window] dump-begin");
     let g = k().lock().unwrap();
+    if let Some(p) = &g.popup {
+        eprintln!("[popup] menu={:#x} owner={:#x} rect=({},{},{},{}) sel={:?} items={:?}", p.menu, p.owner, p.x, p.y, p.w, p.h, p.sel, p.items.iter().map(|i| i.text.clone()).collect::<Vec<_>>());
+    }
     let mut hs: Vec<(u64, &Window)> = g.windows.iter().map(|(h, w)| (*h, w)).collect();
     hs.sort_by_key(|(h, _)| *h);
     for (h, w) in hs {
@@ -1777,7 +2326,9 @@ pub fn user32_table() -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = t(dialog::dialog_exports());
     m.extend(t(vec![
         ("RegisterClassExW", u32_register_class_w as usize),
-        ("RegisterClassExA", u32_register_class_w as usize),
+        ("RegisterClassExA", u32_register_class_ex_a as usize),
+        ("RegisterClassA", u32_register_class_a as usize),
+        ("UnregisterClassA", u32_unregister_class_a as usize),
         ("RegisterClassW", u32_register_class_w_old as usize),
         ("UnregisterClassW", u32_unregister_class_w as usize),
         ("CreateWindowExW", u32_create_window_ex_w as usize),
@@ -1825,6 +2376,8 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetDesktopWindow", u32_get_desktop_window as usize),
         ("GetForegroundWindow", u32_get_foreground_window as usize),
         ("SetFocus", u32_set_focus as usize),
+        ("SetActiveWindow", u32_set_active_window as usize),
+        ("GetActiveWindow", u32_get_active_window as usize),
         ("GetFocus", u32_get_focus as usize),
         ("SetCapture", u32_set_capture as usize),
         ("ReleaseCapture", u32_release_capture as usize),
@@ -1859,6 +2412,11 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("CloseClipboard", u32_close_clipboard as usize),
         ("GetClipboardData", u32_get_clipboard_data as usize),
         ("SetClipboardData", u32_set_clipboard_data as usize),
+        ("IsClipboardFormatAvailable", u32_is_clipboard_format_available as usize),
+        ("CountClipboardFormats", u32_count_clipboard_formats as usize),
+        ("EnumClipboardFormats", u32_enum_clipboard_formats as usize),
+        ("GetClipboardFormatNameW", u32_get_clipboard_format_name as usize),
+        ("GetClipboardOwner", u32_get_clipboard_owner as usize),
         ("CreateMenu", u32_create_menu as usize),
         ("CreatePopupMenu", u32_create_popup_menu as usize),
         ("AppendMenuW", u32_append_menu_w as usize),
@@ -1885,6 +2443,9 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("CharNextA", u32_char_next_a as usize),
         ("TranslateAcceleratorW", u32_translate_accelerator_w as usize),
         ("TranslateAcceleratorA", u32_translate_accelerator_w as usize),
+        ("CreateAcceleratorTableW", u32_create_accelerator_table_w as usize),
+        ("CreateAcceleratorTableA", u32_create_accelerator_table_w as usize),
+        ("DestroyAcceleratorTable", u32_destroy_accelerator_table as usize),
         ("SendMessageTimeoutW", u32_send_message_timeout_w as usize),
         // GDI functions that mingw's user32 import library also exports.
         ("FillRect", gdi_fill_rect as usize),
@@ -1952,6 +2513,9 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetClassInfoA", u32_get_class_info_w as usize),
         ("GetCapture", u32_get_capture as usize),
         ("GetKeyState", u32_get_key_state as usize),
+        ("GetAsyncKeyState", u32_get_async_key_state as usize),
+        ("GetKeyboardState", u32_get_keyboard_state as usize),
+        ("SetKeyboardState", u32_set_key_state as usize),
         ("IsZoomed", u32_is_zoomed as usize),
         ("LoadAcceleratorsW", u32_load_accelerators_w as usize),
         ("SendDlgItemMessageW", u32_send_dlg_item_message_w as usize),
@@ -2016,6 +2580,7 @@ pub fn gdi32_table() -> HashMap<String, u64> {
 pub fn comctl32_table() -> HashMap<String, u64> {
     t(vec![
         ("InitCommonControlsEx", comctl_init_common_controls_ex as usize),
+        ("InitCommonControls", comctl_init_common_controls as usize),
         ("ImageList_Create", comctl_image_list_create as usize),
         ("ImageList_Destroy", comctl_image_list_destroy as usize),
         ("ImageList_AddMasked", comctl_image_list_add_masked as usize),

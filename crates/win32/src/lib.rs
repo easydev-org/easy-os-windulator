@@ -1105,6 +1105,24 @@ extern "win64" fn iphlp_if_nametoindex(name: LPCSTR) -> u32 {
     if n == "lo" { 1 } else { 0 }
 }
 extern "win64" fn secur_sspi_stub() -> i32 { 0x80090302u32 as i32 }
+extern "win64" fn secur_get_user_name_ex_a(_fmt: u32, buf: *mut u8, size: *mut u32) -> i32 {
+    let n = b"user\0";
+    if !size.is_null() {
+        if buf.is_null() || unsafe { *size } < n.len() as u32 { unsafe { *size = n.len() as u32; } return 0; }
+        unsafe { core::ptr::copy_nonoverlapping(n.as_ptr(), buf, n.len()); *size = n.len() as u32 - 1; }
+        return 1;
+    }
+    0
+}
+extern "win64" fn secur_get_user_name_ex_w(_fmt: u32, buf: *mut u16, size: *mut u32) -> i32 {
+    let w: Vec<u16> = "user".encode_utf16().chain(Some(0)).collect();
+    if !size.is_null() {
+        if buf.is_null() || unsafe { *size } < w.len() as u32 { unsafe { *size = w.len() as u32; } return 0; }
+        unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *size = w.len() as u32 - 1; }
+        return 1;
+    }
+    0
+}
 extern "win64" fn secur_init_security_interface_a() -> *mut c_void {
     // curl probes for the SSPI function table and treats NULL as "unavailable".
     static mut TABLE: [usize; 32] = [0; 32];
@@ -1492,7 +1510,92 @@ extern "win64" fn adv_get_user_name_a(buf: *mut u8, len: *mut u32) -> i32 {
     1
 }
 extern "win64" fn adv_check_token_membership(_tok: usize, _sid: *mut c_void, out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 1 }
-extern "win64" fn adv_equal_sid(a: *const c_void, b: *const c_void) -> i32 { if a == b { 1 } else { 0 } }
+extern "win64" fn adv_equal_sid(a: *const c_void, b: *const c_void) -> i32 {
+    if a.is_null() || b.is_null() { return 0; }
+    // SID: Revision(1), SubAuthorityCount(1), IdentifierAuthority(6),
+    // SubAuthority[Count](4*Count).
+    unsafe {
+        let ca = *(a as *const u8).add(1) as usize;
+        let cb = *(b as *const u8).add(1) as usize;
+        if ca != cb { return 0; }
+        let len = 8 + 4 * ca;
+        core::slice::from_raw_parts(a as *const u8, len) == core::slice::from_raw_parts(b as *const u8, len)
+    }.into()
+}
+/// Well-known local user SID S-1-5-21-0-0-0-1000 (6 sub-authorities) placed in
+/// `buf` (capacity >= 8 + 6*4 = 32 bytes).
+fn local_user_sid(buf: &mut [u8]) -> Option<usize> {
+    if buf.len() < 32 { return None; }
+    for b in buf.iter_mut().take(32) { *b = 0; }
+    buf[0] = 1; buf[1] = 6;
+    buf[2..8].copy_from_slice(&[0, 0, 0, 0, 0, 5]); // IdentifierAuthority = NT (5)
+    let subs: [u32; 6] = [21, 0, 0, 0, 0, 1000];
+    for (i, v) in subs.iter().enumerate() {
+        buf[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    Some(32)
+}
+extern "win64" fn adv_get_length_sid(sid: *mut u8) -> u32 {
+    if sid.is_null() { return 0; }
+    unsafe { 8 + 4 * (*sid.add(1) as u32) }
+}
+extern "win64" fn adv_copy_sid(dst: *mut u8, src: *mut u8) -> i32 {
+    if dst.is_null() || src.is_null() { return 0; }
+    let len = adv_get_length_sid(src) as usize;
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, len); }
+    1
+}
+extern "win64" fn adv_is_valid_sid(sid: *mut u8) -> i32 {
+    if sid.is_null() { return 0; }
+    unsafe { (*sid == 1 && *sid.add(1) <= 15) as i32 }
+}
+extern "win64" fn adv_get_sid_identifier_authority(sid: *mut u8) -> *mut u8 {
+    if sid.is_null() { core::ptr::null_mut() } else { unsafe { sid.add(2) } }
+}
+extern "win64" fn adv_convert_string_sid_to_sid(s: *const u16, out: *mut *mut u8) -> i32 {
+    // Any well-formed SID string becomes our local-user SID.
+    if s.is_null() || out.is_null() { return 0; }
+    let txt = unsafe { wstr(s) };
+    if !txt.starts_with("S-1-") { return 0; }
+    let p = unsafe { crate::seh_bridge::crt_malloc(32) };
+    if p.is_null() { return 0; }
+    if local_user_sid(unsafe { core::slice::from_raw_parts_mut(p, 32) }).is_some() {
+        unsafe { *out = p; }
+        1
+    } else { 0 }
+}
+extern "win64" fn adv_convert_sid_to_string_sid_a(sid: *mut u8, buf: *mut u8, len: *mut u32) -> i32 {
+    if sid.is_null() || len.is_null() { return 0; }
+    let s = adv_get_length_sid(sid);
+    let count = unsafe { *sid.add(1) } as usize;
+    let mut txt = String::from("S-1-5");
+    for i in 0..count {
+        let v = unsafe { *(sid.add(8 + i * 4) as *const u32) };
+        txt.push('-'); txt.push_str(&v.to_string());
+    }
+    let _ = s;
+    let bytes = txt.as_bytes();
+    if buf.is_null() || unsafe { (*len as usize) < bytes.len() + 1 } { unsafe { *len = bytes.len() as u32 + 1; } return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()); *buf.add(bytes.len()) = 0; *len = bytes.len() as u32; }
+    1
+}
+extern "win64" fn adv_lookup_account_sid_a(sid: *mut u8, name: *mut u8, name_len: *mut u32, dom: *mut u8, dom_len: *mut u32, use_: *mut i32) -> i32 {
+    let _ = sid;
+    let n = b"user\0"; let d = b"WINPC\0";
+    if !name_len.is_null() && !name.is_null() { unsafe { *name_len = n.len() as u32; core::ptr::copy_nonoverlapping(n.as_ptr(), name, 4); } }
+    if !dom_len.is_null() && !dom.is_null() { unsafe { *dom_len = d.len() as u32; core::ptr::copy_nonoverlapping(d.as_ptr(), dom, 6); } }
+    if !use_.is_null() { unsafe { *use_ = 1; } } // SidTypeUser
+    1
+}
+extern "win64" fn adv_lookup_account_name_a(name: *const u8, dom: *const u8, sid: *mut u8, sid_len: *mut u32, use_: *mut i32) -> i32 {
+    let _ = (name, dom);
+    if sid_len.is_null() { return 0; }
+    if sid.is_null() || unsafe { (*sid_len as usize) < 32 } { unsafe { *sid_len = 32; } return 0; }
+    if local_user_sid(unsafe { core::slice::from_raw_parts_mut(sid, 32) }).is_none() { return 0; }
+    unsafe { *sid_len = 32; }
+    if !use_.is_null() { unsafe { *use_ = 1; } }
+    1
+}
 extern "win64" fn adv_duplicate_token(_tok: usize, _level: u32, out: *mut usize) -> i32 { if !out.is_null() { unsafe { *out = 0x7002; } } 1 }
 extern "win64" fn adv_access_check(_sa: *mut c_void, _tok: usize, _desired: u32, _gen: *mut c_void, _privs: *mut c_void, _granted: *mut u32, _privsets: *mut u32, _status: *mut i32) -> i32 { 1 }
 extern "win64" fn adv_get_security_info(_h: usize, _cls: u32, _info: u32, _owner: *mut *mut c_void, _group: *mut *mut c_void, _dacl: *mut *mut c_void, _sacl: *mut *mut c_void, _sd: *mut *mut c_void) -> u32 { 0 }
@@ -3292,6 +3395,7 @@ fn table(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
 }
 
 static DPI_AWARE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+extern "win64" fn shell_set_app_user_model_id_ok(_id: *const u16) -> i32 { 0 }
 extern "win64" fn shcore_set_process_dpi_awareness(v: i32) -> i32 {
     let _ = v;
     DPI_AWARE.store(v, std::sync::atomic::Ordering::Relaxed);
@@ -3377,7 +3481,11 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("IdnToAscii", normaliz_idn_to_ascii as usize), ("IdnToUnicode", normaliz_idn_to_unicode as usize),
     ]));
     dlls.insert("iphlpapi.dll".into(), table(vec![("if_nametoindex", iphlp_if_nametoindex as usize)]));
-    dlls.insert("secur32.dll".into(), table(vec![("InitSecurityInterfaceA", secur_init_security_interface_a as usize)]));
+    dlls.insert("secur32.dll".into(), table(vec![
+        ("InitSecurityInterfaceA", secur_init_security_interface_a as usize),
+        ("GetUserNameExA", secur_get_user_name_ex_a as usize),
+        ("GetUserNameExW", secur_get_user_name_ex_w as usize),
+    ]));
     let mut u32t = win32k::user32_table();
     let _ = &mut u32t;
     if !u32t.contains_key("CharUpperA") { u32t.insert("CharUpperA".into(), k32_char_upper_a as usize as u64); }
@@ -3401,6 +3509,14 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("GetUserNameA", adv_get_user_name_a as usize),
         ("CheckTokenMembership", adv_check_token_membership as usize),
         ("EqualSid", adv_equal_sid as usize),
+        ("GetLengthSid", adv_get_length_sid as usize),
+        ("CopySid", adv_copy_sid as usize),
+        ("IsValidSid", adv_is_valid_sid as usize),
+        ("GetSidIdentifierAuthority", adv_get_sid_identifier_authority as usize),
+        ("ConvertStringSidToSidW", adv_convert_string_sid_to_sid as usize),
+        ("ConvertSidToStringSidA", adv_convert_sid_to_string_sid_a as usize),
+        ("LookupAccountSidA", adv_lookup_account_sid_a as usize),
+        ("LookupAccountNameA", adv_lookup_account_name_a as usize),
         ("DuplicateToken", adv_duplicate_token as usize),
         ("AccessCheck", adv_access_check as usize),
         ("GetSecurityInfo", adv_get_security_info as usize),
@@ -3450,6 +3566,9 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("shlwapi.dll".into(), shell::shlwapi_table());
     // P7: real helpers that modern GUI apps (Notepad4, ...) import at startup.
     for (dll, name, addr) in win32k::compat_exports() {
+        // user32_table already registers the real user32 implementations; the
+        // compat_exports list is for DLLs not built from the win32k tables.
+        if dll.eq_ignore_ascii_case("user32.dll") && dlls.get("user32.dll").map(|m| m.contains_key(name)).unwrap_or(false) { continue; }
         dlls.entry(dll.to_string()).or_insert_with(HashMap::new).insert(name.to_string(), addr as u64);
     }
     {
@@ -3487,6 +3606,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("GetProcessDpiAwareness", shcore_get_process_dpi_awareness as usize),
         ("GetScaleFactorForMonitor", shcore_get_scale_factor_for_monitor as usize),
         ("GetDpiForMonitor", shcore_get_dpi_for_monitor as usize),
+        ("SetCurrentProcessExplicitAppUserModelID", shell_set_app_user_model_id_ok as usize),
     ]);
     let _ = &mut shcore;
     dlls.insert("shcore.dll".into(), shcore);
