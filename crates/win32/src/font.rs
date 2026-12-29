@@ -147,7 +147,8 @@ impl FontData {
         let mut p = g + 10;
         if p + contours * 2 + 2 > self.data.len() { return Vec::new(); }
         let mut ends = Vec::with_capacity(contours);
-        for i in 0..contours { ends.push(self.u16(p + i * 2) as usize); p += 2; }
+        for i in 0..contours { ends.push(self.u16(p + i * 2) as usize); }
+        p += contours * 2;
         let instr_len = self.u16(p) as usize; p += 2 + instr_len;
         let npts = ends.last().map(|e| e + 1).unwrap_or(0);
         let mut flags = Vec::with_capacity(npts);
@@ -205,9 +206,14 @@ impl FontData {
     /// bearing_x, bearing_y, coverage) where (bearing_x, bearing_y) is the
     /// offset from the pen (baseline origin) to the top-left of the bitmap.
     pub fn rasterize(&self, ch: u32, px: i32) -> (i32, i32, i32, i32, Vec<u8>) {
-        let key = (ch, px);
+        self.rasterize_gid(self.glyph_id(ch), px)
+    }
+
+    /// Rasterize a specific glyph id.  Cache key is (glyph id, px) so the
+    /// fallback chain can share one FontData per face.
+    pub fn rasterize_gid(&self, gid: u16, px: i32) -> (i32, i32, i32, i32, Vec<u8>) {
+        let key = (gid as u32, px);
         if let Some(v) = self.glyph_cache.lock().unwrap().get(&key) { return v.clone(); }
-        let gid = self.glyph_id(ch);
         let scale = px as f64 / self.units_per_em as f64;
         let contours = self.outline(gid);
         if contours.is_empty() {
@@ -216,32 +222,40 @@ impl FontData {
             self.glyph_cache.lock().unwrap().insert(key, res.clone());
             return res;
         }
-        // Flatten quadratic beziers to line segments.
+        // Flatten quadratic beziers to line segments.  Walk the contour as a
+        // cyclic sequence of on/off-curve points; a run of off-curve points
+        // gets implied on-curve midpoints between consecutive controls.
         let mut poly: Vec<Vec<(f64, f64)>> = Vec::new();
         let mut minx = f64::MAX; let mut maxx = f64::MIN; let mut miny = f64::MAX; let mut maxy = f64::MIN;
         for c in &contours {
             let n = c.len();
             if n == 0 { continue; }
-            // Find a starting on-curve point (or synthesize midpoint).
             let mut pts: Vec<(f64, f64)> = Vec::new();
             let start_on = c.iter().position(|p| p.2);
-            let (mut cur, start_idx) = match start_on {
-                Some(i) => ((c[i].0, c[i].1), i),
-                None => (((c[0].0 + c[n - 1].0) / 2.0, (c[0].1 + c[n - 1].1) / 2.0), 0),
+            let mut idx0 = match start_on {
+                Some(i) => i,
+                None => {
+                    // No on-curve point: synthesize the midpoint of p[n-1], p[0].
+                    let m = ((c[n - 1].0 + c[0].0) / 2.0, (c[n - 1].1 + c[0].1) / 2.0);
+                    pts.push(m);
+                    0
+                }
             };
-            pts.push(cur);
+            // Ensure the walk starts on an on-curve point.
+            if start_on.is_some() {
+                pts.push((c[idx0].0, c[idx0].1));
+                idx0 += 1;
+            }
+            let mut cur = *pts.last().unwrap();
             let mut i = 0usize;
-            let mut idx = (start_idx + 1) % n;
-            // Walk the contour (including the implicit closing curve back to start).
-            let total = if start_on.is_some() { n } else { n + 1 };
-            while i < total {
+            let mut idx = idx0;
+            while i < n {
                 let p = c[idx % n];
                 if p.2 {
                     cur = (p.0, p.1);
                     pts.push(cur);
                     idx += 1; i += 1;
                 } else {
-                    // Quadratic control point p; next point is on-curve or implied.
                     let nxt = c[(idx + 1) % n];
                     let (end, advance) = if nxt.2 {
                         ((nxt.0, nxt.1), 2usize)
@@ -291,7 +305,7 @@ impl FontData {
                 edges.push((x0, y0, x1, y1));
             }
         }
-        let sub = 4;
+        let sub = 8;
         for row in 0..h {
             for s in 0..sub {
                 let sy = row as f64 + (s as f64 + 0.5) / sub as f64;
@@ -325,34 +339,17 @@ impl FontData {
                 }
             }
         }
-        // bearing: top-left of bitmap relative to pen at baseline.
+        // bearing: top-left of bitmap relative to the pen at the baseline.
+        // Font y grows up, pixel y grows down: the top row is at font y = by1,
+        // so the top-left is *above* the baseline by by1 pixels.
         let bearing_x = bx0;
-        let bearing_y = -by0; // negative of top offset: top row is above baseline
+        let bearing_y = -by1;
         let res = (w, h, bearing_x, bearing_y, cov);
         self.glyph_cache.lock().unwrap().insert(key, res.clone());
         res
     }
 }
 
-static FONT: OnceLock<Option<FontData>> = OnceLock::new();
-
-fn load_font() -> Option<FontData> {
-    let candidates = [
-        std::env::var("WINDULATOR_FONT").ok(),
-        Some("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string()),
-        Some("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf".to_string()),
-        Some("/usr/share/fonts/truetype/freefont/FreeSans.ttf".to_string()),
-    ];
-    for c in candidates.into_iter().flatten() {
-        if c.is_empty() { continue; }
-        if let Ok(data) = windulator_sys::fs::read(&c) {
-            if data.len() > 12 {
-                if let Some(f) = parse_font(data) { return Some(f); }
-            }
-        }
-    }
-    None
-}
 
 fn parse_font(data: Vec<u8>) -> Option<FontData> {
     if data.len() < 12 { return None; }
@@ -410,18 +407,75 @@ fn parse_font(data: Vec<u8>) -> Option<FontData> {
     Some(font)
 }
 
-pub fn font() -> Option<&'static FontData> {
-    FONT.get_or_init(load_font).as_ref()
+static FONTS: OnceLock<Vec<FontData>> = OnceLock::new();
+
+/// Candidate font files in priority order: the user-selected font, the Latin
+/// primary face, and symbol/CJK fallbacks if they are installed.
+fn font_candidates() -> Vec<String> {
+    let mut v = Vec::new();
+    if let Ok(f) = std::env::var("WINDULATOR_FONT") { if !f.is_empty() { v.push(f); } }
+    for f in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        // fallbacks for symbols / CJK
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+    ] {
+        v.push(f.to_string());
+    }
+    v
 }
+
+fn load_fonts() -> Vec<FontData> {
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for c in font_candidates() {
+        if seen.contains(&c) { continue; }
+        seen.push(c.clone());
+        if let Ok(data) = windulator_sys::fs::read(&c) {
+            if data.len() > 12 {
+                if let Some(f) = parse_font(data) { out.push(f); }
+            }
+        }
+    }
+    out
+}
+
+/// All loaded faces (primary first, then fallbacks).
+pub fn fonts() -> &'static [FontData] { FONTS.get_or_init(load_fonts) }
+
+/// Pick the face that can render `ch`: primary if it has a glyph, otherwise
+/// the first fallback that does.  Returns (face, glyph id, whether the face is
+/// the primary one).
+fn pick(ch: u32) -> Option<(&'static FontData, u16, bool)> {
+    let list = fonts();
+    let primary = list.first()?;
+    let g = primary.glyph_id(ch);
+    if g != 0 || ch == ' ' as u32 { return Some((primary, g, true)); }
+    for f in list.iter().skip(1) {
+        let g = f.glyph_id(ch);
+        if g != 0 { return Some((f, g, false)); }
+    }
+    Some((primary, 0, true))
+}
+
+pub fn font() -> Option<&'static FontData> { fonts().first() }
 
 /// Render `text` into an RGBA-free coverage overlay at (x, y) baseline origin.
 /// Returns (advance width, height).
 pub fn measure(text: &str, px: i32) -> (i32, i32) {
-    let Some(f) = font() else { return (text.chars().count() as i32 * 8, px.max(8)); };
-    let scale = px as f64 / f.units_per_em.max(1) as f64;
+    let Some(_) = font() else { return (text.chars().count() as i32 * 8, px.max(8)); };
     let mut adv = 0.0f64;
     for ch in text.chars() {
-        let gid = f.glyph_id(ch as u32);
+        let Some((f, gid, _)) = pick(ch as u32) else { continue };
+        let scale = px as f64 / f.units_per_em.max(1) as f64;
         adv += f.advance(gid) as f64 * scale;
     }
     (adv.round() as i32, px)
@@ -431,13 +485,23 @@ pub fn measure(text: &str, px: i32) -> (i32, i32) {
 /// pixel coordinates.  `bg` optionally clears the glyph cells first.
 pub fn draw(text: &str, x: i32, y: i32, px: i32, color: u32, bg: Option<u32>,
             mut plot: impl FnMut(i32, i32, u32), mut fill: impl FnMut(i32, i32, i32, i32, u32)) -> i32 {
-    let Some(f) = font() else { return 0; };
-    let scale = px as f64 / f.units_per_em.max(1) as f64;
+    draw_cov(text, x, y, px, bg, |gx, gy, a| {
+        plot(gx, gy, blend(color, a));
+    }, &mut fill)
+}
+
+/// Draw text reporting raw glyph coverage `a` (0..255) per pixel, letting the
+/// caller alpha-composite the colour over whatever is already in the surface
+/// (real anti-aliased GDI text over a background).
+pub fn draw_cov(text: &str, x: i32, y: i32, px: i32, bg: Option<u32>,
+                mut cov_plot: impl FnMut(i32, i32, u32), fill: &mut impl FnMut(i32, i32, i32, i32, u32)) -> i32 {
+    if font().is_none() { return 0; }
     let mut pen_x = x as f64;
     let baseline = y + (px as f64 * 0.8).round() as i32;
     for ch in text.chars() {
-        let gid = f.glyph_id(ch as u32);
-        let (w, h, bx, by, cov) = f.rasterize(ch as u32, px);
+        let Some((f, gid, _)) = pick(ch as u32) else { continue };
+        let scale = px as f64 / f.units_per_em.max(1) as f64;
+        let (w, h, bx, by, cov) = f.rasterize_gid(gid, px);
         let gx = pen_x.round() as i32 + bx;
         let gy = baseline + by;
         if let Some(bgc) = bg {
@@ -448,13 +512,35 @@ pub fn draw(text: &str, x: i32, y: i32, px: i32, color: u32, bg: Option<u32>,
             for col in 0..w {
                 let a = cov[(row * w + col) as usize] as u32;
                 if a == 0 { continue; }
-                let c = blend(color, a);
-                plot(gx + col, gy + row, c);
+                cov_plot(gx + col, gy + row, a);
             }
         }
         pen_x += f.advance(gid) as f64 * scale;
     }
     pen_x.round() as i32 - x
+}
+
+/// Horizontal advance of `ch` at `px` pixels using the fallback chain.
+pub fn advance(ch: u32, px: i32) -> i32 {
+    match pick(ch) {
+        Some((f, gid, _)) => (f.advance(gid) as f64 * px as f64 / f.units_per_em.max(1) as f64).round() as i32,
+        None => px / 2,
+    }
+}
+
+/// Glyph outline coverage (for GetGlyphOutlineW): returns the same raster
+/// bitmap that draw() would use: (w, h, bx, by, coverage).
+pub fn glyph_bitmap(ch: u32, px: i32) -> (i32, i32, i32, i32, Vec<u8>) {
+    match pick(ch) {
+        Some((f, gid, _)) => {
+            let r = f.rasterize_gid(gid, px);
+            if std::env::var_os("WINDULATOR_TRACE_FONT").is_some() {
+                eprintln!("[font] glyph_bitmap ch={} px={} gid={} upem={} w={} h={} bx={} by={}", ch as u8 as char, px, gid, f.units_per_em, r.0, r.1, r.2, r.3);
+            }
+            r
+        }
+        None => (0, 0, 0, 0, Vec::new()),
+    }
 }
 
 /// Blend `color` (0x00RRGGBB) with coverage `a` (0..255) onto a light

@@ -89,7 +89,7 @@ pub(crate) fn start_file_dialog(owner: u64, save: bool, initial_dir: Option<&str
 pub(crate) fn draw_file_dialog(g: &mut K, d: &FileDlgState) {
     let mut dc = Dc { w: SCREEN_W, h: SCREEN_H, px: core::mem::take(&mut g.frame),
         sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0x000000, bk_color: 0x00ffffff,
-        bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0 };
+        bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() };
     fill_rect(&mut dc, d.x, d.y, d.x + d.w, d.y + d.h, 0x00f0f0f0);
     rect_outline(&mut dc, d.x, d.y, d.x + d.w - 1, d.y + d.h - 1, 0x00808080, 1);
     fill_rect(&mut dc, d.x + 1, d.y + 1, d.x + d.w - 1, d.y + TITLE_H, 0x00309ce6);

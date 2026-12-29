@@ -103,4 +103,20 @@ echo "$out" | grep -q '^dib lines=8 corner=255,0,0 other=0,255,0$' || ok=0
 echo "$out" | grep -q '^blt=0,255,0$' || ok=0
 # TrueType path: w 30..49, h=16; fallback 8x8 path (no system fonts): 5*8=40, h=12.
 echo "$out" | grep -qE '^text w=[3-9][0-9] h=(16|12)$' || ok=0
+# P1 GDI completeness probe (AlphaBlend/TransparentBlt/GradientFill/Polyline/
+# GetGlyphOutlineW/GetTextFaceW/EnumFontFamiliesExW/SaveDC-RestoreDC).
+"$CC" -O1 "$HERE/p1.c" -o "$OUT/p1.exe" -lgdi32 -luser32 -lmsimg32
+set +e
+p1="$("$RT" "$OUT/p1.exe" 2>/dev/null)"; rc1=$?
+set -e
+echo "--- gdi p1"; echo "$p1"
+[ "$rc1" -eq 0 ] || ok=0
+echo "$p1" | grep -q '^alphablend ok=1 r=255 g=12[67] b=12[67]$' || ok=0
+echo "$p1" | grep -qx 'transparentblt ok=1 key=ffffff green=00ff00' || ok=0
+echo "$p1" | grep -qE '^gradientfill ok=1 left=fb0004 mid=800080 right=0800f7$' || ok=0
+echo "$p1" | grep -qx 'polyline ok=1 px=000000 pen=1' || ok=0
+echo "$p1" | grep -qx 'textface len=12 face=DejaVu Serif font=1' || ok=0
+echo "$p1" | grep -q '^enumfonts ret=1 count=2$' || ok=0
+echo "$p1" | grep -qE '^glyph metrics=1 box=[0-9]+x[0-9]+ adv=[0-9]+ bitmap=[0-9]+/[0-9]+ ones=[0-9]+$' || ok=0
+echo "$p1" | grep -qx 'savedc sv=1 mid=090909 back=030201' || ok=0
 if [ "$ok" -eq 1 ]; then echo "PHASE_M11_GDI_PASS"; else echo "PHASE_M11_GDI_FAIL"; exit 1; fi

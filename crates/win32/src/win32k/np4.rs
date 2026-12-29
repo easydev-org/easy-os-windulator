@@ -421,7 +421,6 @@ extern "win64" fn uxtheme_close_theme_data(_h: u64) -> i32 { 1 }
 
 /// gdi32 / user32 misc probes Notepad4 needs at startup.
 extern "win64" fn gdi_translate_charset_info(_cs: *mut u8, _def: u32, _out: *mut u8) -> i32 { 1 }
-extern "win64" fn gdi_enum_font_families_ex_w(_dc: HDC, _lf: *mut u8, _proc: u64, _l: i64, _f: u32) -> i32 { 1 }
 extern "win64" fn u32_get_dpi_for_system() -> u32 { 96 }
 extern "win64" fn u32_get_dpi_for_window(_hwnd: HWND) -> u32 { 96 }
 extern "win64" fn u32_get_caret_blink_time() -> u32 { 530 }
@@ -661,7 +660,6 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("shlwapi.dll", "StrStrW", shlw_str_str_w as usize),
         ("shlwapi.dll", "StrTrimW", shlw_str_trim_w as usize),
         ("gdi32.dll", "TranslateCharsetInfo", gdi_translate_charset_info as usize),
-        ("gdi32.dll", "EnumFontFamiliesExW", gdi_enum_font_families_ex_w as usize),
         ("uxtheme.dll", "IsAppThemed", uxtheme_is_app_themed as usize),
         ("uxtheme.dll", "IsThemeActive", uxtheme_is_theme_active as usize),
         ("uxtheme.dll", "IsThemeServiceActive", uxtheme_is_theme_service_active as usize),
@@ -711,5 +709,9 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("shlwapi.dll", "PathIsRootW", shlw_path_is_root_w as usize),
         ("kernel32.dll", "GetLongPathNameW", k32_get_long_path_name_w as usize),
         ("shell32.dll", "SHAddToRecentDocs", shell_add_to_recent_docs as usize),
+        // msimg32: AlphaBlend / TransparentBlt / GradientFill share the gdi32 impls
+        ("msimg32.dll", "AlphaBlend", gdi_alpha_blend as usize),
+        ("msimg32.dll", "TransparentBlt", gdi_transparent_blt as usize),
+        ("msimg32.dll", "GradientFill", gdi_gradient_fill as usize),
     ]
 }

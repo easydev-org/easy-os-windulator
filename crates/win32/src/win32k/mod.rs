@@ -98,6 +98,13 @@ struct Dc {
     cursor_x: i32, cursor_y: i32,
     sel_bitmap: u64,
     text_align: u32,        // TA_* flags (SetTextAlign): 0=top-left, 1=right, 2=center, 4=bottom, 8=baseline
+    saved: Vec<SavedDc>,    // SaveDC/RestoreDC stack
+}
+#[derive(Clone, Copy)]
+struct SavedDc {
+    sel_brush: u64, sel_pen: u64, sel_font: u64,
+    text_color: u32, bk_color: u32, bk_mode: i32,
+    cursor_x: i32, cursor_y: i32, sel_bitmap: u64, text_align: u32,
 }
 
 struct K {
@@ -182,13 +189,13 @@ impl K {
     fn new_dc(&mut self, w: i32, h: i32, window: u64) -> u64 {
         let hdc = self.next_dc; self.next_dc += 1;
         let (b, p, f) = self.default_pen_brush();
-        self.dcs.insert(hdc, Dc { w, h, px: vec![0x00c0c0c0; (w.max(1) * h.max(1)) as usize], sel_brush: b, sel_pen: p, sel_font: f, text_color: 0x000000, bk_color: 0x00ffffff, bk_mode: 1, window, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0 });
+        self.dcs.insert(hdc, Dc { w, h, px: vec![0x00c0c0c0; (w.max(1) * h.max(1)) as usize], sel_brush: b, sel_pen: p, sel_font: f, text_color: 0x000000, bk_color: 0x00ffffff, bk_mode: 1, window, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() });
         hdc
     }
     fn default_pen_brush(&mut self) -> (u64, u64, u64) {
         let b = self.new_obj(GdiObj { kind: 1, color: 0x00ffffff, width: 1, face: String::new() });
         let p = self.new_obj(GdiObj { kind: 2, color: 0x000000, width: 1, face: String::new() });
-        let f = self.new_obj(GdiObj { kind: 3, color: 0, width: 0, face: "system".into() });
+        let f = self.new_obj(GdiObj { kind: 3, color: 16, width: 0, face: "system".into() });
         (b, p, f)
     }
     fn class_proc(&self, class: &str) -> u64 {
@@ -348,7 +355,7 @@ impl K {
         // Use a scratch DC the size of the screen backed by the frame.
         let mut dc = Dc { w: SCREEN_W, h: SCREEN_H, px: core::mem::take(&mut self.frame),
             sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0x000000, bk_color: 0x00ffffff,
-            bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0 };
+            bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() };
         // window background + 1px border (classic menu look)
         fill_rect(&mut dc, p.x, p.y, p.x + p.w, p.y + p.h, 0x00f0f0f0);
         rect_outline(&mut dc, p.x, p.y, p.x + p.w - 1, p.y + p.h - 1, 0x00a0a0a0, 1);
@@ -1109,7 +1116,7 @@ impl K {
         let Some(m) = self.msgbox.clone() else { return };
         let mut dc = Dc { w: SCREEN_W, h: SCREEN_H, px: core::mem::take(&mut self.frame),
             sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0x000000, bk_color: 0x00ffffff,
-            bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0 };
+            bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() };
         // window frame + title bar
         fill_rect(&mut dc, m.x, m.y, m.x + m.w, m.y + m.h, 0x00f0f0f0);
         rect_outline(&mut dc, m.x, m.y, m.x + m.w - 1, m.y + m.h - 1, 0x00808080, 1);
@@ -2558,6 +2565,8 @@ pub fn gdi32_table() -> HashMap<String, u64> {
         ("Polygon", gdi_polygon as usize),
         ("TextOutW", gdi_text_out_w as usize),
         ("SetTextColor", gdi_set_text_color as usize),
+        ("GetTextColor", gdi_get_text_color as usize),
+        ("GetBkColor", gdi_get_bk_color as usize),
         ("SetBkColor", gdi_set_bk_color as usize),
         ("SetBkMode", gdi_set_bk_mode as usize),
         ("BitBlt", gdi_bit_blt as usize),
@@ -2574,6 +2583,26 @@ pub fn gdi32_table() -> HashMap<String, u64> {
         ("GetSysColor", gdi_get_sys_color as usize),
         ("GetDIBits", gdi_get_dib_bits as usize),
         ("SetDIBits", gdi_get_dib_bits as usize),
+        // P1: GDI completeness
+        ("CreatePenIndirect", gdi_create_pen_indirect as usize),
+        ("CreateFontIndirectExW", gdi_create_font_indirect_ex_w as usize),
+        ("CreateFontIndirectA", gdi_create_font_indirect_a as usize),
+        ("CreateFontA", gdi_create_font_a as usize),
+        ("Polyline", gdi_polyline as usize),
+        ("PolyPolyline", gdi_poly_polyline as usize),
+        ("AlphaBlend", gdi_alpha_blend as usize),
+        ("GdiAlphaBlend", gdi_alpha_blend as usize),
+        ("TransparentBlt", gdi_transparent_blt as usize),
+        ("GdiTransparentBlt", gdi_transparent_blt as usize),
+        ("GradientFill", gdi_gradient_fill as usize),
+        ("GdiGradientFill", gdi_gradient_fill as usize),
+        ("GetTextFaceW", gdi_get_text_face_w as usize),
+        ("GetTextFaceA", gdi_get_text_face_a as usize),
+        ("EnumFontFamiliesExW", gdi_enum_font_families_ex_w as usize),
+        ("EnumFontFamiliesExA", gdi_enum_font_families_ex_a as usize),
+        ("EnumFontFamiliesW", gdi_enum_font_families_w as usize),
+        ("EnumFontFamiliesA", gdi_enum_font_families_a as usize),
+        ("GetGlyphOutlineW", gdi_get_glyph_outline_w as usize),
     ])
 }
 

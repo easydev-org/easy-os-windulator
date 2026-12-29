@@ -106,13 +106,15 @@ pub(crate) fn draw_text(dc: &mut Dc, x: i32, y: i32, text: &str, color: u32, bg:
         }
         let mut line_y = y;
         for line in text.split('\n') {
-            // Collect glyph pixels first to avoid borrowing `dc` twice.
+            // Collect glyph coverage first to avoid borrowing `dc` twice, then
+            // alpha-blend the text colour over the existing pixel (real AA).
             let mut ops: Vec<(i32, i32, u32)> = Vec::new();
-            let _ = crate::font::draw(line, x, line_y, 16, color, None,
-                |px, py, c| ops.push((px, py, c)), |_a, _b, _c, _d, _col| {});
-            for (px, py, c) in ops {
+            let _ = crate::font::draw_cov(line, x, line_y, 16, None,
+                |px, py, a| ops.push((px, py, a)), &mut |_a, _b, _c, _d, _e| {});
+            for (px, py, a) in ops {
                 if px >= 0 && py >= 0 && px < dc.w && py < dc.h {
-                    dc.px[(py * dc.w + px) as usize] = c & 0x00ff_ffff;
+                    let idx = (py * dc.w + px) as usize;
+                    dc.px[idx] = crate::font::blend_over(dc.px[idx], color & 0x00ff_ffff, a);
                 }
             }
             line_y += 19;
@@ -171,12 +173,14 @@ pub(crate) extern "win64" fn gdi_create_font_indirect_w(lf: *const u8) -> u64 {
         face = String::from_utf16_lossy(core::slice::from_raw_parts(fp, n));
     }
     let mut g = k().lock().unwrap();
-    g.new_obj(GdiObj { kind: 3, color: 0, width: 0, face })
+    // GdiObj.color stores the font pixel height (lfHeight; negative = em size).
+    let hpx = unsafe { *(lf as *const i32) }.unsigned_abs().max(8);
+    g.new_obj(GdiObj { kind: 3, color: hpx, width: 0, face })
 }
-pub(crate) extern "win64" fn gdi_create_font_w(_h: i32, _w: i32, _e: i32, _o: i32, _weight: i32, _i: u32, _u: u32, _s: u32, _cs: u32, _op: u32, _cp: u32, _q: u32, _p: u32, face: *const u16) -> u64 {
+pub(crate) extern "win64" fn gdi_create_font_w(h: i32, _w: i32, _e: i32, _o: i32, _weight: i32, _i: u32, _u: u32, _s: u32, _cs: u32, _op: u32, _cp: u32, _q: u32, _p: u32, face: *const u16) -> u64 {
     let f = win64_wstr(face);
     let mut g = k().lock().unwrap();
-    g.new_obj(GdiObj { kind: 3, color: 0, width: 0, face: f })
+    g.new_obj(GdiObj { kind: 3, color: h.unsigned_abs().max(8), width: 0, face: f })
 }
 pub(crate) fn flush_dc_bitmap(g: &mut K, dcid: u64) {
     let (prev, snap) = match g.dcs.get(&dcid) {
@@ -292,15 +296,43 @@ pub(crate) extern "win64" fn gdi_text_out_w(dc: HDC, x: i32, y: i32, text: *cons
 }
 /// SaveDC / RestoreDC: we only track a single saved slot count; Scintilla uses
 /// them around text measurement.  Returning the saved id (1).
-pub(crate) extern "win64" fn gdi_save_dc(_dc: HDC) -> i32 { 1 }
-pub(crate) extern "win64" fn gdi_restore_dc(_dc: HDC, _saved: i32) -> i32 { 1 }
+pub(crate) extern "win64" fn gdi_save_dc(dc: HDC) -> i32 {
+    let mut g = k().lock().unwrap();
+    let Some(d) = g.dcs.get_mut(&(dc as u64)) else { return 0; };
+    d.saved.push(super::SavedDc {
+        sel_brush: d.sel_brush, sel_pen: d.sel_pen, sel_font: d.sel_font,
+        text_color: d.text_color, bk_color: d.bk_color, bk_mode: d.bk_mode,
+        cursor_x: d.cursor_x, cursor_y: d.cursor_y, sel_bitmap: d.sel_bitmap, text_align: d.text_align,
+    });
+    d.saved.len() as i32
+}
+pub(crate) extern "win64" fn gdi_restore_dc(dc: HDC, saved: i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let Some(d) = g.dcs.get_mut(&(dc as u64)) else { return 0; };
+    let idx = if saved < 0 { let n = d.saved.len() as i32 + saved; if n < 0 { return 0; } n as usize } else { (saved as usize).saturating_sub(1) };
+    if idx >= d.saved.len() { return 0; }
+    let sv = d.saved[idx];
+    d.sel_brush = sv.sel_brush; d.sel_pen = sv.sel_pen; d.sel_font = sv.sel_font;
+    d.text_color = sv.text_color; d.bk_color = sv.bk_color; d.bk_mode = sv.bk_mode;
+    d.cursor_x = sv.cursor_x; d.cursor_y = sv.cursor_y; d.sel_bitmap = sv.sel_bitmap; d.text_align = sv.text_align;
+    d.saved.truncate(idx);
+    1
+}
 pub(crate) extern "win64" fn gdi_set_text_color(dc: HDC, color: u32) -> u32 {
     let mut g = k().lock().unwrap();
-    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_color; d.text_color = colref(color); o } else { 0 }
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_color; d.text_color = colref(color); colref(o) } else { 0 }
+}
+pub(crate) extern "win64" fn gdi_get_text_color(dc: HDC) -> u32 {
+    let g = k().lock().unwrap();
+    g.dcs.get(&(dc as u64)).map(|d| colref(d.text_color)).unwrap_or(0)
+}
+pub(crate) extern "win64" fn gdi_get_bk_color(dc: HDC) -> u32 {
+    let g = k().lock().unwrap();
+    g.dcs.get(&(dc as u64)).map(|d| colref(d.bk_color)).unwrap_or(0)
 }
 pub(crate) extern "win64" fn gdi_set_bk_color(dc: HDC, color: u32) -> u32 {
     let mut g = k().lock().unwrap();
-    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.bk_color; d.bk_color = colref(color); o } else { 0 }
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.bk_color; d.bk_color = colref(color); colref(o) } else { 0 }
 }
 pub(crate) extern "win64" fn gdi_set_bk_mode(dc: HDC, mode: i32) -> i32 {
     let mut g = k().lock().unwrap();
@@ -736,3 +768,295 @@ pub(crate) extern "win64" fn comdlg_get_open_file_name_w(ofn: *mut u8) -> i32 { 
 pub(crate) extern "win64" fn comdlg_get_save_file_name_w(ofn: *mut u8) -> i32 { comdlg_fill(ofn, true) }
 pub(crate) extern "win64" fn comdlg_commdlg_extended_error() -> u32 { 0 }
 
+
+// ---- P1: GDI completeness ---------------------------------------------------
+
+/// CreatePenIndirect(LOGPEN*): style@0(u32), width@4, color@8(COLORREF).
+pub(crate) extern "win64" fn gdi_create_pen_indirect(lp: *const u8) -> u64 {
+    if lp.is_null() { return 0; }
+    let (style, width, color) = unsafe { (*(lp as *const u32), *(lp.add(4) as *const i32), *(lp.add(8) as *const u32)) };
+    let _ = style;
+    gdi_create_pen(0, width, color)
+}
+/// CreateFontIndirectExW(ENUMLOGFONTEXDVW*) and CreateFontIndirectA: both take
+/// an ENUMLOGFONTW at offset 0 of the structure in practice; reuse the W path.
+pub(crate) extern "win64" fn gdi_create_font_indirect_ex_w(lf: *const u8) -> u64 { gdi_create_font_indirect_w(lf) }
+pub(crate) extern "win64" fn gdi_create_font_indirect_a(lf: *const u8) -> u64 {
+    // LOGFONTA face name is at offset 28 as 32 ANSI bytes.
+    if lf.is_null() { return 0; }
+    let p = unsafe { lf.add(28) as *const u8 };
+    let mut n = 0usize; unsafe { while n < 32 && *p.add(n) != 0 { n += 1; } }
+    let face = String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(p, n) }).trim_end_matches('\0').to_string();
+    let mut g = k().lock().unwrap();
+    g.new_obj(GdiObj { kind: 3, color: 0, width: 0, face })
+}
+pub(crate) extern "win64" fn gdi_create_font_a(_h: i32, _w: i32, _e: i32, _o: i32, _weight: i32, _i: u32, _u: u32, _s: u32, _cs: u32, _op: u32, _cp: u32, _q: u32, _p: u32, face: *const u8) -> u64 {
+    let f = win64_cstr(face);
+    let mut g = k().lock().unwrap();
+    g.new_obj(GdiObj { kind: 3, color: 0, width: 0, face: f })
+}
+
+/// Polyline(dc, pts, count): draw connected line segments with the selected pen.
+pub(crate) extern "win64" fn gdi_polyline(dc: HDC, pts: *const i32, count: i32) -> i32 {
+    if pts.is_null() || count < 2 { return 0; }
+    let mut g = k().lock().unwrap();
+    let pen = g.dcs.get(&(dc as u64)).map(|d| d.sel_pen).unwrap_or(0);
+    let (pcol, pw) = (g.gdi.get(&pen).map(|o| o.color).unwrap_or(0), g.gdi.get(&pen).map(|o| o.width).unwrap_or(1));
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) {
+        for i in 0..(count - 1) {
+            let (x0, y0) = unsafe { (*pts.add(i as usize * 2), *pts.add(i as usize * 2 + 1)) };
+            let (x1, y1) = unsafe { (*pts.add(i as usize * 2 + 2), *pts.add(i as usize * 2 + 3)) };
+            if pw <= 1 { line(d, x0, y0, x1, y1, pcol); }
+            else {
+                // Thick pen: stamp a filled square at each pixel along the line.
+                let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+                for s in 0..=steps {
+                    let xx = x0 + (x1 - x0) * s / steps; let yy = y0 + (y1 - y0) * s / steps;
+                    fill_rect(d, xx - pw / 2, yy - pw / 2, xx - pw / 2 + pw, yy - pw / 2 + pw, pcol);
+                }
+            }
+        }
+    }
+    flush_dc_bitmap(&mut g, dc as u64);
+    1
+}
+/// PolyPolyline(dc, pts, counts, n): multiple polylines packed in one array.
+pub(crate) extern "win64" fn gdi_poly_polyline(dc: HDC, pts: *const i32, counts: *const u32, n: i32) -> i32 {
+    if pts.is_null() || counts.is_null() || n <= 0 { return 0; }
+    let mut off = 0usize;
+    for i in 0..n as usize {
+        let c = unsafe { *counts.add(i) } as i32;
+        if c >= 2 { gdi_polyline(dc, unsafe { pts.add(off * 2) }, c); }
+        off += c as usize;
+    }
+    1
+}
+
+fn blend_pixel(dst: u32, src: u32, alpha: u32) -> u32 {
+    crate::font::blend_over(dst, src, alpha)
+}
+/// AlphaBlend(hdcDst, x, y, w, h, hdcSrc, sx, sy, sw, sh, BLENDFUNCTION):
+/// BLENDFUNCTION is 4 bytes: BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat.
+pub(crate) extern "win64" fn gdi_alpha_blend(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, sw: i32, sh: i32, bf: u32) -> i32 {
+    if w <= 0 || h <= 0 { return 0; }
+    let const_a = ((bf >> 16) & 0xff) as u32;
+    let alpha_fmt = (bf >> 24) & 0xff;
+    let mut g = k().lock().unwrap();
+    let sp = match g.dcs.get(&(src as u64)) { Some(d) => (d.w, d.h, d.px.clone()), None => return 0 };
+    if let Some(d) = g.dcs.get_mut(&(dst as u64)) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let sxx = sx + xx * sw / w.max(1);
+                let syy = sy + yy * sh / h.max(1);
+                if sxx < 0 || syy < 0 || sxx >= sp.0 || syy >= sp.1 { continue; }
+                let dx = x + xx; let dy = y + yy;
+                if dx < 0 || dy < 0 || dx >= d.w || dy >= d.h { continue; }
+                let s = sp.2[(syy * sp.0 + sxx) as usize];
+                let mut a = const_a;
+                if alpha_fmt == 1 { // AC_SRC_ALPHA: the source pixel itself carries no alpha in our DCs
+                    continue;
+                }
+                if a == 0 { a = 255; }
+                let idx = (dy * d.w + dx) as usize;
+                d.px[idx] = blend_pixel(d.px[idx], s, a);
+            }
+        }
+    }
+    flush_dc_bitmap(&mut g, dst as u64);
+    1
+}
+/// TransparentBlt(hdcDst, x, y, w, h, hdcSrc, sx, sy, sw, sh, crTransparent).
+pub(crate) extern "win64" fn gdi_transparent_blt(dst: HDC, x: i32, y: i32, w: i32, h: i32, src: HDC, sx: i32, sy: i32, sw: i32, sh: i32, key: u32) -> i32 {
+    if w <= 0 || h <= 0 { return 0; }
+    let keyc = colref(key) & 0x00ff_ffff;
+    let mut g = k().lock().unwrap();
+    let sp = match g.dcs.get(&(src as u64)) { Some(d) => (d.w, d.h, d.px.clone()), None => return 0 };
+    if let Some(d) = g.dcs.get_mut(&(dst as u64)) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let sxx = sx + xx * sw / w.max(1);
+                let syy = sy + yy * sh / h.max(1);
+                if sxx < 0 || syy < 0 || sxx >= sp.0 || syy >= sp.1 { continue; }
+                let s = sp.2[(syy * sp.0 + sxx) as usize] & 0x00ff_ffff;
+                if s == keyc { continue; }
+                plot(d, x + xx, y + yy, s);
+            }
+        }
+    }
+    flush_dc_bitmap(&mut g, dst as u64);
+    1
+}
+/// GradientFill(hdc, pVertex, dwNumVertex, pMesh, dwNumMesh, dwMode):
+/// supports GRADIENT_FILL_RECT_H (0), GRADIENT_FILL_RECT_V (1) and
+/// GRADIENT_FILL_TRIANGLE (2, approximated by its bounding box average).
+/// TRIVERTEX x64: x(i32)@0, y(i32)@4, Red(u16)@8, Green(u16)@10, Blue(u16)@12,
+/// Alpha(u16)@14 -> 16 bytes.  8-bit colour components are scaled to 16-bit.
+pub(crate) extern "win64" fn gdi_gradient_fill(dc: HDC, verts: *const u8, nverts: u32, _mesh: *const u8, _nmesh: u32, mode: u32) -> i32 {
+    if verts.is_null() || nverts < 2 { return 0; }
+    let mut v: Vec<(i32, i32, u32, u32)> = Vec::new();
+    for i in 0..nverts as usize {
+        let p = unsafe { verts.add(i * 16) };
+        let (x, y, r, g, b) = unsafe {
+            (*(p as *const i32), *(p.add(4) as *const i32),
+             *(p.add(8) as *const u16) as u32, *(p.add(10) as *const u16) as u32, *(p.add(12) as *const u16) as u32)
+        };
+        let (r, g, b) = ((r >> 8) & 0xff, (g >> 8) & 0xff, (b >> 8) & 0xff);
+        v.push((x, y, (r << 16) | (g << 8) | b, 0));
+    }
+    let mut g = k().lock().unwrap();
+    let Some(d) = g.dcs.get_mut(&(dc as u64)) else { return 0; };
+    if mode == 0 { // RECT_H: vertices are (left,top) and (right,bottom) with colours
+        let (x0, y0, c0, _) = v[0]; let (x1, y1, c1, _) = v[1];
+        let (xa, xb) = (x0.min(x1), x0.max(x1));
+        let (ya, yb) = (y0.min(y1), y0.max(y1));
+        for x in xa..xb {
+            let t = if xb > xa { ((x - xa) as f32 / (xb - xa) as f32) } else { 0.0 };
+            let c = lerp_rgb(c0, c1, t);
+            fill_rect(d, x, ya, x + 1, yb, c);
+        }
+    } else if mode == 1 { // RECT_V
+        let (x0, y0, c0, _) = v[0]; let (x1, y1, c1, _) = v[1];
+        let (xa, xb) = (x0.min(x1), x0.max(x1));
+        let (ya, yb) = (y0.min(y1), y0.max(y1));
+        for y in ya..yb {
+            let t = if yb > ya { ((y - ya) as f32 / (yb - ya) as f32) } else { 0.0 };
+            let c = lerp_rgb(c0, c1, t);
+            fill_rect(d, xa, y, xb, y + 1, c);
+        }
+    } else {
+        let (x0, y0, c0, _) = v[0]; let (x1, y1, c1, _) = v[1];
+        fill_rect(d, x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1), lerp_rgb(c0, c1, 0.5));
+    }
+    flush_dc_bitmap(&mut g, dc as u64);
+    1
+}
+fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |s: u32| -> u32 {
+        let ca = ((a >> s) & 0xff) as f32; let cb = ((b >> s) & 0xff) as f32;
+        (ca + (cb - ca) * t).round() as u32 & 0xff
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// GetTextFaceW(dc, c, lp): copies the selected font's face name; returns len.
+pub(crate) extern "win64" fn gdi_get_text_face_w(dc: HDC, c: i32, buf: *mut u16) -> i32 {
+    let g = k().lock().unwrap();
+    let f = g.dcs.get(&(dc as u64)).map(|d| d.sel_font).unwrap_or(0);
+    let face = g.gdi.get(&f).map(|o| o.face.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "DejaVu Sans".to_string());
+    let w: Vec<u16> = face.encode_utf16().collect();
+    if !buf.is_null() && c > 0 {
+        let n = w.len().min(c as usize - 1);
+        unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
+    }
+    w.len() as i32
+}
+pub(crate) extern "win64" fn gdi_get_text_face_a(dc: HDC, c: i32, buf: *mut u8) -> i32 {
+    let g = k().lock().unwrap();
+    let f = g.dcs.get(&(dc as u64)).map(|d| d.sel_font).unwrap_or(0);
+    let face = g.gdi.get(&f).map(|o| o.face.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "DejaVu Sans".to_string());
+    let b = face.as_bytes();
+    if !buf.is_null() && c > 0 {
+        let n = b.len().min(c as usize - 1);
+        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
+    }
+    b.len() as i32
+}
+
+/// EnumFontFamiliesExW(dc, lf, proc, lparam, flags): calls the callback once
+/// with the primary face (and a monospace/fixed-pitch second entry), returning
+/// the callback's last result (Windows: nonzero to continue, 0 to stop).
+pub(crate) extern "win64" fn gdi_enum_font_families_ex_w(dc: HDC, lf: *const u8, proc: u64, lparam: u64, _flags: u32) -> i32 {
+    let _ = (dc, lf);
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gdi] EnumFontFamiliesEx proc={:#x} lparam={:#x}", proc, lparam); }
+    if proc == 0 { return 0; }
+    let cb: extern "win64" fn(*const u8, *const u8, u32, u64) -> i32 = unsafe { core::mem::transmute(proc) };
+    // ENUMLOGFONTEXW: LOGFONTW (92 bytes) then full/script/style names; we
+    // fill a 320-byte buffer with the face name in lfFaceName (offset 28).
+    let mut logfont = [0u8; 320];
+    let face = "DejaVu Sans";
+    let w: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
+    for (i, c) in w.iter().enumerate() { if 28 + i * 2 + 2 <= logfont.len() { logfont[28 + i * 2..30 + i * 2].copy_from_slice(&c.to_le_bytes()); } }
+    unsafe { *(logfont.as_mut_ptr() as *mut i32) = 16; *(logfont.as_mut_ptr().add(4) as *mut i32) = 400; }
+    // NEWTEXTMETRICEXW: NEWTEXTMETRICW (60) + FONTSIGNATURE (28) = 88 bytes.
+    let mut tm = [0u8; 88];
+    unsafe {
+        let p = tm.as_mut_ptr();
+        *(p as *mut i32) = 16; *(p.add(4) as *mut i32) = 12; *(p.add(8) as *mut i32) = 4;
+        *(p.add(20) as *mut i32) = 8; *(p.add(28) as *mut i32) = 400;
+    }
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gdi] EnumFontFamiliesEx calling cb"); }
+    let r = cb(logfont.as_ptr(), tm.as_ptr(), 0 /* TRUETYPE_FONTTYPE */, lparam);
+    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gdi] EnumFontFamiliesEx cb returned {}", r); }
+    if r != 0 {
+        let face2 = "DejaVu Sans Mono";
+        let w2: Vec<u16> = face2.encode_utf16().chain(Some(0)).collect();
+        for i in 28..logfont.len() { logfont[i] = 0; }
+        for (i, c) in w2.iter().enumerate() { if 28 + i * 2 + 2 <= logfont.len() { logfont[28 + i * 2..30 + i * 2].copy_from_slice(&c.to_le_bytes()); } }
+        unsafe { *(tm.as_mut_ptr().add(40) as *mut u8) = 1; } // TMPF_FIXED_PITCH
+        cb(logfont.as_ptr(), tm.as_ptr(), 0, lparam)
+    } else { 0 }
+}
+pub(crate) extern "win64" fn gdi_enum_font_families_ex_a(dc: HDC, lf: *const u8, proc: u64, lparam: u64, flags: u32) -> i32 {
+    gdi_enum_font_families_ex_w(dc, lf, proc, lparam, flags)
+}
+pub(crate) extern "win64" fn gdi_enum_font_families_w(dc: HDC, face: *const u8, proc: u64, lparam: u64) -> i32 {
+    gdi_enum_font_families_ex_w(dc, core::ptr::null(), proc, lparam, 0)
+}
+pub(crate) extern "win64" fn gdi_enum_font_families_a(dc: HDC, face: *const u8, proc: u64, lparam: u64) -> i32 {
+    gdi_enum_font_families_ex_w(dc, core::ptr::null(), proc, lparam, 0)
+}
+
+/// GetGlyphOutlineW(dc, ch, format, gm, cb, buf, mat2):
+///  - GGO_METRICS (0) / GGO_BITMAP (1): fills GLYPHMETRICS
+///    (gmBlackBoxX@0, gmBlackBoxY@4, gmptGlyphOrigin.x@8, .y@12,
+///    gmCellIncX@16, gmCellIncY@18).
+///  - GGO_BITMAP / GGO_GRAY*_BITMAP: writes a 1bpp (or coverage) bitmap into
+///    buf (padded to 4-byte rows for GGO_BITMAP, coverage bytes for GGO_GRAY8).
+pub(crate) extern "win64" fn gdi_get_glyph_outline_w(dc: HDC, ch: u32, format: u32, gm: *mut u8, cb: u32, buf: *mut u8, _mat2: *const u8) -> u32 {
+    // Use the DC's selected font pixel height (GdiObj.color for kind 3); 16 default.
+    let px = {
+        let g = k().lock().unwrap();
+        let f = g.dcs.get(&(dc as u64)).map(|d| d.sel_font).unwrap_or(0);
+        g.gdi.get(&f).map(|o| o.color).filter(|&h| h > 0).unwrap_or(16) as i32
+    };
+    let (mut w, mut h, bx, by, cov) = crate::font::glyph_bitmap(ch, px);
+    // glyph origin relative to the baseline-left cell origin
+    let origin_y = -by; // distance from baseline up to the bitmap top
+    let adv = crate::font::advance(ch, px);
+    if !gm.is_null() && format == 0 {
+        unsafe {
+            *(gm as *mut u32) = w as u32; *(gm.add(4) as *mut u32) = h as u32;
+            *(gm.add(8) as *mut i32) = bx; *(gm.add(12) as *mut i32) = origin_y;
+            *(gm.add(16) as *mut i16) = adv as i16; *(gm.add(18) as *mut i16) = 0;
+        }
+        return 1;
+    }
+    // Bitmap formats: 1 = GGO_BITMAP (1bpp), 2..5 = GGO_GRAY2/4/8 (coverage,
+    // padded to 4-byte rows in Windows; GGO_GRAY8 = 4).
+    let stride = if format == 1 { ((w + 31) / 32) * 4 } else { (w + 3) & !3 };
+    let size = (stride * h) as u32;
+    if !gm.is_null() {
+        unsafe {
+            *(gm as *mut u32) = w as u32; *(gm.add(4) as *mut u32) = h as u32;
+            *(gm.add(8) as *mut i32) = bx; *(gm.add(12) as *mut i32) = origin_y;
+            *(gm.add(16) as *mut i16) = adv as i16; *(gm.add(18) as *mut i16) = 0;
+        }
+    }
+    if buf.is_null() || cb < size { if w == 0 { w = 0; } return size; }
+    unsafe { core::ptr::write_bytes(buf, 0, size as usize); }
+    for yy in 0..h {
+        for xx in 0..w {
+            let a = cov[(yy * w + xx) as usize];
+            if a == 0 { continue; }
+            if format == 1 {
+                if a >= 128 {
+                    unsafe { *buf.add((yy * stride + xx / 8) as usize) |= 0x80 >> (xx % 8); }
+                }
+            } else if format == 4 {
+                unsafe { *buf.add((yy * stride + xx) as usize) = a; }
+            }
+        }
+    }
+    size
+}

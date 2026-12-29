@@ -137,7 +137,13 @@ pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() && msg != 0x000D && msg != 0x000C { eprintln!("[gui] ctl hwnd={:#x} cls={:?} msg={:#x} w={:#x} l={:#x}", hwnd, cls, msg, w, l); }
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() && msg == 0x4E { eprintln!("[gui] WM_NOTIFY hwnd={:#x} cls={:?} l={:#x}", hwnd, cls, l); }
     if !ctl_of(&cls) && cls != "button" && cls != "edit" { return None; }
-    if msg == 0x000f && cls == "syslistview32" { populate_lv_dispinfo(hwnd); return Some(0); }
+    if msg == 0x000f && cls == "syslistview32" {
+        populate_lv_dispinfo(hwnd);
+        // Owner-data list views receive their item text during WM_PAINT; the
+        // composited frame must pick it up (invalidate/repaint the list).
+        k().lock().unwrap().composite();
+        return Some(0);
+    }
     if cls == "edit" { if let Some(r) = edit_message(hwnd, msg, w, l) { return Some(r); } }
     if msg == 0x000D { // WM_GETTEXT
         let text = ctl_text_of(hwnd);
