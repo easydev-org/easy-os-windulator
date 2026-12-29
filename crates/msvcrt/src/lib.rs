@@ -950,8 +950,8 @@ extern "win64" fn crt_lseeki64(fd: i32, off: i64, whence: i32) -> i64 {
     unsafe { lseek(fd, off, w) }
 }
 #[no_mangle]
-extern "win64" fn crt_isatty(fd: i32) -> i32 { unsafe { isatty_libc(fd) } }
-extern "C" { #[link_name = "isatty"] fn isatty_libc(fd: i32) -> i32; }
+extern "win64" fn crt_isatty(fd: i32) -> i32 { unsafe { windulator_sys::libc::isatty(fd) } }
+
 #[no_mangle]
 extern "win64" fn crt_setmode(fd: i32, _mode: i32) -> i32 { let _ = fd; 0x4000 /* _O_BINARY */ }
 #[no_mangle]

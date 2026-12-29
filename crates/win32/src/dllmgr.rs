@@ -393,8 +393,8 @@ fn map_flat_pe(file: &[u8], path: &str, lower: &str) -> Option<ModuleInfo> {
          u32::from_le_bytes(file[opt + 60..opt + 64].try_into().ok()?))
     } else { return None; };
     let size = (size_of_image as usize + 0xfff) & !0xfff;
-    extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
-    let p = unsafe { mmap(core::ptr::null_mut(), size, 3, 0x22, -1, 0) };
+    
+    let p = unsafe { windulator_sys::libc::mmap(core::ptr::null_mut(), size, 3, 0x22, -1, 0) };
     if p == !0usize as *mut u8 || p.is_null() { return None; }
     let base = p as u64;
     let hdr = (size_of_headers as usize).min(file.len()).min(size);
@@ -466,14 +466,14 @@ pub fn load_library_as_data(name: &str) -> Option<ModuleInfo> {
 struct DataHost;
 impl windulator_loader::Host for DataHost {
     fn alloc(&mut self, _preferred: u64, len: usize) -> Option<u64> {
-        extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
-        let p = unsafe { mmap(core::ptr::null_mut(), len, 3, 0x22, -1, 0) };
+        
+        let p = unsafe { windulator_sys::libc::mmap(core::ptr::null_mut(), len, 3, 0x22, -1, 0) };
         if p == !0usize as *mut u8 || p.is_null() { None } else { Some(p as u64) }
     }
     fn writable(&mut self, addr: u64) -> *mut u8 { addr as *mut u8 }
     fn protect(&mut self, addr: u64, len: usize, prot: i32) {
-        extern "C" { fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32; }
-        unsafe { mprotect(addr as *mut u8, len, prot); }
+        
+        unsafe { windulator_sys::libc::mprotect(addr as *mut u8, len, prot); }
     }
     fn resolve(&mut self, _dll: &str, _name: Option<&str>, _ord: u16, _by_ord: bool) -> Option<u64> { Some(0) }
     fn missing(&mut self, _dll: &str, _name: Option<&str>, _ord: u16, _by_ord: bool) -> u64 { 0 }
@@ -486,8 +486,8 @@ fn alloc_stub(label: &str) -> u64 {
     if let Some(a) = m.stubs.get(label) { return *a; }
     unsafe {
         if m.stub_page == 0 {
-            extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
-            let p = mmap(core::ptr::null_mut(), 0x10000, 7, 0x22, -1, 0);
+            
+            let p = windulator_sys::libc::mmap(core::ptr::null_mut(), 0x10000, 7, 0x22, -1, 0);
             if p == !0usize as *mut u8 || p.is_null() { return 0; }
             m.stub_page = p as usize;
         }

@@ -54,7 +54,7 @@
     },
     "crates/msvcrt/src/lib.rs": {
       "dlopen": 0,
-      "extern_c": 15,
+      "extern_c": 14,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
@@ -106,7 +106,7 @@
     },
     "crates/win32/src/dllmgr.rs": {
       "dlopen": 0,
-      "extern_c": 4,
+      "extern_c": 0,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 3,
@@ -145,7 +145,7 @@
     },
     "crates/win32/src/msvcp.rs": {
       "dlopen": 0,
-      "extern_c": 6,
+      "extern_c": 5,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
@@ -262,7 +262,7 @@
     },
     "crates/win32/src/win32k/np4.rs": {
       "dlopen": 0,
-      "extern_c": 3,
+      "extern_c": 1,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 8,
@@ -276,7 +276,7 @@
   },
   "totals": {
     "dlopen": 1,
-    "extern_c": 54,
+    "extern_c": 46,
     "proc_self": 2,
     "raw_syscall": 0,
     "std_fs": 63,

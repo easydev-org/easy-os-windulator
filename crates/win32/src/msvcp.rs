@@ -14,14 +14,7 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, OnceLock};
 
-extern "C" {
-    fn malloc(n: usize) -> *mut u8;
-    fn calloc(n: usize, sz: usize) -> *mut u8;
-    fn free(p: *mut u8);
-    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
-    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
-    fn gettid() -> i32;
-}
+use windulator_sys::libc::{malloc, calloc, free, write, read, gettid};
 
 #[inline]
 unsafe fn r64(p: *const u8, off: usize) -> u64 { *(p.add(off) as *const u64) }

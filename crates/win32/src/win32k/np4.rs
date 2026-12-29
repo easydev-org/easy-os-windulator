@@ -637,8 +637,8 @@ extern "win64" fn shell_sh_get_new_link_info_w(psz_folder: *const u16, psz_path:
     }
     1
 }
-extern "win64" fn libc_malloc(n: usize) -> *mut u8 { extern "C" { fn malloc(n: usize) -> *mut u8; } unsafe { malloc(n) } }
-extern "win64" fn libc_free(p: *mut u8) { extern "C" { fn free(p: *mut u8); } unsafe { free(p) } }
+extern "win64" fn libc_malloc(n: usize) -> *mut u8 { unsafe { windulator_sys::libc::malloc(n) } }
+extern "win64" fn libc_free(p: *mut u8) { unsafe { windulator_sys::libc::free(p) } }
 
 pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
     vec![
