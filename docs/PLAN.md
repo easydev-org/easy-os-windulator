@@ -951,3 +951,17 @@ WinHTTP HTTPS, COM object breadth.
   `backend()` returns the process-wide `&'static dyn ThreadControl`;
   kernel32's existing call sites remain unchanged.
 - verified: exceptions/seh/stress PASS, dotnet DOTNET_E2E_PASS.
+
+### P23 raw-fd HostFile layer in windulator-sys (2026-12-29)
+
+- `windulator_sys::HostFile` (fd wrapper with Read/Write/Seek, read_at/
+  write_at/sync_all/set_len/into_raw_fd/from_raw_fd), `OpenFlags` +
+  `file_open`, `stat() -> Meta/Perm`, `stat_fd() -> StatInfo`, `set_mode`
+  - all implemented on the raw-syscall layer, so portable Win32 code no
+  longer depends on `std::fs::File` / `OpenOptions`.
+- `kernel32` (CreateFileW/TempFileName/stdio dup), `msvcrt` (fopen/_open/
+  _sopen_s/fstat64/dup/urandom), `win32` (urandom) switched to the fd layer;
+  `std::os::unix` usage outside sys: 16->9.
+- gotcha fixed: `HostFile::read` must use `read(2)`; `pread(fd, buf, -1)` is
+  EINVAL and broke .NET runtimeconfig.json reads.
+- verified: crt/cpp/ucrt/dotnet/stress/l2/gui/notepad4 PASS.
