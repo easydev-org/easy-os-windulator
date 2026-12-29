@@ -788,3 +788,10 @@ WinHTTP HTTPS, COM object breadth.
 - New `tests/cpp_msvc/fs.cpp`: ofstream write + append, ifstream getline,
   binary round-trip, fseek/ftell, `std::filesystem::exists/file_size`.
 - Full gate: 36 passed, 2 skipped (easyos), 0 failed.
+
+### P13 PuTTY CLI on windulator (2026-12-29)
+
+- `plink.exe` / `pscp.exe` (PuTTY 0.85, clang-cl/MSVC x64) run their
+  `--version` path with zero auto-stub hits; new gate `tests/putty/run.sh`
+  (`PHASE_P13_PUTTY_PASS`, in run_all.sh); assets under `$HOME/assets/putty/`.
+- Full gate: 36 passed, 2 skipped (easyos), 0 failed.
