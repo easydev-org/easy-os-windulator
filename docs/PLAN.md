@@ -699,3 +699,22 @@ WinHTTP HTTPS, COM object breadth.
   passes (`ORACLE_WINDOWS_GOLDEN_PASS`, 44 normalized lines).
 - Host gate: `tests/run_all.sh` -> 31 passed, 5 skipped (gui_app/dotnet/cpp_msvc
   need external binaries or the xwin SDK, easyos x2), 0 failed; ABI gates pass.
+
+### P7 gate enablement + modern GUI app groundwork (2026-12-29)
+
+- `crates/win32/src/seh.rs`: export `FlsGetValue2` (SQLite 3.55 CRT imports it).
+- `tests/cpp_msvc/io.cpp`: temp file path from `WINDULATOR_CPP_IO` (no hardcoded
+  `/tmp`); `tests/dotnet/run.sh` defaults `DOTNET_APP` under `$WTMP`.
+- Full gate with all external assets present (`$HOME/run_tests.sh`): 34 passed,
+  2 skipped (easyos), 0 failed — including `dotnet` (.NET 8 self-contained
+  CoreCLR app), `cpp_msvc` (clang-cl + xwin SDK), `l2` (curl 8.24.0_5, trurl,
+  jq 1.8.2, BusyBox, ripgrep 14.1.1, 7-Zip 24.09, SQLite 3.50), `oracle`
+  (Windows 11 golden), `gui_app` (7zFM).
+- `win32k/np4.rs`: real startup helpers for modern GUI apps — `lstrcpyW`/
+  `lstrcpynW`/`lstrcatW`/`lstrcmpW`/`lstrcmpiW`/`lstrlenA`/`lstrcpyA`,
+  `GetPrivateProfileSectionW`/`GetPrivateProfileStringW`, `wsprintfW`
+  (Win64 varargs trampoline), shlwapi `StrChrW`/`StrStrW`/`StrTrimW`, uxtheme
+  probes (`IsAppThemed`, `IsThemeActive`, ...), gdi32 `TranslateCharsetInfo`/
+  `EnumFontFamiliesExW`, user32 `GetDpiForSystem`/`GetDpiForWindow`/
+  `GetCaretBlinkTime`. Notepad4.exe (v26.12 x64) now binds all imports with
+  zero auto-stub hits; it still faults inside its own code (next item).
