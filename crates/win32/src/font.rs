@@ -345,7 +345,7 @@ fn load_font() -> Option<FontData> {
     ];
     for c in candidates.into_iter().flatten() {
         if c.is_empty() { continue; }
-        if let Ok(data) = std::fs::read(&c) {
+        if let Ok(data) = windulator_sys::fs::read(&c) {
             if data.len() > 12 {
                 if let Some(f) = parse_font(data) { return Some(f); }
             }

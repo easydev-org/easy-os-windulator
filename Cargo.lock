@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "windulator-desktop"
 version = "0.1.0"
+dependencies = [
+ "windulator-sys",
+]
 
 [[package]]
 name = "windulator-kernel32"

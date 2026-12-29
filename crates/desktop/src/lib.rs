@@ -84,7 +84,7 @@ pub struct WappInfo { pub name: String, pub entry: String, pub args: String }
 ///   exe=bin/app.exe
 ///   args=...
 pub fn load_wapp(dir: &Path) -> Option<WappInfo> {
-    let text = std::fs::read_to_string(dir.join("wapp.conf")).ok()?;
+    let text = windulator_sys::fs::read_to_string(dir.join("wapp.conf")).ok()?;
     let mut kv = HashMap::new();
     for l in text.lines() {
         if let Some((k, v)) = l.split_once('=') { kv.insert(k.trim().to_string(), v.trim().to_string()); }
@@ -119,7 +119,7 @@ pub fn association_for(path: &str) -> Option<String> {
 pub fn resolve_exec(target: &str, params: &str) -> Option<(PathBuf, String)> {
     let p = Path::new(target);
     if p.extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
-        let data = std::fs::read(p).ok()?;
+        let data = windulator_sys::fs::read(p).ok()?;
         let (base, args) = parse_lnk(&data)?;
         return Some((PathBuf::from(base), format!("{args} {params}").trim().to_string()));
     }
@@ -155,14 +155,14 @@ mod tests {
     use super::*;
     #[test]
     fn wapp_bundle() {
-        let dir = std::env::temp_dir().join(format!("wapp_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        std::fs::write(dir.join("wapp.conf"), "name=Demo\nexe=bin/demo.exe\nargs=--run\n").unwrap();
+        let dir = std::env::temp_dir().join(format!("wapp_test_{}", windulator_sys::process::id()));
+        let _ = windulator_sys::fs::create_dir_all(&dir);
+        windulator_sys::fs::write(dir.join("wapp.conf"), "name=Demo\nexe=bin/demo.exe\nargs=--run\n").unwrap();
         let w = load_wapp(&dir).unwrap();
         assert_eq!(w.name, "Demo");
         assert_eq!(w.entry, "bin/demo.exe");
         assert_eq!(w.args, "--run");
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = windulator_sys::fs::remove_dir_all(&dir);
     }
     #[test]
     fn associations() {
@@ -172,7 +172,7 @@ mod tests {
     }
     #[test]
     fn windir_layout_and_start_menu() {
-        let root = std::env::temp_dir().join(format!("windir_test_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("windir_test_{}", windulator_sys::process::id()));
         std::env::set_var("WINDULATOR_ROOT", &root);
         let r = ensure_windows_layout();
         assert_eq!(r, root);
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(n, 1);
         let list = list_start_menu();
         assert!(list.iter().any(|(name, t)| name == "Demo.lnk" && t == "C:\\Apps\\demo.exe"));
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = windulator_sys::fs::remove_dir_all(&root);
     }
     #[test]
     fn lnk_writer_and_parser() {
@@ -264,9 +264,9 @@ pub const SYSTEM_DIRS: &[&str] = &[
 pub fn ensure_windows_layout() -> PathBuf {
     let root = win_root();
     for d in SYSTEM_DIRS {
-        let _ = std::fs::create_dir_all(host_path(d));
+        let _ = windulator_sys::fs::create_dir_all(host_path(d));
     }
-    let _ = std::fs::write(root.join("windir.txt"), SYSTEM_DIRS.join("\n") + "\n");
+    let _ = windulator_sys::fs::write(root.join("windir.txt"), SYSTEM_DIRS.join("\n") + "\n");
     root
 }
 
@@ -303,11 +303,11 @@ pub fn write_lnk(target: &str, args: &str) -> Vec<u8> {
 pub fn populate_start_menu(entries: &[(&str, &str)]) -> usize {
     let _ = ensure_windows_layout();
     let dir = host_path("C:/Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs");
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = windulator_sys::fs::create_dir_all(&dir);
     let mut n = 0;
     for (name, target) in entries {
         let p = Path::new(&dir).join(format!("{name}.lnk"));
-        if std::fs::write(&p, write_lnk(target, "")).is_ok() { n += 1; }
+        if windulator_sys::fs::write(&p, write_lnk(target, "")).is_ok() { n += 1; }
     }
     n
 }
@@ -315,11 +315,11 @@ pub fn populate_start_menu(entries: &[(&str, &str)]) -> usize {
 pub fn list_start_menu() -> Vec<(String, String)> {
     let dir = host_path("C:/Users/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs");
     let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Ok(rd) = windulator_sys::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
-                if let Ok(data) = std::fs::read(&p) {
+                if let Ok(data) = windulator_sys::fs::read(&p) {
                     if let Some((base, _)) = parse_lnk(&data) {
                         out.push((e.file_name().to_string_lossy().into_owned(), base));
                     }

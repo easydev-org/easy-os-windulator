@@ -191,7 +191,7 @@ fn np4_win_path(p: &str) -> String {
 }
 fn read_ini(path: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Ok(t) = std::fs::read_to_string(path) {
+    if let Ok(t) = windulator_sys::fs::read_to_string(path) {
         for line in t.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with(';') || l.starts_with('#') || l.starts_with('[') { continue; }
@@ -207,7 +207,7 @@ extern "win64" fn k32_get_private_profile_section_w(app: *const u16, buf: *mut u
     let path = np4_win_path(&win64_wstr(file));
     let sec = win64_wstr(app);
     let mut data = String::new();
-    if let Ok(t) = std::fs::read_to_string(&path) {
+    if let Ok(t) = windulator_sys::fs::read_to_string(&path) {
         let mut in_sec = false;
         for line in t.lines() {
             let l = line.trim();
@@ -234,7 +234,7 @@ extern "win64" fn k32_get_private_profile_string_w(app: *const u16, key: *const 
     let sec = win64_wstr(app);
     let key_s = win64_wstr(key);
     let mut found: Option<String> = None;
-    if let Ok(t) = std::fs::read_to_string(&path) {
+    if let Ok(t) = windulator_sys::fs::read_to_string(&path) {
         let mut in_sec = false;
         for line in t.lines() {
             let l = line.trim();
@@ -259,7 +259,7 @@ extern "win64" fn k32_get_private_profile_string_a(app: *const u8, key: *const u
     let sec = win64_cstr(app);
     let key_s = win64_cstr(key);
     let mut found: Option<String> = None;
-    if let Ok(t) = std::fs::read_to_string(&path) {
+    if let Ok(t) = windulator_sys::fs::read_to_string(&path) {
         let mut in_sec = false;
         for line in t.lines() {
             let l = line.trim();
@@ -282,7 +282,7 @@ extern "win64" fn k32_get_private_profile_section_a(app: *const u8, buf: *mut u8
     let path = np4_win_path(&win64_cstr(file));
     let sec = win64_cstr(app);
     let mut data: Vec<u8> = Vec::new();
-    if let Ok(t) = std::fs::read_to_string(&path) {
+    if let Ok(t) = windulator_sys::fs::read_to_string(&path) {
         let mut in_sec = false;
         for line in t.lines() {
             let l = line.trim();
@@ -306,7 +306,7 @@ extern "win64" fn k32_get_private_profile_int_a(app: *const u8, key: *const u8, 
 fn ini_sections(path: &str) -> Vec<(String, Vec<(String, String)>)> {
     let path = &np4_win_path(path);
     let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    if let Ok(t) = std::fs::read_to_string(path) {
+    if let Ok(t) = windulator_sys::fs::read_to_string(path) {
         for line in t.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with(';') || l.starts_with('#') { continue; }
@@ -333,7 +333,7 @@ fn ini_write(path: &str, sections: &[(String, Vec<(String, String)>)]) {
         s.push('['); s.push_str(name); s.push_str("]\r\n");
         for (k, v) in entries { s.push_str(k); s.push('='); s.push_str(v); s.push_str("\r\n"); }
     }
-    let _ = std::fs::write(np4_win_path(path), s);
+    let _ = windulator_sys::fs::write(np4_win_path(path), s);
 }
 fn ini_set(path: &str, sec: &str, key: &str, val: &str) {
     let mut sections = ini_sections(path);
@@ -530,7 +530,7 @@ extern "win64" fn k32_get_long_path_name_w(short: *const u16, long: *mut u16, si
         }
         t
     } else { s.clone() };
-    if std::fs::metadata(&hp).is_err() { return 0; }
+    if windulator_sys::fs::metadata(&hp).is_err() { return 0; }
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let n = w.len().min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), long, n); *long.add(n) = 0; }

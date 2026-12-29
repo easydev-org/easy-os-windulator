@@ -55,7 +55,7 @@ pub fn register_main_image(path: &str, base: u64, size: u64, entry: u64, is_dll:
     let abs_path = if std::path::Path::new(path).is_absolute() {
         path.to_string()
     } else {
-        std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string())
+        windulator_sys::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string())
     };
     let path = abs_path.as_str();
     let mut m = manager().lock().unwrap();
@@ -328,7 +328,7 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
         else if std::path::Path::new(&cand).is_file() { cand }
         else { locate_dll(&lower)? }
     };
-    let file = std::fs::read(&path).ok()?;
+    let file = windulator_sys::fs::read(&path).ok()?;
     let pe = match windulator_loader::parse(&file) {
         Ok(p) => p,
         Err(_) => {
@@ -444,7 +444,7 @@ pub fn load_library_as_data(name: &str) -> Option<ModuleInfo> {
             let base = lower.clone();
             if let Some(p) = locate_dll(&base) { p } else { return None; }
         };
-    let file = std::fs::read(&path).ok()?;
+    let file = windulator_sys::fs::read(&path).ok()?;
     let pe = windulator_loader::parse(&file).ok()?;
     let mut host = DataHost;
     let img = windulator_loader::map_image_with(&mut host, &file, &pe).ok()?;

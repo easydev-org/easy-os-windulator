@@ -710,13 +710,13 @@ pub(crate) fn comdlg_fill(ofn: *mut u8, save: bool) -> i32 {
     if file_ptr.is_null() || max == 0 { return 0; }
     let dir = windulator_desktop::host_path("C:/Users/user/Documents");
     let mut chosen: Option<String> = None;
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Ok(rd) = windulator_sys::fs::read_dir(&dir) {
         let mut names: Vec<String> = rd.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         chosen = names.into_iter().next();
     }
     if chosen.is_none() {
-        if let Ok(rd) = std::fs::read_dir(".") {
+        if let Ok(rd) = windulator_sys::fs::read_dir(".") {
             let mut names: Vec<String> = rd.flatten().filter(|e| e.path().is_file() && e.path().extension().map(|x| x == "txt").unwrap_or(false)).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
             names.sort();
             chosen = names.into_iter().next();
