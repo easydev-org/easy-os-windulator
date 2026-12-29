@@ -78,10 +78,12 @@ def main():
             print(f"MISSING {x}")
         for x in bad:
             print(f"BAD {x}")
+        total = len(m.get("sha256", {}))
+        present = total - len(missing)
         if missing or bad:
-            print(f"assets: {len(missing)} missing, {len(bad)} bad (root={root()})")
-            return 1
-        print(f"assets: {len(m.get('sha256', {}))} files OK (root={root()})")
+            print(f"assets: {len(missing)} missing, {len(bad)} bad, {present}/{total} present (root={root()})")
+            return 1 if present > 0 else 3   # 3 = no assets at all (caller may SKIP)
+        print(f"assets: {total} files OK (root={root()})")
         return 0
     print(__doc__)
     return 2

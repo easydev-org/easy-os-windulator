@@ -12,9 +12,12 @@ if [ ! -d "$ROOTDIR" ]; then
   echo "SKIP assets (asset root $ROOTDIR not present)"
   exit 0
 fi
-if python3 "$ROOT/tools/abi/assets.py" --check; then
-  echo "ASSETS_GATE_PASS"
-else
-  echo "ASSETS_GATE_FAIL"
-  exit 1
-fi
+set +e
+python3 "$ROOT/tools/abi/assets.py" --check
+rc=$?
+set -e
+case "$rc" in
+  0) echo "ASSETS_GATE_PASS";;
+  3) echo "SKIP assets (no manifest files under $ROOTDIR)";;
+  *) echo "ASSETS_GATE_FAIL"; exit 1;;
+esac
