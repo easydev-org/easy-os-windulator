@@ -1,0 +1,56 @@
+{
+  "_comment": "External test assets used by the gate suite. Paths are relative to $WINDULATOR_ASSETS (default: $HOME/assets). sha256 pins the exact binary so a replaced asset cannot silently change gate results.",
+  "env": {
+    "CURL_EXE": "curl-8.24.0_5-win64-mingw/bin/curl.exe",
+    "TRURL_EXE": "curl-8.24.0_5-win64-mingw/bin/trurl.exe",
+    "JQ_EXE": "jq.exe",
+    "BB_EXE": "busybox64.exe",
+    "RG_EXE": "wapps/ripgrep-14.1.1-x86_64-pc-windows-msvc/rg.exe",
+    "SZ7_EXE": "x64ex/7z.exe",
+    "SZ7_LIB": "x64ex",
+    "SZFM_EXE": "x64ex/7zFM.exe",
+    "SQLITE_MSVC_EXE": "sqlite350/sqlite3.exe",
+    "SQLITE_EXE": "sqlite350/sqlite3.exe",
+    "DOTNET_APP": "dnapp/out/hello.exe",
+    "NP4_EXE": "notepad4/Notepad4.exe",
+    "PLINK_EXE": "putty/PLINK.EXE",
+    "PSCP_EXE": "putty/PSCP.EXE"
+  },
+  "l2_binaries": [
+    "curl-8.24.0_5-win64-mingw/bin/curl.exe",
+    "curl-8.24.0_5-win64-mingw/bin/trurl.exe",
+    "jq.exe",
+    "busybox64.exe",
+    "wapps/ripgrep-14.1.1-x86_64-pc-windows-msvc/rg.exe",
+    "x64ex/7z.exe",
+    "x64ex/7zFM.exe",
+    "x64ex/7z.dll",
+    "sqlite350/sqlite3.exe",
+    "notepad4/Notepad4.exe",
+    "putty/PLINK.EXE",
+    "putty/PSCP.EXE"
+  ],
+  "dotnet_binaries": [
+    "dnapp/out/coreclr.dll",
+    "dnapp/out/hostfxr.dll",
+    "dnapp/out/hostpolicy.dll"
+  ],
+  "sha256": {
+    "curl-8.24.0_5-win64-mingw/bin/curl.exe": "c1c9087045b92f0fa913a7a842f32bc260a6d4e8030e5261f28118ac6ed4f930",
+    "curl-8.24.0_5-win64-mingw/bin/trurl.exe": "cc1d33174be377b903b04de76da78ab7b8305712b70d1510585ab4cbf9cb2b99",
+    "jq.exe": "a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627",
+    "busybox64.exe": "95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0",
+    "wapps/ripgrep-14.1.1-x86_64-pc-windows-msvc/rg.exe": "f162b54de2adfc72d78adb1dbada2dedda111ae0a5e2f6e9500f4f909664c5d2",
+    "x64ex/7z.exe": "e2ca3ec168ae9c0b4115cd4fe220145ea9b2dc4b6fc79d765e91f415b34d00de",
+    "x64ex/7zFM.exe": "dc4fdcd96efe7b41e123c4cba19059162b08449627d908570b534e7d6ec7bf58",
+    "x64ex/7z.dll": "882063948d675ee41b5ae68db3e84879350ec81cf88d15b9babf2fa08e332863",
+    "sqlite350/sqlite3.exe": "24bf67a4e05e5d2c25d270cfbaf2b5caa9e95b65de8511cd87bf9d9cc7c84f0e",
+    "notepad4/Notepad4.exe": "9386f8134d0deb0e0834aaa46ec1fa681d9319147110fb62d41b5549a2f83a69",
+    "putty/PLINK.EXE": "969f36879d5716aa1a9811f43a6a6510e8f08372dbeb9695b810b9c776f39c75",
+    "putty/PSCP.EXE": "4275310c04b4dd00cc139f93b932267df7816fda8e362d4a845660129264f3a1",
+    "dnapp/out/hello.exe": "23a6ec9561813029d0b5a4eb758058ba9f3f39d52b9edef368ce5c38e6e1f9ec",
+    "dnapp/out/coreclr.dll": "f7e9ec0f5143e125b50b4d1f9b94be2314bcf35b85ff6d4faeffef3587c700ee",
+    "dnapp/out/hostfxr.dll": "ebeab9f4bbd35a009d3850752cb1373d01b848cfcbde6ae91d6dc4f95020e8d0",
+    "dnapp/out/hostpolicy.dll": "ba2db74a7c484f3a4e389f690d9f264c8746578845daa789e100b397b063b7f0"
+  }
+}

@@ -1,0 +1,32 @@
+name: gates
+
+# Runs the windulator host gate suite on Linux:
+#   * ABI gates (symbol/layout/surface/arity)
+#   * subsystem E2E suites (crt/cpp/seh/dll/gui/.../dialog/notepad4/...)
+#   * runtime auto-stub gate
+# External binaries (L2 apps, .NET, Notepad4, PuTTY, xwin SDK) are optional;
+# when absent the corresponding suites print SKIP and the gate still passes.
+# `tools/abi/assets.py --check` is the one place that fails on a missing or
+# modified asset, and only when $WINDULATOR_ASSETS exists.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  gates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cargo rustc clang lld mingw-w64 binutils make python3 zstd 7zip unzip zip
+      - name: build
+        run: cargo build --release --offline
+      - name: run gate suite
+        run: ./tests/run_all.sh

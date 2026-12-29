@@ -43,6 +43,23 @@ def main():
             "UNICODE_STRING 16 8 0",
             "SYSTEMTIME 16 0 14",
             "SYNC_SIZES 8 8 8",
+            # GUI / GDI / control structures (added P0 ABI hardening); values
+            # are the mingw-w64 x64 header layout (the Windows x64 contract).
+            "PAINTSTRUCT 72 0 8 12 28 32",
+            "LOGFONTW 92 0 16 28",
+            "TEXTMETRICW 60 0 20 28 52 56 32",
+            "BITMAP 32 4 8 18 24",
+            "ICONINFO 32 0 4 16 24",
+            "WNDCLASSEXW 80 8 24 48 56 64 72 0",
+            "MSG 48 0 8 16 24 36",
+            "CREATESTRUCTW 80 0 8 16 24 32 48 64",
+            "LVITEMW 88 0 4 8 12 16 24 32 36 40",
+            "TBBUTTON 32 0 4 8 24",
+            "REBARBANDINFOW 128 0 4 8 40 48 52",
+            "DLGTEMPLATE 18 0 8 10 14",
+            "DLGITEMTEMPLATE 18 0 8 12 16",
+            "DRAWITEMSTRUCT 64 0 8 12 32 40 56 24 16",
+            "NMLISTVIEW 64 0 24 28 32 36 40 44 56",
         }
         got = set(out.splitlines())
         missing = sorted(expected - got)

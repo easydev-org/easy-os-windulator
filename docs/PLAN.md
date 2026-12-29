@@ -820,3 +820,30 @@ WinHTTP HTTPS, COM object breadth.
 - `tests/notepad4`: opens a text file and asserts >200 dark text pixels inside
   the Scintilla rect (currently 2605; framebuffer nonblack 61.2%).
 - Full gate: 37 passed, 2 skipped (easyos), 0 failed.
+
+### P15 gate hardening (2026-12-29)
+
+- `tests/assets/manifest.json` pins every external test binary (L2 apps,
+  .NET host, Notepad4, PuTTY, 7-Zip DLL) by sha256, with the env-var mapping;
+  root is `$WINDULATOR_ASSETS` (default `$HOME/assets`).
+- `tools/abi/assets.py`: `--check` (sha256 verification), `--sh` (export
+  lines), `--l2-list`, `--dotnet-list`, `--missing`; `tests/assets/run.sh`
+  is the new `ASSETS_GATE_PASS` gate (SKIP only when the asset root is absent,
+  FAIL when a file is missing/modified).
+- `tests/run_all.sh` now sources the manifest itself (exports `CURL_EXE`,
+  `JQ_EXE`, `SZFM_EXE`, `NP4_EXE`, `PLINK_EXE`, `WINDULATOR_L2_BINARIES`,
+  `WINDULATOR_DOTNET_BINARIES`, `XWIN_SDK`, ...), so a bare
+  `./tests/run_all.sh` runs the full suite; without assets the same suites
+  print SKIP.
+- `tools/abi/symbol_gate.py` reads the manifest (no more hardcoded `/tmp`
+  paths): with assets, L2 imports 1243/1243 and .NET host imports 433/433 are
+  actually checked (they were silently 0/0 before).
+- `tools/abi/layout_gate.py` + `layout_probe.c`: 15 GUI/GDI/control structs
+  added (PAINTSTRUCT, LOGFONTW, TEXTMETRICW, BITMAP, ICONINFO, WNDCLASSEXW,
+  MSG, CREATESTRUCTW, LVITEMW, TBBUTTON, REBARBANDINFOW, DLGTEMPLATE,
+  DLGITEMTEMPLATE, DRAWITEMSTRUCT, NMLISTVIEW) — the layout of these is what
+  the P14 painting/Notepad4 fixes depended on.
+- `.github/workflows/gates.yml`: CI runs build + `tests/run_all.sh` on Linux
+  (assets optional; suites SKIP when absent).
+- README status updated to the current 38 passed / 2 skipped; stray
+  `dit2_dir/x.txt` removed (`ad79ba8`).

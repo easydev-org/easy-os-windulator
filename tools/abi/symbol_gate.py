@@ -136,18 +136,37 @@ def collect_source_imports():
     return imports, errors
 
 
+# External test assets live in tests/assets/manifest.json (pinned by sha256).
+# $WINDULATOR_ASSETS selects the root (default $HOME/assets).  If no manifest
+# asset is present the L2/.NET sections report SKIP instead of silently
+# passing with 0/0.
+MANIFEST = os.path.join(ROOT, "tests", "assets", "manifest.json")
+
+
+def _asset_root():
+    return os.environ.get("WINDULATOR_ASSETS") or os.path.join(
+        os.path.expanduser("~"), "assets")
+
+
+def _manifest_paths(key):
+    try:
+        m = json.load(open(MANIFEST))
+    except Exception:
+        return []
+    return [os.path.join(_asset_root(), p) for p in m.get(key, [])]
+
+
 def collect_dotnet_imports():
     """CoreCLR host contract: import tables of the .NET 8 runtime DLLs."""
     imports = defaultdict(set)
-    paths = [
-        "/tmp/dnapp/out/coreclr.dll",
-        "/tmp/dnapp/out/hostfxr.dll",
-        "/tmp/dnapp/out/hostpolicy.dll",
-    ]
+    paths = [p for p in os.environ.get("WINDULATOR_DOTNET_BINARIES", "").split(os.pathsep)
+             if p and os.path.isfile(p)]
+    for p in _manifest_paths("dotnet_binaries"):
+        if os.path.isfile(p) and p not in paths:
+            paths.append(p)
     for p in paths:
-        if os.path.isfile(p):
-            for dll, syms in pe_imports(p).items():
-                imports[map_dll(dll)].update(syms)
+        for dll, syms in pe_imports(p).items():
+            imports[map_dll(dll)].update(syms)
     return imports
 
 
@@ -155,13 +174,7 @@ def collect_l2_imports():
     imports = defaultdict(set)
     l2 = [p for p in os.environ.get("WINDULATOR_L2_BINARIES", "").split(os.pathsep)
           if p and os.path.isfile(p)]
-    for p in [
-        "/tmp/curl/curl-8.24.0_4-win64-mingw/bin/curl.exe",
-        "/tmp/curl/curl-8.24.0_4-win64-mingw/bin/trurl.exe",
-        "/tmp/jq.exe",
-        "/tmp/busybox64.exe",
-        "/tmp/x64ex/7z.exe",
-    ]:
+    for p in _manifest_paths("l2_binaries"):
         if os.path.isfile(p) and p not in l2:
             l2.append(p)
     for p in l2:
