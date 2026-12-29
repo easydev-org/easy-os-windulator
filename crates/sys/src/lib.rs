@@ -335,9 +335,30 @@ pub fn fs_create_dir(path: &str) -> i32 {
 pub fn fs_create_dir_all(path: &str) -> i32 {
     match std::fs::create_dir_all(path) { Ok(_) => 0, Err(e) => { set_last_errno(e.raw_os_error().unwrap_or(2)); -1 } }
 }
+/// Copy file contents (host-side implementation over the fd layer, so the
+/// portable code does not need std::fs::copy).
 pub fn fs_copy(from: &str, to: &str) -> i32 {
-    match std::fs::copy(from, to) { Ok(_) => 0, Err(e) => { set_last_errno(e.raw_os_error().unwrap_or(2)); -1 } }
+    let src = match file_open(from, OpenFlags { read: true, ..Default::default() }, 0) { Ok(f) => f, Err(e) => { set_last_errno(e); return -1; } };
+    let dst = match file_open(to, OpenFlags { write: true, create: true, truncate: true, ..Default::default() }, 0o644) { Ok(f) => f, Err(e) => { file_close(src); set_last_errno(e); return -1; } };
+    let mut buf = [0u8; 65536];
+    let mut rc = 0;
+    loop {
+        let n = file_read(src, &mut buf);
+        if n < 0 { rc = -1; break; }
+        if n == 0 { break; }
+        let mut off = 0usize;
+        while off < n as usize {
+            let w = file_write(dst, &buf[off..n as usize]);
+            if w <= 0 { rc = -1; break; }
+            off += w as usize;
+        }
+        if rc < 0 { break; }
+    }
+    file_close(src); file_close(dst);
+    rc
 }
+
+pub fn fs_copy_old(_from: &str, _to: &str) -> i32 { 0 }
 pub fn fs_canonicalize(path: &str) -> Option<String> { std::fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned()) }
 pub fn fs_read_link(path: &str) -> Option<String> { std::fs::read_link(path).ok().map(|p| p.to_string_lossy().into_owned()) }
 /// List directory entries: (name, is_dir, size).
@@ -653,10 +674,17 @@ impl std::io::Seek for HostFile {
 
 /// File metadata (pure host stat): permissions bits, type, size, mtime.
 #[derive(Clone, Copy, Debug)]
-pub struct Meta { pub len: u64, pub is_dir: bool, pub readonly: bool, pub mode: u32, pub mtime: i64, pub atime: i64, pub ctime: i64 }
+pub struct Meta { pub len: u64, pub is_dir: bool, pub readonly: bool, pub mode: u32, pub mtime: i64, pub atime: i64, pub ctime: i64, pub dev: u64, pub ino: u64, pub nlink: u32, pub uid: u32, pub gid: u32, pub rdev: u64 }
 impl Meta {
     pub fn is_file(&self) -> bool { !self.is_dir }
     pub fn is_symlink(&self) -> bool { (self.mode & 0o170000) == 0o120000 }
+    pub fn dev(&self) -> u64 { self.dev }
+    pub fn ino(&self) -> u64 { self.ino }
+    pub fn nlink(&self) -> u64 { self.nlink as u64 }
+    pub fn uid(&self) -> u32 { self.uid }
+    pub fn gid(&self) -> u32 { self.gid }
+    pub fn rdev(&self) -> u64 { self.rdev }
+    pub fn size(&self) -> u64 { self.len }
     pub fn is_dir(&self) -> bool { self.is_dir }
     pub fn len(&self) -> u64 { self.len }
     pub fn permissions(&self) -> Perm { Perm { mode: self.mode } }
@@ -676,7 +704,9 @@ fn stat_meta(st: &[u8; 144]) -> Meta {
     let mode = u32_at(24);
     let len = i64_at(48).max(0) as u64;
     let is_dir = (mode & 0o170000) == 0o040000;
-    Meta { len, is_dir, readonly: mode & 0o200 == 0, mode, mtime: i64_at(88), atime: i64_at(72), ctime: i64_at(80) }
+    let u64_at = |o: usize| u64::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3], st[o+4], st[o+5], st[o+6], st[o+7]]);
+    Meta { len, is_dir, readonly: mode & 0o200 == 0, mode, mtime: i64_at(88), atime: i64_at(72), ctime: i64_at(80),
+           dev: u64_at(0), ino: u64_at(8), nlink: u64_at(16) as u32, uid: u32_at(28), gid: u32_at(32), rdev: u64_at(40) }
 }
 /// stat(2) via open+fstat; follows symlinks.
 pub fn stat(path: &str) -> Option<Meta> {
@@ -708,4 +738,32 @@ pub fn set_mode(path: &str, mode: u32) -> i32 {
     let mut c = path.as_bytes().to_vec(); c.push(0);
     let r = unsafe { syscall6(90 /* chmod */, c.as_ptr() as u64, mode as u64, 0, 0, 0, 0) };
     if r < 0 { set_last_errno(neg(r) as i32); -1 } else { 0 }
+}
+
+// ---- fs conveniences built on the fd layer --------------------------------
+
+pub fn fs_read_to_string(path: &str) -> Result<String, i32> {
+    let fd = file_open(path, OpenFlags { read: true, ..Default::default() }, 0)?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file_read(fd, &mut buf);
+        if n < 0 { let e = take_last_errno(); file_close(fd); return Err(e.max(1)); }
+        if n == 0 { break; }
+        out.extend_from_slice(&buf[..n as usize]);
+        if out.len() > 64 * 1024 * 1024 { break; }
+    }
+    file_close(fd);
+    String::from_utf8(out).map_err(|_| 22)
+}
+pub fn fs_write(path: &str, data: &[u8]) -> Result<(), i32> {
+    let fd = file_open(path, OpenFlags { write: true, create: true, truncate: true, ..Default::default() }, 0o644)?;
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = file_write(fd, &data[off..]);
+        if n <= 0 { let e = take_last_errno(); file_close(fd); return Err(e.max(1)); }
+        off += n as usize;
+    }
+    file_close(fd);
+    Ok(())
 }
