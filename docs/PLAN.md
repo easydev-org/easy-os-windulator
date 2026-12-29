@@ -965,3 +965,16 @@ WinHTTP HTTPS, COM object breadth.
 - gotcha fixed: `HostFile::read` must use `read(2)`; `pread(fd, buf, -1)` is
   EINVAL and broke .NET runtimeconfig.json reads.
 - verified: crt/cpp/ucrt/dotnet/stress/l2/gui/notepad4 PASS.
+
+### P24 regressions fixed after P21/P23 (2026-12-29)
+
+- `CreateFileW` CREATE_NEW (disp=1) must set `create=true` + `exclusive=true`
+  (O_EXCL without O_CREAT gave ENOENT; 7-Zip failed with "cannot open
+  demo.zip" and 7zFM's archive view stayed empty).
+- `fopen("a")` must set `write=true` (append implies writable; C++ ofstream
+  append test).
+- `fstat64` reports S_IFDIR from `StatInfo.mode`.
+- While diagnosing, a stash round-trip reverted the in-progress P23 changes
+  and the working tree was restored from the committed state before P24.
+- verified: cpp_msvc / dotnet / gui_app / notepad4 + crt/cpp/ucrt/seh/
+  exceptions/stress/l2 all PASS.
