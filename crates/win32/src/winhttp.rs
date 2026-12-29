@@ -9,10 +9,10 @@
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use windulator_sys::net::TcpStream;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::time::Duration;
+use windulator_sys::time::Duration;
 
 struct Session { agent: String }
 struct Connect { host: String, port: u16 }

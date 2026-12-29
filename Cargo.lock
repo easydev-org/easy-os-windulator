@@ -13,6 +13,7 @@ dependencies = [
  "windulator-loader",
  "windulator-msvcrt",
  "windulator-peapi",
+ "windulator-sys",
  "windulator-win32",
 ]
 
@@ -23,6 +24,9 @@ version = "0.1.0"
 [[package]]
 name = "windulator-msvcrt"
 version = "0.1.0"
+dependencies = [
+ "windulator-sys",
+]
 
 [[package]]
 name = "windulator-peapi"

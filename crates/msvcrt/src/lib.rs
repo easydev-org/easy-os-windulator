@@ -192,7 +192,7 @@ extern "win64" fn crt_free(p: *mut u8) {
             let tail = core::ptr::read_unaligned(p.add(sz) as *const u64);
             if magic != MALL_MAGIC || tail != MALL_MAGIC {
                 eprintln!("[mcheck] HEAP CORRUPTION at free({p:p}): magic={magic:#x} sz={sz} tail={tail:#x}");
-                std::process::abort();
+                windulator_sys::process::abort();
             }
         }
         free(h as *mut u8);
@@ -351,17 +351,17 @@ fn flush_fd(fd: i32) {
 struct FileObj { fd: i32, eof: bool, err: bool, closed: bool, magic: u32, pushback: i32 }
 static mut FILES: Vec<u32> = Vec::new();
 
-fn from_raw_fd_dup(fd: i32) -> std::fs::File {
+fn from_raw_fd_dup(fd: i32) -> windulator_sys::fs::File {
     use std::os::unix::io::FromRawFd;
     extern "C" { fn dup(fd: i32) -> i32; }
     let d = unsafe { dup(fd) };
-    unsafe { std::fs::File::from_raw_fd(d) }
+    unsafe { windulator_sys::fs::File::from_raw_fd(d) }
 }
 
 extern "win64" fn crt_fopen(path: *const u8, mode: *const u8) -> *mut c_void {
     let p = win_path(&unsafe { read_cstr(path) });
     let m = unsafe { read_cstr(mode) };
-    let mut opts = std::fs::OpenOptions::new();
+    let mut opts = windulator_sys::fs::OpenOptions::new();
     let rw = m.contains('+');
     if m.starts_with('r') { opts.read(true); if rw { opts.write(true); } }
     else if m.starts_with('w') { opts.write(true).create(true).truncate(true); if rw { opts.read(true); } }
@@ -392,7 +392,7 @@ extern "win64" fn crt_fclose(f: *mut c_void) -> i32 {
         let fo = f as *mut FileObj;
         if !(*fo).closed {
             use std::os::unix::io::FromRawFd;
-            drop(std::fs::File::from_raw_fd((*fo).fd));
+            drop(windulator_sys::fs::File::from_raw_fd((*fo).fd));
             (*fo).closed = true;
         }
     }
@@ -518,14 +518,14 @@ extern "win64" fn crt_fileno(f: *mut c_void) -> i32 {
 }
 extern "win64" fn crt_ferror(f: *mut c_void) -> i32 { if stdio_fd(f).is_some() { 0 } else { unsafe { if (*(f as *mut FileObj)).err { 1 } else { 0 } } } }
 extern "win64" fn crt_feof(f: *mut c_void) -> i32 { if stdio_fd(f).is_some() { 0 } else { unsafe { if (*(f as *mut FileObj)).eof { 1 } else { 0 } } } }
-extern "win64" fn crt_remove(p: *const u8) -> i32 { match std::fs::remove_file(unsafe { read_cstr(p) }) { Ok(_) => 0, Err(_) => -1 } }
+extern "win64" fn crt_remove(p: *const u8) -> i32 { match windulator_sys::fs::remove_file(unsafe { read_cstr(p) }) { Ok(_) => 0, Err(_) => -1 } }
 extern "win64" fn crt_wremove(p: *const u16) -> i32 {
     let path = wstr_to_string(p);
-    match std::fs::remove_file(win_path(&path)) { Ok(_) => 0, Err(_) => -1 }
+    match windulator_sys::fs::remove_file(win_path(&path)) { Ok(_) => 0, Err(_) => -1 }
 }
 extern "win64" fn crt_wrename(a: *const u16, b: *const u16) -> i32 {
     let (x, y) = (win_path(&wstr_to_string(a)), win_path(&wstr_to_string(b)));
-    match std::fs::rename(x, y) { Ok(_) => 0, Err(_) => -1 }
+    match windulator_sys::fs::rename(x, y) { Ok(_) => 0, Err(_) => -1 }
 }
 
 extern "win64" fn crt_exit(code: i32) -> ! {
@@ -993,7 +993,7 @@ extern "win64" fn crt_chsize_s(fd: i32, size: i64) -> i32 {
 extern "win64" fn crt_sopen_s(pfd: *mut i32, path: *const u8, oflag: i32, _shflag: i32, _pmode: i32) -> i32 {
     let p = win_path(&unsafe { read_cstr(path) });
     let (rd, wr, cr) = (oflag & 0x8000 != 0, oflag & 0x0001 != 0 || oflag & 0x0002 != 0, oflag & 0x0100 != 0);
-    let mut o = std::fs::OpenOptions::new();
+    let mut o = windulator_sys::fs::OpenOptions::new();
     o.read(oflag & 0x8000 != 0 || oflag & 0x0002 != 0 || rd);
     if wr { o.write(true); }
     if cr { o.create(true); }
@@ -1341,7 +1341,7 @@ extern "win64" fn crt_wcstombs_s(pnum: *mut usize, mbstr: *mut u8, mbmax: usize,
 pub struct Tm { pub tm_sec: i32, pub tm_min: i32, pub tm_hour: i32, pub tm_mday: i32, pub tm_mon: i32, pub tm_year: i32, pub tm_wday: i32, pub tm_yday: i32, pub tm_isdst: i32 }
 #[no_mangle]
 extern "win64" fn crt_time64(out: *mut i64) -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     if !out.is_null() { unsafe { *out = t; } }
     t
@@ -1427,7 +1427,7 @@ pub struct Stat64 {
 extern "win64" fn crt_stat64(path: *const u8, st: *mut Stat64) -> i32 {
     if st.is_null() { return 22; }
     let p = win_path(&unsafe { read_cstr(path) });
-    match std::fs::metadata(&p) {
+    match windulator_sys::fs::metadata(&p) {
         Ok(m) => {
             use std::os::unix::fs::MetadataExt;
             unsafe {
@@ -1448,7 +1448,7 @@ extern "win64" fn crt_stat64(path: *const u8, st: *mut Stat64) -> i32 {
 extern "win64" fn crt_fstat64(fd: i32, st: *mut Stat64) -> i32 {
     if st.is_null() { return 22; }
     use std::os::unix::io::FromRawFd;
-    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    let f = unsafe { windulator_sys::fs::File::from_raw_fd(fd) };
     let r = match f.metadata() {
         Ok(m) => {
             use std::os::unix::fs::MetadataExt;
@@ -1472,7 +1472,7 @@ extern "win64" fn crt_fstat64(fd: i32, st: *mut Stat64) -> i32 {
 extern "win64" fn crt_fullpath(buf: *mut u8, path: *const u8, _max: usize) -> *mut u8 {
     if buf.is_null() { return core::ptr::null_mut(); }
     let p = win_path(&unsafe { read_cstr(path) });
-    let abs = match std::fs::canonicalize(&p) {
+    let abs = match windulator_sys::fs::canonicalize(&p) {
         Ok(c) => c.to_string_lossy().into_owned(),
         Err(_) => if p.starts_with('/') { p } else { format!("{}/{}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| ".".into()), p) },
     };
@@ -1484,9 +1484,9 @@ extern "win64" fn crt_fullpath(buf: *mut u8, path: *const u8, _max: usize) -> *m
     buf
 }
 #[no_mangle]
-extern "win64" fn crt_mkdir(path: *const u8) -> i32 { match std::fs::create_dir(unsafe { read_cstr(path) }) { Ok(_) => 0, Err(_) => -1 } }
+extern "win64" fn crt_mkdir(path: *const u8) -> i32 { match windulator_sys::fs::create_dir(unsafe { read_cstr(path) }) { Ok(_) => 0, Err(_) => -1 } }
 #[no_mangle]
-extern "win64" fn crt_unlink(path: *const u8) -> i32 { match std::fs::remove_file(unsafe { read_cstr(path) }) { Ok(_) => 0, Err(_) => -1 } }
+extern "win64" fn crt_unlink(path: *const u8) -> i32 { match windulator_sys::fs::remove_file(unsafe { read_cstr(path) }) { Ok(_) => 0, Err(_) => -1 } }
 
 // _findfirst64i32 / _findnext64i32
 #[repr(C)]
@@ -1503,7 +1503,7 @@ fn find_iters() -> &'static std::sync::Mutex<Vec<Option<FindIter>>> {
     FIND_ITERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 fn find_data_for(p: &std::path::Path, name: &str) -> FindData64 {
-    let m = std::fs::metadata(p).ok();
+    let m = windulator_sys::fs::metadata(p).ok();
     let (size, attr) = match m {
         Some(m) => (m.len() as i64, if m.is_dir() { 0x10 } else { 0x20 }),
         None => (0, 0x20),
@@ -1519,7 +1519,7 @@ extern "win64" fn crt_findfirst64i32(spec: *const u8, out: *mut FindData64) -> i
     let spec = win_path(&unsafe { read_cstr(spec) });
     let (dir, pat) = match spec.rfind('/') { Some(i) => (&spec[..i.max(1)], &spec[i + 1..]), None => (".", spec.as_str()) };
     let mut entries = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
+    if let Ok(rd) = windulator_sys::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !glob_match(pat, &name) { continue; }
@@ -1642,7 +1642,7 @@ pub extern "win64" fn crt_modf(x: f64, i: *mut f64) -> f64 { unsafe { modf(x, i)
 #[no_mangle] pub extern "win64" fn crt_rand_s(out: *mut u32) -> i32 {
     if out.is_null() { return 22; }
     let mut b = [0u8; 4];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
         use std::io::Read;
         let _ = f.read_exact(&mut b);
     }
@@ -1668,13 +1668,13 @@ pub extern "win64" fn crt_mbsrtowcs(dst: *mut u16, src: *mut *const u8, len: usi
 pub extern "win64" fn crt_assert(expr: *const u8, file: *const u8, line: u32) -> () {
     let e = unsafe { read_cstr(expr) }; let f = unsafe { read_cstr(file) };
     eprintln!("Assertion failed: {e}, file {f}, line {line}");
-    std::process::abort();
+    windulator_sys::process::abort();
 }
 #[no_mangle]
 pub extern "win64" fn crt_wassert(expr: *const u16, file: *const u16, line: u32) -> () {
     eprintln!("Assertion failed, line {line}");
     let _ = (expr, file);
-    std::process::abort();
+    windulator_sys::process::abort();
 }
 #[no_mangle]
 pub extern "win64" fn crt_perror(s: *const u8) -> () {
@@ -1685,11 +1685,11 @@ pub extern "win64" fn crt_configure_wide_argv(_mode: i32) -> i32 { ensure_args()
 #[no_mangle]
 pub extern "win64" fn crt_initialize_wide_environment() -> i32 { ensure_args(); 0 }
 #[no_mangle]
-pub extern "win64" fn crt_getpid() -> i32 { std::process::id() as i32 }
+pub extern "win64" fn crt_getpid() -> i32 { windulator_sys::process::id() as i32 }
 #[no_mangle]
 pub extern "win64" fn crt_intrinsic_setjmp(_buf: *mut c_void) -> i32 { 0 }
 #[no_mangle]
-pub extern "win64" fn crt_longjmp(_buf: *mut c_void, _val: i32) -> ! { std::process::abort() }
+pub extern "win64" fn crt_longjmp(_buf: *mut c_void, _val: i32) -> ! { windulator_sys::process::abort() }
 #[no_mangle]
 pub extern "win64" fn crt_lc_codepage2() -> i32 { 65001 }
 #[no_mangle]
@@ -1734,7 +1734,7 @@ pub extern "win64" fn crt_mkgmtime64(tm: *const Tm) -> i64 { crt_mktime64(tm) }
 pub extern "win64" fn crt_open(path: *const u8, flags: i32, _mode: i32) -> i32 {
     // _open: O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x100, O_TRUNC=0x200, O_APPEND=0x400, O_BINARY=0x8000
     let p = win_path(&unsafe { read_cstr(path) });
-    let mut o = std::fs::OpenOptions::new();
+    let mut o = windulator_sys::fs::OpenOptions::new();
     let acc = flags & 3;
     o.read(acc == 0 || acc == 2).write(acc == 1 || acc == 2);
     if flags & 0x100 != 0 { o.create(true); }
@@ -2073,7 +2073,7 @@ static RAND_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 }
 #[no_mangle] pub extern "win64" fn crt_rename(a: *const u8, b: *const u8) -> i32 {
     let (x, y) = unsafe { (win_path(&read_cstr(a)), win_path(&read_cstr(b))) };
-    match std::fs::rename(x, y) { Ok(_) => 0, Err(_) => -1 }
+    match windulator_sys::fs::rename(x, y) { Ok(_) => 0, Err(_) => -1 }
 }
 
 
@@ -2519,7 +2519,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 }
 #[no_mangle] pub extern "win64" fn crt_access(path: *const u8, mode: i32) -> i32 {
     let p = win_path(&unsafe { read_cstr(path) });
-    match std::fs::metadata(&p) {
+    match windulator_sys::fs::metadata(&p) {
         Ok(m) => {
             if mode & 2 != 0 && m.permissions().readonly() { set_errno(13); return -1; }
             0
@@ -2534,7 +2534,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 }
 #[no_mangle] pub extern "win64" fn crt_chmod(path: *const u8, mode: i32) -> i32 {
     let p = win_path(&unsafe { read_cstr(path) });
-    match std::fs::metadata(&p) {
+    match windulator_sys::fs::metadata(&p) {
         Ok(m) => {
             let mut perm = m.permissions();
             #[cfg(unix)]
@@ -2548,7 +2548,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 #[no_mangle] pub extern "win64" fn crt_wfullpath(buf: *mut u16, path: *const u16, max: usize) -> *mut u16 {
     let s = wstr_to_string(path);
     let p = win_path(&s);
-    let abs = match std::fs::canonicalize(&p) {
+    let abs = match windulator_sys::fs::canonicalize(&p) {
         Ok(c) => c.to_string_lossy().into_owned(),
         Err(_) => if p.starts_with('/') { p } else { format!("{}/{}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| ".".into()), p) },
     };
@@ -2698,7 +2698,7 @@ pub struct Stat64i32 {
 }
 #[no_mangle] pub extern "win64" fn crt_wrmdir(p: *const u16) -> i32 {
     let s = wstr_to_string(p);
-    match std::fs::remove_dir(win_path(&s)) { Ok(_) => 0, Err(_) => -1 }
+    match windulator_sys::fs::remove_dir(win_path(&s)) { Ok(_) => 0, Err(_) => -1 }
 }
 // _Getdays/_Getmonths names arrays (English short/long forms; 7 days + null terminator).
 static DAYS: &[&str] = &["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday",""];
@@ -2765,8 +2765,8 @@ static MONTHS: &[&str] = &["January","February","March","April","May","June","Ju
 #[no_mangle] pub extern "win64" fn crt_query_new_handler() -> usize { 0 }
 #[no_mangle] pub extern "win64" fn crt_callnewh(_size: usize) -> i32 { 0 }
 #[no_mangle] pub extern "win64" fn crt_invalid_parameter_noinfo() {}
-#[no_mangle] pub extern "win64" fn crt_invalid_parameter_noinfo_noreturn() -> ! { std::process::abort() }
-#[no_mangle] pub extern "win64" fn crt_invoke_watson(_expr: *const u16, _func: *const u16, _file: *const u16, _line: u32, _reserved: usize) -> ! { std::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_invalid_parameter_noinfo_noreturn() -> ! { windulator_sys::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_invoke_watson(_expr: *const u16, _func: *const u16, _file: *const u16, _line: u32, _reserved: usize) -> ! { windulator_sys::process::abort() }
 #[no_mangle] pub extern "win64" fn crt_crt_set_report_mode(_t: i32, _m: i32) -> i32 { 0 }
 #[no_mangle] pub extern "win64" fn crt_crt_dbg_report(_t: i32, _rt: i32, _msg: *const u8) -> i32 { 0 }
 #[no_mangle] pub extern "win64" fn crt_set_error_mode(_m: i32) -> i32 { 0 }
@@ -2805,12 +2805,12 @@ static mut WPGM_PTR: *mut u16 = core::ptr::null_mut();
 }
 #[no_mangle] pub extern "win64" fn crt_adjust_pointer(obj: *mut c_void, _tb: *const c_void, _disp: i32, _vtordisp: i32, _vbase: *const c_void) -> *mut c_void { obj }
 #[no_mangle] pub extern "win64" fn crt_rt_dynamic_cast(_obj: *mut c_void, _src: *const c_void, _dst: *const c_void, _src_hash: u32, _dst_hash: u32, _src_type: *const c_void, _dst_type: *const c_void) -> *mut c_void { core::ptr::null_mut() }
-#[no_mangle] pub extern "win64" fn crt_std_terminate() -> ! { std::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_std_terminate() -> ! { windulator_sys::process::abort() }
 #[no_mangle] pub extern "win64" fn crt_current_exception() -> *mut c_void { core::ptr::null_mut() }
 #[no_mangle] pub extern "win64" fn crt_current_exception_context() -> *mut c_void { core::ptr::null_mut() }
 #[no_mangle] pub extern "win64" fn crt_uncaught_exceptions() -> i32 { 0 }
-#[no_mangle] pub extern "win64" fn crt_Xlength_error(_msg: *const u8) -> ! { std::process::abort() }
-#[no_mangle] pub extern "win64" fn crt_Xout_of_range(_msg: *const u8) -> ! { std::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_Xlength_error(_msg: *const u8) -> ! { windulator_sys::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_Xout_of_range(_msg: *const u8) -> ! { windulator_sys::process::abort() }
 
 // ---- stdio _s variants + wide printf --------------------------------------
 #[no_mangle] pub extern "win64" fn crt_fopen_s(out: *mut *mut c_void, name: *const u8, mode: *const u8) -> i32 {
@@ -2977,7 +2977,7 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
     // Replace trailing "XXXXXX" with a pseudo-random alphanumeric suffix.
     let bytes = t.as_bytes();
     let mut out = t.clone();
-    let mut state = (std::process::id() as u64).wrapping_mul(6364136223846793005).wrapping_add(crate::crt_time64(core::ptr::null_mut()) as u64);
+    let mut state = (windulator_sys::process::id() as u64).wrapping_mul(6364136223846793005).wrapping_add(crate::crt_time64(core::ptr::null_mut()) as u64);
     let chars = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let start = out.len().saturating_sub(6);
     let mut o = out.into_bytes();
@@ -2999,7 +2999,7 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
 }
 #[no_mangle] pub extern "win64" fn crt_rmdir(path: *const u8) -> i32 {
     let p = win_path(&unsafe { read_cstr(path) });
-    match std::fs::remove_dir(&p) { Ok(_) => 0, Err(_) => { set_errno(2); -1 } }
+    match windulator_sys::fs::remove_dir(&p) { Ok(_) => 0, Err(_) => { set_errno(2); -1 } }
 }
 #[no_mangle] pub extern "win64" fn crt_setjmp(buf: *mut u64) -> i32 {
     if buf.is_null() { return 0; }
@@ -3036,7 +3036,7 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
         }
     }
     let rt = std::env::var("WINDULATOR_RT").unwrap_or_else(|_| "windulator-rt".into());
-    let mut cmd = std::process::Command::new(&rt);
+    let mut cmd = windulator_sys::process::Command::new(&rt);
     cmd.arg(&host);
     for a in args.iter().skip(1) { cmd.arg(a); }
     match cmd.spawn() {
@@ -3059,7 +3059,7 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
 }
 #[no_mangle] pub extern "win64" fn crt_clock() -> i64 {
     // CLOCKS_PER_SEC = 1000 on Windows.
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     static mut START: i64 = 0;
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     unsafe { if START == 0 { START = ms; } ms - START }
@@ -3176,7 +3176,7 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
 
 // ---- L2 extras: _acmdln / _purecall ---------------------------------------
 #[no_mangle] pub static mut _acmdln: *mut i8 = core::ptr::null_mut();
-#[no_mangle] pub extern "win64" fn crt_purecall() -> ! { std::process::abort() }
+#[no_mangle] pub extern "win64" fn crt_purecall() -> ! { windulator_sys::process::abort() }
 pub fn sync_acmdln() {
     unsafe {
         if _acmdln.is_null() {
@@ -4057,7 +4057,7 @@ fn win_vsnprintf_ptr() -> usize { win_vsnprintf as usize }
 #[no_mangle] pub extern "C" fn __windulator_crt_abort_msg(p: *const u8) -> ! {
     let s = unsafe { read_cstr(p) };
     eprintln!("[msvcp] {s}");
-    std::process::abort()
+    windulator_sys::process::abort()
 }
 #[no_mangle] pub extern "C" fn __windulator_crt_set_errno(e: i32) { set_errno(e); }
 

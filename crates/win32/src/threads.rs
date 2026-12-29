@@ -13,32 +13,13 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::seh::{Context, CONTEXT_FULL};
 
-extern "C" {
-    fn syscall(n: i64, ...) -> i64;
-    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
-    fn _Unwind_Backtrace(trace: extern "C" fn(*mut c_void, *mut c_void) -> i32, arg: *mut c_void) -> i32;
-    fn _Unwind_GetIP(ctx: *mut c_void) -> usize;
-    fn _Unwind_GetCFA(ctx: *mut c_void) -> usize;
-    fn _Unwind_GetGR(ctx: *mut c_void, index: i32) -> usize;
-}
-
-#[repr(C)]
-struct SigAction {
-    handler: usize,
-    mask: [u64; 16],
-    flags: i32,
-    _pad: i32,
-    restorer: usize,
-}
-
+// Host signal/futex/unwinder primitives come from `windulator_sys` (the
+// single OS boundary).  On a microkernel backend these are replaced by TCB
+// suspend/resume + register reads.
+use windulator_sys as sys;
 const SIGUSR1: i32 = 10;
-const SA_SIGINFO: i32 = 4;
-const SA_RESTART: i32 = 0x1000_0000;
-const SYS_GETPID: i64 = 39;
-const SYS_TGKILL: i64 = 234;
-const SYS_FUTEX: i64 = 202;
-const FUTEX_WAIT: i64 = 0;
-const FUTEX_WAKE: i64 = 1;
+const FUTEX_WAIT: i64 = sys::FUTEX_WAIT as i64;
+const FUTEX_WAKE: i64 = sys::FUTEX_WAKE as i64;
 
 /// Per-thread suspension/context state shared between the kernel32 thread
 /// table and the signal handler.
@@ -192,23 +173,23 @@ unsafe fn read_frame_regs(ctx: *mut c_void, ip: u64, rsp: u64) -> GuestFrame {
     GuestFrame {
         rip: ip,
         rsp,
-        rbp: _Unwind_GetGR(ctx, 6) as u64,
-        rbx: _Unwind_GetGR(ctx, 3) as u64,
-        rsi: _Unwind_GetGR(ctx, 4) as u64,
-        rdi: _Unwind_GetGR(ctx, 5) as u64,
-        r12: _Unwind_GetGR(ctx, 12) as u64,
-        r13: _Unwind_GetGR(ctx, 13) as u64,
-        r14: _Unwind_GetGR(ctx, 14) as u64,
-        r15: _Unwind_GetGR(ctx, 15) as u64,
+        rbp: sys::unwind_gr(ctx, 6) as u64,
+        rbx: sys::unwind_gr(ctx, 3) as u64,
+        rsi: sys::unwind_gr(ctx, 4) as u64,
+        rdi: sys::unwind_gr(ctx, 5) as u64,
+        r12: sys::unwind_gr(ctx, 12) as u64,
+        r13: sys::unwind_gr(ctx, 13) as u64,
+        r14: sys::unwind_gr(ctx, 14) as u64,
+        r15: sys::unwind_gr(ctx, 15) as u64,
     }
 }
 extern "C" fn find_guest_frame(ctx: *mut c_void, arg: *mut c_void) -> i32 {
     unsafe {
-        let ip = _Unwind_GetIP(ctx) as u64;
+        let ip = sys::unwind_ip(ctx) as u64;
         let st = &mut *(arg as *mut WalkState);
-        let cfa = _Unwind_GetCFA(ctx) as u64;
+        let cfa = sys::unwind_cfa(ctx) as u64;
         if ip != 0 && crate::seh::is_pe_code_async(ip) {
-            st.guest = read_frame_regs(ctx, ip, _Unwind_GetGR(ctx, 7) as u64);
+            st.guest = read_frame_regs(ctx, ip, sys::unwind_gr(ctx, 7) as u64);
             return URC_NORMAL_STOP;
         }
         // Boundary frame: this host (Rust/Win64-ABI) frame returns into PE
@@ -242,7 +223,7 @@ fn discover_guest_frame() -> GuestFrame {
         have_last: false,
     };
     unsafe {
-        _Unwind_Backtrace(find_guest_frame, &mut st as *mut WalkState as *mut c_void);
+        sys::unwind_backtrace(find_guest_frame, &mut st as *mut WalkState as *mut c_void);
     }
     let mut gf = st.guest;
     if gf.rip == 0 && st.have_last && st.last.rsp >= 8 {
@@ -346,7 +327,7 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
     let my = ctl.req.load(Ordering::SeqCst);
     ctl.ack.store(my, Ordering::SeqCst);
     unsafe {
-        syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAKE, i32::MAX as i64, core::ptr::null::<u32>(), 0u32);
+        sys::futex(&ctl.ack, sys::FUTEX_WAKE, u32::MAX, 0);
     }
     // Park until resumed, or until a NEW suspend request supersedes this one
     // (resume() then suspend() while we are still in the handler).  If a new
@@ -357,7 +338,7 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
         if cur != my || ctl.req.load(Ordering::SeqCst) != my { break; }
         if ctl.suspend_count.load(Ordering::SeqCst) == 0 { break; }
         unsafe {
-            syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAIT, cur, 0u64, core::ptr::null::<u32>(), 0u32);
+            sys::futex(&ctl.ack, sys::FUTEX_WAIT, cur, 0);
         }
     }
     ctl.ucontext.store(0, Ordering::SeqCst);
@@ -405,14 +386,7 @@ pub fn set_ctx(ctl: &ThreadCtl, inp: *const c_void) -> bool {
 pub fn install() {
     static ONCE: AtomicBool = AtomicBool::new(false);
     if ONCE.swap(true, Ordering::SeqCst) { return; }
-    let act = SigAction {
-        handler: suspend_handler as usize,
-        mask: [0; 16],
-        flags: SA_SIGINFO | SA_RESTART,
-        _pad: 0,
-        restorer: 0,
-    };
-    unsafe { sigaction(SIGUSR1, &act, core::ptr::null_mut()); }
+    sys::signal_install(SIGUSR1, suspend_handler);
 }
 
 /// Capture the target thread's register state without suspending it (the
@@ -430,8 +404,7 @@ pub fn capture_now(ctl: &ThreadCtl) -> bool {
     let tid = ctl.tid.load(Ordering::SeqCst);
     if tid == 0 { return false; }
     unsafe {
-        let pid = syscall(SYS_GETPID);
-        syscall(SYS_TGKILL, pid, tid as i64, SIGUSR1 as i64);
+        sys::thread_kill(tid, SIGUSR1);
     }
     let start = std::time::Instant::now();
     while ctl.ack.load(Ordering::SeqCst) != my {
@@ -439,7 +412,7 @@ pub fn capture_now(ctl: &ThreadCtl) -> bool {
         let cur = ctl.ack.load(Ordering::SeqCst);
         if cur == my { break; }
         unsafe {
-            syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAIT, cur, 200_000u64, core::ptr::null::<u32>(), 0u32);
+            sys::futex(&ctl.ack, sys::FUTEX_WAIT, cur, 200_000);
         }
     }
     ctl.has_ctx.load(Ordering::SeqCst)
@@ -460,14 +433,13 @@ pub fn suspend(ctl: &ThreadCtl) -> u32 {
         let tid = ctl.tid.load(Ordering::SeqCst);
         if tid != 0 {
             unsafe {
-                let pid = syscall(SYS_GETPID);
-                syscall(SYS_TGKILL, pid, tid as i64, SIGUSR1 as i64);
+                sys::thread_kill(tid, SIGUSR1);
             }
         }
         // Also wake a handler left parked by a previous request (it will see
         // req != my and return, letting the queued SIGUSR1 run).
         unsafe {
-            syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAKE, i32::MAX as i64, core::ptr::null::<u32>(), 0u32);
+            sys::futex(&ctl.ack, sys::FUTEX_WAKE, u32::MAX, 0);
         }
         let start = std::time::Instant::now();
         while ctl.ack.load(Ordering::SeqCst) != my {
@@ -475,7 +447,7 @@ pub fn suspend(ctl: &ThreadCtl) -> u32 {
             let cur = ctl.ack.load(Ordering::SeqCst);
             if cur == my { break; }
             unsafe {
-                syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAIT, cur, 1_000_000u64, core::ptr::null::<u32>(), 0u32);
+                sys::futex(&ctl.ack, sys::FUTEX_WAIT, cur, 1_000_000);
             }
         }
         // Ensure has_ctx is visible after ack (handler stores ack after ctx).
@@ -494,7 +466,7 @@ pub fn resume(ctl: &ThreadCtl) -> u32 {
         // suspend() compares ack == req, and the next request bumps req.
         let cur = ctl.ack.load(Ordering::SeqCst);
         unsafe {
-            syscall(SYS_FUTEX, &ctl.ack as *const _ as *const u32, FUTEX_WAKE, i32::MAX as i64, core::ptr::null::<u32>(), 0u32);
+            sys::futex(&ctl.ack, sys::FUTEX_WAKE, u32::MAX, 0);
         }
         let _ = cur;
     }

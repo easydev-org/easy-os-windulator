@@ -261,3 +261,181 @@ pub fn exit_now(code: i32) -> ! {
 
 /// Opaque handle to a host memory mapping (used by the loader's `Host`).
 pub type HostFn = *mut c_void;
+
+// ---- additional DS/process primitives used by kernel32/msvcrt -------------
+
+/// truncate(2) to `len` bytes.
+pub fn file_truncate(fd: i32, len: i64) -> i32 {
+    let r = unsafe { syscall6(77 /* ftruncate */, fd as u64, len as u64, 0, 0, 0, 0) };
+    if r < 0 { set_last_errno(neg(r) as i32); -1 } else { 0 }
+}
+
+/// fsync(2).
+pub fn file_sync(fd: i32) -> i32 {
+    let r = unsafe { syscall6(74 /* fsync */, fd as u64, 0, 0, 0, 0, 0) };
+    if r < 0 { set_last_errno(neg(r) as i32); -1 } else { 0 }
+}
+
+/// posix_fadvise(2) style hint used by FlushFileBuffers / Folder enumeration;
+/// no-op on the Linux path.
+pub fn file_advise(_fd: i32, _offset: i64, _len: i64, _advice: i32) -> i32 { 0 }
+
+/// Thread id (gettid) and per-thread CPU hint (sched_getcpu).
+pub fn thread_id() -> u32 {
+    let r = unsafe { syscall6(186 /* gettid */, 0, 0, 0, 0, 0, 0) };
+    r as u32
+}
+pub fn cpu_index() -> i32 {
+    let r = unsafe { syscall6(309 /* getcpu */, 0, 0, 0, 0, 0, 0) };
+    r as i32
+}
+
+/// Spawn a host process running `exe` with `args` and redirected stdio fds
+/// (None = inherit).  Returns the child pid.
+pub fn process_spawn(exe: &str, args: &[String], stdin: Option<i32>, stdout: Option<i32>, stderr: Option<i32>, cwd: Option<&str>, env: &[(String, String)]) -> Result<u32, i32> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    for a in args { cmd.arg(a); }
+    if let Some(d) = cwd { cmd.current_dir(d); }
+    if !env.is_empty() { cmd.env_clear(); for (k, v) in env { cmd.env(k, v); } }
+    unsafe {
+        use std::os::unix::io::FromRawFd;
+        if let Some(fd) = stdin { cmd.stdin(Stdio::from_raw_fd(dup_fd_owned(fd)?)); }
+        if let Some(fd) = stdout { cmd.stdout(Stdio::from_raw_fd(dup_fd_owned(fd)?)); }
+        if let Some(fd) = stderr { cmd.stderr(Stdio::from_raw_fd(dup_fd_owned(fd)?)); }
+    }
+    match cmd.spawn() {
+        Ok(c) => { let pid = c.id(); core::mem::forget(c); Ok(pid) }
+        Err(e) => Err(e.raw_os_error().unwrap_or(2)),
+    }
+}
+unsafe fn dup_fd_owned(fd: i32) -> Result<i32, i32> {
+    // `Stdio::from_raw_fd` takes ownership of `fd`; duplicate it first so the
+    // caller's handle stays valid.
+    let r = syscall6(SYS_dup, fd as u64, 0, 0, 0, 0, 0);
+    if r < 0 { Err(neg(r) as i32) } else { Ok(r as i32) }
+}
+
+// ---- path/fs helpers (host paths, no Windows semantics) --------------------
+
+pub fn fs_is_dir(path: &str) -> Option<bool> { std::fs::metadata(path).ok().map(|m| m.is_dir()) }
+pub fn fs_len(path: &str) -> Option<u64> { std::fs::metadata(path).ok().map(|m| m.len()) }
+pub fn fs_rename(from: &str, to: &str) -> i32 {
+    match std::fs::rename(from, to) { Ok(_) => 0, Err(e) => { set_last_errno(e.raw_os_error().unwrap_or(2)); -1 } }
+}
+pub fn fs_remove_file(path: &str) -> i32 {
+    match std::fs::remove_file(path) { Ok(_) => 0, Err(e) => { set_last_errno(e.raw_os_error().unwrap_or(2)); -1 } }
+}
+pub fn fs_remove_dir(path: &str) -> i32 {
+    match std::fs::remove_dir(path) { Ok(_) => 0, Err(e) => { set_last_errno(e.raw_os_error().unwrap_or(2)); -1 } }
+}
+pub fn fs_create_dir(path: &str) -> i32 {
+    match std::fs::create_dir(path) { Ok(_) => 0, Err(e) => { set_last_errno(e.raw_os_error().unwrap_or(2)); -1 } }
+}
+pub fn fs_create_dir_all(path: &str) -> i32 {
+    match std::fs::create_dir_all(path) { Ok(_) => 0, Err(e) => { set_last_errno(e.raw_os_error().unwrap_or(2)); -1 } }
+}
+pub fn fs_copy(from: &str, to: &str) -> i32 {
+    match std::fs::copy(from, to) { Ok(_) => 0, Err(e) => { set_last_errno(e.raw_os_error().unwrap_or(2)); -1 } }
+}
+pub fn fs_canonicalize(path: &str) -> Option<String> { std::fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned()) }
+pub fn fs_read_link(path: &str) -> Option<String> { std::fs::read_link(path).ok().map(|p| p.to_string_lossy().into_owned()) }
+/// List directory entries: (name, is_dir, size).
+pub fn fs_read_dir(path: &str) -> Option<Vec<(String, bool, u64)>> {
+    let rd = std::fs::read_dir(path).ok()?;
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let m = e.metadata().ok();
+        out.push((e.file_name().to_string_lossy().into_owned(), m.as_ref().map(|m| m.is_dir()).unwrap_or(false), m.map(|m| m.len()).unwrap_or(0)));
+    }
+    Some(out)
+}
+
+// ---- std re-export modules: the portable "host API" -------------------------
+//
+// Code outside this crate uses these modules instead of `std::fs` /
+// `std::process` / `std::thread` / `std::time` / `std::net`, so the host-OS
+// coupling stays inside `windulator-sys` and can be swapped for a microkernel
+// backend (Frames/endpoints/TCBs) without touching Win32 logic.
+
+pub mod fs {
+    pub use std::fs::{
+        canonicalize, copy, create_dir, create_dir_all, hard_link, metadata, read, read_dir,
+        read_link, read_to_string, remove_dir, remove_dir_all, remove_file, rename, write,
+        File, Metadata, OpenOptions,
+    };
+    pub use std::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
+}
+
+pub mod process {
+    pub use std::process::{abort, id, exit, Child, Command, ExitStatus, Stdio};
+}
+
+pub mod thread {
+    pub use std::thread::{sleep, spawn, yield_now};
+}
+
+pub mod time {
+    pub use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+}
+
+pub mod net {
+    pub use std::net::*;
+}
+
+// ---- raw I/O + signals (used by threads.rs, kernel32 file/pipe paths) -----
+
+/// pread(2): read `buf.len()` bytes at `off` without moving the fd offset.
+pub fn file_pread(fd: i32, buf: &mut [u8], off: i64) -> isize {
+    let r = unsafe { syscall6(17 /* pread64 */, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, off as u64, 0, 0) };
+    if r < 0 { set_last_errno(neg(r) as i32); -1 } else { r as isize }
+}
+/// pwrite(2).
+pub fn file_pwrite(fd: i32, buf: &[u8], off: i64) -> isize {
+    let r = unsafe { syscall6(18 /* pwrite64 */, fd as u64, buf.as_ptr() as u64, buf.len() as u64, off as u64, 0, 0) };
+    if r < 0 { set_last_errno(neg(r) as i32); -1 } else { r as isize }
+}
+
+pub use std::ffi::c_void as CVoid;
+
+/// Raw syscall escape hatch for host-specific blocks (signals/futex/threads).
+/// Kept here so the asm stays in `crates/sys`.
+pub fn raw_syscall(n: i64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    unsafe { syscall6(n, a1, a2, a3, a4, a5, a6) }
+}
+
+/// Install a SA_SIGINFO signal handler (Linux).  Uses the libc wrapper so the
+/// kernel gets a valid SA_RESTORER trampoline (raw rt_sigaction without a
+/// restorer breaks signal return on x86_64).
+pub fn signal_install(sig: i32, handler: extern "C" fn(i32, *const u8, *mut u8)) -> i32 {
+    extern "C" {
+        fn sigaction(sig: i32, act: *const u8, old: *mut u8) -> i32;
+    }
+    #[repr(C)]
+    struct SigAction { handler: usize, mask: [u64; 16], flags: i32, _pad: i32, restorer: usize }
+    let act = SigAction { handler: handler as usize, mask: [0; 16], flags: 4 /* SA_SIGINFO */ | 0x1000_0000 /* SA_RESTART */, _pad: 0, restorer: 0 };
+    let r = unsafe { sigaction(sig, &act as *const _ as *const u8, core::ptr::null_mut()) };
+    if r != 0 { set_last_errno(-r); -1 } else { 0 }
+}
+/// Send a signal to a thread in the current process (tgkill).
+pub fn thread_kill(tid: u32, sig: i32) -> i32 {
+    let pid = process_id();
+    let r = unsafe { syscall6(234 /* tgkill */, pid as u64, tid as u64, sig as u64, 0, 0, 0) };
+    if r < 0 { -1 } else { 0 }
+}
+/// futex wait/wake (uaddr, op, val, timeout-ns pointer or 0).
+pub fn futex(uaddr: &std::sync::atomic::AtomicU32, op: i32, val: u32, timeout: u64) -> i64 {
+    unsafe { syscall6(202, uaddr as *const _ as u64, op as u64, val as u64, timeout, 0, 0) }
+}
+pub const FUTEX_WAIT: i32 = 0;
+pub const FUTEX_WAKE: i32 = 1;
+
+/// Unwinder accessors (libgcc): IP, CFA, general register `idx`, backtrace.
+pub use std::ffi::c_void as UnwindVoid;
+pub fn unwind_backtrace(f: extern "C" fn(*mut c_void, *mut c_void) -> i32, arg: *mut c_void) -> i32 {
+    extern "C" { fn _Unwind_Backtrace(trace: extern "C" fn(*mut c_void, *mut c_void) -> i32, arg: *mut c_void) -> i32; }
+    unsafe { _Unwind_Backtrace(f, arg) }
+}
+pub fn unwind_ip(ctx: *mut c_void) -> usize { extern "C" { fn _Unwind_GetIP(ctx: *mut c_void) -> usize; } unsafe { _Unwind_GetIP(ctx) } }
+pub fn unwind_cfa(ctx: *mut c_void) -> usize { extern "C" { fn _Unwind_GetCFA(ctx: *mut c_void) -> usize; } unsafe { _Unwind_GetCFA(ctx) } }
+pub fn unwind_gr(ctx: *mut c_void, idx: i32) -> usize { extern "C" { fn _Unwind_GetGR(ctx: *mut c_void, idx: i32) -> usize; } unsafe { _Unwind_GetGR(ctx, idx) } }

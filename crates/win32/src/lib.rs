@@ -355,7 +355,7 @@ extern "win64" fn wsa_getpeername(s: SOCKET, addr: *mut u8, len: *mut i32) -> i3
     else { linux_to_win_sockaddr(sa.as_ptr(), sl, addr, len); 0 }
 }
 extern "win64" fn wsa_gethostname(buf: *mut u8, len: i32) -> i32 {
-    let h = std::fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "winds".into());
+    let h = windulator_sys::fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "winds".into());
     let h = h.trim().to_string();
     if buf.is_null() || len <= 0 || h.len() >= len as usize { wsa_set_err(10014); return -1; }
     write_cstr(buf, &h);
@@ -379,10 +379,10 @@ extern "win64" fn wsa_getaddrinfo(node: LPCSTR, service: LPCSTR, hints: *const A
     let sockty = if hints.is_null() { SOCK_STREAM } else { unsafe { (*hints).ai_socktype } };
     let proto = if hints.is_null() { IPPROTO_TCP } else { unsafe { (*hints).ai_protocol } };
     let mut out: *mut AddrInfo = core::ptr::null_mut();
-    let mut push = |ip: std::net::IpAddr| {
+    let mut push = |ip: windulator_sys::net::IpAddr| {
         let (fam, bytes): (i32, Vec<u8>) = match ip {
-            std::net::IpAddr::V4(a) => (AF_INET, a.octets().to_vec()),
-            std::net::IpAddr::V6(a) => (AF_INET6, a.octets().to_vec()),
+            windulator_sys::net::IpAddr::V4(a) => (AF_INET, a.octets().to_vec()),
+            windulator_sys::net::IpAddr::V6(a) => (AF_INET6, a.octets().to_vec()),
         };
         let alen = if fam == AF_INET6 { 28 } else { 16 };
         let mut sa = vec![0u8; alen];
@@ -395,13 +395,13 @@ extern "win64" fn wsa_getaddrinfo(node: LPCSTR, service: LPCSTR, hints: *const A
     };
     match host {
         Some(h) if h.eq_ignore_ascii_case("localhost") => {
-            if want_v6 { push(std::net::Ipv6Addr::LOCALHOST.into()); } else { push(std::net::Ipv4Addr::LOCALHOST.into()); }
+            if want_v6 { push(windulator_sys::net::Ipv6Addr::LOCALHOST.into()); } else { push(windulator_sys::net::Ipv4Addr::LOCALHOST.into()); }
         }
         Some(h) => {
-            if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+            if let Ok(ip) = h.parse::<windulator_sys::net::IpAddr>() {
                 push(ip);
             } else {
-                use std::net::ToSocketAddrs;
+                use windulator_sys::net::ToSocketAddrs;
                 let mut found = false;
                 if let Ok(it) = (h.as_str(), port).to_socket_addrs() {
                     for a in it {
@@ -424,7 +424,7 @@ extern "win64" fn wsa_getaddrinfo(node: LPCSTR, service: LPCSTR, hints: *const A
                 }
             }
         }
-        None => { if want_v6 { push(std::net::Ipv6Addr::UNSPECIFIED.into()); } else { push(std::net::Ipv4Addr::UNSPECIFIED.into()); } }
+        None => { if want_v6 { push(windulator_sys::net::Ipv6Addr::UNSPECIFIED.into()); } else { push(windulator_sys::net::Ipv4Addr::UNSPECIFIED.into()); } }
     }
     unsafe { *res = out; }
     0
@@ -432,7 +432,7 @@ extern "win64" fn wsa_getaddrinfo(node: LPCSTR, service: LPCSTR, hints: *const A
 extern "win64" fn wsa_inet_addr(cp: LPCSTR) -> u32 {
     if cp.is_null() { return 0xffff_ffff; }
     let s = unsafe { cstr(cp) };
-    match s.parse::<std::net::Ipv4Addr>() {
+    match s.parse::<windulator_sys::net::Ipv4Addr>() {
         Ok(ip) => u32::from_le_bytes(ip.octets()),
         Err(_) => 0xffff_ffff,
     }
@@ -509,10 +509,10 @@ extern "win64" fn wsa_ntohs(v: u16) -> u16 { u16::from_be(v) }
 extern "win64" fn wsa_inet_pton(_af: i32, src: *const u8, dst: *mut c_void) -> i32 {
     let s = unsafe { cstr(src) };
     if dst.is_null() { return 0; }
-    if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+    if let Ok(ip) = s.parse::<windulator_sys::net::Ipv4Addr>() {
         unsafe { core::ptr::copy_nonoverlapping(ip.octets().as_ptr(), dst as *mut u8, 4); }
         1
-    } else if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
+    } else if let Ok(ip) = s.parse::<windulator_sys::net::Ipv6Addr>() {
         unsafe { core::ptr::copy_nonoverlapping(ip.octets().as_ptr(), dst as *mut u8, 16); }
         1
     } else { 0 }
@@ -547,7 +547,7 @@ extern "win64" fn wsa_enum_network_events(_s: SOCKET, _e: HANDLE, _n: *mut c_voi
 extern "win64" fn wsa_get_event(h: HANDLE) -> i32 { if wsa_event_idx(h).is_some() { 1 } else { 0 } }
 fn wsa_wait_impl(count: u32, events: *const HANDLE, wait_all: i32, ms: u32) -> u32 {
     if events.is_null() || count == 0 || count > 64 { return 0xffffffff; }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(if ms == 0xffffffff { 60_000 } else { ms as u64 });
+    let deadline = windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(if ms == 0xffffffff { 60_000 } else { ms as u64 });
     loop {
         let mut all = true; let mut any = false;
         for i in 0..count as usize {
@@ -560,8 +560,8 @@ fn wsa_wait_impl(count: u32, events: *const HANDLE, wait_all: i32, ms: u32) -> u
         }
         let done = if wait_all != 0 { all } else { any };
         if done { return 0; } // WAIT_OBJECT_0
-        if std::time::Instant::now() >= deadline { return 0x102; } // WAIT_TIMEOUT
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        if windulator_sys::time::Instant::now() >= deadline { return 0x102; } // WAIT_TIMEOUT
+        windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(2));
     }
 }
 extern "win64" fn wsa_wait_for_multiple_events(count: u32, events: *const HANDLE, wait_all: i32, ms: u32, _alertable: i32) -> u32 {
@@ -609,7 +609,7 @@ extern "win64" fn wsa_select(_nfds: i32, readfds: *mut WinFdSet, writefds: *mut 
         if !timeout.is_null() {
             let t = unsafe { &*timeout };
             let us = (t.tv_sec as u64) * 1_000_000 + t.tv_usec.max(0) as u64;
-            std::thread::sleep(std::time::Duration::from_micros(us));
+            windulator_sys::thread::sleep(windulator_sys::time::Duration::from_micros(us));
         }
         return 0;
     }
@@ -655,11 +655,11 @@ extern "win64" fn wsa_select(_nfds: i32, readfds: *mut WinFdSet, writefds: *mut 
 
 extern "win64" fn bcrypt_gen_random(_alg: *mut c_void, buf: *mut u8, len: u32, _flags: u32) -> i32 {
     if buf.is_null() { return -1; }
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 0; }
     }
-    let mut s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x12345678) | 1;
+    let mut s = windulator_sys::time::SystemTime::now().duration_since(windulator_sys::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x12345678) | 1;
     for i in 0..len as usize { s ^= s << 13; s ^= s >> 7; s ^= s << 17; unsafe { *buf.add(i) = s as u8; } }
     0
 }
@@ -1353,7 +1353,7 @@ fn reg_file_path() -> std::path::PathBuf {
 fn reg_load() {
     if REG_LOADED.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
     let path = reg_file_path();
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(text) = windulator_sys::fs::read_to_string(&path) else { return };
     let mut cur_path: Option<String> = None;
     let mut g = reg_keys().lock().unwrap();
     for line in text.lines() {
@@ -1375,7 +1375,7 @@ fn reg_load() {
 }
 fn reg_save() {
     let path = reg_file_path();
-    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    if let Some(dir) = path.parent() { let _ = windulator_sys::fs::create_dir_all(dir); }
     let g = reg_keys().lock().unwrap();
     let mut out = String::new();
     let mut seen: Vec<&str> = Vec::new();
@@ -1388,7 +1388,7 @@ fn reg_save() {
             out.push('\n');
         }
     }
-    let _ = std::fs::write(path, out);
+    let _ = windulator_sys::fs::write(path, out);
 }
 fn reg_full_path(root: usize, sub: &str) -> String {
     let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
@@ -1425,7 +1425,7 @@ extern "win64" fn shell_shgetknownfolderpath(id: *const u8, _flags: u32, _tok: u
         else { "profile" }
     };
     let dir = windulator_desktop::known_folder(name);
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = windulator_sys::fs::create_dir_all(&dir);
     let s = dir.to_string_lossy().replace('/', "\\");
     let mut w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let p = w.as_mut_ptr();
@@ -1447,7 +1447,7 @@ extern "win64" fn shell_execute_ex(info: *mut u8) -> i32 {
     // Resolve via the desktop shell helpers (.lnk/.wapp/plain file), then hand
     // off to the host OS if this is a real host file, or mark success.
     if let Some((exe, args)) = windulator_desktop::resolve_exec(&file, &params) {
-        if let Ok(st) = std::fs::metadata(&exe) {
+        if let Ok(st) = windulator_sys::fs::metadata(&exe) {
             if st.is_file() {
                 // If the file has machine code PE magic, report launch via the
                 // runner env hook; otherwise treat as a document open.
@@ -1514,7 +1514,7 @@ extern "win64" fn adv_access_check(_sa: *mut c_void, _tok: usize, _desired: u32,
 extern "win64" fn adv_get_security_info(_h: usize, _cls: u32, _info: u32, _owner: *mut *mut c_void, _group: *mut *mut c_void, _dacl: *mut *mut c_void, _sacl: *mut *mut c_void, _sd: *mut *mut c_void) -> u32 { 0 }
 extern "win64" fn adv_system_function_036(buf: *mut u8, len: u32) -> i32 {
     if buf.is_null() { return 0; }
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 1; }
     }
@@ -1527,7 +1527,7 @@ extern "win64" fn adv_crypt_acquire_context_a(prov: *mut usize, _cont: *const u8
 extern "win64" fn adv_crypt_gen_random(_h: usize, len: u32, buf: *mut u8) -> i32 {
     if buf.is_null() { return 0; }
     use std::io::Read;
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len as usize) }).is_ok() { return 1; }
     }
     0
@@ -1809,7 +1809,7 @@ fn win_to_host_path(p: &str) -> String {
 extern "win64" fn k32_set_file_attributes_w(path: LPCWSTR, attr: u32) -> BOOL {
     if path.is_null() { return FALSE; }
     let p = win_to_host_path(&unsafe { wstr(path) });
-    match std::fs::metadata(&p) {
+    match windulator_sys::fs::metadata(&p) {
         Ok(m) => {
             let mut perm = m.permissions();
             #[cfg(unix)]
@@ -1824,7 +1824,7 @@ extern "win64" fn k32_set_file_attributes_a(path: LPCSTR, attr: u32) -> BOOL {
     let p = unsafe { cstr(path) };
     let hp = windulator_desktop::host_path(&p);
     let hp = if std::path::Path::new(&hp).exists() { hp } else { p.replace('\\', "/") };
-    match std::fs::metadata(&hp) {
+    match windulator_sys::fs::metadata(&hp) {
         Ok(m) => {
             let mut perm = m.permissions();
             #[cfg(unix)]
@@ -1906,7 +1906,7 @@ extern "win64" fn k32_process32_first(_snap: HANDLE, entry: *mut u8) -> BOOL {
     // th32ModuleID@24, cntThreads@28, th32ParentProcessID@32, pcPriClassBase@36,
     // dwFlags@40, szExeFile@44 (260 wchars).
     if entry.is_null() { return FALSE; }
-    let pid = std::process::id();
+    let pid = windulator_sys::process::id();
     let mut name: Vec<u16> = "windulator.exe".encode_utf16().collect();
     name.push(0);
     unsafe {
@@ -1949,7 +1949,7 @@ pub fn set_last_error_win(e: u32) { unsafe { __windulator_set_last_error(e); } }
 // ---- .NET CoreCLR kernel32 breadth ----------------------------------------
 extern "win64" fn k32_flush_instruction_cache(_p: HANDLE, _base: *const c_void, _size: usize) -> BOOL { TRUE }
 extern "win64" fn k32_flush_process_write_buffers() {}
-extern "win64" fn k32_debug_break() { std::process::abort() }
+extern "win64" fn k32_debug_break() { windulator_sys::process::abort() }
 extern "win64" fn k32_heap_create(_opts: u32, _init: usize, _max: usize) -> HANDLE { 0x1000 as HANDLE }
 extern "win64" fn k32_heap_destroy(_h: HANDLE) -> BOOL { TRUE }
 extern "win64" fn k32_get_locale_info_ex(_name: LPCWSTR, ty: u32, buf: *mut u16, cch: i32) -> i32 {
@@ -2494,7 +2494,7 @@ extern "win64" fn k32_get_current_package_id(_len: *mut u32, _buf: *mut u8) -> i
 #[no_mangle]
 pub extern "win64" fn k32_dump_missing_imports() {}
 extern "win64" fn k32_get_system_time_precise_as_file_time(lp: *mut u64) {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let ft = (d.as_secs() + 11644473600) * 10_000_000 + (d.subsec_nanos() as u64 / 100);
     if !lp.is_null() { unsafe { *lp = ft; } }
@@ -2564,7 +2564,7 @@ extern "win64" fn k32_k32_get_process_memory_info(_p: HANDLE, _c: *mut c_void, _
     TRUE
 }
 extern "win64" fn k32_raise_fail_fast_exception(_rec: *mut c_void, _ctx: *mut c_void, _flags: u32) -> ! {
-    std::process::abort()
+    windulator_sys::process::abort()
 }
 /// RtlRestoreContext(ContextRecord, ExceptionRecord): restore the full Win64
 /// CONTEXT and continue at Context.Rip.  CoreCLR's redirected-GC-suspension
@@ -2694,7 +2694,7 @@ extern "win64" fn k32_rtl_pc_to_file_header(pc: u64, base: *mut u64) -> u64 {
     }
     0
 }
-extern "win64" fn k32_switch_to_thread() -> BOOL { std::thread::yield_now(); TRUE }
+extern "win64" fn k32_switch_to_thread() -> BOOL { windulator_sys::thread::yield_now(); TRUE }
 extern "win64" fn k32_set_thread_stack_guarantee(size: *mut u32) -> BOOL {
     if size.is_null() { crate::set_last_error_win(87); return FALSE; }
     unsafe { *size = 1024 * 1024; }
@@ -2951,14 +2951,14 @@ extern "win64" fn k32_wait_on_address(addr: *mut c_void, val: *mut c_void, size:
         return FALSE;
     }
     let gen0 = *g.get(&key).unwrap_or(&0);
-    let deadline = if timeout == 0xffff_ffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64)) };
+    let deadline = if timeout == 0xffff_ffff { None } else { Some(windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(timeout as u64)) };
     loop {
         let cur_gen = *g.get(&key).unwrap_or(&0);
         if cur_gen != gen0 { return TRUE; }
         match deadline {
             None => { g = hub.1.wait(g).unwrap(); }
             Some(d) => {
-                let now = std::time::Instant::now();
+                let now = windulator_sys::time::Instant::now();
                 if now >= d { crate::set_last_error_win(1460); return FALSE; }
                 let (ng, res) = hub.1.wait_timeout(g, d - now).unwrap();
                 g = ng;
@@ -2988,7 +2988,7 @@ extern "win64" fn k32_wake_by_address_all(addr: *mut c_void) { wake_by_address(a
 extern "win64" fn k32_wake_by_address_single(addr: *mut c_void) { wake_by_address(addr, false); }
 extern "win64" fn k32_process_prng(buf: *mut u8, len: usize) -> BOOL {
     if buf.is_null() { return FALSE; }
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+    if let Ok(mut f) = windulator_sys::fs::File::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(unsafe { core::slice::from_raw_parts_mut(buf, len) }).is_ok() { return TRUE; }
     }
@@ -3039,7 +3039,7 @@ extern "win64" fn k32_copy_file_ex_w(src: LPCWSTR, dst: LPCWSTR, _p: *mut c_void
     let s = unsafe { wstr(src) }; let d = unsafe { wstr(dst) };
     let hs = windulator_desktop::host_path(&s); let hd = windulator_desktop::host_path(&d);
     let (hs, hd) = if std::path::Path::new(&hs).exists() { (hs, hd) } else { (s.replace('\\', "/"), d.replace('\\', "/")) };
-    match std::fs::copy(&hs, &hd) { Ok(_) => TRUE, Err(_) => FALSE }
+    match windulator_sys::fs::copy(&hs, &hd) { Ok(_) => TRUE, Err(_) => FALSE }
 }
 extern "win64" fn k32_expand_environment_strings_w(src: LPCWSTR, dst: LPWSTR, size: DWORD) -> DWORD {
     let s = unsafe { wstr(src) };
@@ -3067,7 +3067,7 @@ extern "win64" fn k32_get_compressed_file_size_w(path: LPCWSTR, hi: *mut DWORD) 
     let s = unsafe { wstr(path) };
     let hs = windulator_desktop::host_path(&s);
     let hs = if std::path::Path::new(&hs).exists() { hs } else { s.replace('\\', "/") };
-    match std::fs::metadata(&hs) {
+    match windulator_sys::fs::metadata(&hs) {
         Ok(m) => { let sz = m.len(); if !hi.is_null() { unsafe { *hi = (sz >> 32) as DWORD; } } (sz & 0xffff_ffff) as DWORD }
         Err(_) => 0xffff_ffff,
     }
@@ -3088,11 +3088,11 @@ extern "win64" fn k32_get_volume_path_names_for_volume_name_w(_name: LPCWSTR, pa
 extern "win64" fn k32_remove_directory_w(path: LPCWSTR) -> BOOL {
     if path.is_null() { crate::set_last_error_win(87); return FALSE; }
     let p = win_to_host_path(&unsafe { wstr(path) });
-    match std::fs::remove_dir(&p) {
+    match windulator_sys::fs::remove_dir(&p) {
         Ok(_) => TRUE,
         Err(e) => {
             // Windows RemoveDirectoryW on a file fails with ERROR_DIRECTORY (267).
-            let code = if std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) { 267 }
+            let code = if windulator_sys::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) { 267 }
                 else if e.kind() == std::io::ErrorKind::NotFound { 2 }
                 else if e.kind() == std::io::ErrorKind::DirectoryNotEmpty { 145 }
                 else { 3 };
@@ -3108,7 +3108,7 @@ extern "win64" fn k32_open_event_w(_access: u32, _inh: BOOL, name: LPCWSTR) -> H
 }
 extern "win64" fn k32_move_file_with_progress_w(a: LPCWSTR, b: LPCWSTR, _pr: *mut c_void, _p1: *mut c_void, _flags: u32) -> BOOL {
     let sa = unsafe { wstr(a) }; let sb = unsafe { wstr(b) };
-    if std::fs::rename(sa, sb).is_ok() { TRUE } else { FALSE }
+    if windulator_sys::fs::rename(sa, sb).is_ok() { TRUE } else { FALSE }
 }
 extern "win64" fn k32_global_memory_status_ex(m: *mut u8) -> BOOL {
     // MEMORYSTATUSEX: dwLength, dwMemoryLoad, ullTotalPhys, ullAvailPhys,
@@ -3130,7 +3130,7 @@ extern "win64" fn k32_global_memory_status_ex(m: *mut u8) -> BOOL {
     TRUE
 }
 fn now_filetime() -> u64 {
-    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let d = windulator_sys::time::SystemTime::now().duration_since(windulator_sys::time::UNIX_EPOCH).unwrap_or_default();
     ((d.as_secs() + 11644473600) * 10_000_000).wrapping_add(d.subsec_nanos() as u64 / 100)
 }
 extern "win64" fn k32_get_process_times(_p: HANDLE, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> BOOL {
@@ -3276,7 +3276,7 @@ extern "win64" fn k32_create_hard_link_w(newp: LPCWSTR, oldp: LPCWSTR, _sa: *mut
     if newp.is_null() || oldp.is_null() { crate::set_last_error_win(87); return FALSE; }
     let n = win_to_host_path(&unsafe { wstr(newp) });
     let o = win_to_host_path(&unsafe { wstr(oldp) });
-    match std::fs::hard_link(&o, &n) {
+    match windulator_sys::fs::hard_link(&o, &n) {
         Ok(_) => TRUE,
         Err(_) => { crate::set_last_error_win(1); FALSE }
     }
@@ -3303,7 +3303,7 @@ extern "win64" fn adv_adjust_token_privileges(_t: usize, _d: BOOL, _new: *mut c_
 extern "win64" fn crt_xcpt_filter(_code: u32, _ep: *mut c_void) -> i32 { 1 }
 #[no_mangle]
 #[export_name = "crt_terminate_impl"]
-extern "win64" fn crt_terminate() -> ! { eprintln!("terminate called"); std::process::abort(); }
+extern "win64" fn crt_terminate() -> ! { eprintln!("terminate called"); windulator_sys::process::abort(); }
 extern "win64" fn crt_type_info_dtor(_this: *mut c_void) {}
 fn table(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()

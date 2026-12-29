@@ -31,13 +31,13 @@
       "extern_c": 49,
       "proc_self": 1,
       "raw_syscall": 0,
-      "std_fs": 22,
+      "std_fs": 0,
       "std_io": 6,
       "std_net": 0,
       "std_os_unix": 5,
-      "std_process": 13,
-      "std_thread": 4,
-      "std_time": 12
+      "std_process": 0,
+      "std_thread": 0,
+      "std_time": 0
     },
     "crates/loader/src/lib.rs": {
       "dlopen": 0,
@@ -57,11 +57,11 @@
       "extern_c": 25,
       "proc_self": 0,
       "raw_syscall": 0,
-      "std_fs": 23,
+      "std_fs": 0,
       "std_io": 5,
       "std_net": 0,
       "std_os_unix": 9,
-      "std_process": 14,
+      "std_process": 0,
       "std_thread": 0,
       "std_time": 0
     },
@@ -135,13 +135,13 @@
       "extern_c": 19,
       "proc_self": 0,
       "raw_syscall": 0,
-      "std_fs": 18,
+      "std_fs": 0,
       "std_io": 0,
-      "std_net": 12,
+      "std_net": 0,
       "std_os_unix": 2,
-      "std_process": 4,
-      "std_thread": 3,
-      "std_time": 6
+      "std_process": 0,
+      "std_thread": 0,
+      "std_time": 0
     },
     "crates/win32/src/msvcp.rs": {
       "dlopen": 0,
@@ -210,7 +210,7 @@
     },
     "crates/win32/src/threads.rs": {
       "dlopen": 0,
-      "extern_c": 1,
+      "extern_c": 0,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
@@ -272,32 +272,19 @@
       "std_process": 0,
       "std_thread": 0,
       "std_time": 0
-    },
-    "crates/win32/src/winhttp.rs": {
-      "dlopen": 0,
-      "extern_c": 0,
-      "proc_self": 0,
-      "raw_syscall": 0,
-      "std_fs": 0,
-      "std_io": 0,
-      "std_net": 1,
-      "std_os_unix": 0,
-      "std_process": 0,
-      "std_thread": 0,
-      "std_time": 0
     }
   },
   "totals": {
     "dlopen": 2,
-    "extern_c": 117,
+    "extern_c": 116,
     "proc_self": 2,
     "raw_syscall": 0,
-    "std_fs": 127,
+    "std_fs": 64,
     "std_io": 13,
-    "std_net": 13,
+    "std_net": 0,
     "std_os_unix": 16,
-    "std_process": 66,
-    "std_thread": 18,
-    "std_time": 23
+    "std_process": 35,
+    "std_thread": 11,
+    "std_time": 5
   }
 }

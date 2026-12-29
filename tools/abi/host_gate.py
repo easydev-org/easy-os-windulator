@@ -19,6 +19,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 BASELINE = os.path.join(ROOT, "tests", "abi", "host_baseline.json")
 
 # (label, regex) — direct host-OS access outside crates/sys.
+# The portable host API is `windulator_sys::{fs,process,thread,time,net}`;
+# the raw `std::` forms below are what the gate forbids outside crates/sys.
 PATTERNS = [
     ("extern_c", r'extern\s+"C"\s*\{'),
     ("std_fs", r'std::fs::'),

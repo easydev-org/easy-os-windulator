@@ -116,7 +116,7 @@ extern "win64" fn k32_exit_process(u_exit_code: UINT) -> ! {
     extern "C" { fn _exit(code: i32) -> !; }
     unsafe { _exit((u_exit_code & 0xff) as i32) }
 }
-extern "win64" fn k32_get_current_process_id() -> DWORD { std::process::id() }
+extern "win64" fn k32_get_current_process_id() -> DWORD { windulator_sys::process::id() }
 extern "win64" fn k32_get_current_thread_id() -> DWORD {
     // Low 32 bits of the host pthread id are unique enough for Win32 TID use.
     extern "C" { fn gettid() -> i32; }
@@ -124,12 +124,12 @@ extern "win64" fn k32_get_current_thread_id() -> DWORD {
 }
 
 extern "win64" fn k32_get_tick_count() -> DWORD {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u32).unwrap_or(0))
 }
 
 extern "win64" fn k32_query_performance_counter(lp: *mut i64) -> BOOL {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     if lp.is_null() { set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     let us = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
     unsafe { *lp = us; }
@@ -138,7 +138,7 @@ extern "win64" fn k32_query_performance_counter(lp: *mut i64) -> BOOL {
 
 extern "win64" fn k32_get_system_time(lp: *mut SYSTEMTIME) {
     if lp.is_null() { return; }
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
@@ -432,8 +432,8 @@ fn spin_until<F: Fn() -> bool>(mut f: F) {
     loop {
         if f() { return; }
         spins = spins.wrapping_add(1);
-        if spins < 400 { std::thread::yield_now(); }
-        else { wait_notified(std::time::Duration::from_millis(20), false); spins = 0; }
+        if spins < 400 { windulator_sys::thread::yield_now(); }
+        else { wait_notified(windulator_sys::time::Duration::from_millis(20), false); spins = 0; }
     }
 }
 extern "win64" fn k32_enter_cs(cs: *mut c_void) -> () {
@@ -473,7 +473,7 @@ extern "win64" fn k32_init_cs(cs: *mut c_void) -> () {
 }
 extern "win64" fn k32_delete_cs(cs: *mut c_void) -> () { let _ = cs; }
 #[inline(never)]
-extern "win64" fn k32_sleep_impl(ms: DWORD) -> () { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
+extern "win64" fn k32_sleep_impl(ms: DWORD) -> () { windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(ms as u64)); }
 extern "win64" fn k32_set_uef(f: *mut c_void) -> *mut c_void { let _ = f; core::ptr::null_mut() }
 extern "win64" fn k32_is_dbcs_lead_byte_ex(_cp: UINT, _b: DWORD) -> BOOL { FALSE }
 
@@ -612,14 +612,14 @@ extern "win64" fn k32_query_performance_frequency(lp: *mut i64) -> BOOL {
     TRUE
 }
 extern "win64" fn k32_get_tick_count64() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 extern "win64" fn k32_query_unbiased_interrupt_time(out: *mut u64) -> BOOL {
     // 100ns units since boot.  SystemTime-based monotonic value is sufficient
     // for CoreCLR's TimerQueue tick source.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = windulator_sys::time::SystemTime::now()
+        .duration_since(windulator_sys::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64 / 100)
         .unwrap_or(0);
     if !out.is_null() { unsafe { *out = now; } }
@@ -628,8 +628,8 @@ extern "win64" fn k32_query_unbiased_interrupt_time(out: *mut u64) -> BOOL {
 extern "win64" fn k32_get_system_times(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> BOOL {
     // FILETIME values in 100ns units.  Return plausible monotonic-ish values;
     // CoreCLR's PortableThreadPool GateThread only samples deltas.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = windulator_sys::time::SystemTime::now()
+        .duration_since(windulator_sys::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64 / 100)
         .unwrap_or(0);
     unsafe {
@@ -641,7 +641,7 @@ extern "win64" fn k32_get_system_times(idle: *mut u64, kernel: *mut u64, user: *
 }
 extern "win64" fn k32_get_system_time_as_file_time(lp: *mut u64) {
     // FILETIME: 100ns intervals since 1601-01-01.
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as u64).unwrap_or(0);
     let ft = (secs + 11644473600) * 10_000_000;
     if !lp.is_null() { unsafe { *lp = ft; } }
@@ -781,7 +781,7 @@ extern "win64" fn k32_acquire_srw_exclusive(lock: *mut c_void) {
     let a = srw_at(lock);
     loop {
         if a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() { return; }
-        wait_notified(std::time::Duration::from_millis(20), false);
+        wait_notified(windulator_sys::time::Duration::from_millis(20), false);
     }
 }
 extern "win64" fn k32_try_acquire_srw_exclusive(lock: *mut c_void) -> u8 {
@@ -802,7 +802,7 @@ extern "win64" fn k32_acquire_srw_shared(lock: *mut c_void) {
             let nv = if cur == 0 { SRW_SHARED + 1 } else { cur + 1 };
             if a.compare_exchange(cur, nv, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() { return; }
         }
-        wait_notified(std::time::Duration::from_millis(20), false);
+        wait_notified(windulator_sys::time::Duration::from_millis(20), false);
     }
 }
 extern "win64" fn k32_release_srw_shared(lock: *mut c_void) {
@@ -894,14 +894,14 @@ extern "win64" fn k32_sleep_condition_variable_cs_impl(cv: *mut c_void, cs: *mut
     let gen_before = { let hub = wait_hub(); *hub.0.lock().unwrap() };
     k32_leave_cs(cs);
     // Wait for a wake notification or the timeout.
-    let deadline = if timeout == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64)) };
+    let deadline = if timeout == 0xffffffff { None } else { Some(windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(timeout as u64)) };
     let hub = wait_hub();
     let mut g = hub.0.lock().unwrap();
     loop {
         if *g != gen_before { break; }
         match deadline {
             Some(d) => {
-                let now = std::time::Instant::now();
+                let now = windulator_sys::time::Instant::now();
                 if now >= d { break; }
                 let (ng, _) = hub.1.wait_timeout(g, d - now).unwrap();
                 g = ng;
@@ -921,14 +921,14 @@ extern "win64" fn k32_sleep_condition_variable_srw_impl(cv: *mut c_void, srw: *m
     let _ = flags;
     let gen_before = { let hub = wait_hub(); *hub.0.lock().unwrap() };
     k32_release_srw_exclusive(srw);
-    let deadline = if timeout == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64)) };
+    let deadline = if timeout == 0xffffffff { None } else { Some(windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(timeout as u64)) };
     let hub = wait_hub();
     let mut g = hub.0.lock().unwrap();
     loop {
         if *g != gen_before { break; }
         match deadline {
             Some(d) => {
-                let now = std::time::Instant::now();
+                let now = windulator_sys::time::Instant::now();
                 if now >= d { break; }
                 let (ng, _) = hub.1.wait_timeout(g, d - now).unwrap();
                 g = ng;
@@ -1010,7 +1010,7 @@ extern "win64" fn k32_open_job_object_w(access: DWORD, inherit: BOOL, name: LPCW
 extern "win64" fn k32_assign_process_to_job(job: HANDLE, proc: HANDLE) -> BOOL {
     let jv = job as u64;
     let pv = proc as u64;
-    let pid = if pv == 0xffff_ffff_ffff_ffff { Some(std::process::id()) } else { proc_handle_pid(pv) };
+    let pid = if pv == 0xffff_ffff_ffff_ffff { Some(windulator_sys::process::id()) } else { proc_handle_pid(pv) };
     if pid.is_none() { set_last_error(6); return FALSE; }
     let mut g = jobs().lock().unwrap();
     let Some(j) = g.get_mut(&jv) else { set_last_error(6); return FALSE; };
@@ -1052,9 +1052,9 @@ extern "win64" fn k32_is_process_in_job(proc: HANDLE, job: HANDLE, result: *mut 
     let g = jobs().lock().unwrap();
     let inside = if job.is_null() {
         // NULL job: is the process in *any* job?
-        g.values().any(|j| j.procs.contains(&pv) || (pv == 0xffff_ffff_ffff_ffff && j.procs.iter().any(|&h| proc_handle_pid(h) == Some(std::process::id()))))
+        g.values().any(|j| j.procs.contains(&pv) || (pv == 0xffff_ffff_ffff_ffff && j.procs.iter().any(|&h| proc_handle_pid(h) == Some(windulator_sys::process::id()))))
     } else {
-        g.get(&jv).map(|j| j.procs.contains(&pv) || (pv == 0xffff_ffff_ffff_ffff && j.procs.iter().any(|&h| proc_handle_pid(h) == Some(std::process::id())))).unwrap_or(false)
+        g.get(&jv).map(|j| j.procs.contains(&pv) || (pv == 0xffff_ffff_ffff_ffff && j.procs.iter().any(|&h| proc_handle_pid(h) == Some(windulator_sys::process::id())))).unwrap_or(false)
     };
     unsafe { *result = inside as BOOL; }
     TRUE
@@ -1193,18 +1193,18 @@ fn notify_waiters() {
 /// When `poll` is true (a process handle is in the set and must be polled via
 /// try_wait) the wait is bounded to 8 ms; otherwise this is a true blocking
 /// wait woken by `notify_waiters` (SetEvent / thread finish / job terminate).
-fn wait_notified(timeout: std::time::Duration, poll: bool) {
+fn wait_notified(timeout: windulator_sys::time::Duration, poll: bool) {
     let hub = wait_hub();
     // Always bound the wait by a short poll interval: a notifier can bump the
     // generation between the caller's condition check and our gen0 snapshot,
     // which would otherwise leave us blocked until the full timeout (hang on
     // an infinite WaitForSingleObject(thread) when the worker just exited).
     let cap = if poll { 8 } else { 2 };
-    let limit = timeout.min(std::time::Duration::from_millis(cap));
+    let limit = timeout.min(windulator_sys::time::Duration::from_millis(cap));
     let gen0 = *hub.0.lock().unwrap();
-    let deadline = std::time::Instant::now() + limit;
+    let deadline = windulator_sys::time::Instant::now() + limit;
     loop {
-        let remain = match deadline.checked_duration_since(std::time::Instant::now()) {
+        let remain = match deadline.checked_duration_since(windulator_sys::time::Instant::now()) {
             Some(d) if !d.is_zero() => d,
             _ => return,
         };
@@ -1393,7 +1393,7 @@ extern "win64" fn k32_wait_for_single_object_ex_impl(h: HANDLE, ms: DWORD, _aler
 extern "win64" fn k32_wait_for_multiple_objects_impl(count: DWORD, handles: *const HANDLE, wait_all: BOOL, ms: DWORD) -> DWORD {
     if count == 0 || handles.is_null() { return 0x102; }
     let hs: Vec<u64> = unsafe { (0..count as usize).map(|i| *handles.add(i) as u64).collect() };
-    let deadline = if ms == 0xffffffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)) };
+    let deadline = if ms == 0xffffffff { None } else { Some(windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(ms as u64)) };
     loop {
         let mut any = false;
         let mut all = true;
@@ -1427,11 +1427,11 @@ extern "win64" fn k32_wait_for_multiple_objects_impl(count: DWORD, handles: *con
         let has_process = hs.iter().any(|&h| proc_handle_pid(h).is_some());
         let remain = match deadline {
             Some(d) => {
-                let now = std::time::Instant::now();
+                let now = windulator_sys::time::Instant::now();
                 if now >= d { return 0x102; }
                 d - now
             }
-            None => std::time::Duration::from_secs(3600),
+            None => windulator_sys::time::Duration::from_secs(3600),
         };
         wait_notified(remain, has_process);
     }
@@ -1652,7 +1652,7 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
     let want_read = access & 0x80000000 != 0 || access & 0x1 != 0 || access & 0x8 != 0 || access == 0
         || access & 0x0001_0000 != 0 || access & 0x80 != 0;
     let want_write = access & 0x40000000 != 0 || access & 0x2 != 0 || access & 0x4 != 0;
-    let mut o = std::fs::OpenOptions::new();
+    let mut o = windulator_sys::fs::OpenOptions::new();
     // Win32 CreateDisposition: 1=CREATE_NEW, 2=CREATE_ALWAYS, 3=OPEN_EXISTING,
     // 4=OPEN_ALWAYS, 5=TRUNCATE_EXISTING.
     if want_read { o.read(true); }
@@ -1704,7 +1704,7 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
 }
 extern "win64" fn k32_get_file_attributes_a(path: LPCSTR) -> DWORD {
     let p = kpath(&unsafe { cstr_to_string(path) });
-    match std::fs::metadata(&p) {
+    match windulator_sys::fs::metadata(&p) {
         Ok(m) => if m.is_dir() { 0x10 } else { 0x20 },
         Err(_) => { set_last_error(2); 0xffffffff }
     }
@@ -1712,7 +1712,7 @@ extern "win64" fn k32_get_file_attributes_a(path: LPCSTR) -> DWORD {
 extern "win64" fn k32_get_file_attributes_w(path: LPCWSTR) -> DWORD {
     let s = unsafe { wstr_to_string(path) };
     let p = kpath(&s);
-    match std::fs::metadata(&p) {
+    match windulator_sys::fs::metadata(&p) {
         Ok(m) => if m.is_dir() { 0x10 } else { 0x20 },
         Err(_) => { set_last_error(2); 0xffffffff }
     }
@@ -1721,7 +1721,7 @@ extern "win64" fn k32_find_first_file_a(spec: LPCSTR, data: *mut u8) -> HANDLE {
     let spec = kpath(&unsafe { cstr_to_string(spec) }).replace('\\', "/");
     let (dir, pat) = match spec.rfind(['/', '\\']) { Some(i) => (&spec[..i.max(1)], &spec[i + 1..]), None => (".", spec.as_str()) };
     let mut entries: Vec<(String, bool, u64)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
+    if let Ok(rd) = windulator_sys::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !glob_match_simple(pat, &name) { continue; }
@@ -1787,7 +1787,7 @@ extern "win64" fn k32_find_close(h: HANDLE) -> BOOL {
 }
 extern "win64" fn k32_get_full_path_name_w(path: LPCWSTR, size: DWORD, buf: LPWSTR, file_part: *mut *mut u16) -> DWORD {
     let p = unsafe { wstr_to_string(path) };
-    let abs = std::fs::canonicalize(&p).map(|c| c.to_string_lossy().into_owned()).unwrap_or(p);
+    let abs = windulator_sys::fs::canonicalize(&p).map(|c| c.to_string_lossy().into_owned()).unwrap_or(p);
     let w: Vec<u16> = abs.encode_utf16().collect();
     if buf.is_null() || size == 0 { return w.len() as DWORD; }
     let n = w.len().min(size as usize - 1);
@@ -1802,7 +1802,7 @@ extern "win64" fn k32_get_full_path_name_w(path: LPCWSTR, size: DWORD, buf: LPWS
 extern "win64" fn k32_move_file_ex_a(old: LPCSTR, new: LPCSTR, _flags: DWORD) -> BOOL {
     let o = unsafe { cstr_to_string(old) };
     let n = unsafe { cstr_to_string(new) };
-    match std::fs::rename(o, n) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
+    match windulator_sys::fs::rename(o, n) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
 }
 // ---- M8: real file mappings + views ---------------------------------------
 struct FileMap {
@@ -2214,7 +2214,7 @@ extern "win64" fn k32_create_threadpool_wait(cb: usize, ctx: *mut c_void, _env: 
 }
 extern "win64" fn k32_copy_file_w(a: LPCWSTR, b: LPCWSTR, fail: BOOL) -> BOOL {
     let sa = unsafe { wstr_to_string(a) }; let sb = unsafe { wstr_to_string(b) };
-    match std::fs::copy(kpath(&sa), kpath(&sb)) { Ok(_) => TRUE, Err(_) => { if fail == 0 { set_last_error(2); } FALSE } }
+    match windulator_sys::fs::copy(kpath(&sa), kpath(&sb)) { Ok(_) => TRUE, Err(_) => { if fail == 0 { set_last_error(2); } FALSE } }
 }
 extern "win64" fn k32_create_symbolic_link_w(newp: LPCWSTR, oldp: LPCWSTR, flags: DWORD) -> BOOL {
     let n = kpath(&unsafe { wstr_to_string(newp) });
@@ -2356,7 +2356,7 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
     let id_u: u64 = id_u;
     let ctl = new_ctl;
     let ctl_for_thread = ctl.clone();
-    let h = std::thread::spawn(move || {
+    let h = windulator_sys::thread::spawn(move || {
         install_teb_thread();
         CURRENT_THREAD_HANDLE.with(|c| *c.borrow_mut() = id_u);
         ctl_for_thread.tid.store(unsafe { gettid() as u32 }, Ordering::SeqCst);
@@ -2452,7 +2452,7 @@ pub fn install_teb_thread() -> u64 {
         *(teb.add(0x08) as *mut u64) = stack_base;
         *(teb.add(0x10) as *mut u64) = stack_limit;
         *(teb.add(0x30) as *mut u64) = teb as u64;
-        *(teb.add(0x40) as *mut u64) = std::process::id() as u64;
+        *(teb.add(0x40) as *mut u64) = windulator_sys::process::id() as u64;
         *(teb.add(0x48) as *mut u64) = gettid() as u64;
         *(teb.add(0x60) as *mut u64) = peb as u64;
         *(peb.add(0x10) as *mut u64) = 0x140000000;
@@ -2494,7 +2494,7 @@ fn finish_current_thread() {
 fn exit_current_os_thread(code: u32) -> ! {
     finish_current_thread();
     unsafe { syscall(60 /* SYS_exit */, code as usize, 0usize, 0usize, 0usize, 0usize, 0usize); }
-    loop { std::thread::yield_now(); }
+    loop { windulator_sys::thread::yield_now(); }
 }
 extern "win64" fn k32_crt_thread_tramp(p: *mut c_void) -> DWORD {
     let a = unsafe { Box::from_raw(p as *mut CrtThreadArg) };
@@ -2519,7 +2519,7 @@ pub extern "win64" fn k32_crt_endthreadex(code: DWORD) -> ! {
 
 // ---- Phase 2b: kernel32 file/process/console breadth ------------------------
 fn mkdir_all(p: &str) -> bool {
-    std::fs::create_dir_all(kpath(p)).is_ok()
+    windulator_sys::fs::create_dir_all(kpath(p)).is_ok()
 }
 extern "win64" fn k32_create_directory_a(path: LPCSTR, _sa: *mut c_void) -> BOOL {
     if mkdir_all(&unsafe { cstr_to_string(path) }) { TRUE } else { set_last_error(2); FALSE }
@@ -2527,26 +2527,26 @@ extern "win64" fn k32_create_directory_a(path: LPCSTR, _sa: *mut c_void) -> BOOL
 extern "win64" fn k32_create_directory_w(path: LPCWSTR, _sa: *mut c_void) -> BOOL {
     let p = unsafe { wstr_to_string(path) };
     if p.is_empty() { return FALSE; }
-    match std::fs::create_dir(kpath(&p)) {
+    match windulator_sys::fs::create_dir(kpath(&p)) {
         Ok(_) => TRUE,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { set_last_error(183); FALSE }
         Err(_) => { set_last_error(3); FALSE }
     }
 }
 extern "win64" fn k32_remove_directory_a(path: LPCSTR) -> BOOL {
-    match std::fs::remove_dir(kpath(&unsafe { cstr_to_string(path) })) { Ok(_) => TRUE, Err(_) => FALSE }
+    match windulator_sys::fs::remove_dir(kpath(&unsafe { cstr_to_string(path) })) { Ok(_) => TRUE, Err(_) => FALSE }
 }
 extern "win64" fn k32_delete_file_a(path: LPCSTR) -> BOOL {
-    match std::fs::remove_file(kpath(&unsafe { cstr_to_string(path) })) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
+    match windulator_sys::fs::remove_file(kpath(&unsafe { cstr_to_string(path) })) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
 }
 extern "win64" fn k32_delete_file_w(path: LPCWSTR) -> BOOL {
-    match std::fs::remove_file(kpath(&unsafe { wstr_to_string(path) })) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
+    match windulator_sys::fs::remove_file(kpath(&unsafe { wstr_to_string(path) })) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
 }
 extern "win64" fn k32_move_file_a(a: LPCSTR, b: LPCSTR) -> BOOL {
-    match std::fs::rename(kpath(&unsafe { cstr_to_string(a) }), kpath(&unsafe { cstr_to_string(b) })) { Ok(_) => TRUE, Err(_) => FALSE }
+    match windulator_sys::fs::rename(kpath(&unsafe { cstr_to_string(a) }), kpath(&unsafe { cstr_to_string(b) })) { Ok(_) => TRUE, Err(_) => FALSE }
 }
 extern "win64" fn k32_move_file_w(a: LPCWSTR, b: LPCWSTR) -> BOOL {
-    match std::fs::rename(kpath(&unsafe { wstr_to_string(a) }), kpath(&unsafe { wstr_to_string(b) })) { Ok(_) => TRUE, Err(_) => FALSE }
+    match windulator_sys::fs::rename(kpath(&unsafe { wstr_to_string(a) }), kpath(&unsafe { wstr_to_string(b) })) { Ok(_) => TRUE, Err(_) => FALSE }
 }
 fn fill_find_data_w(data: *mut u8, e: &(String, bool, u64)) {
     if data.is_null() { return; }
@@ -2565,7 +2565,7 @@ fn find_first_entries(spec: &str) -> Option<Vec<(String, bool, u64)>> {
     let spec = spec.replace('\\', "/");
     let (dir, pat) = match spec.rfind('/') { Some(i) => (&spec[..i.max(1)], &spec[i + 1..]), None => (".", spec.as_str()) };
     let mut entries: Vec<(String, bool, u64)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
+    if let Ok(rd) = windulator_sys::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !glob_match_simple(pat, &name) { continue; }
@@ -2603,7 +2603,7 @@ fn file_attr_data(p: &str, data: *mut u8) -> BOOL {
     // WIN32_FILE_ATTRIBUTE_DATA (36 bytes): dwFileAttributes(4),
     // ftCreationTime(8)@4, ftLastAccessTime(8)@12, ftLastWriteTime(8)@20,
     // nFileSizeHigh(4)@28, nFileSizeLow(4)@32.
-    match std::fs::metadata(kpath(p)) {
+    match windulator_sys::fs::metadata(kpath(p)) {
         Ok(m) => unsafe {
             use std::os::unix::fs::MetadataExt;
             let ft = |secs: i64| ((secs as i64 + 11644473600i64) as u64).wrapping_mul(10_000_000);
@@ -2717,12 +2717,12 @@ extern "win64" fn k32_get_temp_file_name_a(path: LPCSTR, prefix: LPCSTR, unique:
     let mut n = unique;
     if n == 0 {
         static CTR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-        n = (std::process::id() as u32 & 0xffff) | (CTR.fetch_add(1, std::sync::atomic::Ordering::SeqCst) << 16);
+        n = (windulator_sys::process::id() as u32 & 0xffff) | (CTR.fetch_add(1, std::sync::atomic::Ordering::SeqCst) << 16);
     }
     let host_dir = kpath(&dir);
     let name = format!("{}{:04X}.TMP", pre, (n & 0xffff) as u16);
     let host = format!("{}/{}", host_dir.trim_end_matches('/'), name);
-    let _ = std::fs::File::create(&host);
+    let _ = windulator_sys::fs::File::create(&host);
     let full = format!("{}{}{}", dir.trim_end_matches(['\\', '/']), '\\', name);
     let b = full.as_bytes();
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()); *out.add(b.len()) = 0; }
@@ -3087,7 +3087,7 @@ extern "win64" fn k32_find_volume_close(_h: HANDLE) -> BOOL { TRUE }
 // with inherited/redirected std handles, an optional environment block and
 // working directory.  Wait/GetExitCodeProcess observe the host child.
 struct ProcEntry {
-    child: std::process::Child,
+    child: windulator_sys::process::Child,
     pid: u32,
     exited: bool,
     exit_code: Option<u32>,
@@ -3250,7 +3250,7 @@ fn create_process_common(
     };
     let child_args: Vec<String> = argv.iter().skip(1).cloned().collect();
     let rt = runner_exe();
-    let mut cmd = std::process::Command::new(&rt);
+    let mut cmd = windulator_sys::process::Command::new(&rt);
     cmd.arg(&exe_host);
     for a in &child_args { cmd.arg(a); }
     // Environment block.
@@ -3286,10 +3286,10 @@ fn create_process_common(
     let (hin, hout, herr) = startup_std_handles(si);
     use std::os::unix::io::{FromRawFd, IntoRawFd};
     extern "C" { fn dup(fd: i32) -> i32; }
-    let dup_fd = |fd: i32| -> Option<std::fs::File> { let d = unsafe { dup(fd) }; if d < 0 { None } else { Some(unsafe { std::fs::File::from_raw_fd(d) }) } };
-    if let Some(fd) = hin { if let Some(f) = dup_fd(fd) { cmd.stdin(unsafe { std::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
-    if let Some(fd) = hout { if let Some(f) = dup_fd(fd) { cmd.stdout(unsafe { std::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
-    if let Some(fd) = herr { if let Some(f) = dup_fd(fd) { cmd.stderr(unsafe { std::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
+    let dup_fd = |fd: i32| -> Option<windulator_sys::fs::File> { let d = unsafe { dup(fd) }; if d < 0 { None } else { Some(unsafe { windulator_sys::fs::File::from_raw_fd(d) }) } };
+    if let Some(fd) = hin { if let Some(f) = dup_fd(fd) { cmd.stdin(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
+    if let Some(fd) = hout { if let Some(f) = dup_fd(fd) { cmd.stdout(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
+    if let Some(fd) = herr { if let Some(f) = dup_fd(fd) { cmd.stderr(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
     match cmd.spawn() {
         Ok(child) => {
             let pid = child.id();
@@ -3336,11 +3336,11 @@ extern "win64" fn k32_get_exit_code_process(h: HANDLE, code: *mut DWORD) -> BOOL
 }
 extern "win64" fn k32_get_process_id(h: HANDLE) -> DWORD {
     let v = h as u64;
-    if v == 0xffff_ffff_ffff_ffff { return std::process::id(); }
+    if v == 0xffff_ffff_ffff_ffff { return windulator_sys::process::id(); }
     proc_handle_pid(v).unwrap_or(0)
 }
 extern "win64" fn k32_open_process(_access: DWORD, _inherit: BOOL, pid: DWORD) -> HANDLE {
-    if pid == std::process::id() { return 0xffff_ffff_ffff_ffffu64 as HANDLE; }
+    if pid == windulator_sys::process::id() { return 0xffff_ffff_ffff_ffffu64 as HANDLE; }
     match proc_handle_for_pid(pid) { Some(h) => h as HANDLE, None => { set_last_error(87); core::ptr::null_mut() } }
 }
 extern "win64" fn k32_create_remote_thread(_p: HANDLE, _sa: *mut c_void, _stack: usize, _start: usize, _param: *mut c_void, _flags: DWORD, _tid: *mut DWORD) -> HANDLE { core::ptr::null_mut() }
@@ -3750,14 +3750,14 @@ fn iocp_pop(timeout_ms: u32) -> Option<IocpPacket> {
     let deadline = if timeout_ms == 0xffff_ffff || timeout_ms == 0xffff_fffe {
         None
     } else {
-        Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64))
+        Some(windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(timeout_ms as u64))
     };
     loop {
         if let Some(p) = st.queue.pop_front() { return Some(p); }
         match deadline {
             None => { st = cv.wait(st).unwrap(); }
             Some(dl) => {
-                let now = std::time::Instant::now();
+                let now = windulator_sys::time::Instant::now();
                 if now >= dl { return None; }
                 let (g, res) = cv.wait_timeout(st, dl - now).unwrap();
                 st = g;
@@ -4313,7 +4313,7 @@ pub extern "C" fn __windulator_read_file(h: *mut c_void, buf: *mut c_void, n: u3
 pub extern "C" fn __windulator_file_final_path_w(h: *mut c_void, buf: *mut u16, size: u32) -> u32 {
     let Some(fd) = file_fd(h) else { return 0; };
     let link = format!("/proc/self/fd/{fd}");
-    let Ok(real) = std::fs::read_link(&link) else { return 0; };
+    let Ok(real) = windulator_sys::fs::read_link(&link) else { return 0; };
     let s = real.to_string_lossy();
     // Map the host path back to a C:\... drive path.
     let win = if let Some(rest) = s.strip_prefix("/") {
@@ -4459,7 +4459,7 @@ pub extern "win64" fn __windulator_delete_on_close(h: *mut c_void) -> i32 {
     files_m().lock().unwrap().remove(&v);
     let _ = fd;
     if let Some(p) = path {
-        let _ = std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p));
+        let _ = windulator_sys::fs::remove_file(&p).or_else(|_| windulator_sys::fs::remove_dir(&p));
         return 1;
     }
     0
