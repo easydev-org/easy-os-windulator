@@ -1699,7 +1699,7 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
             let p = unsafe { calloc(1, 16) };
             t.insert(name.to_string(), p as usize as u64);
         }
-        if name.starts_with("??_7") || name.starts_with("??_8") || name.starts_with("??_S") || name.starts_with("??_R") || name.contains("@@3") || name.contains("@@2") {
+        if name.starts_with("??_7") || name.starts_with("??_8") || name.starts_with("??_S") || name.starts_with("??_R") || name.contains("@@3") || name.contains("@@2") || name.contains("@@0") || name.contains("@@1") {
             // Remaining data symbols (vtables/vbtables/locale facet statics):
             // give distinct writable storage instead of mapping to code.
             t.entry(name.to_string()).or_insert_with(|| unsafe { calloc(1, 64) } as usize as u64);
