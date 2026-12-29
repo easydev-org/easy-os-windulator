@@ -656,6 +656,7 @@ impl std::io::Seek for HostFile {
 pub struct Meta { pub len: u64, pub is_dir: bool, pub readonly: bool, pub mode: u32, pub mtime: i64, pub atime: i64, pub ctime: i64 }
 impl Meta {
     pub fn is_file(&self) -> bool { !self.is_dir }
+    pub fn is_symlink(&self) -> bool { (self.mode & 0o170000) == 0o120000 }
     pub fn is_dir(&self) -> bool { self.is_dir }
     pub fn len(&self) -> u64 { self.len }
     pub fn permissions(&self) -> Perm { Perm { mode: self.mode } }
@@ -689,7 +690,7 @@ pub fn stat(path: &str) -> Option<Meta> {
 /// Full stat(2) info for an open fd (matches the Linux struct stat fields the
 /// C runtime exposes in _stat64).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StatInfo { pub dev: u64, pub ino: u64, pub nlink: u32, pub uid: u32, pub gid: u32, pub rdev: u64, pub len: u64, pub mtime: i64, pub atime: i64, pub ctime: i64 }
+pub struct StatInfo { pub dev: u64, pub ino: u64, pub nlink: u32, pub uid: u32, pub gid: u32, pub rdev: u64, pub len: u64, pub mtime: i64, pub atime: i64, pub ctime: i64, pub mode: u32 }
 pub fn stat_fd(fd: i32) -> Option<StatInfo> {
     let mut st = [0u8; 144];
     let r = unsafe { syscall6(SYS_fstat, fd as u64, st.as_mut_ptr() as u64, 0, 0, 0, 0) };
@@ -699,6 +700,7 @@ pub fn stat_fd(fd: i32) -> Option<StatInfo> {
     Some(StatInfo {
         dev: u64_at(0), ino: u64_at(8), nlink: u64_at(16) as u32, uid: u32_at(28), gid: u32_at(32),
         rdev: u64_at(40), len: u64_at(48), atime: u64_at(72) as i64, mtime: u64_at(88) as i64, ctime: u64_at(80) as i64,
+        mode: u32_at(24),
     })
 }
 /// chmod(2) on a path.

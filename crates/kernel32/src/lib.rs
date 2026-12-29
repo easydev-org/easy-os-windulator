@@ -1656,7 +1656,7 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
     let flags = windulator_sys::OpenFlags {
         read: want_read,
         write: want_write || matches!(disp, 1 | 2 | 4 | 5),
-        create: matches!(disp, 2 | 4),
+        create: matches!(disp, 1 | 2 | 4),
         truncate: matches!(disp, 2 | 5),
         append: false,
         exclusive: disp == 1,

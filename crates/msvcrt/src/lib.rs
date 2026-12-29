@@ -344,7 +344,7 @@ extern "win64" fn crt_fopen(path: *const u8, mode: *const u8) -> *mut c_void {
     let rw = m.contains('+');
     let flags = windulator_sys::OpenFlags {
         read: m.starts_with('r') || rw || !(m.starts_with('w') || m.starts_with('a')),
-        write: m.starts_with('w') || rw,
+        write: m.starts_with('w') || m.starts_with('a') || rw,
         create: m.starts_with('w') || m.starts_with('a'),
         truncate: m.starts_with('w'),
         append: m.starts_with('a'),
@@ -1427,7 +1427,7 @@ extern "win64" fn crt_fstat64(fd: i32, st: *mut Stat64) -> i32 {
             unsafe {
                 *st = Stat64 {
                     st_dev: m.dev as u32, st_ino: m.ino as u16,
-                    st_mode: 0x81a4,
+                    st_mode: if (m.mode & 0o170000) == 0o040000 { 0x41ed } else { 0x81a4 },
                     st_nlink: m.nlink as i16, st_uid: m.uid as i16, st_gid: m.gid as i16,
                     st_rdev: m.rdev as u32, st_size: m.len as i64,
                     st_atime: m.atime, st_mtime: m.mtime, st_ctime: m.ctime,
