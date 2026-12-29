@@ -939,3 +939,15 @@ WinHTTP HTTPS, COM object breadth.
   `std_thread 18->11`, `std_net 13->0`, `std_time 23->5`, `dlopen 2->1`.
 - verified: crt/cpp/ucrt/seh/exceptions/stress/l2 PASS, dotnet
   DOTNET_E2E_PASS, notepad4 PHASE_P7_NOTEPAD4_PASS (2652 text pixels).
+
+### P22 ThreadControl trait (2026-12-29)
+
+- `windulator_win32::threads::ThreadControl` hides OS-level thread
+  suspend/resume and register-context capture behind a trait:
+  `install / set_current / capture_current / suspend / resume / capture_now /
+  copy_ctx / set_ctx`.  `LinuxSignalThreads` is the Linux implementation
+  (SIGUSR1 + futex + /proc-independent unwinder); an easyos backend would
+  implement the same trait with TCB suspend/resume and register reads.
+  `backend()` returns the process-wide `&'static dyn ThreadControl`;
+  kernel32's existing call sites remain unchanged.
+- verified: exceptions/seh/stress PASS, dotnet DOTNET_E2E_PASS.
