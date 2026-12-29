@@ -1412,11 +1412,11 @@ extern "win64" fn u32_get_keyboard_state(out: *mut u8) -> i32 {
     for i in 0..256 { unsafe { *out.add(i) = g.key_state[i]; } }
     1
 }
-extern "win64" fn u32_set_key_state(vk: i32, down: bool) -> i32 {
-    if vk < 0 || vk > 255 { return 0; }
+extern "win64" fn u32_set_keyboard_state(state: *const u8) -> i32 {
+    if state.is_null() { return 0; }
     let mut g = k().lock().unwrap();
-    if down { g.key_state[vk as usize] |= 0x80; } else { g.key_state[vk as usize] &= !0x80; }
-    0
+    for i in 0..256 { g.key_state[i] = unsafe { *state.add(i) }; }
+    1
 }
 extern "win64" fn u32_is_zoomed(hwnd: HWND) -> i32 {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| (w.style & 0x0100_0000 != 0) as i32).unwrap_or(0)
@@ -2307,6 +2307,11 @@ extern "win64" fn u32_msg_wait_for_multiple_objects(count: u32, handles: *const 
 /// Dump the current window tree (class, rect, id, visibility) to stderr when
 /// `WINDULATOR_WINDOWS_DUMP` is set.  Used by GUI E2E gates to assert the real
 /// application created its control hierarchy.
+/// Entry point for comdlg32 (gdi.rs): run the modal file browser.
+pub(crate) fn filedlg_entry(owner: u64, save: bool, initial_dir: Option<&str>, default_name: &str) -> (bool, String) {
+    filedlg::run_file_dialog(owner, save, initial_dir, default_name)
+}
+
 pub fn dump_windows() {
     if std::env::var_os("WINDULATOR_WINDOWS_DUMP").is_none() { return; }
     eprintln!("[window] dump-begin");
@@ -2523,7 +2528,7 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetKeyState", u32_get_key_state as usize),
         ("GetAsyncKeyState", u32_get_async_key_state as usize),
         ("GetKeyboardState", u32_get_keyboard_state as usize),
-        ("SetKeyboardState", u32_set_key_state as usize),
+        ("SetKeyboardState", u32_set_keyboard_state as usize),
         ("IsZoomed", u32_is_zoomed as usize),
         ("LoadAcceleratorsW", u32_load_accelerators_w as usize),
         ("SendDlgItemMessageW", u32_send_dlg_item_message_w as usize),

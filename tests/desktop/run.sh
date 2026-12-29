@@ -115,7 +115,11 @@ int main(void) {
 }
 C
 "$CC" -O1 "$OUT/dlg.c" -o "$OUT/dlg.exe" -lcomdlg32
-dlg_out="$("$RT" "$OUT/dlg.exe" 2>/dev/null || true)"
+# P0: GetOpenFileNameW is now a real modal file browser (not a silent
+# auto-pick).  Drive it: owner 0 -> dialog centered at (1024-420)/2=302,
+# (768-300)/2=234; rows start at y=234+26+28=288 (row0 = hello.txt); click
+# row 0 at (350,298) then OK at 302+420-172+39=589, 234+300-28+11=517.
+dlg_out="$(WINDULATOR_INPUT=$'click:350,298\nclick:589,517\nquit' "$RT" "$OUT/dlg.exe" 2>/dev/null || true)"
 echo "dialog: $dlg_out"
 echo "$dlg_out" | grep -Fq 'open ok=1 file=C:\Users\user\Documents\hello.txt' || ok=0
 

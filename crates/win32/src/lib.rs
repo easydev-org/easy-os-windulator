@@ -1539,9 +1539,10 @@ extern "win64" fn adv_get_length_sid(sid: *mut u8) -> u32 {
     if sid.is_null() { return 0; }
     unsafe { 8 + 4 * (*sid.add(1) as u32) }
 }
-extern "win64" fn adv_copy_sid(dst: *mut u8, src: *mut u8) -> i32 {
+extern "win64" fn adv_copy_sid(dst: *mut u8, dst_len: u32, src: *mut u8) -> i32 {
     if dst.is_null() || src.is_null() { return 0; }
     let len = adv_get_length_sid(src) as usize;
+    if (dst_len as usize) < len { return 0; }
     unsafe { core::ptr::copy_nonoverlapping(src, dst, len); }
     1
 }
@@ -1564,22 +1565,21 @@ extern "win64" fn adv_convert_string_sid_to_sid(s: *const u16, out: *mut *mut u8
         1
     } else { 0 }
 }
-extern "win64" fn adv_convert_sid_to_string_sid_a(sid: *mut u8, buf: *mut u8, len: *mut u32) -> i32 {
-    if sid.is_null() || len.is_null() { return 0; }
-    let s = adv_get_length_sid(sid);
+extern "win64" fn adv_convert_sid_to_string_sid_a(sid: *mut u8, out: *mut *mut u8) -> i32 {
+    if sid.is_null() || out.is_null() { return 0; }
     let count = unsafe { *sid.add(1) } as usize;
     let mut txt = String::from("S-1-5");
     for i in 0..count {
         let v = unsafe { *(sid.add(8 + i * 4) as *const u32) };
         txt.push('-'); txt.push_str(&v.to_string());
     }
-    let _ = s;
     let bytes = txt.as_bytes();
-    if buf.is_null() || unsafe { (*len as usize) < bytes.len() + 1 } { unsafe { *len = bytes.len() as u32 + 1; } return 0; }
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()); *buf.add(bytes.len()) = 0; *len = bytes.len() as u32; }
+    let p = unsafe { crate::seh_bridge::crt_malloc(bytes.len() + 1) };
+    if p.is_null() { return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()); *p.add(bytes.len()) = 0; *out = p; }
     1
 }
-extern "win64" fn adv_lookup_account_sid_a(sid: *mut u8, name: *mut u8, name_len: *mut u32, dom: *mut u8, dom_len: *mut u32, use_: *mut i32) -> i32 {
+extern "win64" fn adv_lookup_account_sid_a(sid: *mut u8, name: *mut u8, name_len: *mut u32, dom: *mut u8, dom_len: *mut u32, use_: *mut i32, _sid_type: *mut i32) -> i32 {
     let _ = sid;
     let n = b"user\0"; let d = b"WINPC\0";
     if !name_len.is_null() && !name.is_null() { unsafe { *name_len = n.len() as u32; core::ptr::copy_nonoverlapping(n.as_ptr(), name, 4); } }
@@ -1587,7 +1587,7 @@ extern "win64" fn adv_lookup_account_sid_a(sid: *mut u8, name: *mut u8, name_len
     if !use_.is_null() { unsafe { *use_ = 1; } } // SidTypeUser
     1
 }
-extern "win64" fn adv_lookup_account_name_a(name: *const u8, dom: *const u8, sid: *mut u8, sid_len: *mut u32, use_: *mut i32) -> i32 {
+extern "win64" fn adv_lookup_account_name_a(name: *const u8, dom: *const u8, sid: *mut u8, sid_len: *mut u32, use_: *mut i32, _ref_dom: *mut *mut u8, _sid_type: *mut i32) -> i32 {
     let _ = (name, dom);
     if sid_len.is_null() { return 0; }
     if sid.is_null() || unsafe { (*sid_len as usize) < 32 } { unsafe { *sid_len = 32; } return 0; }

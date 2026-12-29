@@ -48,6 +48,12 @@ fn read_dir_rows(win_dir: &str) -> (Vec<FileDlgRow>, String) {
 /// Normalize a directory path to the canonical Windows form, creating it if
 /// needed so the dialog always opens somewhere sensible.
 fn default_dir() -> String {
+    // Prefer the Windows-style profile folder C:\Users\user\Documents when it
+    // exists under the virtual drive (WINDULATOR_ROOT); otherwise fall back to
+    // the host known folder.
+    let win = "C:\\Users\\user\\Documents";
+    let host = windulator_desktop::host_path(win);
+    if sys::stat(&host).map(|m| m.is_dir()).unwrap_or(false) { return win.to_string(); }
     let dir = windulator_desktop::known_folder("documents");
     let _ = sys::fs_create_dir_all(&dir.to_string_lossy());
     dir.to_string_lossy().replace('/', "\\")

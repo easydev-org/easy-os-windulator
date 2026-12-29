@@ -735,10 +735,10 @@ pub(crate) extern "win64" fn comctl_init_common_controls_ex(_icc: *const c_void)
 pub(crate) extern "win64" fn comctl_init_common_controls() {}
 /// OPENFILENAMEW (x64): hwndOwner@8, lpstrFile@48, nMaxFile@56,
 /// lpstrFileTitle@64, nMaxFileTitle@72, lpstrInitialDir@80, lpstrTitle@88,
-/// Flags@96.  Runs a real modal file browser (see filedlg.rs): the user can
-/// navigate folders, select a file or type a name; Enter confirms, Esc
-/// cancels.
-pub(crate) fn comdlg_fill(ofn: *mut u8, save: bool) -> i32 {
+/// Flags@96.  Runs the modal file browser of the window manager (win32k
+/// filedlg.rs: navigate folders, select a file or type a name; Enter confirms
+/// and Esc cancels).
+pub(crate) extern "win64" fn comdlg_fill(ofn: *mut u8, save: bool) -> i32 {
     if ofn.is_null() { return 0; }
     let owner = unsafe { *(ofn.add(8) as *const u64) };
     let file_ptr = unsafe { *(ofn.add(48) as *const *mut u16) };
@@ -748,12 +748,11 @@ pub(crate) fn comdlg_fill(ofn: *mut u8, save: bool) -> i32 {
     let init_dir = if init_dir_ptr.is_null() { None } else { Some(win64_wstr(init_dir_ptr)) };
     // Pre-fill from the current lpstrFile (Save As default name), else empty.
     let default_name = if file_ptr.is_null() { String::new() } else { win64_wstr(file_ptr as *const u16) };
-    let (ok, full) = super::filedlg::run_file_dialog(owner, save, init_dir.as_deref(), &default_name);
+    let (ok, full) = crate::win32k::filedlg_entry(owner, save, init_dir.as_deref(), &default_name);
     if !ok { return 0; }
     let w: Vec<u16> = full.encode_utf16().collect();
     let c = w.len().min(max.saturating_sub(1));
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), file_ptr, c); *file_ptr.add(c) = 0; }
-    // file title = last path component
     let name = full.rsplit('\\').next().unwrap_or(&full).to_string();
     let title_ptr = unsafe { *(ofn.add(64) as *const *mut u16) };
     let title_max = unsafe { *(ofn.add(72) as *const u32) } as usize;
