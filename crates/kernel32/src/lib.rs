@@ -215,10 +215,17 @@ extern "win64" fn k32_get_command_line_a() -> LPSTR {
 // small generated thunks that shuffle the argument registers and jump to the
 // host function.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct IcuThunk { target: usize, code: usize }
-static mut ICU_THUNKS: Option<Vec<IcuThunk>> = None;
-static mut ICU_CODE: *mut u8 = core::ptr::null_mut();
-static mut ICU_NEXT: usize = 0;
+struct IcuBridge { code: *mut u8, next: usize, thunks: Vec<IcuThunk> }
+unsafe impl Send for IcuBridge {}
+// GetProcAddress for icu.dll can be called from several threads at once (each
+// builds/uses symbol tables): the thunk page and lookup table live behind a
+// mutex.
+static ICU_BRIDGE: std::sync::OnceLock<std::sync::Mutex<IcuBridge>> = std::sync::OnceLock::new();
+fn icu_bridge() -> &'static std::sync::Mutex<IcuBridge> {
+    ICU_BRIDGE.get_or_init(|| std::sync::Mutex::new(IcuBridge { code: core::ptr::null_mut(), next: 0, thunks: Vec::new() }))
+}
 
 #[unsafe(naked)]
 unsafe extern "win64" fn icu_abi_trampoline() {
@@ -275,19 +282,17 @@ unsafe extern "win64" fn icu_abi_trampoline() {
 
 fn icu_make_thunk(target: usize) -> usize {
     unsafe {
-        if ICU_CODE.is_null() {
+        let mut b = icu_bridge().lock().unwrap();
+        if b.code.is_null() {
             extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
             let p = mmap(core::ptr::null_mut(), 0x10000, 7, 0x22, -1, 0);
             if p == !0usize as *mut u8 || p.is_null() { return 0; }
-            ICU_CODE = p;
-            ICU_THUNKS = Some(Vec::new());
+            b.code = p;
         }
-        if let Some(v) = ICU_THUNKS.as_ref() {
-            if let Some(t) = v.iter().find(|t| t.target == target) { return t.code; }
-        }
-        if ICU_NEXT + 32 > 0x10000 { return 0; }
-        let code = ICU_CODE.add(ICU_NEXT);
-        ICU_NEXT += 32;
+        if let Some(t) = b.thunks.iter().find(|t| t.target == target) { return t.code; }
+        if b.next + 32 > 0x10000 { return 0; }
+        let code = b.code.add(b.next);
+        b.next += 32;
         // mov r11, imm64 ; mov rax, imm64(common) ; jmp rax
         *code.add(0) = 0x49; *code.add(1) = 0xbb;
         core::ptr::write_unaligned(code.add(2) as *mut u64, target as u64);
@@ -295,41 +300,43 @@ fn icu_make_thunk(target: usize) -> usize {
         core::ptr::write_unaligned(code.add(12) as *mut u64, icu_abi_trampoline as usize as u64);
         *code.add(20) = 0xff; *code.add(21) = 0xe0;
         let addr = code as usize;
-        if let Some(v) = ICU_THUNKS.as_mut() { v.push(IcuThunk { target, code: addr }); }
+        b.thunks.push(IcuThunk { target, code: addr });
         addr
     }
 }
 
 extern "C" { fn dlopen(filename: *const i8, flag: i32) -> *mut c_void; fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void; }
 
-static mut ICU_HANDLES: Option<Vec<*mut c_void>> = None;
+struct IcuHandles(Vec<usize>);
+unsafe impl Send for IcuHandles {}
+static ICU_HANDLES: std::sync::OnceLock<IcuHandles> = std::sync::OnceLock::new();
+fn icu_handles() -> &'static IcuHandles {
+    ICU_HANDLES.get_or_init(|| {
+        let mut v = Vec::new();
+        for lib in ["libicuuc.so.78", "libicui18n.so.78", "libicutu.so.78", "libicudata.so.78",
+                    "libicuuc.so", "libicui18n.so", "libicuuc.so.72", "libicui18n.so.72",
+                    "libicuuc.so.74", "libicui18n.so.74"] {
+            let mut c = lib.as_bytes().to_vec(); c.push(0);
+            let h = unsafe { dlopen(c.as_ptr() as *const i8, 2 /* RTLD_NOW */) };
+            if !h.is_null() { v.push(h as usize); }
+        }
+        IcuHandles(v)
+    })
+}
 fn icu_lookup(name: &str) -> Option<usize> {
-    unsafe {
-        if ICU_HANDLES.is_none() {
-            let mut v = Vec::new();
-            for lib in ["libicuuc.so.78", "libicui18n.so.78", "libicutu.so.78", "libicudata.so.78",
-                        "libicuuc.so", "libicui18n.so", "libicuuc.so.72", "libicui18n.so.72",
-                        "libicuuc.so.74", "libicui18n.so.74"] {
-                let mut c = lib.as_bytes().to_vec(); c.push(0);
-                let h = dlopen(c.as_ptr() as *const i8, 2 /* RTLD_NOW */);
-                if !h.is_null() { v.push(h); }
-            }
-            ICU_HANDLES = Some(v);
-        }
-        let hs = ICU_HANDLES.as_ref().unwrap();
-        let mut cands = vec![name.to_string()];
-        for ver in (50..=90).rev() {
-            cands.push(format!("{name}_{ver}"));
-        }
-        for cand in &cands {
-            let mut c = cand.as_bytes().to_vec(); c.push(0);
-            for &h in hs {
-                let p = dlsym(h, c.as_ptr() as *const i8);
-                if !p.is_null() { return Some(p as usize); }
-            }
-        }
-        None
+    let hs = icu_handles();
+    let mut cands = vec![name.to_string()];
+    for ver in (50..=90).rev() {
+        cands.push(format!("{name}_{ver}"));
     }
+    for cand in &cands {
+        let mut c = cand.as_bytes().to_vec(); c.push(0);
+        for &h in &hs.0 {
+            let p = unsafe { dlsym(h as *mut c_void, c.as_ptr() as *const i8) };
+            if !p.is_null() { return Some(p as usize); }
+        }
+    }
+    None
 }
 
 extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -> LPVOID {
@@ -534,8 +541,11 @@ fn named_events_m() -> &'static std::sync::Mutex<Map2<String, u64>> { NAMED_EVEN
 fn module_handles_m() -> &'static std::sync::Mutex<Map2<String, u64>> { MODULE_HANDLES_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
 fn windulator_module_cache_m() -> &'static std::sync::Mutex<Map2<String, u64>> { WINDULATOR_MODULE_CACHE_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
 
-static mut MODULE_HANDLES: Option<Map2<String, u64>> = None;
-static mut STDHANDLES: [u64; 3] = [1, 2, 3];
+static STDHANDLES: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(1),
+    std::sync::atomic::AtomicU64::new(2),
+    std::sync::atomic::AtomicU64::new(3),
+];
 
 const KNOWN_DLLS: &[&str] = &[
     "kernel32.dll", "kernelbase.dll", "ntdll.dll", "msvcrt.dll", "ucrtbase.dll",
@@ -698,7 +708,7 @@ extern "C" {
 }
 extern "win64" fn k32_set_std_handle(which: DWORD, h: HANDLE) -> BOOL {
     let i = match which { STD_INPUT_HANDLE => 0, STD_OUTPUT_HANDLE => 1, STD_ERROR_HANDLE => 2, _ => return FALSE };
-    unsafe { STDHANDLES[i] = h as u64; }
+    STDHANDLES[i].store(h as u64, std::sync::atomic::Ordering::SeqCst);
     TRUE
 }
 extern "win64" fn k32_get_environment_variable_a(name: LPCSTR, buf: LPSTR, size: DWORD) -> DWORD {
@@ -1268,8 +1278,6 @@ fn event_take(h: u64) -> bool {
     if sig && kind == 1 { ev.insert(h, false); }
     sig
 }
-static mut SYNC_EVENTS: Option<Map2<u64, bool>> = None;
-static mut SYNC_THREADS: Option<Map2<u64, ThreadState>> = None;
 pub use windulator_win32::threads::ThreadCtl;
 pub type ThreadState = Arc<ThreadCtl>;
 const PSEUDO_CURRENT_THREAD: u64 = 0xffff_ffff_ffff_fffe;
@@ -1669,7 +1677,6 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
         Err(_) => { set_last_error(2); INVALID_HANDLE_VALUE }
     }
 }
-static mut FILES: Option<Map2<u64, i32>> = None;
 static FILE_PATHS: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
 fn file_paths() -> &'static Mutex<HashMap<u64, String>> { FILE_PATHS.get_or_init(|| Mutex::new(HashMap::new())) }
 fn file_fd(h: HANDLE) -> Option<i32> {
@@ -1723,14 +1730,19 @@ extern "win64" fn k32_find_first_file_a(spec: LPCSTR, data: *mut u8) -> HANDLE {
         }
     }
     if entries.is_empty() { set_last_error(2); return INVALID_HANDLE_VALUE; }
-    unsafe {
-        FIND_STATE.push(Some((entries, 1)));
-        let id = FIND_STATE.len() - 1;
-        fill_find_data(data, &FIND_STATE[id].as_ref().unwrap().0[0]);
-        (id + 0x3000) as HANDLE
-    }
+    let mut st = find_state().lock().unwrap();
+    st.push(Some((entries, 1)));
+    let id = st.len() - 1;
+    fill_find_data(data, &st[id].as_ref().unwrap().0[0]);
+    (id + 0x3000) as HANDLE
 }
-static mut FIND_STATE: Vec<Option<(Vec<(String, bool, u64)>, usize)>> = Vec::new();
+type FindEntry = Option<(Vec<(String, bool, u64)>, usize)>;
+// FindFirstFile/FindNextFile/FindClose may be used from several threads (and
+// directory_iterator walks); the handle table is shared state.
+static FIND_STATE: std::sync::OnceLock<std::sync::Mutex<Vec<FindEntry>>> = std::sync::OnceLock::new();
+fn find_state() -> &'static std::sync::Mutex<Vec<FindEntry>> {
+    FIND_STATE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
 fn fill_find_data(data: *mut u8, e: &(String, bool, u64)) {
     if data.is_null() { return; }
     unsafe {
@@ -1756,23 +1768,21 @@ fn glob_match_simple(pat: &str, name: &str) -> bool {
     go(&p, &n)
 }
 extern "win64" fn k32_find_next_file_a(h: HANDLE, data: *mut u8) -> BOOL {
-    unsafe {
-        let id = h as usize;
-        if id < 0x3000 || id - 0x3000 >= FIND_STATE.len() { set_last_error(18); return FALSE; }
-        if let Some((entries, pos)) = FIND_STATE[id - 0x3000].as_mut() {
-            if *pos >= entries.len() { set_last_error(18); return FALSE; }
-            fill_find_data(data, &entries[*pos]);
-            *pos += 1;
-            return TRUE;
-        }
+    let id = h as usize;
+    let mut st = find_state().lock().unwrap();
+    if id < 0x3000 || id - 0x3000 >= st.len() { set_last_error(18); return FALSE; }
+    if let Some((entries, pos)) = st[id - 0x3000].as_mut() {
+        if *pos >= entries.len() { set_last_error(18); return FALSE; }
+        fill_find_data(data, &entries[*pos]);
+        *pos += 1;
+        return TRUE;
     }
     FALSE
 }
 extern "win64" fn k32_find_close(h: HANDLE) -> BOOL {
-    unsafe {
-        let id = h as usize;
-        if id >= 0x3000 && id - 0x3000 < FIND_STATE.len() { FIND_STATE[id - 0x3000] = None; }
-    }
+    let id = h as usize;
+    let mut st = find_state().lock().unwrap();
+    if id >= 0x3000 && id - 0x3000 < st.len() { st[id - 0x3000] = None; }
     TRUE
 }
 extern "win64" fn k32_get_full_path_name_w(path: LPCWSTR, size: DWORD, buf: LPWSTR, file_part: *mut *mut u16) -> DWORD {
@@ -2141,7 +2151,6 @@ fn k32_load_library_w_str(n: &str) -> HMODULE {
         }
     }
 }
-static mut WINDULATOR_MODULE_CACHE: Option<Map2<String, u64>> = None;
 pub const ICU_FAKE_BASE: u64 = 0x7ff8_0003_0000;
 static SYNTH_MODS: OnceLock<Mutex<Vec<(u64, String)>>> = OnceLock::new();
 fn synth_mods() -> &'static Mutex<Vec<(u64, String)>> {
@@ -2572,23 +2581,21 @@ extern "win64" fn k32_find_first_file_w(spec: LPCWSTR, data: *mut u8) -> HANDLE 
         set_last_error(2);
         return INVALID_HANDLE_VALUE;
     };
-    unsafe {
-        FIND_STATE.push(Some((entries, 1)));
-        let id = FIND_STATE.len() - 1;
-        fill_find_data_w(data, &FIND_STATE[id].as_ref().unwrap().0[0]);
-        (id + 0x3000) as HANDLE
-    }
+    let mut st = find_state().lock().unwrap();
+    st.push(Some((entries, 1)));
+    let id = st.len() - 1;
+    fill_find_data_w(data, &st[id].as_ref().unwrap().0[0]);
+    (id + 0x3000) as HANDLE
 }
 extern "win64" fn k32_find_next_file_w(h: HANDLE, data: *mut u8) -> BOOL {
-    unsafe {
-        let id = h as usize;
-        if id < 0x3000 || id - 0x3000 >= FIND_STATE.len() { set_last_error(18); return FALSE; }
-        if let Some((entries, pos)) = FIND_STATE[id - 0x3000].as_mut() {
-            if *pos >= entries.len() { set_last_error(18); return FALSE; }
-            fill_find_data_w(data, &entries[*pos]);
-            *pos += 1;
-            return TRUE;
-        }
+    let id = h as usize;
+    let mut st = find_state().lock().unwrap();
+    if id < 0x3000 || id - 0x3000 >= st.len() { set_last_error(18); return FALSE; }
+    if let Some((entries, pos)) = st[id - 0x3000].as_mut() {
+        if *pos >= entries.len() { set_last_error(18); return FALSE; }
+        fill_find_data_w(data, &entries[*pos]);
+        *pos += 1;
+        return TRUE;
     }
     FALSE
 }

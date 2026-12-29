@@ -408,12 +408,15 @@ extern "win64" fn ios_base_swap(a: *mut u8, b: *mut u8) {
     unsafe { for off in [16usize, 20, 24, 32, 40, 48, 56, 64] { let len = if off >= 32 { 8 } else { 4 }; for i in 0..len { let t = *a.add(off + i); *a.add(off + i) = *b.add(off + i); *b.add(off + i) = t; } } }
 }
 extern "win64" fn ios_base_addstd(_this: *mut u8) {}
-static mut INIT_CNT_VAR: i32 = -1;
-extern "win64" fn ios_init_ctor(_this: *mut u8) { unsafe { INIT_CNT_VAR += 1; } }
-extern "win64" fn ios_init_dtor(_this: *mut u8) { unsafe { INIT_CNT_VAR -= 1; } }
+// std::ios_base::Init counter: static constructors/destructors in user modules
+// touch it from any thread, so use an atomic (and expose its storage through
+// _Init_cnt / ios_base::Init::_Init_cnt_func, which return an address).
+static INIT_CNT_VAR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+extern "win64" fn ios_init_ctor(_this: *mut u8) { INIT_CNT_VAR.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+extern "win64" fn ios_init_dtor(_this: *mut u8) { INIT_CNT_VAR.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
 extern "win64" fn ios_init_ctor_static(_this: *mut u8) { ios_init_ctor(_this); }
 extern "win64" fn ios_init_dtor_static(_this: *mut u8) { ios_init_dtor(_this); }
-extern "win64" fn ios_init_cnt_func() -> *mut i32 { unsafe { &mut INIT_CNT_VAR as *mut i32 } }
+extern "win64" fn ios_init_cnt_func() -> *mut i32 { INIT_CNT_VAR.as_ptr() }
 
 // basic_ios members (pointer to basic_ios subobject, ios_base at same address).
 extern "win64" fn basic_ios_init(this: *mut u8, strbuf: *mut u8, isstd: bool) {
@@ -1452,7 +1455,7 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
             ("?_Ptr_cerr@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA", core::ptr::addr_of_mut!(PTR_CERR) as usize as u64),
             ("?_Ptr_clog@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA", core::ptr::addr_of_mut!(PTR_CLOG) as usize as u64),
             ("?_Ptr_cin@std@@3PEAV?$basic_istream@DU?$char_traits@D@std@@@1@EA", core::ptr::addr_of_mut!(PTR_CIN) as usize as u64),
-            ("?_Init_cnt@Init@ios_base@std@@0HA", core::ptr::addr_of_mut!(INIT_CNT_VAR) as usize as u64),
+            ("?_Init_cnt@Init@ios_base@std@@0HA", INIT_CNT_VAR.as_ptr() as usize as u64),
             ("?_BADOFF@std@@3_JB", core::ptr::addr_of_mut!(BADOFF) as usize as u64),
             ("??_7ios_base@std@@6B@", core::ptr::addr_of_mut!(IOS_VTABLE) as usize as u64),
             ("??_7?$basic_ios@DU?$char_traits@D@std@@@std@@6B@", core::ptr::addr_of_mut!(IOS_VTABLE) as usize as u64),

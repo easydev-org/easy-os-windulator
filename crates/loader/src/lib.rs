@@ -451,17 +451,19 @@ pub fn map_image(
 /// clear fault instead of jumping to 0.
 #[cfg(feature = "std")]
 fn missing_stub(dll: &str, name: Option<&str>, ordinal: u16, by_ordinal: bool) -> u64 {
-    static mut PAGE: *mut u8 = core::ptr::null_mut();
+    static PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     unsafe {
-        if PAGE.is_null() {
-            let p = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if p == !0usize as *mut u8 { return 0; }
-            PAGE = p;
+        let mut p = PAGE.load(std::sync::atomic::Ordering::SeqCst) as *mut u8;
+        if p.is_null() {
+            let np = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if np == !0usize as *mut u8 { return 0; }
             // int3; ret
-            *p = 0xcc; *p.add(1) = 0xc3;
+            *np = 0xcc; *np.add(1) = 0xc3;
+            let old = PAGE.compare_exchange(0, np as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+            p = match old { Ok(_) => np, Err(v) => v as *mut u8 };
         }
         // TODO: maintain a table of stubs with names for diagnostics.
         let _ = (dll, name, ordinal, by_ordinal);
-        PAGE as u64
+        p as u64
     }
 }

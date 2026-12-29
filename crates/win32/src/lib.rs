@@ -711,7 +711,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 struct BcryptHash { data: Vec<u8>, key: Vec<u8> }
 static BCRYPT_HASHES: OnceLock<Mutex<HashMap<usize, BcryptHash>>> = OnceLock::new();
 fn bcrypt_hashes() -> &'static Mutex<HashMap<usize, BcryptHash>> { BCRYPT_HASHES.get_or_init(|| Mutex::new(HashMap::new())) }
-static mut BCRYPT_NEXT: usize = 0x7000;
+static BCRYPT_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x7000);
 
 // BCRYPT_ALG_HANDLE / BCRYPT_HASH_HANDLE are opaque ids; also accept pointers
 // to the algorithm name strings that callers obtain from BCryptOpenAlgorithmProvider.
@@ -723,8 +723,8 @@ extern "win64" fn bcrypt_open_algorithm_provider(ph: *mut usize, alg: LPCWSTR, _
         // Encode the algorithm name in a small leaked tag so BCryptHashData can
         // recognise SHA-256; all supported algorithms are SHA-256 today.
         let _ = name;
-        BCRYPT_NEXT += 1;
-        *ph = BCRYPT_NEXT;
+        let id = BCRYPT_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        *ph = id;
     }
     0
 }
@@ -736,7 +736,7 @@ extern "win64" fn bcrypt_get_property(_h: usize, _prop: LPCWSTR, _out: *mut u8, 
 extern "win64" fn bcrypt_create_hash(_alg: usize, h: *mut usize, _hashobj: *mut u8, _hashobjlen: u32, secret: *mut u8, secretlen: u32, _flags: u32) -> i32 {
     if h.is_null() { return -1; }
     let mut g = bcrypt_hashes().lock().unwrap();
-    let id = unsafe { BCRYPT_NEXT += 1; *h = BCRYPT_NEXT; BCRYPT_NEXT };
+    let id = BCRYPT_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1; unsafe { *h = id; }
     let key = if !secret.is_null() && secretlen > 0 { unsafe { core::slice::from_raw_parts(secret, secretlen as usize).to_vec() } } else { Vec::new() };
     g.insert(id, BcryptHash { data: Vec::new(), key });
     0
@@ -799,7 +799,7 @@ extern "win64" fn bcrypt_generate_symmetric_key(alg: usize, phkey: *mut usize, _
     if phkey.is_null() { return -1; }
     let key = if secret.is_null() || secretlen == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(secret, secretlen as usize).to_vec() } };
     let chaining = bcrypt_algs().lock().unwrap().get(&alg).cloned().unwrap_or_else(|| "ChainingModeCBC".encode_utf16().collect());
-    let id = unsafe { BCRYPT_NEXT += 1; BCRYPT_NEXT };
+    let id = BCRYPT_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     bcrypt_keys().lock().unwrap().insert(id, BcryptKey { key, chaining });
     unsafe { *phkey = id; }
     0

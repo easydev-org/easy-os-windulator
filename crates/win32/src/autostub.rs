@@ -31,10 +31,20 @@ fn state() -> &'static Mutex<StubState> {
 }
 
 struct Page {
-    base: *mut u8,
+    base: usize,
     next: usize,
 }
-static mut PAGE: Option<Page> = None;
+// SAFETY: the page address is an immutable allocation base and `next` is only
+// touched under the PageLock mutex.
+unsafe impl Send for Page {}
+// Protected by PageLock: thunk allocation happens once per (dll, name) from
+// any thread that first builds a symbol table.
+static PAGE: OnceLock<Mutex<Page>> = OnceLock::new();
+fn page_lock() -> &'static Mutex<Page> {
+    // The base page is mapped on first use; `base` starts as null and is
+    // filled in once.
+    PAGE.get_or_init(|| Mutex::new(Page { base: 0, next: 0 }))
+}
 
 #[no_mangle]
 pub extern "win64" fn __windulator_auto_stub() -> u64 {
@@ -93,17 +103,17 @@ pub fn autostub_thunk(dll: &str, name: &str) -> u64 {
     let key = format!("{dll}!{name}");
     if let Some(a) = cache.lock().unwrap().get(&key).copied() { return a; }
     let addr = unsafe {
-        if PAGE.is_none() {
+        let mut page = page_lock().lock().unwrap();
+        if page.base == 0 {
             let base = mmap(core::ptr::null_mut(), 0x100000, 7, 0x22, -1, 0);
             if base == !0usize as *mut u8 || base.is_null() { return 0; }
-            PAGE = Some(Page { base, next: 0 });
+            page.base = base as usize;
         }
-        let page = PAGE.as_mut().unwrap();
         if page.next >= (0x100000 / 32) - 1 { return 0; }
         let mut g = state().lock().unwrap();
         let idx = g.labels.len();
         g.labels.push(key.clone());
-        let code = page.base.add(page.next * 32);
+        let code = (page.base as *mut u8).add(page.next * 32);
         page.next += 1;
         // mov r10d, idx ; mov rax, entry ; jmp rax
         // 41 ba <imm32> ; 48 b8 <imm64> ; ff e0

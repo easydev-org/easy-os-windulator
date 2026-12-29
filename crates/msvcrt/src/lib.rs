@@ -50,11 +50,20 @@ pub static mut _environ: *mut *mut i8 = core::ptr::null_mut();
 #[no_mangle]
 pub static mut _wenviron: *mut *mut u16 = core::ptr::null_mut();
 
-static mut ERRNO: i32 = 0;
-static mut DOSERRNO: u32 = 0;
-
-extern "win64" fn crt_errno() -> *mut i32 { core::ptr::addr_of_mut!(ERRNO) }
-extern "win64" fn crt_doserrno() -> *mut u32 { core::ptr::addr_of_mut!(DOSERRNO) }
+// errno / _doserrno are per-thread in UCRT/msvcrt (public ABI exposes their
+// addresses via _errno()/_doserrno()).  Use thread-local cells instead of
+// process-wide statics so two guest threads racing on errno do not corrupt
+// the host.
+thread_local! {
+    static ERRNO_TL: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static DOSERRNO_TL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+fn get_errno() -> i32 { ERRNO_TL.with(|c| c.get()) }
+fn set_errno(e: i32) { ERRNO_TL.with(|c| c.set(e)); }
+#[allow(non_snake_case)]
+fn ERRNO_ptr() -> *mut i32 { ERRNO_TL.with(|c| c.as_ptr()) }
+extern "win64" fn crt_errno() -> *mut i32 { ERRNO_ptr() }
+extern "win64" fn crt_doserrno() -> *mut u32 { DOSERRNO_TL.with(|c| c.as_ptr()) }
 extern "win64" fn crt_p_fmode() -> *mut i32 { core::ptr::addr_of_mut!(_fmode) }
 extern "win64" fn crt_p_commode() -> *mut i32 { core::ptr::addr_of_mut!(_commode) }
 extern "win64" fn crt_p_initenv() -> *mut *mut *mut i8 { core::ptr::addr_of_mut!(__initenv) }
@@ -366,7 +375,7 @@ extern "win64" fn crt_fopen(path: *const u8, mode: *const u8) -> *mut c_void {
             let ptr = Box::into_raw(b) as *mut c_void;
             ptr
         }
-        Err(_) => { unsafe { ERRNO = 2; } core::ptr::null_mut() }
+        Err(_) => { set_errno(2); core::ptr::null_mut() }
     }
 }
 extern "win64" fn crt_wfopen(path: *const u16, mode: *const u16) -> *mut c_void {
@@ -541,17 +550,21 @@ extern "win64" fn crt_abort() -> ! {
     unsafe { _exit(3) }
 }
 extern "win64" fn crt_atexit(f: usize) -> i32 {
-    unsafe { ATEXIT.push(f); }
+    atexit_list().lock().unwrap().push(f);
     0
 }
 extern "win64" fn crt_crt_atexit(f: usize) -> i32 { crt_atexit(f) }
 extern "win64" fn crt_crt_at_quick_exit(f: usize) -> i32 { crt_atexit(f) }
-static mut ATEXIT: Vec<usize> = Vec::new();
+static ATEXIT: std::sync::OnceLock<std::sync::Mutex<Vec<usize>>> = std::sync::OnceLock::new();
+fn atexit_list() -> &'static std::sync::Mutex<Vec<usize>> {
+    ATEXIT.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
 fn run_atexit() {
-    unsafe {
-        while let Some(f) = ATEXIT.pop() {
-            let ff: extern "win64" fn() = core::mem::transmute(f);
-            ff();
+    loop {
+        let f = { let mut g = atexit_list().lock().unwrap(); g.pop() };
+        match f {
+            Some(f) => { let ff: extern "win64" fn() = unsafe { core::mem::transmute(f) }; ff(); }
+            None => break,
         }
     }
 }
@@ -988,7 +1001,7 @@ extern "win64" fn crt_sopen_s(pfd: *mut i32, path: *const u8, oflag: i32, _shfla
     if oflag & 0x0008 != 0 { o.append(true); }
     match o.open(&p) {
         Ok(f) => { use std::os::unix::io::IntoRawFd; unsafe { *pfd = f.into_raw_fd(); } 0 }
-        Err(_) => { unsafe { ERRNO = 2; } 2 }
+        Err(_) => { set_errno(2); 2 }
     }
 }
 #[no_mangle]
@@ -1428,7 +1441,7 @@ extern "win64" fn crt_stat64(path: *const u8, st: *mut Stat64) -> i32 {
             }
             0
         }
-        Err(_) => { unsafe { ERRNO = 2; } -1 }
+        Err(_) => { set_errno(2); -1 }
     }
 }
 #[no_mangle]
@@ -1484,7 +1497,11 @@ pub struct FindData64 {
     pub size: i64, pub name: [u8; 260],
 }
 struct FindIter { entries: Vec<(String, FindData64)>, pos: usize }
-static mut FIND_ITERS: Vec<Option<FindIter>> = Vec::new();
+// _findfirst/_findnext/_findclose may be called from several guest threads.
+static FIND_ITERS: std::sync::OnceLock<std::sync::Mutex<Vec<Option<FindIter>>>> = std::sync::OnceLock::new();
+fn find_iters() -> &'static std::sync::Mutex<Vec<Option<FindIter>>> {
+    FIND_ITERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
 fn find_data_for(p: &std::path::Path, name: &str) -> FindData64 {
     let m = std::fs::metadata(p).ok();
     let (size, attr) = match m {
@@ -1509,12 +1526,11 @@ extern "win64" fn crt_findfirst64i32(spec: *const u8, out: *mut FindData64) -> i
             entries.push((name.clone(), find_data_for(&e.path(), &name)));
         }
     }
-    if entries.is_empty() { unsafe { ERRNO = 2; } return -1; }
-    unsafe {
-        if !out.is_null() { *out = entries[0].1.clone(); }
-        FIND_ITERS.push(Some(FindIter { entries, pos: 1 }));
-        (FIND_ITERS.len() - 1) as isize
-    }
+    if entries.is_empty() { set_errno(2); return -1; }
+    if !out.is_null() { unsafe { *out = entries[0].1.clone(); } }
+    let mut iters = find_iters().lock().unwrap();
+    iters.push(Some(FindIter { entries, pos: 1 }));
+    (iters.len() - 1) as isize
 }
 fn glob_match(pat: &str, name: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
@@ -1531,20 +1547,20 @@ fn glob_match(pat: &str, name: &str) -> bool {
 }
 #[no_mangle]
 extern "win64" fn crt_findnext64i32(handle: isize, out: *mut FindData64) -> i32 {
-    unsafe {
-        if handle < 0 || handle as usize >= FIND_ITERS.len() { return -1; }
-        if let Some(it) = FIND_ITERS[handle as usize].as_mut() {
-            if it.pos >= it.entries.len() { ERRNO = 18; return -1; }
-            if !out.is_null() { *out = it.entries[it.pos].1.clone(); }
-            it.pos += 1;
-            return 0;
-        }
+    let mut iters = find_iters().lock().unwrap();
+    if handle < 0 || handle as usize >= iters.len() { return -1; }
+    if let Some(it) = iters[handle as usize].as_mut() {
+        if it.pos >= it.entries.len() { set_errno(18); return -1; }
+        if !out.is_null() { unsafe { *out = it.entries[it.pos].1.clone(); } }
+        it.pos += 1;
+        return 0;
     }
     -1
 }
 #[no_mangle]
 extern "win64" fn crt_findclose(handle: isize) -> i32 {
-    unsafe { if handle >= 0 && (handle as usize) < FIND_ITERS.len() { FIND_ITERS[handle as usize] = None; } }
+    let mut iters = find_iters().lock().unwrap();
+    if handle >= 0 && (handle as usize) < iters.len() { iters[handle as usize] = None; }
     0
 }
 
@@ -1726,7 +1742,7 @@ pub extern "win64" fn crt_open(path: *const u8, flags: i32, _mode: i32) -> i32 {
     if flags & 0x400 != 0 { o.append(true); }
     match o.open(&p) {
         Ok(f) => { use std::os::unix::io::IntoRawFd; f.into_raw_fd() }
-        Err(_) => { unsafe { ERRNO = 2; } -1 }
+        Err(_) => { set_errno(2); -1 }
     }
 }
 #[no_mangle]
@@ -1906,7 +1922,7 @@ pub extern "win64" fn crt_filbuf(f: *mut c_void) -> i32 {
 #[no_mangle]
 pub extern "win64" fn crt_chdir(path: *const u8) -> i32 {
     let p = win_path(&unsafe { read_cstr(path) });
-    match std::env::set_current_dir(p) { Ok(_) => 0, Err(_) => { unsafe { ERRNO = 2; } -1 } }
+    match std::env::set_current_dir(p) { Ok(_) => 0, Err(_) => { set_errno(2); -1 } }
 }
 #[no_mangle]
 pub extern "win64" fn crt_wchdir(path: *const u16) -> i32 {
@@ -1953,12 +1969,12 @@ pub extern "win64" fn crt_wcscat(d: *mut u16, s: *const u16) -> *mut u16 {
 extern "C" { fn atexit(f: extern "C" fn()) -> i32; }
 #[no_mangle]
 pub extern "win64" fn crt_onexit(f: usize) -> usize {
-    unsafe { ATEXIT.push(f); }
+    atexit_list().lock().unwrap().push(f);
     f
 }
 #[no_mangle]
 pub extern "win64" fn crt_dllonexit(f: usize, _start: *mut usize, _end: *mut usize) -> usize {
-    unsafe { ATEXIT.push(f); }
+    atexit_list().lock().unwrap().push(f);
     f
 }
 /// MSVC `_iob` is an array of FILE structs; exported as DATA import by old
@@ -2044,9 +2060,16 @@ extern "C" { fn crt_vsnprintf_tramp(); fn crt_vscprintf_tramp(); }
 
 
 #[no_mangle] pub extern "win64" fn crt_isupper(c: i32) -> i32 { if c >= 65 && c <= 90 { 1 } else { 0 } }
-static mut RAND_STATE: u32 = 1;
+static RAND_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 #[no_mangle] pub extern "win64" fn crt_rand() -> i32 {
-    unsafe { RAND_STATE = RAND_STATE.wrapping_mul(1103515245).wrapping_add(12345); ((RAND_STATE >> 16) & 0x7fff) as i32 }
+    let mut cur = RAND_STATE.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = cur.wrapping_mul(1103515245).wrapping_add(12345);
+        match RAND_STATE.compare_exchange_weak(cur, next, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+            Ok(_) => return ((next >> 16) & 0x7fff) as i32,
+            Err(v) => cur = v,
+        }
+    }
 }
 #[no_mangle] pub extern "win64" fn crt_rename(a: *const u8, b: *const u8) -> i32 {
     let (x, y) = unsafe { (win_path(&read_cstr(a)), win_path(&read_cstr(b))) };
@@ -2498,10 +2521,10 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
     let p = win_path(&unsafe { read_cstr(path) });
     match std::fs::metadata(&p) {
         Ok(m) => {
-            if mode & 2 != 0 && m.permissions().readonly() { unsafe { ERRNO = 13; } return -1; }
+            if mode & 2 != 0 && m.permissions().readonly() { set_errno(13); return -1; }
             0
         }
-        Err(_) => { unsafe { ERRNO = 2; } -1 }
+        Err(_) => { set_errno(2); -1 }
     }
 }
 #[no_mangle] pub extern "win64" fn crt_waccess(path: *const u16, mode: i32) -> i32 {
@@ -2584,10 +2607,10 @@ pub struct Stat64i32 {
 #[no_mangle] pub extern "win64" fn crt_findnext64(h: isize, out: *mut FindData64) -> i32 { crt_findnext64i32(h, out) }
 
 // ---- errno -----------------------------------------------------------------
-#[no_mangle] pub extern "win64" fn crt_get_errno(out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = ERRNO; } } 0 }
-#[no_mangle] pub extern "win64" fn crt_set_errno(e: i32) -> i32 { unsafe { ERRNO = e; } 0 }
-#[no_mangle] pub extern "win64" fn crt_get_doserrno(out: *mut u32) -> i32 { if !out.is_null() { unsafe { *out = DOSERRNO; } } 0 }
-#[no_mangle] pub extern "win64" fn crt_set_doserrno(e: u32) -> i32 { unsafe { DOSERRNO = e; } 0 }
+#[no_mangle] pub extern "win64" fn crt_get_errno(out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = get_errno(); } } 0 }
+#[no_mangle] pub extern "win64" fn crt_set_errno(e: i32) -> i32 { set_errno(e); 0 }
+#[no_mangle] pub extern "win64" fn crt_get_doserrno(out: *mut u32) -> i32 { if !out.is_null() { unsafe { *out = DOSERRNO_TL.with(|c| c.get()); } } 0 }
+#[no_mangle] pub extern "win64" fn crt_set_doserrno(e: u32) -> i32 { DOSERRNO_TL.with(|c| c.set(e)); 0 }
 
 // ---- path split/make -------------------------------------------------------
 #[no_mangle] pub extern "win64" fn crt_splitpath_s(path: *const u8, drv: *mut u8, dn: usize, dir: *mut u8, dirn: usize, fnm: *mut u8, fnmn: usize, ext: *mut u8, extn: usize) -> i32 {
@@ -2940,12 +2963,12 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
 #[no_mangle] pub extern "win64" fn crt_dup(fd: i32) -> i32 {
     extern "C" { fn dup(fd: i32) -> i32; }
     let r = unsafe { dup(fd) };
-    if r < 0 { unsafe { ERRNO = 9; } -1 } else { r }
+    if r < 0 { set_errno(9); -1 } else { r }
 }
 #[no_mangle] pub extern "win64" fn crt_dup2(fd1: i32, fd2: i32) -> i32 {
     extern "C" { fn dup2(a: i32, b: i32) -> i32; }
     let r = unsafe { dup2(fd1, fd2) };
-    if r < 0 { unsafe { ERRNO = 9; } -1 } else { r }
+    if r < 0 { set_errno(9); -1 } else { r }
 }
 #[no_mangle] pub extern "win64" fn crt_getche() -> i32 { crt_getch() }
 #[no_mangle] pub extern "win64" fn crt_mktemp(tmpl: *mut u8) -> *mut u8 {
@@ -2971,12 +2994,12 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
 #[no_mangle] pub extern "win64" fn crt_pipe(fds: *mut i32, psize: u32, _textmode: i32) -> i32 {
     let _ = psize;
     extern "C" { fn pipe(f: *mut i32) -> i32; }
-    if fds.is_null() { unsafe { ERRNO = 22; } return -1; }
-    if unsafe { pipe(fds) } != 0 { unsafe { ERRNO = 24; } -1 } else { 0 }
+    if fds.is_null() { set_errno(22); return -1; }
+    if unsafe { pipe(fds) } != 0 { set_errno(24); -1 } else { 0 }
 }
 #[no_mangle] pub extern "win64" fn crt_rmdir(path: *const u8) -> i32 {
     let p = win_path(&unsafe { read_cstr(path) });
-    match std::fs::remove_dir(&p) { Ok(_) => 0, Err(_) => { unsafe { ERRNO = 2; } -1 } }
+    match std::fs::remove_dir(&p) { Ok(_) => 0, Err(_) => { set_errno(2); -1 } }
 }
 #[no_mangle] pub extern "win64" fn crt_setjmp(buf: *mut u64) -> i32 {
     if buf.is_null() { return 0; }
@@ -3022,13 +3045,13 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
                 match child.wait() { Ok(st) => st.code().unwrap_or(1) as isize, Err(_) => -1 }
             } else { child.id() as isize }
         }
-        Err(_) => { unsafe { ERRNO = 2; } -1 }
+        Err(_) => { set_errno(2); -1 }
     }
 }
 #[no_mangle] pub extern "win64" fn crt_telli64(fd: i32) -> i64 {
     extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
     let r = unsafe { lseek(fd, 0, 1) };
-    if r < 0 { unsafe { ERRNO = 9; } -1 } else { r }
+    if r < 0 { set_errno(9); -1 } else { r }
 }
 #[no_mangle] pub extern "win64" fn crt_umask(mask: i32) -> i32 {
     static mut CUR: i32 = 0o22;
@@ -3042,7 +3065,7 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
     unsafe { if START == 0 { START = ms; } ms - START }
 }
 #[no_mangle] pub extern "win64" fn crt_setbuf(_stream: *mut c_void, _buf: *mut u8) {}
-#[no_mangle] pub extern "win64" fn crt_srand(seed: u32) { unsafe { RAND_STATE = seed; } }
+#[no_mangle] pub extern "win64" fn crt_srand(seed: u32) { RAND_STATE.store(seed, std::sync::atomic::Ordering::Relaxed); }
 #[no_mangle] pub extern "win64" fn crt_sscanf(src: *const u8, fmt: *const u8, va: *const u64) -> i32 {
     let input = unsafe { read_cstr(src) };
     let f = unsafe { read_cstr(fmt) };
@@ -3372,11 +3395,11 @@ static mut ONEXIT_TABLE: OnexitTable = OnexitTable { first: core::ptr::null_mut(
 }
 #[no_mangle] pub extern "win64" fn crt_register_onexit_function(tbl: *mut OnexitTable, f: usize) -> i32 {
     let _ = tbl;
-    unsafe { ATEXIT.push(f); }
+    atexit_list().lock().unwrap().push(f);
     0
 }
 #[no_mangle] pub extern "win64" fn crt_register_thread_local_exe_atexit_callback(f: usize) -> i32 {
-    unsafe { ATEXIT.push(f); }
+    atexit_list().lock().unwrap().push(f);
     0
 }
 #[no_mangle] pub extern "win64" fn crt_get_initial_wide_environment() -> *mut *mut u16 { ensure_args(); unsafe { WENVP_PTR } }
@@ -3417,16 +3440,20 @@ static CTYPE_TABLE: [u16; 256] = {
 // block holding base/ptr/count (initially null/0 = unbuffered).
 #[repr(C)]
 pub struct StreamBuf { base: *mut u8, ptr: *mut u8, cnt: i32 }
-static mut STREAM_BUFS: Option<std::collections::HashMap<usize, *mut StreamBuf>> = None;
+struct StreamBufMap(std::collections::HashMap<usize, *mut StreamBuf>);
+unsafe impl Send for StreamBufMap {}
+static STREAM_BUFS: std::sync::OnceLock<std::sync::Mutex<StreamBufMap>> = std::sync::OnceLock::new();
+fn stream_bufs() -> &'static std::sync::Mutex<StreamBufMap> {
+    STREAM_BUFS.get_or_init(|| std::sync::Mutex::new(StreamBufMap(std::collections::HashMap::new())))
+}
 #[no_mangle] pub extern "win64" fn crt_get_stream_buffer_pointers(f: *mut c_void, base: *mut *mut *mut u8, ptr: *mut *mut *mut u8, count: *mut *mut i32) -> i32 {
     if f.is_null() { return -1; }
+    let mut map = stream_bufs().lock().unwrap();
+    let key = f as usize;
+    let sb = *map.0.entry(key).or_insert_with(|| {
+        Box::into_raw(Box::new(StreamBuf { base: core::ptr::null_mut(), ptr: core::ptr::null_mut(), cnt: 0 }))
+    });
     unsafe {
-        if STREAM_BUFS.is_none() { STREAM_BUFS = Some(std::collections::HashMap::new()); }
-        let key = f as usize;
-        let map = STREAM_BUFS.as_mut().unwrap();
-        let sb = *map.entry(key).or_insert_with(|| {
-            Box::into_raw(Box::new(StreamBuf { base: core::ptr::null_mut(), ptr: core::ptr::null_mut(), cnt: 0 }))
-        });
         if !base.is_null() { *base = &mut (*sb).base; }
         if !ptr.is_null() { *ptr = &mut (*sb).ptr; }
         if !count.is_null() { *count = &mut (*sb).cnt; }
@@ -4032,7 +4059,7 @@ fn win_vsnprintf_ptr() -> usize { win_vsnprintf as usize }
     eprintln!("[msvcp] {s}");
     std::process::abort()
 }
-#[no_mangle] pub extern "C" fn __windulator_crt_set_errno(e: i32) { unsafe { ERRNO = e; } }
+#[no_mangle] pub extern "C" fn __windulator_crt_set_errno(e: i32) { set_errno(e); }
 
 pub fn symbol_table() -> std::collections::HashMap<String, u64> {
     let mut m = std::collections::HashMap::new();

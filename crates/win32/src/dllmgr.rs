@@ -201,14 +201,13 @@ pub fn export_of(hmodule: u64, name: Option<&str>, ordinal: u16) -> Option<u64> 
 
 /// The PEB address captured at startup (set by the runner) so newly loaded
 /// modules can be appended to PEB->Ldr.
-static mut PEB_ADDR: u64 = 0;
-pub fn set_peb(addr: u64) { unsafe { PEB_ADDR = addr; } }
+static PEB_ADDR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn set_peb(addr: u64) { PEB_ADDR.store(addr, std::sync::atomic::Ordering::SeqCst); }
 fn refresh_peb_ldr() {
-    unsafe {
-        if PEB_ADDR == 0 { return; }
-        let (ldr, _) = build_peb_ldr();
-        *((PEB_ADDR + 0x18) as *mut u64) = ldr;
-    }
+    let peb = PEB_ADDR.load(std::sync::atomic::Ordering::SeqCst);
+    if peb == 0 { return; }
+    let (ldr, _) = build_peb_ldr();
+    unsafe { *((peb + 0x18) as *mut u64) = ldr; }
 }
 
 /// Resolve an export address in a mapped PE image, handling forwarded exports

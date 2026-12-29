@@ -42,16 +42,13 @@ pub(crate) fn ctl_of(cl: &str) -> bool {
 }
 
 pub(crate) fn control_data(hwnd: u64) -> Option<&'static mut ControlData> {
-    static mut MAP: Option<HashMap<u64, *mut ControlData>> = None;
-    unsafe {
-        if MAP.is_none() { MAP = Some(HashMap::new()); }
-        let m = MAP.as_mut().unwrap();
-        if !m.contains_key(&hwnd) {
-            let p = Box::into_raw(Box::new(ControlData::default()));
-            m.insert(hwnd, p);
-        }
-        Some(&mut **m.get_mut(&hwnd).unwrap())
-    }
+    // Control state is shared by the window manager and every thread that
+    // sends messages to the control; guard the map with a mutex.
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, usize>>> = std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut m = map.lock().unwrap();
+    let p = *m.entry(hwnd).or_insert_with(|| Box::into_raw(Box::new(ControlData::default())) as usize);
+    Some(unsafe { &mut *(p as *mut ControlData) })
 }
 
 // control notification helper

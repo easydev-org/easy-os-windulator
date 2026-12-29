@@ -253,31 +253,42 @@ fn resolve_import(
 //     mov r11d, <index>; mov rax, <dispatch>; jmp rax
 // `missing_dispatch` reports the DLL!symbol once and returns 0.
 
-static mut MISSING: Vec<String> = Vec::new();
-static mut STUB_PAGE: *mut u8 = core::ptr::null_mut();
-static mut STUB_NEXT: usize = 0;
+// Missing-import stubs are allocated from any thread that loads a DLL, so the
+// index table and bump allocator live behind a mutex.
+struct StubTable {
+    names: Vec<String>,
+    page: *mut u8,
+    next: usize,
+}
+unsafe impl Send for StubTable {}
+fn stub_table() -> &'static std::sync::Mutex<StubTable> {
+    static T: std::sync::OnceLock<std::sync::Mutex<StubTable>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(StubTable { names: Vec::new(), page: core::ptr::null_mut(), next: 0 }))
+}
 
 extern "win64" fn missing_dispatch(index: u32) -> u64 {
-    unsafe {
-        let name = MISSING.get(index as usize).cloned().unwrap_or_else(|| "?".into());
-        if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
-            eprintln!("[windulator] MISSING import called: {name}");
-        }
+    let name = {
+        let t = stub_table().lock().unwrap();
+        t.names.get(index as usize).cloned().unwrap_or_else(|| "?".into())
+    };
+    if std::env::var_os("WINDULATOR_VERBOSE").is_some() {
+        eprintln!("[windulator] MISSING import called: {name}");
     }
     0
 }
 
 unsafe fn alloc_missing_stub(name: String) -> u64 {
-    if STUB_PAGE.is_null() {
+    let mut t = stub_table().lock().unwrap();
+    if t.page.is_null() {
         let p = mmap(core::ptr::null_mut(), 0x10000, 7 /* RWX */, 0x22 /* PRIVATE|ANON */, -1, 0);
         if p == !0usize as *mut u8 || p.is_null() { return 0; }
-        STUB_PAGE = p;
+        t.page = p;
     }
-    let idx = MISSING.len();
-    MISSING.push(name);
-    if STUB_NEXT >= 2048 { return 0; }
-    let code = STUB_PAGE.add(STUB_NEXT * 32);
-    STUB_NEXT += 1;
+    let idx = t.names.len();
+    t.names.push(name);
+    if t.next >= 2048 { return 0; }
+    let code = t.page.add(t.next * 32);
+    t.next += 1;
     // mov ecx, imm32  (Win64 first argument)
     *code.add(0) = 0xb9;
     core::ptr::write_unaligned(code.add(1) as *mut u32, idx as u32);
