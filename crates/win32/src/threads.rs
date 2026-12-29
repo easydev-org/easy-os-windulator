@@ -72,7 +72,7 @@ thread_local! {
 
 /// Bind the current host thread to its `ThreadCtl` (called when a Win32
 /// thread starts and lazily for the main thread).
-pub fn set_current(ctl: *const ThreadCtl) {
+fn set_current_signal(ctl: *const ThreadCtl) {
     CURRENT_CTL.with(|c| c.set(ctl));
 }
 
@@ -122,7 +122,7 @@ pub extern "win64" fn clear_entry_win64() {
 }
 
 /// Snapshot the current thread's register state into `ctl`.
-pub fn capture_current(ctl: &ThreadCtl) {
+fn capture_current_signal(ctl: &ThreadCtl) {
     unsafe {
         let ctx = &mut *ctl.ctx.get();
         crate::seh::crt_rtl_capture_context(ctx as *mut Context);
@@ -138,7 +138,7 @@ pub fn capture_current(ctl: &ThreadCtl) {
 /// Windows caller instead: scan the captured stack for the first return
 /// address that lies in a PE module (CoreCLR / managed code) and present that
 /// frame's context (callee-saved registers are preserved by the host frames).
-pub fn copy_ctx(ctl: &ThreadCtl, out: *mut c_void) -> bool {
+fn copy_ctx_signal(ctl: &ThreadCtl, out: *mut c_void) -> bool {
     if out.is_null() || !ctl.has_ctx.load(Ordering::SeqCst) { return false; }
     unsafe {
         let mut ctx = *ctl.ctx.get();
@@ -349,7 +349,7 @@ extern "C" fn suspend_handler(_sig: i32, _info: *const u8, uctx: *mut u8) {
 /// live; writing the registers there makes the kernel restore them when the
 /// handler returns (this is how CoreCLR redirects threads to its
 /// RedirectedHandledJITCase stub during GC suspension).
-pub fn set_ctx(ctl: &ThreadCtl, inp: *const c_void) -> bool {
+fn set_ctx_signal(ctl: &ThreadCtl, inp: *const c_void) -> bool {
     if inp.is_null() || !ctl.has_ctx.load(Ordering::SeqCst) { return false; }
     unsafe {
         let src = &*(inp as *const Context);
@@ -383,7 +383,7 @@ pub fn set_ctx(ctl: &ThreadCtl, inp: *const c_void) -> bool {
 }
 
 /// Install the suspension signal handler (idempotent).
-pub fn install() {
+fn install_signal() {
     static ONCE: AtomicBool = AtomicBool::new(false);
     if ONCE.swap(true, Ordering::SeqCst) { return; }
     sys::signal_install(SIGUSR1, suspend_handler);
@@ -393,7 +393,7 @@ pub fn install() {
 /// signal handler captures and returns immediately when suspend_count == 0).
 /// Used by GetThreadContext on a live cooperative thread that CoreCLR did not
 /// OS-suspend (Windows reports its current registers).
-pub fn capture_now(ctl: &ThreadCtl) -> bool {
+fn capture_now_signal(ctl: &ThreadCtl) -> bool {
     if ctl.finished.load(Ordering::SeqCst) { return false; }
     // Already suspended with a captured context: use it.
     if ctl.suspend_count.load(Ordering::SeqCst) > 0 && ctl.has_ctx.load(Ordering::SeqCst) {
@@ -418,8 +418,46 @@ pub fn capture_now(ctl: &ThreadCtl) -> bool {
     ctl.has_ctx.load(Ordering::SeqCst)
 }
 
+/// Host thread-control backend: OS-level suspend/resume and register-context
+/// capture used by `SuspendThread`/`GetThreadContext`/`SetThreadContext` and
+/// CoreCLR's GC thread suspension.
+///
+/// The Linux/base-linux backend (`LinuxSignalThreads`) sends SIGUSR1 and parks
+/// the target thread's handler on a futex.  A microkernel backend (easyos)
+/// implements the same trait with TCB suspend/resume and register reads; the
+/// Win32 layer only ever calls through this trait.
+pub trait ThreadControl: Send + Sync {
+    fn install(&self);
+    fn set_current(&self, ctl: *const ThreadCtl);
+    fn capture_current(&self, ctl: &ThreadCtl);
+    fn suspend(&self, ctl: &ThreadCtl) -> u32;
+    fn resume(&self, ctl: &ThreadCtl) -> u32;
+    fn capture_now(&self, ctl: &ThreadCtl) -> bool;
+    fn copy_ctx(&self, ctl: &ThreadCtl, out: *mut c_void) -> bool;
+    fn set_ctx(&self, ctl: &ThreadCtl, inp: *const c_void) -> bool;
+}
+
+/// Linux implementation: signal-based thread suspension.
+pub struct LinuxSignalThreads;
+impl ThreadControl for LinuxSignalThreads {
+    fn install(&self) { install_signal(); }
+    fn set_current(&self, ctl: *const ThreadCtl) { set_current_signal(ctl); }
+    fn capture_current(&self, ctl: &ThreadCtl) { capture_current_signal(ctl); }
+    fn suspend(&self, ctl: &ThreadCtl) -> u32 { suspend_signal(ctl) }
+    fn resume(&self, ctl: &ThreadCtl) -> u32 { resume_signal(ctl) }
+    fn capture_now(&self, ctl: &ThreadCtl) -> bool { capture_now_signal(ctl) }
+    fn copy_ctx(&self, ctl: &ThreadCtl, out: *mut c_void) -> bool { copy_ctx_signal(ctl, out) }
+    fn set_ctx(&self, ctl: &ThreadCtl, inp: *const c_void) -> bool { set_ctx_signal(ctl, inp) }
+}
+
+static BACKEND: std::sync::OnceLock<Box<dyn ThreadControl>> = std::sync::OnceLock::new();
+/// The process-wide thread-control backend (Linux signal implementation).
+pub fn backend() -> &'static dyn ThreadControl {
+    BACKEND.get_or_init(|| Box::new(LinuxSignalThreads)).as_ref()
+}
+
 /// Suspend `ctl`'s thread (returns the previous suspend count, like Win32).
-pub fn suspend(ctl: &ThreadCtl) -> u32 {
+fn suspend_signal(ctl: &ThreadCtl) -> u32 {
     let prev = ctl.suspend_count.fetch_add(1, Ordering::SeqCst);
     if prev == 0 {
         // A thread that has already exited cannot receive the signal; keep the
@@ -456,7 +494,7 @@ pub fn suspend(ctl: &ThreadCtl) -> u32 {
 }
 
 /// Resume `ctl`'s thread (returns the previous suspend count, like Win32).
-pub fn resume(ctl: &ThreadCtl) -> u32 {
+fn resume_signal(ctl: &ThreadCtl) -> u32 {
     let prev = ctl.suspend_count.load(Ordering::SeqCst);
     if prev == 0 { return 0; }
     let now = prev - 1;
@@ -472,3 +510,14 @@ pub fn resume(ctl: &ThreadCtl) -> u32 {
     }
     prev
 }
+
+
+// Compatibility wrappers (kernel32 calls these names today).
+pub fn install() { backend().install(); }
+pub fn set_current(ctl: *const ThreadCtl) { backend().set_current(ctl); }
+pub fn capture_current(ctl: &ThreadCtl) { backend().capture_current(ctl); }
+pub fn suspend(ctl: &ThreadCtl) -> u32 { backend().suspend(ctl) }
+pub fn resume(ctl: &ThreadCtl) -> u32 { backend().resume(ctl) }
+pub fn capture_now(ctl: &ThreadCtl) -> bool { backend().capture_now(ctl) }
+pub fn copy_ctx(ctl: &ThreadCtl, out: *mut c_void) -> bool { backend().copy_ctx(ctl, out) }
+pub fn set_ctx(ctl: &ThreadCtl, inp: *const c_void) -> bool { backend().set_ctx(ctl, inp) }
