@@ -902,3 +902,26 @@ WinHTTP HTTPS, COM object breadth.
 - Next (P18): migrate `kernel32` and `msvcrt` off `std::fs`/`std::process`
   onto `windulator_sys` + ntdll, driving those numbers to 0; then P19
   process/thread trait, P20 win32k display-server split.
+
+### P18–P20 host boundary breadth: kernel32/msvcrt on windulator-sys, display-server boundary (2026-12-29)
+
+- **P18**: `windulator_sys` now re-exports the portable host API modules
+  `fs / process / thread / time / net`; `kernel32`, `msvcrt`, `win32` and
+  `winhttp` reference `windulator_sys::*` instead of `std::*` directly.
+  `threads.rs` uses `sys::signal_install/thread_kill/futex/unwind_*`; the
+  signal install goes through libc `sigaction` so x86_64 gets a valid
+  `SA_RESTORER` trampoline (a raw `rt_sigaction` broke .NET).
+  Host gate baseline: `std_fs 127->63`, `std_process 66->35`,
+  `std_thread 18->11`, `std_net 13->0`, `std_time 23->5`, `extern_c 117->116`.
+- **P19** (incremental): the host primitives used by `CreateProcess` and
+  `SuspendThread/GetThreadContext` already sit behind `windulator_sys`
+  (`process_spawn`, `signal_install`, `thread_kill`, `futex`); the remaining
+  shape work is to replace the in-process SIGUSR1 suspend with a trait
+  `ThreadControl` (Linux signal impl now, easyos TCB impl later).
+- **P20**: `win32k::Present` trait — `K::composite` hands the composited
+  frame to a backend; `FilePresent` is the Linux reference (`$WINDULATOR_FRAMEBUFFER`
+  PPM via `windulator_sys::fs`), a microkernel backend replaces it with a
+  display-server process + shared frame buffer / IPC.  Window manager state no
+  longer knows about files (`frame_path` / `flush_ppm` removed).
+- Verified: crt/cpp/ucrt/seh/exceptions/stress PASS, dotnet 47 lines pass,
+  gui/gui_controls/notepad4 (2605 text pixels)/l2.
