@@ -89,69 +89,28 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 
 ## 6. 正在进行的工作（未完成）
 
-### 6.1 真实 Windows 11 VM oracle（QEMU，替换 Wine）
+### 6.1 真实 Windows 11 VM oracle（QEMU，替换 Wine）— 已完成（2026-12-29）
 
-- 参考仓库：`easydev-org/easyvm-windows`（已克隆在 `/tmp/easyvm-windows`；另有旧副本 `/root/sd-windows`）。
-- 已确认 ghcr 标签：`windows-11`（id 1694969645，layer 10,894,896,649 bytes）、`windows-11-ehyp`、`windows-10`、`windows-ltsc`、`iso-windows-11`、`answer-windows-11`、`iso-virtio-win`、`easyvm-agent-windows`。
-- **磁盘下载已完成**：
-  - 文件：`/root/winvm/windows-11.raw.zst`，10,894,896,649 bytes（与 manifest 一致），日志 `/root/winvm/pull.log`。
-  - 若以后再需要下载，命令为：
-    ```bash
-    GITHUB_TOKEN=$(gh auth token) \
-      bash /tmp/easyvm-windows/.github/pull-artifact.sh \
-        ghcr.io easydev-org/easyvm-windows windows-11 \
-        /root/winvm/windows-11.raw.zst 12
-    ```
-  - **下一步尚未执行**：解压为稀疏 raw（需要约 25GB+ 逻辑空间、数分钟时间）：
-    ```bash
-    zstd -d --sparse -f /root/winvm/windows-11.raw.zst -o /root/winvm/windows-11.raw
-    ```
-- **Guest agent 二进制已下载**：`/root/winvm/agent.exe`（来自 ghcr `easyvm-agent-windows`，sha256 前缀 `ae9e6db1a813085c`，8,257,024 bytes，对应 `easyvm-windows` 的 `stage-agent.py` 中 `AGENT_SHA` 固定值）。该 agent 是 Go 静态二进制，支持：
-  - 反向连接协议（guest 拨号 host 的 `:47590`，protobuf v2，见 `/tmp/easyvm-src/internal/daemon/{reverse.go,agentproto.go,agent.go}`）；
-  - HTTP 协议（默认 `-connect host:port` / 默认端口 47590，`/healthz`、`/exec`、`/files`、`/file`、`/shutdown`）；
-  - 以及 virtio-serial 端口模式（`-virtio-serial`，设备名见下）。
-- **环境限制（重要）**：
-  - QEMU 10.2.1 已装；**没有 `/dev/kvm`**（容器无 KVM 设备，mknod 打开失败），只能 `-accel tcg` 纯软件模拟，Win11 启动会非常慢，超时要给足（可能 20–60 分钟级）。
-  - 无 `/dev/net/tun`、无 `CAP_NET_ADMIN`，不能建 tap/bridge；但 QEMU 用户态网络（`-netdev user` + `hostfwd`/guest 访问 10.0.2.2）可行（easyvm-agent 默认拨 `172.30.0.1:47590`，在 TCG 用户网络下需在 guest 里改 `-connect 10.0.2.2:47590`，或直接走 virtio-serial）。
-  - OVMF 已装：`/usr/share/OVMF/OVMF_CODE_4M.fd`、`/usr/share/OVMF/OVMF_VARS_4M.fd`（需拷贝一份 VARS 给 VM 写）。
-  - 主机 8 核、约 2TB RAM、磁盘约 680–979G 空闲。
-- **Win11 启动配方**（来自 `easyvm-windows/11/steps/install.py`，去掉安装介质相关项）：
-  ```bash
-  cp /usr/share/OVMF/OVMF_VARS_4M.fd /root/winvm/OVMF_VARS.fd
-  qemu-system-x86_64 \
-    -machine q35,accel=tcg,vmport=off \
-    -cpu Skylake-Client-v4 -smp 4 -m 12288 \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/root/winvm/OVMF_VARS.fd \
-    -drive file=/root/winvm/windows-11.raw,format=raw,if=virtio \
-    -device VGA,xres=1920,yres=1080,vgamem_mb=32 \
-    -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0 -device usb-kbd,bus=xhci.0 \
-    -chardev socket,id=agent0,path=/root/winvm/agent.sock,server=on,wait=off \
-    -device virtio-serial -device virtserialport,chardev=agent0,name=org.easyvm.agent.0 \
-    -netdev user,id=n0,hostfwd=tcp::47590-:47590 -device virtio-net-pci,netdev=n0 \
-    -display none -vnc :1 -monitor unix:/root/winvm/mon.sock,server,nowait
-  ```
-  （注意：磁盘里可能已装好 easyvm-agent 计划任务 `EasyVMAgent`；先看能否通过 `org.easyvm.agent.0` virtio-serial 或 HTTP 端口连上，再决定是否需要注入 `/root/winvm/agent.exe`。注入办法：把 exe 打包成 ISO/软盘或通过 `-drive file=fat:rw:/root/winvm/share` 挂载，在 guest 内运行。）
-- **完成后要做的**：
-  1. 在 guest 里运行 `tests/oracle/probe.exe` / `probe2.exe`（用命令行截图/agent `/exec` 拿 stdout），产出金标文本；
-  2. 把 `tests/oracle/run.sh` 改为对比 windulator 输出与仓库内提交的 Win11 金标（保留 `probe.c`/`probe2.c`，去掉 Wine 依赖；可保留一个可选脚本记录如何重采金标）；
-  3. 更新 `docs/PLAN.md`（把 `ORACLE_WINE_PASS` 改为 Windows 金标门禁证据）；
-  4. 后续更多行为差异可继续用同一 VM 做 oracle。
+- 磁盘：`$HOME/winvm/windows-11.raw`（由 `easyvm-windows` 的 `windows-11` ghcr 标签解压，137 GB 稀疏 raw）。
+- 启动：`$HOME/winvm/startvm.sh`（KVM，`-cpu Skylake-Client-v4 -smp 4 -m 8192`，`-netdev user,net=172.30.0.0/24,host=172.30.0.2,guestfwd=tcp:172.30.0.1:47590-cmd:"python3 $HOME/winvm/relay.py"`）。
+  磁盘里的 easyvm-agent 在开机后反向连接 `172.30.0.1:47590`；QEMU user-net 的 guestfwd 把它交给 `relay.py` → `agentserver.py`（127.0.0.1:47591，protocol v2 最小 protobuf 实现）。
+- 控制：`python3 $HOME/winvm/g.py exec "<cmd>" | put <local> <winpath> | get <winpath> <local> | run <exe> [args]`（经 `winvm/ctl.sock`）。
+- 金标：`tests/oracle/golden/win11_probe.txt`、`win11_probe2.txt`（在 Win11 guest 里运行 `probe.exe arg1` / `probe2.exe` 采集）。
+- 门禁：`tests/oracle/run.sh` 已去掉 Wine，对比 windulator 输出与 Win11 金标（归一化 CR、`tmpname.ok`、`path.full`、`path.cwd_nonempty`、`console.writefile` 行序）→ `ORACLE_WINDOWS_GOLDEN_PASS`（44 行一致）。
+- 重新采集金标：`g.py put tests/oracle/out/probe.exe 'C:\Users\user\AppData\Local\Temp\probe.exe'`，`g.py exec 'C:\Users\user\AppData\Local\Temp\probe.exe arg1' > tests/oracle/golden/win11_probe.txt`（probe2 同理）。
+- 注意：agent 进程的 HTTP 端口 47590 在 guest 里未监听（easyvm-agent 只做反向连接），所以走上面的反向通道而不是 hostfwd。
 
-### 6.2 7zFM 应用内 Archive→Open 的 “Progress Error”（已定位根因，未改代码）
+### 6.2 7zFM 应用内 Archive→Open 的 “Progress Error” — 已修复（2026-12-29）
 
-- 现状：命令行传 archive（`/tmp/arch/demo.zip`）已经能正常加载列表（`tests/gui_app` 已覆盖）；但在应用内触发打开/加载流程时弹出 `7-Zip: Progress Error`。
-- 已核查 7-Zip 源码（`/tmp/7zsrc`，`git clone https://github.com/ip7z/7zip.git`）：
-  - 弹出点：`CPP/7zip/UI/FileManager/ProgressDialog2.cpp:986`，`CProgressDialog::Create()` 里 `DialogBoxParamW` 返回后，若 `!MessagesDisplayed` 且未禁用用户询问，则 `MessageBoxW(wndParent, L"Progress Error", L"7-Zip", MB_ICONERROR)`。
-  - 触发链：加载 archive 走进度对话框 `IDD_PROGRESS`（资源 ID 0x61 = 97：`7zFM.exe` RT_DIALOG id 97，见资源枚举：`RT_DIALOG(5) id:97 len 1116`）。我们的 `DialogBoxParamW` 实现是占位版（`crates/win32/src/win32k/mod.rs:912`）：不创建真实对话框/子控件，直接对 `parent` 调用两次 procdure（`WM_INITDIALOG` 用 parent 当 hwnd，然后 `WM_COMMAND IDOK`），没有资源模板解析、没有消息循环、没有 `EndDialog` 语义。结果 `CProgressDialog` 的 `OnInit()` 中 `GetItem(IDC_PROGRESS1)`/`Attach(GetItem(IDCANCEL))` 等得到空句柄，流程失败，弹 Progress Error。
-  - 追踪证据：`WINDULATOR_TRACE_GUI=1` 下 `[gui] DialogBoxParamW tmpl=0x61 proc=0x40dc90`，随后 `[gui] SendMessage hwnd=0x0 msg=0x2005/0x1036/0x1061/0x101e`，`ShowWindow hwnd=0x0`，最后 `MessageBoxW text="Progress Error" cap="7-Zip"`。
-  - 另外 trace 显示 `DialogBoxParamW` 收到的 `tmpl=0x61`（整数资源 ID）是正确的，但 `proc` 的 `WM_INITDIALOG` 需要真实 `hwndDlg` 和子控件（`GetDlgItem` 依赖 parent 关系）。
-- 修复方向（下一步）：
-  1. 解析 PE `RT_DIALOG` 资源模板（DLGTEMPLATE/DLGITEMTEMPLATE）并用真实窗口创建对话框及其子控件（按控件 ID 建 button/static/edit/progress/listview 等），`GetDlgItem(dlg,id)` 返回真实句柄；
-  2. `DialogBoxParamW/A` 实现模态循环：调用 `WM_INITDIALOG(hwndDlg, lParam)`，处理 `EndDialog` 保存结果；期间泵送消息；配合 `SetTimer`/`PostMessage`；
-  3. 检查 `CProgressDialog` 线程/事件（`_createDialogEvent`、线程结束、`PostMsg(kCloseMessage=WM_APP+1)`）在我们线程/消息实现下的行为；确认 `SetTimer` 参数（我们内部 `SetTimer` 有 6 参数映射，需核对 `SetTimer(kTimerID, kTimerElapse)` 的宏展开与返回值）；
-  4. 用 `tests/gui_app` 增加“点击工具栏/菜单触发 Open”的断言（可用 `click:<x>,<y>` 命中 toolbar 或 `key:...` 发 Enter），确保不再出现 `Progress Error`。
-- 备注：目前未改任何业务代码，只做了调查（`git status` 干净）。
+- 根因：`DialogBoxParamW` 是占位实现，不解析 RT_DIALOG、不建子控件、无模态循环。
+- 修复：新增 `crates/win32/src/win32k/dialog.rs`：
+  - 解析经典 `DLGTEMPLATE` 与 `DLGTEMPLATEEX`（`rsrc::dialog_template` 取 RT_DIALOG 资源，也支持内存模板）；
+  - 创建真实 `#32770` 对话框窗口及子控件（button/edit/static/progress/listview…，对话框单位 ×2 → 像素）；
+  - `WM_INITDIALOG(hwndDlg, first_focus, lParam)`、模态消息循环、`EndDialog` 结果、Enter/Esc 默认处理、`IsDialogMessageW`；
+  - `CreateDialogParamW/A`、`DialogBoxIndirectParam*`、`GetDlgItem`、`GetDlgCtrlID`、`DefDlgProc*`、`SetDlgItemTextA`、`Get/SetDlgItemInt`。
+  - 模态对话框关闭不再给主窗口发 WM_QUIT；模态期间脚本化输入暂缓，关闭后释放。
+- 验证：7zFM 打开 `demo.zip` 时 `IDD_PROGRESS`（资源 id 0x61，26 个子控件）真实创建并在完成后 `EndDialog`，不再出现 “Progress Error”；`tests/gui_app` 增加断言（输出里出现 Progress Error 即失败）→ `PHASE_M12_GUI_APP_PASS`。
+- 新增门禁 `tests/dialog/run.sh`（windres 编译 RT_DIALOG + DialogBoxParamW/CreateDialogParamW/GetDlgItem/GetDlgCtrlID/SetDlgItemTextW/GetDlgItemTextW/PBM_*/EndDialog）→ `PHASE_P6_DIALOG_PASS`，已加入 `tests/run_all.sh`。
 
 ## 7. 下一步清单（建议顺序）
 

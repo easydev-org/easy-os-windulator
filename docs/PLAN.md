@@ -671,3 +671,31 @@ Remaining follow-ups (not blocking P0-P5): .NET app re-download for dotnet gate,
 easyos backend (deferred per instruction), deeper GUI interaction (keyboard/
 mouse routing into real controls, bitmap toolbar, property sheets, file dialogs),
 WinHTTP HTTPS, COM object breadth.
+
+### P6 dialog manager + real Windows 11 oracle (2026-12-29, base-linux host)
+
+- Dialog manager (`crates/win32/src/win32k/dialog.rs`): parses classic
+  `DLGTEMPLATE` and `DLGTEMPLATEEX` from `RT_DIALOG` resources
+  (`rsrc::dialog_template`) or in-memory templates; creates a real `#32770`
+  dialog window plus its child controls (button/edit/static/progress/listview,
+  dialog units -> pixels); `WM_INITDIALOG(hwndDlg, first_focus, lParam)`; modal
+  message loop with `EndDialog` result, Enter/Esc default handling and
+  `IsDialogMessageW`; `CreateDialogParamW/A`, `DialogBoxIndirectParam*`,
+  `GetDlgItem`, `GetDlgCtrlID`, `DefDlgProc*`, `SetDlgItemTextA`,
+  `Get/SetDlgItemInt`. Closing a modal dialog no longer posts WM_QUIT for the
+  main window, and scripted input is held while a modal dialog is up.
+- Fixes 7zFM's "Progress Error" when an archive is opened from inside the app:
+  the progress dialog (`IDD_PROGRESS`, resource id 0x61, 26 child controls) is
+  really created and ends cleanly. `tests/gui_app` asserts the error dialog no
+  longer appears; new `tests/dialog` gate (`PHASE_P6_DIALOG_PASS`, windres-built
+  RT_DIALOG + dialog APIs) is part of `tests/run_all.sh`.
+- Real Windows 11 oracle: the `easyvm-windows` `windows-11` disk was pulled from
+  ghcr and booted under QEMU/KVM (Skylake-Client-v4, 4 vCPU, 8 GB). The guest's
+  easyvm-agent reverse connection is relayed through QEMU user-net guestfwd
+  (`relay.py` -> `agentserver.py`, protocol v2) and driven from the host with
+  `winvm/g.py`. `tests/oracle/golden/win11_probe*.txt` hold the behavior of
+  `probe.exe arg1` / `probe2.exe` captured on the real Windows 11 guest;
+  `tests/oracle/run.sh` compares windulator against that golden (no Wine) and
+  passes (`ORACLE_WINDOWS_GOLDEN_PASS`, 44 normalized lines).
+- Host gate: `tests/run_all.sh` -> 31 passed, 5 skipped (gui_app/dotnet/cpp_msvc
+  need external binaries or the xwin SDK, easyos x2), 0 failed; ABI gates pass.

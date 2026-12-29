@@ -1,0 +1,27 @@
+console.writefile
+argv.argc=2
+argv.arg1=arg1
+path.full=C:/Windows/System32/bar/baz.txt len=31
+path.cwd_nonempty=1
+file.open=1
+file.write=6
+file.read=abc123
+file.size=6
+file.attrs=32
+file.exists_after_delete=0
+locale.lang=en
+locale.monday=Mon
+time.epoch=1601-01-01 00:00:12
+time.date=1601-01-01
+env.value=hello-oracle len=12
+env.missing=0
+sync.init=1
+sync.set=1
+sync.autoreset=1
+sync.cs_try=1
+str.a2w_len=5 first=0063 last=0066
+str.w2a=café len=6
+str.upper=MIXED
+str.cmp=0
+console.mode_ok=0
+console.write=1 n=18

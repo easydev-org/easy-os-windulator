@@ -1,0 +1,18 @@
+reg.create=0
+reg.set=0
+reg.query=0 type=1 val=oracle-value size=13
+reg.missing=2
+reg.reopen_after_delete=2
+sync.event=0
+sync.thread=0 exit=7
+sync.sem_prev=2
+sync.sem_wait=0
+sync.mutex_owner=1
+find.ok=1 name=one.txt
+find.next=0
+tmpname.ok=31292 nonzero=1
+temppath.len_gt0=1 sep=1
+atom.name=WindOracleAtom len=14
+atom.after=0
+fmt.msg_nonempty=1
+str.cmpi=0 upper=MIXED
