@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 windulator-loader = { path = "../loader" }
 windulator-desktop = { path = "../desktop" }
+windulator-sys = { path = "../sys" }

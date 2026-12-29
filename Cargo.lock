@@ -40,9 +40,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "windulator-sys"
+version = "0.1.0"
+
+[[package]]
 name = "windulator-win32"
 version = "0.1.0"
 dependencies = [
  "windulator-desktop",
  "windulator-loader",
+ "windulator-sys",
 ]

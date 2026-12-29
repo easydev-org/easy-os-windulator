@@ -53,39 +53,21 @@ pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 pub const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 pub const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
 
-// Raw x86_64 Linux syscalls for memory services (avoids redeclaring libc
-// runtime symbols like `mmap`, which newer rustc rejects).
-unsafe fn raw_syscall6(n: i64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
-    let ret: i64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") n => ret,
-        in("rdi") a1, in("rsi") a2, in("rdx") a3,
-        in("r10") a4, in("r8") a5, in("r9") a6,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack),
-    );
-    ret
+// Host memory/console/file primitives come from `windulator_sys` (the single
+// OS boundary crate): this file must not issue raw syscalls or link libc.
+use windulator_sys as sys;
+fn sys_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, _fd: i32, _off: i64) -> *mut u8 {
+    match sys::mem_map(addr as usize, len, prot, flags) {
+        Some(p) => p as *mut u8,
+        None => !0usize as *mut u8,
+    }
 }
-const SYS_MMAP: i64 = 9;
-const SYS_MPROTECT: i64 = 10;
-const SYS_MUNMAP: i64 = 11;
-fn sys_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8 {
-    let r = unsafe { raw_syscall6(SYS_MMAP, addr as u64, len as u64, prot as u64, flags as u64, fd as i64 as u64, off as u64) };
-    if r < 0 && r > -4096 { !0usize as *mut u8 } else { r as *mut u8 }
-}
-fn sys_munmap(addr: *mut u8, len: usize) -> i32 {
-    let r = unsafe { raw_syscall6(SYS_MUNMAP, addr as u64, len as u64, 0, 0, 0, 0) };
-    if r < 0 { -1 } else { 0 }
-}
-fn sys_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 {
-    let r = unsafe { raw_syscall6(SYS_MPROTECT, addr as u64, len as u64, prot as u64, 0, 0, 0) };
-    if r < 0 { -1 } else { 0 }
-}
-fn host_errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }
+fn sys_munmap(addr: *mut u8, len: usize) -> i32 { sys::mem_unmap(addr as usize, len) }
+fn sys_mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 { sys::mem_protect(addr as usize, len, prot) }
+fn host_errno() -> i32 { sys::take_last_errno() }
 
-static NTDLL_FILES: OnceLock<Mutex<HashMap<usize, std::fs::File>>> = OnceLock::new();
-fn files() -> &'static Mutex<HashMap<usize, std::fs::File>> {
+static NTDLL_FILES: OnceLock<Mutex<HashMap<usize, i32>>> = OnceLock::new();
+fn files() -> &'static Mutex<HashMap<usize, i32>> {
     NTDLL_FILES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 static NTDLL_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000_0000);
@@ -159,28 +141,24 @@ pub unsafe extern "win64" fn crt_nt_create_file(
     }
     let _ = flags;
     let disp = create_disposition & 0xff;
-    let mut o = std::fs::OpenOptions::new();
-    o.read(read_access || disp == 1);
-    o.write(write_access || disp == 0 || disp == 4 || disp == 5);
-    match disp {
-        0 => { o.write(true).create(true).truncate(true); }      // SUPERSEDE
-        1 => {}                                                    // OPEN
-        2 => { o.write(true).create_new(true); }                  // CREATE
-        3 => { o.write(true).create(true); }                      // OPEN_IF
-        4 => { o.write(true).truncate(true); }                    // OVERWRITE
-        5 => { o.write(true).create(true).truncate(true); }       // OVERWRITE_IF
-        _ => {}
-    }
-    let file = match o.open(&path) {
-        Ok(f) => f,
+    let flags = sys::OpenFlags {
+        read: read_access || disp == 1,
+        write: write_access || disp == 0 || disp == 4 || disp == 5,
+        create: disp == 0 || disp == 2 || disp == 3 || disp == 5,
+        truncate: disp == 0 || disp == 4 || disp == 5,
+        append: false,
+        exclusive: disp == 2,
+    };
+    let fd = match sys::file_open(&path, flags, 0o644) {
+        Ok(fd) => fd,
         Err(e) => {
-            let st = ntstatus_from_errno(e.raw_os_error().unwrap_or(0));
+            let st = ntstatus_from_errno(e);
             if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
             return st;
         }
     };
     let h = NTDLL_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    files().lock().unwrap().insert(h, file);
+    files().lock().unwrap().insert(h, fd);
     *file_handle = h as *mut c_void;
     if !io_status_block.is_null() {
         let created = disp == 0 || disp == 2 || disp == 5;
@@ -207,14 +185,12 @@ pub unsafe extern "win64" fn crt_nt_read_file(
 ) -> u32 {
     let _ = (event, apc_routine, apc_context, key);
     if (0x100..=0x102).contains(&(handle as usize)) {
-        use std::io::Read;
         let fd = handle as usize - 0x100;
         let dst = core::slice::from_raw_parts_mut(buffer as *mut u8, length as usize);
-        let r = if fd == 0 { std::io::stdin().read(dst) } else { Ok(0) };
-        match r {
-            Ok(n) => { if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = n; } STATUS_SUCCESS }
-            Err(_) => STATUS_INVALID_HANDLE,
-        }
+        let n = if fd == 0 { sys::console_read(0, dst) } else { 0 };
+        if n < 0 { return STATUS_INVALID_HANDLE; }
+        if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = n as usize; }
+        STATUS_SUCCESS
     } else if !files().lock().unwrap().contains_key(&(handle as usize)) {
         // Handle created by kernel32 (CreateFileW): delegate through the
         // kernel32 C bridge so NtReadFile works on normal Win32 handles.
@@ -227,26 +203,23 @@ pub unsafe extern "win64" fn crt_nt_read_file(
         if got == 0 && !byte_offset.is_null() { return 0x8000_0003; }
         STATUS_SUCCESS
     } else {
-    let mut g = files().lock().unwrap();
-    let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
-    use std::io::{Read, Seek, SeekFrom};
+    let g = files().lock().unwrap();
+    let Some(&fd) = g.get(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
     if !byte_offset.is_null() && *byte_offset >= 0 {
-        if f.seek(SeekFrom::Start(*byte_offset as u64)).is_err() {
+        if sys::file_seek(fd, *byte_offset, sys::SEEK_SET) < 0 {
             return ntstatus_from_errno(host_errno());
         }
     }
     let dst = core::slice::from_raw_parts_mut(buffer as *mut u8, length as usize);
-    match f.read(dst) {
-        Ok(r) => {
-            if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = r; }
-            if r == 0 && !byte_offset.is_null() { return 0x8000_0003 /* STATUS_END_OF_FILE */; }
-            STATUS_SUCCESS
-        }
-        Err(e) => {
-            let st = ntstatus_from_errno(e.raw_os_error().unwrap_or(0));
-            if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
-            st
-        }
+    let r = sys::file_read(fd, dst);
+    if r < 0 {
+        let st = ntstatus_from_errno(host_errno());
+        if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
+        st
+    } else {
+        if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = r as usize; }
+        if r == 0 && !byte_offset.is_null() { return 0x8000_0003 /* STATUS_END_OF_FILE */; }
+        STATUS_SUCCESS
     }
     }
 }
@@ -259,14 +232,12 @@ pub unsafe extern "win64" fn crt_nt_write_file(
 ) -> u32 {
     let _ = (event, apc_routine, apc_context, key);
     if (0x100..=0x102).contains(&(handle as usize)) {
-        use std::io::Write;
         let fd = handle as usize - 0x100;
         let src = core::slice::from_raw_parts(buffer as *const u8, length as usize);
-        let r = if fd == 2 { std::io::stderr().write(src) } else { std::io::stdout().write(src) };
-        match r {
-            Ok(n) => { if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = n; } STATUS_SUCCESS }
-            Err(_) => STATUS_INVALID_HANDLE,
-        }
+        let n = sys::console_write(if fd == 2 { 2 } else { 1 }, src);
+        if n < 0 { return STATUS_INVALID_HANDLE; }
+        if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = n as usize; }
+        STATUS_SUCCESS
     } else if !files().lock().unwrap().contains_key(&(handle as usize)) {
         extern "C" { fn __windulator_nt_write(h: *mut c_void, buf: *const c_void, n: u32, out: *mut u32, off: i64) -> i32; }
         let mut got = 0u32;
@@ -276,32 +247,31 @@ pub unsafe extern "win64" fn crt_nt_write_file(
         if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = got as usize; }
         STATUS_SUCCESS
     } else {
-    let mut g = files().lock().unwrap();
-    let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
-    use std::io::{Seek, SeekFrom, Write};
+    let g = files().lock().unwrap();
+    let Some(&fd) = g.get(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
     if !byte_offset.is_null() && *byte_offset >= 0 {
-        if f.seek(SeekFrom::Start(*byte_offset as u64)).is_err() {
+        if sys::file_seek(fd, *byte_offset, sys::SEEK_SET) < 0 {
             return ntstatus_from_errno(host_errno());
         }
     }
     let src = core::slice::from_raw_parts(buffer as *const u8, length as usize);
-    match f.write(src) {
-        Ok(r) => {
-            if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = r; }
-            STATUS_SUCCESS
-        }
-        Err(e) => {
-            let st = ntstatus_from_errno(e.raw_os_error().unwrap_or(0));
-            if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
-            st
-        }
+    let r = sys::file_write(fd, src);
+    if r < 0 {
+        let st = ntstatus_from_errno(host_errno());
+        if !io_status_block.is_null() { (*io_status_block).status = st as usize; (*io_status_block).information = 0; }
+        st
+    } else {
+        if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = r as usize; }
+        STATUS_SUCCESS
     }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
-    files().lock().unwrap().remove(&(handle as usize));
+    if let Some(fd) = files().lock().unwrap().remove(&(handle as usize)) {
+        sys::file_close(fd);
+    }
     STATUS_SUCCESS
 }
 
@@ -309,12 +279,11 @@ pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
 pub unsafe extern "win64" fn crt_nt_query_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
 ) -> u32 {
-    let mut g = files().lock().unwrap();
-    let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
-    use std::io::{Seek, SeekFrom};
-    let cur = f.stream_position().unwrap_or(0) as i64;
-    let end = f.seek(SeekFrom::End(0)).unwrap_or(0) as i64;
-    let _ = f.seek(SeekFrom::Start(cur as u64));
+    let g = files().lock().unwrap();
+    let Some(&fd) = g.get(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
+    let cur = sys::file_seek(fd, 0, sys::SEEK_CUR);
+    let end = sys::file_seek(fd, 0, sys::SEEK_END);
+    let _ = sys::file_seek(fd, cur, sys::SEEK_SET);
     if class == 5 /* FileStandardInformation */ {
         if length < 24 { return STATUS_INFO_LENGTH_MISMATCH; }
         let p = info as *mut u8;
@@ -338,11 +307,10 @@ pub unsafe extern "win64" fn crt_nt_query_information_file(
 pub unsafe extern "win64" fn crt_nt_set_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
 ) -> u32 {
-    let mut g = files().lock().unwrap();
-    let Some(f) = g.get_mut(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
+    let g = files().lock().unwrap();
+    let Some(&fd) = g.get(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
     if class == 14 && length >= 8 {
-        use std::io::{Seek, SeekFrom};
-        let _ = f.seek(SeekFrom::Start(*(info as *const i64) as u64));
+        let _ = sys::file_seek(fd, *(info as *const i64), sys::SEEK_SET);
         if !iosb.is_null() { (*iosb).status = 0; (*iosb).information = 0; }
         return STATUS_SUCCESS;
     }
@@ -393,7 +361,7 @@ fn raw_mmap(addr: usize, len: usize, prot: i32, flags: i32) -> *mut u8 {
 fn raw_mprotect(addr: usize, len: usize, prot: i32) -> i32 { sys_mprotect(addr as *mut u8, len, prot) }
 fn raw_munmap(addr: usize, len: usize) -> i32 { sys_munmap(addr as *mut u8, len) }
 fn raw_madvise(addr: usize, len: usize, adv: i32) -> i64 {
-    unsafe { raw_syscall6(28, addr as u64, len as u64, adv as u64, 0, 0, 0) }
+    sys::mem_advise(addr, len, adv)
 }
 fn align_down(v: usize, a: usize) -> usize { v & !(a - 1) }
 fn align_up(v: usize, a: usize) -> usize { (v + a - 1) & !(a - 1) }
@@ -671,25 +639,14 @@ pub fn nt_query(addr_in: usize) -> MemoryBasicInformation {
 
 /// Look up `addr` in /proc/self/maps and return (start, end, win_protect).
 fn host_map_for(addr: usize) -> Option<(usize, usize, u32)> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    for line in maps.lines() {
-        let mut it = line.split_whitespace();
-        let range = it.next()?;
-        let perms = it.next()?;
-        let (a, b) = range.split_once('-')?;
-        let a = usize::from_str_radix(a, 16).ok()?;
-        let b = usize::from_str_radix(b, 16).ok()?;
-        if addr >= a && addr < b {
-            let p = if perms.starts_with("---") { 0x01 }
-                else if perms.starts_with("rwx") { 0x40 }
-                else if perms.starts_with("r-x") { 0x20 }
-                else if perms.starts_with("rw-") { 0x04 }
-                else if perms.starts_with("r--") { 0x02 }
-                else { 0x04 };
-            return Some((a, b, p));
-        }
-    }
-    None
+    let (a, b, prot) = sys::mem_lookup(addr)?;
+    let p = if prot == 0 { 0x01 }
+        else if prot & sys::PROT_EXEC != 0 && prot & sys::PROT_WRITE != 0 { 0x40 }
+        else if prot & sys::PROT_EXEC != 0 { 0x20 }
+        else if prot & sys::PROT_WRITE != 0 { 0x04 }
+        else if prot & sys::PROT_READ != 0 { 0x02 }
+        else { 0x04 };
+    Some((a, b, p))
 }
 
 #[repr(C)]
@@ -788,7 +745,7 @@ pub unsafe extern "win64" fn crt_nt_query_information_process(
             *(p.add(8) as *mut u64) = 0x7ff6_0000_0000; // PebBaseAddress placeholder
             *(p.add(16) as *mut u64) = 0xffff_ffff_ffff_ffff;
             *(p.add(24) as *mut u64) = 0xffff_ffff_ffff_ffff;
-            *(p.add(32) as *mut u64) = std::process::id() as u64;
+            *(p.add(32) as *mut u64) = sys::process_id() as u64;
             *(p.add(40) as *mut u64) = 1;
         }
         7 => { *(p as *mut u64) = 0; }
@@ -822,17 +779,15 @@ pub unsafe extern "win64" fn crt_nt_query_information_thread(
 
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_query_system_time(out: *mut i64) -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
     if out.is_null() { return STATUS_INVALID_PARAMETER; }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    // FILETIME epoch 1601: offset 11644473600 seconds.
-    *out = (now.as_secs() as i64 + 11_644_473_600) * 10_000_000 + now.subsec_nanos() as i64 / 100;
+    let ns = sys::clock_realtime_ns();
+    // FILETIME epoch 1601: offset 11644473600 seconds, 100ns ticks.
+    *out = (ns / 1_000_000_000 + 11_644_473_600) * 10_000_000 + (ns % 1_000_000_000) / 100;
     STATUS_SUCCESS
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_query_performance_counter(counter: *mut i64, freq: *mut i64) -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let us = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
+    let us = sys::clock_monotonic_us();
     if !counter.is_null() { *counter = us * 10; }
     if !freq.is_null() { *freq = 10_000_000; }
     STATUS_SUCCESS
@@ -841,18 +796,18 @@ pub unsafe extern "win64" fn crt_nt_query_performance_counter(counter: *mut i64,
 pub unsafe extern "win64" fn crt_nt_delay_execution(alertable: u8, interval: *const i64) -> u32 {
     let _ = alertable;
     let ms = if interval.is_null() { 0 } else { (*interval / 10_000).max(0) as u64 };
-    std::thread::sleep(std::time::Duration::from_millis(ms.min(60_000)));
+    sys::sleep_ms(ms);
     STATUS_SUCCESS
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_yield_execution() -> u32 {
-    std::thread::yield_now();
+    sys::thread_yield();
     STATUS_SUCCESS
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_terminate_process(process: *mut c_void, code: u32) -> u32 {
     let _ = process;
-    std::process::exit((code & 0xff) as i32);
+    sys::exit_now((code & 0xff) as i32);
 }
 
 // ---- RTL helpers -----------------------------------------------------------
