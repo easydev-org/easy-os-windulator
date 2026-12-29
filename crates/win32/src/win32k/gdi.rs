@@ -161,6 +161,18 @@ pub(crate) extern "win64" fn gdi_create_pen(_style: i32, width: i32, color: u32)
     let mut g = k().lock().unwrap();
     g.new_obj(GdiObj { kind: 2, color: colref(color), width: width.max(1), face: String::new() })
 }
+pub(crate) extern "win64" fn gdi_create_font_indirect_w(lf: *const u8) -> u64 {
+    if lf.is_null() { return 0; }
+    let mut face = String::new();
+    unsafe {
+        let fp = lf.add(28) as *const u16;
+        let mut n = 0usize;
+        while n < 32 && *fp.add(n) != 0 { n += 1; }
+        face = String::from_utf16_lossy(core::slice::from_raw_parts(fp, n));
+    }
+    let mut g = k().lock().unwrap();
+    g.new_obj(GdiObj { kind: 3, color: 0, width: 0, face })
+}
 pub(crate) extern "win64" fn gdi_create_font_w(_h: i32, _w: i32, _e: i32, _o: i32, _weight: i32, _i: u32, _u: u32, _s: u32, _cs: u32, _op: u32, _cp: u32, _q: u32, _p: u32, face: *const u16) -> u64 {
     let f = win64_wstr(face);
     let mut g = k().lock().unwrap();
@@ -352,6 +364,125 @@ pub(crate) extern "win64" fn gdi_get_text_extent_point_32_w(_dc: HDC, text: *con
         unsafe { *size = s.chars().count() as i32 * 8; *size.add(1) = 12; }
     }
     1
+}
+/// ExtTextOutW(dc, x, y, options, lprc, text, count, lpDx): draw text with an
+/// optional opaque clip rect; lpDx (inter-character spacing) is ignored.
+pub(crate) extern "win64" fn gdi_ext_text_out_w(dc: HDC, x: i32, y: i32, options: u32, lprc: *const i32, text: *const u16, count: u32, _dx: *const i32) -> i32 {
+    if count == 0 || text.is_null() { return 1; }
+    let s = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, count as usize) });
+    let mut g = k().lock().unwrap();
+    let (tc, bk, bkm) = match g.dcs.get(&(dc as u64)) { Some(d) => (d.text_color, d.bk_color, d.bk_mode), None => return 0 };
+    if !lprc.is_null() && options & 0x0002 != 0 { // ETO_OPAQUE
+        let (l, t, r, b) = unsafe { (*lprc, *lprc.add(1), *lprc.add(2), *lprc.add(3)) };
+        if let Some(d) = g.dcs.get_mut(&(dc as u64)) { fill_rect(d, l, t, r, b, bk); }
+    }
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) {
+        let (dx, dy) = text_align_offset(d, x, y, &s);
+        draw_text(d, dx, dy, &s, tc, if bkm == 2 { Some(bk) } else { None }, 1);
+    }
+    flush_dc_bitmap(&mut g, dc as u64);
+    1
+}
+fn text_align_offset(d: &Dc, x: i32, y: i32, s: &str) -> (i32, i32) {
+    let (w, h) = crate::font::measure(s, 16);
+    let mut ox = x; let mut oy = y;
+    if d.text_align & 1 != 0 { ox -= w; } else if d.text_align & 2 != 0 { ox -= w / 2; }
+    if d.text_align & 8 != 0 { oy -= h; } else if d.text_align & 4 != 0 { oy -= h / 2; }
+    (ox, oy)
+}
+pub(crate) extern "win64" fn gdi_set_text_align(dc: HDC, mode: u32) -> u32 {
+    let mut g = k().lock().unwrap();
+    if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_align; d.text_align = mode & 0x17; o } else { 0 }
+}
+/// GetObjectW(h, cb, out): LOGFONTW (92 bytes) for fonts, BITMAP (32 bytes)
+/// for bitmaps, DIBSECTION (104) for DIB sections, else 0.
+pub(crate) extern "win64" fn gdi_get_object_w(obj: u64, cb: i32, out: *mut u8) -> i32 {
+    if out.is_null() || cb <= 0 { return 0; }
+    let g = k().lock().unwrap();
+    if let Some(o) = g.gdi.get(&obj) {
+        match o.kind {
+            3 => { // font -> LOGFONTW
+                let n = (cb as usize).min(92);
+                unsafe { core::ptr::write_bytes(out, 0, n); }
+                if n >= 92 {
+                    unsafe {
+                        *(out as *mut i32) = -16;                       // lfHeight
+                        *(out.add(16) as *mut i32) = 400;               // lfWeight
+                        *out.add(23) = 1;                               // DEFAULT_CHARSET
+                        let face: Vec<u16> = o.face.encode_utf16().take(31).collect();
+                        core::ptr::copy_nonoverlapping(face.as_ptr(), out.add(28) as *mut u16, face.len());
+                    }
+                }
+                return n as i32;
+            }
+            1 | 2 => return 0,
+            _ => {}
+        }
+    }
+    if let Some(bm) = g.bitmaps.get(&obj) {
+        let n = (cb as usize).min(32);
+        unsafe { core::ptr::write_bytes(out, 0, n); }
+        if n >= 32 {
+            unsafe {
+                *(out as *mut i32) = bm.w; *(out.add(4) as *mut i32) = bm.h;
+                *(out.add(8) as *mut i32) = bm.w; *(out.add(12) as *mut u16) = 1;
+                *(out.add(14) as *mut u16) = 32;
+            }
+        }
+        return n as i32;
+    }
+    0
+}
+/// GetTextMetricsW(dc, tm): fill TEXTMETRICW (60 bytes).
+pub(crate) extern "win64" fn gdi_get_text_metrics_w(dc: HDC, tm: *mut u8) -> i32 {
+    if tm.is_null() { return 0; }
+    unsafe { core::ptr::write_bytes(tm, 0, 60); }
+    let (face, _) = { let g = k().lock().unwrap(); let f = g.dcs.get(&(dc as u64)).map(|d| d.sel_font).unwrap_or(0); (g.gdi.get(&f).map(|o| o.face.clone()).unwrap_or_default(), 0) };
+    let _ = face;
+    unsafe {
+        *(tm as *mut i32) = 16;          // tmHeight
+        *(tm.add(4) as *mut i32) = 12;   // tmAscent
+        *(tm.add(8) as *mut i32) = 4;    // tmDescent
+        *(tm.add(12) as *mut i32) = 0;   // tmInternalLeading
+        *(tm.add(16) as *mut i32) = 12;  // tmExternalLeading
+        *(tm.add(20) as *mut i32) = 8;   // tmAveCharWidth
+        *(tm.add(24) as *mut i32) = 16;  // tmMaxCharWidth
+        *(tm.add(28) as *mut i32) = 400; // tmWeight
+        *tm.add(40) = 1;                 // tmItalic
+        *tm.add(44) = 1;                 // tmCharSet = DEFAULT_CHARSET
+        *(tm.add(48) as *mut i32) = 96;  // tmOverhang
+        *(tm.add(52) as *mut i32) = 96;  // tmDigitizedAspectX
+        *(tm.add(56) as *mut i32) = 96;  // tmDigitizedAspectY
+    }
+    1
+}
+/// GetTextExtentExPointW(dc, text, count, max, out_fit, out_dx, out_size).
+pub(crate) extern "win64" fn gdi_get_text_extent_ex_point_w(dc: HDC, text: *const u16, count: i32, max_extent: i32, out_fit: *mut i32, out_dx: *mut i32, out_size: *mut i32) -> i32 {
+    let _ = dc;
+    if text.is_null() || count < 0 { return 0; }
+    let s = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, count as usize) });
+    let (w, h) = crate::font::measure(&s, 16);
+    let mut fit = count;
+    if max_extent > 0 && w > max_extent {
+        // approximate: proportional to character count
+        let n = s.chars().count().max(1) as i32;
+        fit = ((max_extent as i64 * n as i64) / w.max(1) as i64).clamp(0, count as i64) as i32;
+    }
+    if !out_fit.is_null() { unsafe { *out_fit = fit; } }
+    if !out_dx.is_null() {
+        let cw = w / count.max(1);
+        for i in 0..count { unsafe { *out_dx.add(i as usize) = cw * (i + 1); } }
+    }
+    if !out_size.is_null() { unsafe { *out_size = w; *out_size.add(1) = h; } }
+    1
+}
+/// CreateRectRgn(l, t, r, b): a trivial region object (opaque handle).
+pub(crate) extern "win64" fn gdi_create_rect_rgn(l: i32, t: i32, r: i32, b: i32) -> u64 {
+    let mut g = k().lock().unwrap();
+    let h = g.next_obj; g.next_obj += 1;
+    g.gdi.insert(h, GdiObj { kind: 4, color: 0, width: (r - l).max(0), face: format!("{l},{t},{r},{b}") });
+    let _ = b;
+    h
 }
 pub(crate) extern "win64" fn gdi_draw_text_w(dc: HDC, text: *const u16, len: i32, rc: *mut i32, _flags: u32) -> i32 {
     if rc.is_null() { return 0; }

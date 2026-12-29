@@ -282,6 +282,52 @@ extern "win64" fn u32_get_dpi_for_system() -> u32 { 96 }
 extern "win64" fn u32_get_dpi_for_window(_hwnd: HWND) -> u32 { 96 }
 extern "win64" fn u32_get_caret_blink_time() -> u32 { 530 }
 
+// ---- misc kernel32 / user32 / shlwapi helpers Notepad4 calls at startup ----
+
+extern "win64" fn k32_mul_div(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 { return -1; }
+    let r = (a as i64 * b as i64 + if c as i64 >= 0 { (c as i64) / 2 } else { -((c as i64) / 2) }) / c as i64;
+    r as i32
+}
+extern "win64" fn k32_get_system_default_locale_name(buf: *mut u16, size: i32) -> i32 {
+    if buf.is_null() || size <= 0 { return 0; }
+    let s: Vec<u16> = "en-US".encode_utf16().collect();
+    let n = s.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); *buf.add(n) = 0; }
+    (n + 1) as i32
+}
+extern "win64" fn k32_get_private_profile_int_w(app: *const u16, key: *const u16, def: i32, file: *const u16) -> u32 {
+    let mut buf = [0u16; 64];
+    let n = k32_get_private_profile_string_w(app, key, core::ptr::null(), buf.as_mut_ptr(), 64, file);
+    if n == 0 { return def as u32; }
+    let s = String::from_utf16_lossy(&buf[..n as usize]);
+    s.trim().parse::<i32>().map(|v| v as u32).unwrap_or(def as u32)
+}
+extern "win64" fn u32_is_clipboard_format_available(fmt: u32) -> i32 {
+    let g = k().lock().unwrap();
+    if g.clipboard_formats.contains_key(&fmt) { 1 } else { 0 }
+}
+extern "win64" fn u32_get_system_metrics_for_dpi(idx: i32, _dpi: u32) -> i32 {
+    match idx { 0 => 1024, 1 => 768, 4 => 23, 5 => 23, 32 => 1, 33 => 1, _ => 0 }
+}
+extern "win64" fn u32_copy_image(_h: u64, _typ: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0 }
+extern "win64" fn u32_get_update_rgn(hwnd: HWND, rgn: u64, _erase: i32) -> i32 {
+    // No pending update region: report SIMPLEREGION/error-ish 0 after clearing.
+    let _ = (hwnd, rgn);
+    0
+}
+extern "win64" fn shlw_str_format_byte_size_w(size: i64, buf: *mut u16, _chars: u32) -> *mut u16 {
+    if buf.is_null() { return buf; }
+    let s = if size >= 1 << 30 { format!("{:.1} GB", size as f64 / (1u64 << 30) as f64) }
+            else if size >= 1 << 20 { format!("{:.1} MB", size as f64 / (1u64 << 20) as f64) }
+            else if size >= 1 << 10 { format!("{:.1} KB", size as f64 / 1024.0) }
+            else { format!("{size} bytes") };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); }
+    buf
+}
+extern "win64" fn shell_set_app_user_model_id(_id: *const u16) -> i32 { 0 }
+
 /// Direct2D / DirectWrite / D3D11 / DXGI: report failure (E_FAIL) instead of
 /// leaving an auto-stub's S_OK + null factory behind.  Scintilla (Notepad4)
 /// checks SUCCEEDED(hr) and then dereferences the factory pointer, so a
@@ -303,6 +349,86 @@ extern "win64" fn dxgi_create_factory1(_riid: *const u8, factory: *mut *mut u8) 
     if !factory.is_null() { unsafe { *factory = core::ptr::null_mut(); } }
     0x8000_4005u32 as i32
 }
+
+// ---- comctl32 / shell32 ordinal imports (Notepad4, Explorer-style apps) ----
+
+/// Window subclass chain: (hwnd, subclass proc, ref data) stored in a list.
+static SUBCLASSES: std::sync::Mutex<Vec<(u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+extern "win64" fn comctl_set_window_subclass(hwnd: HWND, proc: u64, id: u64, data: u64) -> i32 {
+    let h = hwnd as u64;
+    let mut g = SUBCLASSES.lock().unwrap();
+    g.retain(|x| !(x.0 == h && x.2 == id));
+    g.push((h, proc, id));
+    // Remember the previous window proc as the subclass's "original" in data slot.
+    let _ = data;
+    1
+}
+extern "win64" fn comctl_get_window_subclass(hwnd: HWND, out_proc: *mut u64, id: u64, out_data: *mut u64) -> i32 {
+    let h = hwnd as u64;
+    let g = SUBCLASSES.lock().unwrap();
+    if let Some((_, proc, _)) = g.iter().find(|x| x.0 == h && x.2 == id) {
+        if !out_proc.is_null() { unsafe { *out_proc = *proc; } }
+        if !out_data.is_null() { unsafe { *out_data = 0; } }
+        return 1;
+    }
+    0
+}
+extern "win64" fn comctl_remove_window_subclass(hwnd: HWND, proc: u64, id: u64) -> i32 {
+    let h = hwnd as u64;
+    let mut g = SUBCLASSES.lock().unwrap();
+    let n = g.len();
+    g.retain(|x| !(x.0 == h && x.1 == proc && x.2 == id));
+    if g.len() != n { 1 } else { 0 }
+}
+extern "win64" fn comctl_def_subclass_proc(hwnd: HWND, msg: u32, wparam: u64, lparam: i64) -> i64 {
+    // Fall through to the window's own proc (or DefWindowProc).
+    let proc = k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.proc).unwrap_or(0);
+    if proc != 0 { call_wndproc(proc, hwnd as u64, msg, wparam, lparam) }
+    else { def_window_proc_inner(hwnd as u64, msg, wparam, lparam) }
+}
+extern "win64" fn comctl_load_icon_metric(inst: u64, name: *const u16, _type: i32, out: *mut u64) -> i32 {
+    let h = crate::rsrc::crt_load_icon_w(inst, name);
+    let h = if h != 0 { h } else { name as u64 };
+    if !out.is_null() { unsafe { *out = h; } }
+    if h != 0 { 0 } else { 0x8000_4005u32 as i32 }
+}
+extern "win64" fn comctl_load_icon_scale_down(inst: u64, name: *const u16, _cx: i32, _cy: i32, out: *mut u64) -> i32 {
+    comctl_load_icon_metric(inst, name, 1, out)
+}
+extern "win64" fn comctl_create_mapped_bitmap(inst: u64, id: i32, _flags: u32, _cmap: *const u8, _n: i32) -> u64 {
+    crate::rsrc::crt_load_bitmap_w(inst, id as u64 as *const u16)
+}
+
+/// shell32 ordinal 190: ILCreateFromPathW -> a synthetic PIDL (we return a
+/// heap copy of the path as an "item id list"; ILFree frees it).
+extern "win64" fn shell_il_create_from_path_w(path: *const u16) -> *mut u8 {
+    let s = win64_wstr(path);
+    let bytes = s.as_bytes();
+    let p = unsafe { libc_malloc(bytes.len() + 1) };
+    if p.is_null() { return core::ptr::null_mut(); }
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()); *p.add(bytes.len()) = 0; }
+    p
+}
+extern "win64" fn shell_il_free(pidl: *mut u8) { if !pidl.is_null() { unsafe { libc_free(pidl); } } }
+/// shell32 ordinal 180: SHGetNewLinkInfoW - minimal: report success for a
+/// path and return the target itself as the link name.
+extern "win64" fn shell_sh_get_new_link_info_w(psz_folder: *const u16, psz_path: *const u16, psz_name: *mut u16, _must_exist: *mut i32, _flags: u32) -> i32 {
+    let folder = win64_wstr(psz_folder);
+    let path = win64_wstr(psz_path);
+    let name = if !folder.is_empty() {
+        let f = folder.trim_end_matches(['\\', '/']);
+        let base = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        format!("{f}\\{base}.lnk")
+    } else { path };
+    if !psz_name.is_null() {
+        let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), psz_name, w.len()); }
+    }
+    1
+}
+extern "win64" fn libc_malloc(n: usize) -> *mut u8 { extern "C" { fn malloc(n: usize) -> *mut u8; } unsafe { malloc(n) } }
+extern "win64" fn libc_free(p: *mut u8) { extern "C" { fn free(p: *mut u8); } unsafe { free(p) } }
 
 pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
     vec![
@@ -336,5 +462,33 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("dwrite.dll", "DWriteCreateFactory", dwrite_create_factory as usize),
         ("d3d11.dll", "D3D11CreateDevice", d3d11_create_device as usize),
         ("dxgi.dll", "CreateDXGIFactory1", dxgi_create_factory1 as usize),
+        ("comctl32.dll", "SetWindowSubclass", comctl_set_window_subclass as usize),
+        ("comctl32.dll", "#410", comctl_set_window_subclass as usize),
+        ("comctl32.dll", "GetWindowSubclass", comctl_get_window_subclass as usize),
+        ("comctl32.dll", "#411", comctl_get_window_subclass as usize),
+        ("comctl32.dll", "RemoveWindowSubclass", comctl_remove_window_subclass as usize),
+        ("comctl32.dll", "#412", comctl_remove_window_subclass as usize),
+        ("comctl32.dll", "DefSubclassProc", comctl_def_subclass_proc as usize),
+        ("comctl32.dll", "#413", comctl_def_subclass_proc as usize),
+        ("comctl32.dll", "LoadIconMetric", comctl_load_icon_metric as usize),
+        ("comctl32.dll", "#380", comctl_load_icon_metric as usize),
+        ("comctl32.dll", "LoadIconWithScaleDown", comctl_load_icon_scale_down as usize),
+        ("comctl32.dll", "#381", comctl_load_icon_scale_down as usize),
+        ("comctl32.dll", "CreateMappedBitmap", comctl_create_mapped_bitmap as usize),
+        ("comctl32.dll", "#8", comctl_create_mapped_bitmap as usize),
+        ("shell32.dll", "ILCreateFromPathW", shell_il_create_from_path_w as usize),
+        ("shell32.dll", "#190", shell_il_create_from_path_w as usize),
+        ("shell32.dll", "ILFree", shell_il_free as usize),
+        ("shell32.dll", "SHGetNewLinkInfoW", shell_sh_get_new_link_info_w as usize),
+        ("shell32.dll", "#180", shell_sh_get_new_link_info_w as usize),
+        ("kernel32.dll", "MulDiv", k32_mul_div as usize),
+        ("kernel32.dll", "GetSystemDefaultLocaleName", k32_get_system_default_locale_name as usize),
+        ("kernel32.dll", "GetPrivateProfileIntW", k32_get_private_profile_int_w as usize),
+        ("user32.dll", "IsClipboardFormatAvailable", u32_is_clipboard_format_available as usize),
+        ("user32.dll", "GetSystemMetricsForDpi", u32_get_system_metrics_for_dpi as usize),
+        ("user32.dll", "CopyImage", u32_copy_image as usize),
+        ("user32.dll", "GetUpdateRgn", u32_get_update_rgn as usize),
+        ("shlwapi.dll", "StrFormatByteSizeW", shlw_str_format_byte_size_w as usize),
+        ("shell32.dll", "SetCurrentProcessExplicitAppUserModelID", shell_set_app_user_model_id as usize),
     ]
 }

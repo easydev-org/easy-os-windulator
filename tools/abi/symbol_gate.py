@@ -184,21 +184,18 @@ def split_gaps(imp, exports):
     return win, rt
 
 
-RUST_SRCS = [
-    "crates/kernel32/src/lib.rs",
-    "crates/win32/src/lib.rs",
-    "crates/win32/src/seh.rs",
-    "crates/win32/src/ntdll.rs",
-    "crates/win32/src/com.rs",
-    "crates/win32/src/shell.rs",
-    "crates/win32/src/winhttp.rs",
-    "crates/win32/src/rsrc.rs",
-    "crates/win32/src/win32k/mod.rs",
-    "crates/win32/src/win32k/gdi.rs",
-    "crates/win32/src/win32k/controls.rs",
-    "crates/win32/src/scm.rs",
-    "crates/win32/src/autostub.rs",
-]
+# Every Rust source under crates/ is scanned for `extern "win64" fn` arities
+# and export bindings, so new modules (win32k/dialog.rs, win32k/np4.rs, ...)
+# are covered automatically instead of being missed by a stale list.
+def _discover_rust_srcs():
+    out = []
+    for base, _dirs, files in os.walk(os.path.join(ROOT, "crates")):
+        for fn in sorted(files):
+            if fn.endswith(".rs"):
+                out.append(os.path.relpath(os.path.join(base, fn), ROOT).replace(os.sep, "/"))
+    return sorted(out)
+
+RUST_SRCS = _discover_rust_srcs()
 
 
 def _split_top_level(s):

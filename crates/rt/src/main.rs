@@ -161,12 +161,24 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("msvcrt.dll".into(), crt.clone());
     dlls.insert("vcruntime140.dll".into(), crt.clone());
     dlls.insert("vcruntime140_1.dll".into(), crt.clone());
+    dlls.insert("vcruntime140_threads.dll".into(), crt.clone());
     dlls.insert("api-ms-win-crt-runtime-l1-1-0.dll".into(), crt.clone());
     // Modern MSVC C runtime aliases (phase 1: same table).
     dlls.insert("ucrtbase.dll".into(), crt);
     for (k, v) in windulator_win32::symbol_tables() {
         let e = dlls.entry(k).or_insert_with(HashMap::new);
         for (n, a) in v { e.entry(n).or_insert(a); }
+    }
+    // Modern MSVC /MD runtimes split the C++ standard library across several
+    // DLLs; all of them are served from the same msvcp140 table (real impls
+    // or the generic fallback).
+    if let Some(mp) = dlls.get("msvcp140.dll").cloned() {
+        for extra in ["msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll"] {
+            dlls.insert(extra.into(), mp.clone());
+        }
+    }
+    if let Some(c) = dlls.get("concrt140.dll").cloned() {
+        dlls.insert("vcomp140.dll".into(), c);
     }
     dlls
 }

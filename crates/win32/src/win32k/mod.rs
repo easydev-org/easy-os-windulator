@@ -85,6 +85,7 @@ struct Dc {
     window: u64,            // owning window (0 for memory DC)
     cursor_x: i32, cursor_y: i32,
     sel_bitmap: u64,
+    text_align: u32,        // TA_* flags (SetTextAlign): 0=top-left, 1=right, 2=center, 4=bottom, 8=baseline
 }
 
 struct K {
@@ -160,7 +161,7 @@ impl K {
     fn new_dc(&mut self, w: i32, h: i32, window: u64) -> u64 {
         let hdc = self.next_dc; self.next_dc += 1;
         let (b, p, f) = self.default_pen_brush();
-        self.dcs.insert(hdc, Dc { w, h, px: vec![0x00c0c0c0; (w.max(1) * h.max(1)) as usize], sel_brush: b, sel_pen: p, sel_font: f, text_color: 0x000000, bk_color: 0x00ffffff, bk_mode: 1, window, cursor_x: 0, cursor_y: 0, sel_bitmap: 0 });
+        self.dcs.insert(hdc, Dc { w, h, px: vec![0x00c0c0c0; (w.max(1) * h.max(1)) as usize], sel_brush: b, sel_pen: p, sel_font: f, text_color: 0x000000, bk_color: 0x00ffffff, bk_mode: 1, window, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0 });
         hdc
     }
     fn default_pen_brush(&mut self) -> (u64, u64, u64) {
@@ -1817,6 +1818,13 @@ pub fn gdi32_table() -> HashMap<String, u64> {
         ("CreateSolidBrush", gdi_create_solid_brush as usize),
         ("CreatePen", gdi_create_pen as usize),
         ("CreateFontW", gdi_create_font_w as usize),
+        ("CreateFontIndirectW", gdi_create_font_indirect_w as usize),
+        ("ExtTextOutW", gdi_ext_text_out_w as usize),
+        ("SetTextAlign", gdi_set_text_align as usize),
+        ("GetObjectW", gdi_get_object_w as usize),
+        ("GetTextMetricsW", gdi_get_text_metrics_w as usize),
+        ("GetTextExtentExPointW", gdi_get_text_extent_ex_point_w as usize),
+        ("CreateRectRgn", gdi_create_rect_rgn as usize),
         ("SelectObject", gdi_select_object as usize),
         ("DeleteObject", gdi_delete_object as usize),
         ("DeleteDC", gdi_delete_dc as usize),
