@@ -795,3 +795,28 @@ WinHTTP HTTPS, COM object breadth.
   `--version` path with zero auto-stub hits; new gate `tests/putty/run.sh`
   (`PHASE_P13_PUTTY_PASS`, in run_all.sh); assets under `$HOME/assets/putty/`.
 - Full gate: 36 passed, 2 skipped (easyos), 0 failed.
+
+### P14 filesystem remove/directory_iterator + Notepad4 real text rendering (2026-12-29)
+
+- `kernel32`: `CreateFileW` with `DELETE` access opens a readable handle and
+  records the host path per handle; `SetFileInformationByHandle` implements
+  FileDispositionInfo(4) (delete file/dir), FilePositionInfo(14) (seek) and
+  FileEndOfFileInfo(21) (truncate).
+- `tests/cpp_msvc/fs.cpp`: `std::filesystem::remove` now returns true,
+  `directory_iterator` lists `a.txt,b.txt`, removing files and the directory
+  works: `fs ... fremoved=1 names=a.txt,b.txt, dirrm=1`.
+- `win32k` painting fixes for Scintilla/Notepad4:
+  - `BeginPaint` fills `PAINTSTRUCT.rcPaint` with the client rect (Scintilla
+    draws nothing when rcPaint is empty);
+  - `ExtTextOutW`: ETO_OPAQUE with count==0 is a fill; text uses the DC text
+    colour; `SetTextAlign` TA_BASELINE/TA_CENTER/TA_RIGHT honoured;
+  - `GetSysColor`: real COLOR_* table (COLOR_WINDOW=white, COLOR_HIGHLIGHT...);
+  - `composite_window`: only built-in control classes are repainted by the
+    window manager; application-defined child windows keep their painted DC;
+  - `ShowWindow` sends WM_SIZE with the real client size; timer script events
+    mark the focused window dirty so WM_PAINT repeats;
+  - `np4.rs`: PathIsUNCW/PathGetDriveNumberW/PathIsRootW/GetLongPathNameW/
+    SHAddToRecentDocs (Notepad4 open-file path, zero auto-stub hits).
+- `tests/notepad4`: opens a text file and asserts >200 dark text pixels inside
+  the Scintilla rect (currently 2605; framebuffer nonblack 61.2%).
+- Full gate: 37 passed, 2 skipped (easyos), 0 failed.
