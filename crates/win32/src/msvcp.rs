@@ -1355,6 +1355,16 @@ fn init_locale() {
         *loc.add(36) = 0;
         w64(loc, 40, 0);
         *loc.add(48) = 0;
+        // The guest's inline locale code reads _Locimp::_Facetvec (offset 16)
+        // and _Facetcount (offset 24) and indexes the vector by the facet id.
+        // Facet ids come from locale::id counters and can exceed 256, so
+        // provide a large vector of valid facet objects instead of a 256-slot
+        // array (and make the count match).
+        let big = 4096usize;
+        let v = unsafe { calloc(big, core::mem::size_of::<*mut u8>()) } as *mut *mut u8;
+        for i in 0..big { unsafe { *v.add(i) = core::ptr::addr_of_mut!(FACET_OBJ) as *mut u8; } }
+        w64(loc, 16, v as usize as u64);
+        w64(loc, 24, big as u64);
     });
 }
 extern "win64" fn locale_ctor_default(this: *mut u8) {
@@ -1363,6 +1373,10 @@ extern "win64" fn locale_ctor_default(this: *mut u8) {
 }
 extern "win64" fn locale_dtor(_this: *mut u8) {}
 extern "win64" fn locale_getgloballocale() -> *mut u8 { init_locale(); unsafe { core::ptr::addr_of_mut!(LOCIMP_OBJ) as *mut u8 } }
+/// locale::_Init(bool) -> _Locimp*: the inline default/copy locale
+/// constructors in MSVC headers call this and store the result as the
+/// locale's _Ptr, then _Getfacet() reads _Facetcount/_Facetvec from it.
+extern "win64" fn locale_init(_global: bool) -> *mut u8 { init_locale(); unsafe { core::ptr::addr_of_mut!(LOCIMP_OBJ) as *mut u8 } }
 extern "win64" fn locale_id_operator(id: *mut u8) -> u64 {
     if id.is_null() { return 0; }
     unsafe {
@@ -1686,6 +1700,7 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
         ("??0locale@std@@QEAA@AEBV01@@Z", locale_ctor_default as usize),
         ("??1locale@std@@QEAA@XZ", locale_dtor as usize),
         ("?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", locale_getgloballocale as usize),
+        ("?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", locale_init as usize),
         ("??Bid@locale@std@@QEAA_KXZ", locale_id_operator as usize),
         ("??0facet@locale@std@@IEAA@_K@Z", facet_ctor as usize),
         ("??1facet@locale@std@@MEAA@XZ", facet_dtor as usize),
