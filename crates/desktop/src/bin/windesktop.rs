@@ -71,7 +71,7 @@ fn cmd_cat(args: &[String]) {
     let Some(f) = args.first() else { eprintln!("usage: windesktop cat FILE"); windulator_sys::process::exit(2); };
     let p = desk::host_path(f);
     match windulator_sys::fs::read(&p) {
-        Ok(d) => { use std::io::Write; let _ = std::io::stdout().write_all(&d); }
+        Ok(d) => { windulator_sys::stdio_write(1, &d); }
         Err(e) => { eprintln!("cat: {p}: {e}"); windulator_sys::process::exit(1); }
     }
 }
@@ -310,7 +310,7 @@ fn main() {
             let mut buf = vec![0u8; 4096];
             let n = desk::manifest::write_manifest(&mut buf);
             use std::io::Write;
-            let _ = std::io::stdout().write_all(&buf[..n]);
+            windulator_sys::stdio_write(1, &buf[..n]);
         }
         "-h" | "--help" | "help" => help(),
         _ => { help(); windulator_sys::process::exit(2); }

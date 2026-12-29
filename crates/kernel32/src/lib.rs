@@ -85,9 +85,9 @@ extern "win64" fn k32_write_file(
     let ok = if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&(hval as u64)) {
         let fd = hval as u64 - STD_HANDLE_TAG;
         if fd == 2 {
-            std::io::stderr().write_all(data).is_ok()
+            windulator_sys::stdio_write(2, data)
         } else {
-            std::io::stdout().write_all(data).is_ok()
+            windulator_sys::stdio_write(1, data)
         }
     } else if let Some(fd) = file_fd(h_file) {
         let r = unsafe { windulator_sys::libc::write(fd, data.as_ptr(), data.len()) };
@@ -319,8 +319,7 @@ fn icu_handles() -> &'static IcuHandles {
                     "libicuuc.so", "libicui18n.so", "libicuuc.so.72", "libicui18n.so.72",
                     "libicuuc.so.74", "libicui18n.so.74"] {
             let mut c = lib.as_bytes().to_vec(); c.push(0);
-            let h = unsafe { dlopen(c.as_ptr() as *const i8, 2 /* RTLD_NOW */) };
-            if !h.is_null() { v.push(h as usize); }
+            if let Some(h) = windulator_sys::host_dlopen(&lib) { v.push(h); }
         }
         IcuHandles(v)
     })
@@ -334,8 +333,8 @@ fn icu_lookup(name: &str) -> Option<usize> {
     for cand in &cands {
         let mut c = cand.as_bytes().to_vec(); c.push(0);
         for &h in &hs.0 {
-            let p = unsafe { dlsym(h as *mut c_void, c.as_ptr() as *const i8) };
-            if !p.is_null() { return Some(p as usize); }
+            let _ = c;
+            if let Some(p) = windulator_sys::host_dlsym(h, &cand) { return Some(p); }
         }
     }
     None
@@ -688,13 +687,13 @@ extern "win64" fn k32_read_console_w(_h: HANDLE, _buf: *mut u16, _len: DWORD, re
 }
 fn write_console_bytes(data: &[u8]) {
     use std::io::Write;
-    let _ = std::io::stdout().write_all(data);
-    let _ = std::io::stdout().flush();
+    let _ = windulator_sys::stdio_write(1, data);
+    
 }
 fn write_console_bytes_err(data: &[u8]) {
     use std::io::Write;
-    let _ = std::io::stderr().write_all(data);
-    let _ = std::io::stderr().flush();
+    let _ = windulator_sys::stdio_write(2, data);
+    
 }
 extern "win64" fn k32_get_file_type(h: HANDLE) -> DWORD {
     let v = h as u64;
@@ -2215,8 +2214,8 @@ extern "win64" fn k32_create_symbolic_link_w(newp: LPCWSTR, oldp: LPCWSTR, flags
     let o = kpath(&unsafe { wstr_to_string(oldp) });
     #[cfg(unix)]
     {
-        let r = if flags & 1 != 0 { std::os::unix::fs::symlink(&o, &n) } else { std::os::unix::fs::symlink(&o, &n) };
-        if r.is_ok() { return TRUE; }
+        let r = windulator_sys::fs_symlink(&o, &n);
+        if r == 0 { return TRUE; }
     }
     let _ = (n, o);
     set_last_error(1); FALSE
@@ -2584,21 +2583,20 @@ fn file_attr_data(p: &str, data: *mut u8) -> BOOL {
     // WIN32_FILE_ATTRIBUTE_DATA (36 bytes): dwFileAttributes(4),
     // ftCreationTime(8)@4, ftLastAccessTime(8)@12, ftLastWriteTime(8)@20,
     // nFileSizeHigh(4)@28, nFileSizeLow(4)@32.
-    match windulator_sys::fs::metadata(kpath(p)) {
-        Ok(m) => unsafe {
-            use std::os::unix::fs::MetadataExt;
+    match windulator_sys::stat(&kpath(p)) {
+        Some(m) => unsafe {
             let ft = |secs: i64| ((secs as i64 + 11644473600i64) as u64).wrapping_mul(10_000_000);
             for i in 0..36 { *data.add(i) = 0; }
             *(data as *mut u32) = if m.is_dir() { 0x10 } else { 0x20 };
-            *(data.add(4) as *mut u64) = ft(m.ctime());
-            *(data.add(12) as *mut u64) = ft(m.atime());
-            *(data.add(20) as *mut u64) = ft(m.mtime());
+            *(data.add(4) as *mut u64) = ft(m.ctime);
+            *(data.add(12) as *mut u64) = ft(m.atime);
+            *(data.add(20) as *mut u64) = ft(m.mtime);
             let sz = m.len();
             *(data.add(28) as *mut u32) = (sz >> 32) as u32;
             *(data.add(32) as *mut u32) = sz as u32;
             TRUE
         },
-        Err(_) => { set_last_error(2); FALSE }
+        None => { set_last_error(2); FALSE }
     }
 }
 extern "win64" fn k32_get_file_attributes_ex_a(path: LPCSTR, _info: u32, data: *mut c_void) -> BOOL {
@@ -3265,12 +3263,11 @@ fn create_process_common(
     // Std handles: redirect when STARTF_USESTDHANDLES is set and the handle is
     // a real file/pipe (standard handles mean "inherit").
     let (hin, hout, herr) = startup_std_handles(si);
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
     
-    let dup_fd = |fd: i32| -> Option<windulator_sys::HostFile> { let d = unsafe { windulator_sys::libc::dup(fd) }; if d < 0 { None } else { Some(unsafe { windulator_sys::HostFile::from_raw_fd(d) }) } };
-    if let Some(fd) = hin { if let Some(f) = dup_fd(fd) { cmd.stdin(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
-    if let Some(fd) = hout { if let Some(f) = dup_fd(fd) { cmd.stdout(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
-    if let Some(fd) = herr { if let Some(f) = dup_fd(fd) { cmd.stderr(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
+    
+    if let Some(fd) = hin { if let Some(s) = windulator_sys::process::stdio_from_fd(fd) { cmd.stdin(s); } }
+    if let Some(fd) = hout { if let Some(s) = windulator_sys::process::stdio_from_fd(fd) { cmd.stdout(s); } }
+    if let Some(fd) = herr { if let Some(s) = windulator_sys::process::stdio_from_fd(fd) { cmd.stderr(s); } }
     match cmd.spawn() {
         Ok(child) => {
             let pid = child.id();
@@ -4293,9 +4290,8 @@ pub extern "C" fn __windulator_read_file(h: *mut c_void, buf: *mut c_void, n: u3
 #[no_mangle]
 pub extern "C" fn __windulator_file_final_path_w(h: *mut c_void, buf: *mut u16, size: u32) -> u32 {
     let Some(fd) = file_fd(h) else { return 0; };
-    let link = format!("/proc/self/fd/{fd}");
-    let Ok(real) = windulator_sys::fs::read_link(&link) else { return 0; };
-    let s = real.to_string_lossy();
+    let Some(real) = windulator_sys::fd_path(fd) else { return 0; };
+    let s = real;
     // Map the host path back to a C:\... drive path.
     let win = if let Some(rest) = s.strip_prefix("/") {
         format!("C:\\{}", rest.replace('/', "\\"))

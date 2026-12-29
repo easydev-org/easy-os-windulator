@@ -390,6 +390,12 @@ pub mod fs {
 
 pub mod process {
     pub use std::process::{abort, id, exit, Child, Command, ExitStatus, Stdio};
+    /// Stdio backed by an owned host fd (dup'd; the caller keeps its handle).
+    pub fn stdio_from_fd(fd: i32) -> Option<Stdio> {
+        use std::os::unix::io::FromRawFd;
+        let d = unsafe { super::libc::dup(fd) };
+        if d < 0 { None } else { Some(unsafe { Stdio::from_raw_fd(d) }) }
+    }
 }
 
 pub mod thread {
@@ -766,4 +772,40 @@ pub fn fs_write(path: &str, data: &[u8]) -> Result<(), i32> {
     }
     file_close(fd);
     Ok(())
+}
+
+// ---- remaining host helpers used by Win32 layers ----------------------------
+
+/// Write to process stdout (1) or stderr (2), flushing is the OS's job on fd writes.
+pub fn stdio_write(fd: i32, data: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = file_write(if fd == 2 { 2 } else { 1 }, &data[off..]);
+        if n <= 0 { return false; }
+        off += n as usize;
+    }
+    true
+}
+/// Read from process stdin fd 0.
+pub fn stdio_read(buf: &mut [u8]) -> isize { file_read(0, buf) }
+/// Make a symbolic link `link -> target`.
+pub fn fs_symlink(target: &str, link: &str) -> i32 {
+    let mut a = target.as_bytes().to_vec(); a.push(0);
+    let mut b = link.as_bytes().to_vec(); b.push(0);
+    let r = unsafe { syscall6(88 /* symlink */, a.as_ptr() as u64, b.as_ptr() as u64, 0, 0, 0, 0) };
+    if r < 0 { set_last_errno(neg(r) as i32); -1 } else { 0 }
+}
+/// Path of an open fd (readlink /proc/self/fd/N).
+pub fn fd_path(fd: i32) -> Option<String> { fs_read_link(&format!("/proc/self/fd/{fd}")) }
+/// Host loader symbol lookup (dlopen/dlsym): the microkernel backend replaces
+/// this with its package/loader interface.
+pub fn host_dlopen(lib: &str) -> Option<usize> {
+    let mut c = lib.as_bytes().to_vec(); c.push(0);
+    let h = unsafe { libc::dlopen(c.as_ptr() as *const i8, 2) };
+    if h.is_null() { None } else { Some(h as usize) }
+}
+pub fn host_dlsym(handle: usize, sym: &str) -> Option<usize> {
+    let mut c = sym.as_bytes().to_vec(); c.push(0);
+    let p = unsafe { libc::dlsym(handle as *mut core::ffi::c_void, c.as_ptr() as *const i8) };
+    if p.is_null() { None } else { Some(p as usize) }
 }

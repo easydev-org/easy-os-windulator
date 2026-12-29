@@ -1,27 +1,14 @@
 {
   "files": {
-    "crates/desktop/src/bin/windesktop.rs": {
+    "crates/kernel32/src/lib.rs": {
       "dlopen": 0,
-      "extern_c": 0,
+      "extern_c": 4,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
-      "std_io": 2,
+      "std_io": 0,
       "std_net": 0,
       "std_os_unix": 0,
-      "std_process": 0,
-      "std_thread": 0,
-      "std_time": 0
-    },
-    "crates/kernel32/src/lib.rs": {
-      "dlopen": 1,
-      "extern_c": 4,
-      "proc_self": 1,
-      "raw_syscall": 0,
-      "std_fs": 0,
-      "std_io": 6,
-      "std_net": 0,
-      "std_os_unix": 4,
       "std_process": 0,
       "std_thread": 0,
       "std_time": 0
@@ -45,9 +32,9 @@
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
-      "std_io": 5,
+      "std_io": 0,
       "std_net": 0,
-      "std_os_unix": 3,
+      "std_os_unix": 0,
       "std_process": 0,
       "std_thread": 0,
       "std_time": 0
@@ -86,7 +73,7 @@
       "std_fs": 0,
       "std_io": 0,
       "std_net": 0,
-      "std_os_unix": 2,
+      "std_os_unix": 0,
       "std_process": 0,
       "std_thread": 0,
       "std_time": 0
@@ -120,7 +107,7 @@
     "crates/win32/src/seh.rs": {
       "dlopen": 0,
       "extern_c": 2,
-      "proc_self": 1,
+      "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
       "std_io": 0,
@@ -145,14 +132,14 @@
     }
   },
   "totals": {
-    "dlopen": 1,
+    "dlopen": 0,
     "extern_c": 46,
-    "proc_self": 2,
+    "proc_self": 0,
     "raw_syscall": 0,
     "std_fs": 0,
-    "std_io": 13,
+    "std_io": 0,
     "std_net": 0,
-    "std_os_unix": 9,
+    "std_os_unix": 0,
     "std_process": 0,
     "std_thread": 0,
     "std_time": 0

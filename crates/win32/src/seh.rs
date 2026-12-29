@@ -1211,18 +1211,11 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
             windulator_self_addr(), windulator_sys::process::abort as usize, 0usize);
         // If the faulting RIP is inside the host windulator binary, report the
         // offset from the binary's load base so it can be symbolized with nm.
-        if let Ok(maps) = windulator_sys::fs::read_to_string("/proc/self/maps") {
-            for line in maps.lines() {
-                let mut it = line.split_whitespace();
-                let range = it.next().unwrap_or("");
-                let mut offs = range.split('-');
-                let lo = u64::from_str_radix(offs.next().unwrap_or("0"), 16).unwrap_or(0);
-                let hi = u64::from_str_radix(offs.next().unwrap_or("0"), 16).unwrap_or(0);
-                let path = line.split_whitespace().last().unwrap_or("");
-                if path.ends_with("windulator-rt") && ctx.rip >= lo && ctx.rip < hi {
-                    let base = lo - u64::from_str_radix(line.split_whitespace().nth(2).unwrap_or("0"), 16).unwrap_or(0);
-                    eprintln!("[windulator] ctx rip in host windulator-rt offset={:#x} (base={:#x})", ctx.rip - base, base);
-                }
+        // Host-address mapping lookup without /proc/self/maps: use the sys
+        // boundary's memory map query for the host binary range.
+        if let Some((lo, hi, _prot)) = windulator_sys::mem_lookup(windulator_self_addr()) {
+            if ctx.rip >= lo as u64 && ctx.rip < hi as u64 {
+                eprintln!("[windulator] ctx rip in host windulator-rt offset={:#x} (base={:#x})", ctx.rip.wrapping_sub(lo as u64), lo);
             }
         }
         for m in crate::dllmgr::list_modules() {

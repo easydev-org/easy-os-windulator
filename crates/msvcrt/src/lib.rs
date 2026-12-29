@@ -320,12 +320,12 @@ fn stdio_fd(f: *mut c_void) -> Option<i32> {
 
 fn write_all(fd: i32, buf: &[u8]) -> usize {
     use std::io::Write;
-    let r = if fd == 2 { std::io::stderr().write_all(buf) } else { std::io::stdout().write_all(buf) };
+    let r = if windulator_sys::stdio_write(fd, buf) { Ok(()) } else { Err(()) };
     if r.is_ok() { buf.len() } else { 0 }
 }
 fn flush_fd(fd: i32) {
     use std::io::Write;
-    let _ = if fd == 2 { std::io::stderr().flush() } else { std::io::stdout().flush() };
+    
 }
 
 // ---- custom FILE* (fopen/fread/fwrite/...) ----------------------------------
@@ -371,7 +371,6 @@ extern "win64" fn crt_fclose(f: *mut c_void) -> i32 {
     unsafe {
         let fo = f as *mut FileObj;
         if !(*fo).closed {
-            use std::os::unix::io::FromRawFd;
             unsafe { windulator_sys::libc::close((*fo).fd); }
             (*fo).closed = true;
         }
@@ -385,9 +384,12 @@ extern "win64" fn crt_fread(buf: *mut u8, size: SIZE_T, count: SIZE_T, f: *mut c
     use std::io::Read;
     if let Some(fd) = stdio_fd(f) {
         if fd != 0 { return 0; }
-        let mut stdin = std::io::stdin();
         let mut n = 0usize;
-        while n < total { match stdin.read(&mut unsafe { core::slice::from_raw_parts_mut(buf.add(n), total - n) }) { Ok(0) => break, Ok(k) => n += k, Err(_) => break } }
+        while n < total {
+            let r = windulator_sys::stdio_read(unsafe { core::slice::from_raw_parts_mut(buf.add(n), total - n) });
+            if r <= 0 { break; }
+            n += r as usize;
+        }
         return if size > 0 { n / size } else { 0 };
     }
     unsafe {
@@ -1402,21 +1404,20 @@ pub struct Stat64 {
 extern "win64" fn crt_stat64(path: *const u8, st: *mut Stat64) -> i32 {
     if st.is_null() { return 22; }
     let p = win_path(&unsafe { read_cstr(path) });
-    match windulator_sys::fs::metadata(&p) {
-        Ok(m) => {
-            use std::os::unix::fs::MetadataExt;
+    match windulator_sys::stat(&p) {
+        Some(m) => {
             unsafe {
                 *st = Stat64 {
                     st_dev: m.dev() as u32, st_ino: m.ino() as u16,
                     st_mode: if m.is_dir() { 0x41ed } else { 0x81a4 },
                     st_nlink: m.nlink() as i16, st_uid: m.uid() as i16, st_gid: m.gid() as i16,
                     st_rdev: m.rdev() as u32, st_size: m.size() as i64,
-                    st_atime: m.atime(), st_mtime: m.mtime(), st_ctime: m.ctime(),
+                    st_atime: m.atime, st_mtime: m.mtime, st_ctime: m.ctime,
                 };
             }
             0
         }
-        Err(_) => { set_errno(2); -1 }
+        None => { set_errno(2); -1 }
     }
 }
 #[no_mangle]
@@ -2489,10 +2490,8 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
     let p = win_path(&unsafe { read_cstr(path) });
     match windulator_sys::fs::metadata(&p) {
         Ok(m) => {
-            let mut perm = m.permissions();
-            #[cfg(unix)]
-            { use std::os::unix::fs::PermissionsExt; perm.set_mode(mode as u32 & 0o777); }
-            let _ = perm;
+            let _ = m;
+            windulator_sys::set_mode(&p, (mode as u32) & 0o777);
             0
         }
         Err(_) => -1,

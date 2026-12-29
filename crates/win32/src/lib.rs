@@ -1794,10 +1794,9 @@ extern "win64" fn k32_set_file_attributes_w(path: LPCWSTR, attr: u32) -> BOOL {
     let p = win_to_host_path(&unsafe { wstr(path) });
     match windulator_sys::fs::metadata(&p) {
         Ok(m) => {
-            let mut perm = m.permissions();
-            #[cfg(unix)]
-            { use std::os::unix::fs::PermissionsExt; let mode = if attr & 1 != 0 { 0o444 } else { 0o644 }; perm.set_mode(mode); }
-            let _ = perm;
+            let _ = m;
+            let mode = if attr & 1 != 0 { 0o444 } else { 0o644 };
+            windulator_sys::set_mode(&p, mode);
             TRUE
         }
         Err(_) => { crate::set_last_error_win(2); FALSE }
@@ -1809,10 +1808,9 @@ extern "win64" fn k32_set_file_attributes_a(path: LPCSTR, attr: u32) -> BOOL {
     let hp = if std::path::Path::new(&hp).exists() { hp } else { p.replace('\\', "/") };
     match windulator_sys::fs::metadata(&hp) {
         Ok(m) => {
-            let mut perm = m.permissions();
-            #[cfg(unix)]
-            { use std::os::unix::fs::PermissionsExt; let mode = if attr & 1 != 0 { 0o444 } else { 0o644 }; perm.set_mode(mode); }
-            let _ = perm;
+            let _ = m;
+            let mode = if attr & 1 != 0 { 0o444 } else { 0o644 };
+            windulator_sys::set_mode(&p, mode);
             TRUE
         }
         Err(_) => { FALSE }
