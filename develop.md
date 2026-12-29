@@ -93,17 +93,16 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 
 - 参考仓库：`easydev-org/easyvm-windows`（已克隆在 `/tmp/easyvm-windows`；另有旧副本 `/root/sd-windows`）。
 - 已确认 ghcr 标签：`windows-11`（id 1694969645，layer 10,894,896,649 bytes）、`windows-11-ehyp`、`windows-10`、`windows-ltsc`、`iso-windows-11`、`answer-windows-11`、`iso-virtio-win`、`easyvm-agent-windows`。
-- **磁盘下载进行中**（交接时仍有后台进程在跑）：
-  ```bash
-  GITHUB_TOKEN=$(gh auth token) \
-    bash /tmp/easyvm-windows/.github/pull-artifact.sh \
-      ghcr.io easydev-org/easyvm-windows windows-11 \
-      /root/winvm/windows-11.raw.zst 12 \
-      > /root/winvm/pull.log 2>&1 &
-  ```
-  - 目标文件：`/root/winvm/windows-11.raw.zst`（下载中为 `.part`）。暂停时 `.part` 约 10.48 GB / 10.89 GB（约 96%），速度 ~9–10 MB/s。
-  - 若进程已退出或中断：先检查 `/root/winvm/pull.log` 与 `.part` 大小。`pull-artifact.sh` 支持 Range 断点续传；若文件不完整，删掉 `.part` 重跑同一命令即可（完整文件会按大小识别跳过）。
-  - 下载完成后解压为稀疏 raw：
+- **磁盘下载已完成**（交接后后台进程正常结束）：
+  - 文件：`/root/winvm/windows-11.raw.zst`，10,894,896,649 bytes（与 manifest 一致），日志 `/root/winvm/pull.log`。
+  - 若以后再需要下载，命令为：
+    ```bash
+    GITHUB_TOKEN=$(gh auth token) \
+      bash /tmp/easyvm-windows/.github/pull-artifact.sh \
+        ghcr.io easydev-org/easyvm-windows windows-11 \
+        /root/winvm/windows-11.raw.zst 12
+    ```
+  - **下一步尚未执行**：解压为稀疏 raw（需要约 25GB+ 逻辑空间、数分钟时间）：
     ```bash
     zstd -d --sparse -f /root/winvm/windows-11.raw.zst -o /root/winvm/windows-11.raw
     ```
