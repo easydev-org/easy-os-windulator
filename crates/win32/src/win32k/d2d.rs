@@ -385,11 +385,18 @@ extern "win64" fn rt_draw_text(this: *mut D2dObj, string: *const u16, len: u32, 
     let (px_size, rect) = if rc.is_null() { (16i32, (0f32, 0f32, f32::MAX, f32::MAX)) } else { (16i32, (f32_at(rc, 0), f32_at(rc, 4), f32_at(rc, 8), f32_at(rc, 12))) };
     // Try to get the font size from our text format object (D2dTextFormat payload: size at +0).
     let mut px_size = px_size;
+    let mut dwfmt: Option<crate::win32k::dwrite::DwTextFormat> = None;
     if !_fmt.is_null() {
-        let (fk, fp) = obj_kind_payload(_fmt);
-        if fk == K_TEXTFORMAT && !fp.is_null() {
-            let sz = unsafe { *(fp as *const f32) };
-            if sz >= 4.0 && sz <= 200.0 { px_size = sz.round() as i32; }
+        // A DirectWrite IDWriteTextFormat created by dwrite.dll?
+        if let Some(f) = crate::win32k::dwrite::fmt_state(_fmt as *mut crate::win32k::dwrite::DwObj) {
+            px_size = crate::win32k::dwrite::text_px_size(f);
+            dwfmt = Some(f.clone());
+        } else {
+            let (fk, fp) = obj_kind_payload(_fmt);
+            if fk == K_TEXTFORMAT && !fp.is_null() {
+                let sz = unsafe { *(fp as *const f32) };
+                if sz >= 4.0 && sz <= 200.0 { px_size = sz.round() as i32; }
+            }
         }
     }
     let mut line_y = target_apply(&tgt, rect.0, rect.1).1 as f32;
@@ -423,10 +430,39 @@ extern "win64" fn rt_draw_text(this: *mut D2dObj, string: *const u16, len: u32, 
         lines.push(cur);
     }
     let lh = (px_size as f32 * 1.25).round() as i32;
-    with_target_dc(&tgt, |dc| {
+    // With a DirectWrite text format: honour its word wrapping, alignment and
+    // paragraph alignment.  Without one, wrap at the layout rect width.
+    let mut lines: Vec<String> = lines;
+    let mut align_x: Vec<i32> = Vec::new();
+    if let Some(df0) = &dwfmt {
+        // The layout text comes from the DrawText string; the format only
+        // carries styling/wrapping/alignment.
+        let mut df = df0.clone();
+        df.text = s.clone();
+        let lw = if df.max_width > 0.0 { df.max_width } else if maxw == i32::MAX { 0.0 } else { maxw as f32 };
+        let r = crate::win32k::dwrite::layout_of(&df, lw);
+        if !r.lines.is_empty() { lines = r.lines; }
+        let df = &df;
         for line in &lines {
+            let lw = crate::font::measure(line, px_size).0;
+            let xoff = match df.text_align { 1 => (maxw - lw).max(0), 2 => ((maxw - lw) / 2).max(0), _ => 0 };
+            align_x.push(xoff);
+        }
+        if df.para_align == 2 {
+            let total = lines.len() as i32 * lh;
+            let recth = if rc.is_null() { total } else { (rect.3 - rect.1) as i32 };
+            if recth > total { line_y += ((recth - total) / 2) as f32; }
+        } else if df.para_align == 1 {
+            let total = lines.len() as i32 * lh;
+            let recth = if rc.is_null() { total } else { (rect.3 - rect.1) as i32 };
+            if recth > total { line_y += (recth - total) as f32; }
+        }
+    }
+    with_target_dc(&tgt, |dc| {
+        for (li, line) in lines.iter().enumerate() {
+            let ox = *align_x.get(li).unwrap_or(&0);
             let mut ops: Vec<(i32, i32, u32)> = Vec::new();
-            let _ = crate::font::draw_cov(line, lx, line_y.round() as i32, px_size, None, |x, y, cov| ops.push((x, y, cov)), &mut |_a, _b, _c, _d, _e| {});
+            let _ = crate::font::draw_cov(line, lx + ox, line_y.round() as i32, px_size, None, |x, y, cov| ops.push((x, y, cov)), &mut |_a, _b, _c, _d, _e| {});
             for (x, y, cov) in ops {
                 if x < 0 || y < 0 || x >= dc.w || y >= dc.h { continue; }
                 let i = (y * dc.w + x) as usize;
@@ -434,7 +470,6 @@ extern "win64" fn rt_draw_text(this: *mut D2dObj, string: *const u16, len: u32, 
             }
             line_y += lh as f32;
         }
-        let _ = (line_y, lh);
     });
 }
 extern "win64" fn rt_clear(this: *mut D2dObj, color: *const u8) {

@@ -21,6 +21,7 @@ mod controls;
 mod dialog;
 mod filedlg;
 mod d2d;
+mod dwrite;
 mod np4;
 pub use np4::compat_exports;
 pub(crate) use dialog::u32_get_dlg_item;
