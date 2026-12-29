@@ -9,9 +9,10 @@ RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
 PLINK="${PLINK_EXE:-$WTMP/putty/PLINK.EXE}"
 PSCP="${PSCP_EXE:-$WTMP/putty/PSCP.EXE}"
+PSFTP="${PSFTP_EXE:-$WTMP/putty/PSFTP.EXE}"
 [ -f "$PLINK" ] || { echo "SKIP putty (PLINK.EXE not present)"; exit 0; }
 ok=1
-for exe in "$PLINK" "$PSCP"; do
+for exe in "$PLINK" "$PSCP" "$PSFTP"; do
   [ -f "$exe" ] || continue
   out="$(WINDULATOR_VERBOSE=1 WINDULATOR_AUTOSTUB_REPORT=1 timeout 10 "$RT" "$exe" --version 2>&1 | tr -d '\r' || true)"
   echo "$out" | grep -q 'Release 0\.85' || { echo "$(basename "$exe"): version line missing"; ok=0; }
