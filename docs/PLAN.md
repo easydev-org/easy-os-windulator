@@ -741,3 +741,35 @@ WinHTTP HTTPS, COM object breadth.
   toolbar, rebar, status bar and static children, renders 61.6% nonblack and
   stays alive in its message loop.
 - Full gate (`$HOME/run_tests.sh`): 35 passed, 2 skipped (easyos), 0 failed.
+
+### P11 C++ runtime depth: exception_ptr, RTTI, C++20 STL (2026-12-29)
+
+- `msvcp140` / `vcruntime140`:
+  - `std::exception_ptr` (all `__ExceptionPtr*` exports) backed by a thread-local
+    current-exception record set while a catch funclet runs; `Rethrow` goes
+    through a naked trampoline capturing the guest throw site.
+  - RTTI: `__RTtypeid`, `__std_type_info_name`, `__RTDynamicCast` (single
+    inheritance, TypeDescriptor compare by pointer or mangled name; reads the
+    x64 vftable COL slot at `vft[-1]`).
+  - throw helpers `_Xregex_error`, `_Throw_future_error`, `_Throw_Cpp_error`,
+    `_Rethrow_future_exception` fail cleanly instead of the generic stub.
+  - locale: `locale::_Init(bool)` implemented, `_Locimp::_Facetvec` enlarged to
+    4096 entries; `@@0`/`@@1` static data symbols (`locale::id::_Id_cnt`, ...)
+    get writable storage.
+- `tests/cpp_msvc`: new `stl20.cpp` (filesystem exists, chrono, regex, random,
+  shared_mutex, async/future, iomanip, locale init) and `except.cpp`
+  (exception_ptr round-trip, throw_with_nested/rethrow_if_nested, dynamic_cast +
+  typeid, catch(...), custom exception class); both asserted in run.sh.
+- `rt`: msvcp140_1/2/atomic_wait/codecvt_ids + vcomp140 aliases registered;
+  vcruntime140_threads registered.
+- `tools/abi/symbol_gate.py`: scans all `crates/**/*.rs` (new modules covered;
+  1004 metadata arities checked). New `tools/abi/autostub_gate.py`: runtime
+  auto-stub baseline (empty = 0 hits for Notepad4, 7z, 7zFM, jq, sqlite3,
+  curl), wired into tests/run_all.sh.
+- Full gate: 35 passed, 2 skipped (easyos), 0 failed.
+- Known limits found while testing: `std::ofstream`/`ifstream` from MSVC /MD
+  do not work yet (the file streambuf created by the guest's inline
+  `basic_filebuf` code is not hooked to our console streambuf vtable, so the
+  file is created but filled with garbage and the stream goes to badbit);
+  `std::filesystem::directory_iterator` fails on a freshly created directory.
+  These are the next C++ STL items.
