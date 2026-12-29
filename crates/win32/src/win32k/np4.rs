@@ -188,10 +188,10 @@ fn read_ini(path: &str) -> Vec<(String, String)> {
     }
     out
 }
-extern "win64" fn k32_get_private_profile_section_w(app: *const u16, key: *const u16, buf: *mut u16, size: u32) -> u32 {
+extern "win64" fn k32_get_private_profile_section_w(app: *const u16, buf: *mut u16, size: u32, file: *const u16) -> u32 {
     if buf.is_null() || size == 0 { return 0; }
-    let path = win64_wstr(app);
-    let sec = win64_wstr(key);
+    let path = win64_wstr(file);
+    let sec = win64_wstr(app);
     let mut data = String::new();
     if let Ok(t) = std::fs::read_to_string(&path) {
         let mut in_sec = false;
@@ -212,10 +212,11 @@ extern "win64" fn k32_get_private_profile_section_w(app: *const u16, key: *const
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as u32
 }
-extern "win64" fn k32_get_private_profile_string_w(app: *const u16, key: *const u16, def: *const u16, buf: *mut u16, size: u32) -> u32 {
+extern "win64" fn k32_get_private_profile_string_w(app: *const u16, key: *const u16, def: *const u16, buf: *mut u16, size: u32, file: *const u16) -> u32 {
     if buf.is_null() || size == 0 { return 0; }
-    let path = win64_wstr(app);
-    let sec = win64_wstr(key);
+    let path = win64_wstr(file);
+    let sec = win64_wstr(app);
+    let key_s = win64_wstr(key);
     let mut found: Option<String> = None;
     if let Ok(t) = std::fs::read_to_string(&path) {
         let mut in_sec = false;
@@ -224,7 +225,7 @@ extern "win64" fn k32_get_private_profile_string_w(app: *const u16, key: *const 
             if l.starts_with('[') && l.ends_with(']') { in_sec = l[1..l.len() - 1].eq_ignore_ascii_case(&sec); continue; }
             if in_sec {
                 if let Some(eq) = l.find('=') {
-                    if l[..eq].trim().eq_ignore_ascii_case(&sec) { found = Some(l[eq + 1..].trim().to_string()); }
+                    if l[..eq].trim().eq_ignore_ascii_case(&key_s) { found = Some(l[eq + 1..].trim().to_string()); }
                 }
             }
         }

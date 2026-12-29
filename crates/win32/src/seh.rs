@@ -1179,8 +1179,59 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
         }
     }
     eprintln!("[windulator] unhandled hardware exception {code:#x} at rip={:#x}", ctx.rip);
+    if std::env::var_os("WINDULATOR_DUMP_CONTEXT").is_some() {
+        // Try to symbolize the faulting RIP against the loaded PE modules by
+        // reading the mapped image at ctx.rip (the module base is the PE
+        // header address; find the module whose [base, base+size) contains it).
+        let mut mod_hit = String::from("none");
+        let mut off = 0u64;
+        for m in crate::dllmgr::list_modules() {
+            if ctx.rip >= m.base && ctx.rip < m.base + m.size { mod_hit = m.name.clone(); off = ctx.rip - m.base; break; }
+        }
+        eprintln!("[windulator] ctx rip module={} rva={:#x}", mod_hit, off);
+        unsafe {
+            let q = ctx.rip as *const u8;
+            let mut bytes = String::new();
+            for i in 0..24 { bytes.push_str(&format!("{:02x} ", *q.add(i))); }
+            eprintln!("[windulator] ctx rip bytes: {}", bytes);
+            let stack = ctx.rsp as *const u64;
+            let mut st = String::new();
+            for i in 0..12 { st.push_str(&format!("{:x} ", *stack.add(i))); }
+            eprintln!("[windulator] ctx stack: {}", st);
+        }
+        eprintln!("[windulator] ctx rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+            ctx.rax, ctx.rbx, ctx.rcx, ctx.rdx, ctx.rsi, ctx.rdi, ctx.rbp, ctx.rsp);
+        eprintln!("[windulator] ctx r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+            ctx.r8, ctx.r9, ctx.r10, ctx.r11, ctx.r12, ctx.r13, ctx.r14, ctx.r15);
+        let base = crate::dllmgr::main_base();
+        eprintln!("[windulator] ctx rip-base={:#x} (base={:#x})", ctx.rip.wrapping_sub(base), base);
+        eprintln!("[windulator] host self={:#x} abort={:#x} print={:#x}",
+            windulator_self_addr(), std::process::abort as usize, 0usize);
+        // If the faulting RIP is inside the host windulator binary, report the
+        // offset from the binary's load base so it can be symbolized with nm.
+        if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+            for line in maps.lines() {
+                let mut it = line.split_whitespace();
+                let range = it.next().unwrap_or("");
+                let mut offs = range.split('-');
+                let lo = u64::from_str_radix(offs.next().unwrap_or("0"), 16).unwrap_or(0);
+                let hi = u64::from_str_radix(offs.next().unwrap_or("0"), 16).unwrap_or(0);
+                let path = line.split_whitespace().last().unwrap_or("");
+                if path.ends_with("windulator-rt") && ctx.rip >= lo && ctx.rip < hi {
+                    let base = lo - u64::from_str_radix(line.split_whitespace().nth(2).unwrap_or("0"), 16).unwrap_or(0);
+                    eprintln!("[windulator] ctx rip in host windulator-rt offset={:#x} (base={:#x})", ctx.rip - base, base);
+                }
+            }
+        }
+        for m in crate::dllmgr::list_modules() {
+            eprintln!("[windulator] module {} base={:#x} size={:#x}", m.name, m.base, m.size);
+        }
+    }
     std::process::abort();
 }
+
+#[inline(never)]
+fn windulator_self_addr() -> usize { windulator_self_addr as usize }
 
 /// Restore a CONTEXT and resume execution at its Rip/Rsp.  Uses a SysV-ABI asm
 /// trampoline: moves the context pointer into rdi first.
