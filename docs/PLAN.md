@@ -718,3 +718,26 @@ WinHTTP HTTPS, COM object breadth.
   `EnumFontFamiliesExW`, user32 `GetDpiForSystem`/`GetDpiForWindow`/
   `GetCaretBlinkTime`. Notepad4.exe (v26.12 x64) now binds all imports with
   zero auto-stub hits; it still faults inside its own code (next item).
+
+### P8 Notepad4 (Scintilla) runs on windulator (2026-12-29)
+
+- `GetPrivateProfileSectionW` / `GetPrivateProfileStringW` signatures fixed to
+  the Win32 ABI (`(section, buffer, size, file)` / `(section, key, default,
+  buffer, size, file)`): Notepad4's 4th argument is the file name, and the old
+  wrong order made it treat the pointer as a size and memcpy 4 KiB.
+- `cbWndExtra`: `WNDCLASS(EX).cbWndExtra` now allocates a zeroed per-window
+  extra area; `Set/GetWindowLongPtrW` with `index >= 0` read/write it.
+  Scintilla stores its `EditModel*` in slot 0 and previously got 0 back,
+  dereferencing a null pointer in its WndProc (WM_SIZE 0x5).
+- `D2D1CreateFactory`, `DWriteCreateFactory`, `D3D11CreateDevice`,
+  `CreateDXGIFactory1` return `E_FAIL` + null factory (instead of an
+  autostub's S_OK + null), so Scintilla falls back to its GDI renderer.
+- `SystemParametersInfoW(SPI_GETWORKAREA)` fills the 1024x768 work area;
+  Notepad4's default-position math no longer produces CW_USEDEFAULT coords.
+- `font.rs` `rasterize`: raster box clamped and absurd sizes skipped, so
+  huge/corrupt outline coordinates cannot overflow the coverage buffer.
+- New gate `tests/notepad4/run.sh` (`PHASE_P7_NOTEPAD4_PASS`, in run_all.sh):
+  Notepad4.exe starts, creates the `notepad4` window with Scintilla edit,
+  toolbar, rebar, status bar and static children, renders 61.6% nonblack and
+  stays alive in its message loop.
+- Full gate (`$HOME/run_tests.sh`): 35 passed, 2 skipped (easyos), 0 failed.
