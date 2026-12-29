@@ -4,6 +4,7 @@
 # variable, waits for exit, reads the pipe and checks the exit code; also
 # exercises CreatePipe/DuplicateHandle/CloseHandle and OpenProcess/GetProcessId.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -140,7 +141,7 @@ echo "$out" | grep -q '^exit=7$' || ok=0
 echo "$out" | grep -q '^open=1 id=' || ok=0
 echo "$out" | grep -q '^dup=1$' || ok=0
 # Real prebuilt L2 child: parent launches BusyBox (if present) with a pipe.
-BB_EXE="${BB_EXE:-/tmp/busybox64.exe}"
+BB_EXE="${BB_EXE:-$WTMP/busybox64.exe}"
 if [ -f "$BB_EXE" ]; then
   set +e
   bbout="$("$RT" "$OUT/parent.exe" "$BB_EXE" 2>/dev/null)"; bbrc=$?
@@ -157,10 +158,10 @@ fi
 
 # Real L2 child: parent runs 7z.exe (MSVC, loads 7z.dll, uses MSVC C++ EH)
 # through CreateProcessA with stdout/stderr on a pipe and verifies extraction.
-SZ7_EXE="${SZ7_EXE:-/tmp/x64ex/7z.exe}"
-SZ7_LIB="${SZ7_LIB:-/tmp/x64ex}"
+SZ7_EXE="${SZ7_EXE:-$WTMP/x64ex/7z.exe}"
+SZ7_LIB="${SZ7_LIB:-$WTMP/x64ex}"
 if [ -f "$SZ7_EXE" ] && [ -f "$SZ7_LIB/7z.dll" ] && [ -x "$OUT/run7z.exe" ]; then
-  work="$(mktemp -d /tmp/windulator_m7_7z.XXXXXX)"
+  work="$(mktemp -d $WTMP/windulator_m7_7z.XXXXXX)"
   printf 'hello 7zip\n' > "$work/a.txt"
   printf 'second line\n' > "$work/b.txt"
   ( cd "$work" && 7z a test.7z a.txt b.txt >/dev/null 2>&1 )

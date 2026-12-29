@@ -5,6 +5,7 @@
 # message queue.  Runs headless: the window manager composites into a 1024x768
 # software framebuffer written as PPM (WINDULATOR_FRAMEBUFFER).
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -93,17 +94,17 @@ C
 RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
 
-rm -f /tmp/windulator_gui.ppm
-out="$(WINDULATOR_FRAMEBUFFER=/tmp/windulator_gui.ppm WINDULATOR_INPUT=$'timer\nclick:160,150\nquit' "$RT" "$OUT/hello_wnd.exe" 2>/dev/null || true)"
+rm -f $WTMP/windulator_gui.ppm
+out="$(WINDULATOR_FRAMEBUFFER=$WTMP/windulator_gui.ppm WINDULATOR_INPUT=$'timer\nclick:160,150\nquit' "$RT" "$OUT/hello_wnd.exe" 2>/dev/null || true)"
 echo "$out"
 ok=1
 echo "$out" | grep -q '^painted=.* clicked=1 timed=.* btn=yes$' || ok=0
 echo "$out" | grep -q '^title=Windulator Hello$' || ok=0
-if [ -f /tmp/windulator_gui.ppm ]; then
-  head -c 15 /tmp/windulator_gui.ppm | grep -q '^P6' || ok=0
-  sz=$(stat -c %s /tmp/windulator_gui.ppm)
+if [ -f $WTMP/windulator_gui.ppm ]; then
+  head -c 15 $WTMP/windulator_gui.ppm | grep -q '^P6' || ok=0
+  sz=$(stat -c %s $WTMP/windulator_gui.ppm)
   [ "$sz" -gt 100000 ] || ok=0
-  echo "framebuffer: $(head -c 15 /tmp/windulator_gui.ppm | tr '\n' ' ') size=$sz"
+  echo "framebuffer: $(head -c 15 $WTMP/windulator_gui.ppm | tr '\n' ' ') size=$sz"
 else
   echo "framebuffer missing"; ok=0
 fi

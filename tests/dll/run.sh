@@ -3,6 +3,7 @@
 # exports via GetProcAddress (name + ordinal), run DllMain(DLL_PROCESS_ATTACH),
 # and read PEB->Ldr InMemoryOrderModuleList from the guest.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -69,11 +70,11 @@ RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
 
 ok=1
-err="$("$RT" "$OUT/hostapp.exe" 2>&1 >/tmp/windulator_dll_out.txt)"
+err="$("$RT" "$OUT/hostapp.exe" 2>&1 >$WTMP/windulator_dll_out.txt)"
 echo "$err" | grep -q "DllMain attach" || ok=0
-cat /tmp/windulator_dll_out.txt
-grep -q '^add=5 mul=20 greet=hello from real dll$' /tmp/windulator_dll_out.txt || ok=0
-grep -q '^missing=0000000000000000$' /tmp/windulator_dll_out.txt || ok=0
+cat $WTMP/windulator_dll_out.txt
+grep -q '^add=5 mul=20 greet=hello from real dll$' $WTMP/windulator_dll_out.txt || ok=0
+grep -q '^missing=0000000000000000$' $WTMP/windulator_dll_out.txt || ok=0
 
 ldr_out="$("$RT" "$OUT/ldrprobe.exe" 2>/dev/null || true)"
 echo "$ldr_out"

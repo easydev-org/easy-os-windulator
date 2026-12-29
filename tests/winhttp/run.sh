@@ -2,6 +2,7 @@
 # M10: real WinHTTP client against a local loopback HTTP server (GET/POST,
 # status code, response headers, body read, WinHttpCrackUrl).
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -95,7 +96,7 @@ RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
 
 PORT=$(( 19000 + ($$ % 2000) ))
-WWW="$(mktemp -d /tmp/windulator_wh.XXXXXX)"
+WWW="$(mktemp -d $WTMP/windulator_wh.XXXXXX)"
 printf 'hello-winhttp' > "$WWW/hello.txt"
 cat > "$WWW/server.py" <<'PY'
 import http.server, sys, os

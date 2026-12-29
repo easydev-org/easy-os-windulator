@@ -6,6 +6,7 @@
 #  * shell32 known folders from a Win32 guest
 #  * cargo unit tests: .lnk parser, .wapp bundles, associations
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -40,7 +41,7 @@ echo "$out" | grep -q 'Documents' || ok=0
 echo "$out" | grep -q 'Desktop' || ok=0
 
 # --- windesktop shell tools in an isolated root ---
-export WINDULATOR_ROOT="$(mktemp -d /tmp/windesktop_root.XXXXXX)"
+export WINDULATOR_ROOT="$(mktemp -d $WTMP/windesktop_root.XXXXXX)"
 export WINDULATOR_REGISTRY="$WINDULATOR_ROOT/registry.txt"
 export WINDULATOR_SERVICES="$WINDULATOR_ROOT/services.txt"
 layout="$("$WD" layout)"
@@ -84,7 +85,7 @@ printf '[Desktop Entry]\n' >/dev/null
 touch "$WINDULATOR_ROOT/C:/Apps/Demo.wapp"
 # windesktop run resolves .lnk -> exe via WINDULATOR_RT
 lnk="$WINDULATOR_ROOT/launch.lnk"
-cat > /tmp/mklnk.py <<'PY'
+cat > $WTMP/mklnk.py <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 PY

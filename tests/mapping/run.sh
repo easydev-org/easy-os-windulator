@@ -4,6 +4,7 @@
 # views, anonymous mapping (hFile=NULL) pagefile-backed, OpenFileMappingW,
 # UnmapViewOfFile.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -87,7 +88,7 @@ C
 RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
 
-work="$(mktemp -d /tmp/windulator_map.XXXXXX)"
+work="$(mktemp -d $WTMP/windulator_map.XXXXXX)"
 set +e
 out="$("$RT" "$OUT/map.exe" "$work/data.bin" 2>/dev/null)"; rc=$?
 set -e

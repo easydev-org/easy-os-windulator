@@ -3,6 +3,7 @@
 # base64/hex conversions, Advapi32 registry/username/CryptoAPI, Shlwapi path
 # helpers, Shell32 known folders, COM GUID/task memory.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 RT="$ROOT/target/release/windulator-rt"
@@ -11,6 +12,9 @@ CC="${CC:-x86_64-w64-mingw32-gcc}"
 if ! command -v "$CC" >/dev/null 2>&1; then echo "SKIP framework (mingw compiler not present)"; exit 0; fi
 OUT="$HERE/out"; mkdir -p "$OUT"
 "$CC" -O1 "$HERE/crypto.c" -o "$OUT/crypto.exe" -lbcrypt -lcrypt32 -ladvapi32 -lshlwapi -lshell32 -lole32 2>/dev/null
+WINDULATOR_ROOT="$(mktemp -d "$WTMP/windulator_fw_root.XXXXXX")"
+export WINDULATOR_ROOT
+"$ROOT/target/release/windesktop" layout >/dev/null 2>&1 || true
 out="$(WINDULATOR_REGISTRY="$OUT/registry.txt" "$RT" "$OUT/crypto.exe" 2>/dev/null | tr -d '\r')"
 echo "$out"
 ok=1
@@ -30,4 +34,5 @@ echo "$out" | grep -q '^shlwapi.exists_win=1$' || ok=0
 echo "$out" | grep -q '^shlwapi.remove_spec=C:\\dir$' || ok=0
 echo "$out" | grep -q '^com.guid_ok=1 variant_ok=1$' || ok=0
 echo "$out" | grep -q '^com.taskmem_ok=1$' || ok=0
+rm -rf "$WINDULATOR_ROOT"
 if [ "$ok" -eq 1 ]; then echo "PHASE_FRAMEWORK_PASS"; else echo "PHASE_FRAMEWORK_FAIL"; exit 1; fi

@@ -4,6 +4,7 @@
 # config, stops it, and deletes it; state persists across processes via
 # $WINDULATOR_SERVICES.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -66,9 +67,9 @@ C
 "$CC" -O1 "$OUT/scmtest.c" -o "$OUT/scmtest.exe" -ladvapi32
 ( cd "$ROOT" && /usr/bin/cargo build --release --offline 2>&1 | grep -E '^error' -A6 | head -20 || true )
 RT="$ROOT/target/release/windulator-rt"
-rm -f /tmp/windulator_scm_test.txt
+rm -f $WTMP/windulator_scm_test.txt
 set +e
-out="$(WINDULATOR_SERVICES=/tmp/windulator_scm_test.txt "$RT" "$OUT/scmtest.exe" 2>/dev/null)"; rc=$?
+out="$(WINDULATOR_SERVICES=$WTMP/windulator_scm_test.txt "$RT" "$OUT/scmtest.exe" 2>/dev/null)"; rc=$?
 set -e
 echo "$out"
 ok=1

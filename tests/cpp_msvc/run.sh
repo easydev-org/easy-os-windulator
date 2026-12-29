@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # P0: MSVC ABI C++ client gate.  Compiles C++ with clang-cl targeting
 # x86_64-pc-windows-msvc against the Microsoft CRT/SDK headers (xwin splat at
-# /tmp/xwin-sdk) and runs the resulting PE64 binaries under windulator-rt.
+# $WTMP/xwin-sdk) and runs the resulting PE64 binaries under windulator-rt.
 # Covers STL containers/iostream, std::thread/mutex/condition_variable,
 # C++ exceptions, std::filesystem, __declspec(thread) TLS.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
-SDK="${XWIN_SDK:-/tmp/xwin-sdk}"
+SDK="${XWIN_SDK:-$WTMP/xwin-sdk}"
 if ! command -v clang-cl >/dev/null 2>&1 || [ ! -d "$SDK/crt/include" ]; then
   echo "SKIP cpp_msvc (clang-cl or xwin SDK not present at $SDK)"; exit 0
 fi
@@ -30,7 +31,7 @@ if [ "$ok" -eq 1 ]; then
   echo "--- io"; echo "$io"
   echo "$io" | grep -q '^cout val=42 neg=-7$' || ok=0
   echo "$io" | grep -q '^in=file line 1 argv0=1$' || ok=0
-  rm -f /tmp/windulator_cpp_io.txt
+  rm -f $WTMP/windulator_cpp_io.txt
   # Dynamic CRT (/MD): imports std::iostream/thread/etc. from MSVCP140.dll.
   md="$("$RT" "$OUT/std_md.exe" 2>/dev/null | tr -d '\r' || true)"
   mderr="$("$RT" "$OUT/std_md.exe" 2>&1 >/dev/null | tr -d '\r' || true)"

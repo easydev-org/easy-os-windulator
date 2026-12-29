@@ -6,14 +6,15 @@
 # renders the window into the software framebuffer.
 # Skipped when the 7zFM binary is not present.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
-SZFM="${SZFM_EXE:-/tmp/x64ex/7zFM.exe}"
-SZ7="${SZ7_EXE:-/tmp/x64ex/7z.exe}"
+SZFM="${SZFM_EXE:-$WTMP/x64ex/7zFM.exe}"
+SZ7="${SZ7_EXE:-$WTMP/x64ex/7z.exe}"
 if [ ! -f "$SZFM" ]; then echo "SKIP (7zFM.exe not present)"; exit 0; fi
-export WINDULATOR_ROOT="$(mktemp -d /tmp/windulator_7zfm_root.XXXXXX)"
+export WINDULATOR_ROOT="$(mktemp -d $WTMP/windulator_7zfm_root.XXXXXX)"
 PPM="$HERE/out/7zfm.ppm"; LOG="$HERE/out/7zfm.log"; DUMP="$HERE/out/7zfm.windows"
 mkdir -p "$HERE/out"; rm -f "$PPM" "$DUMP"
 set +e
@@ -58,7 +59,7 @@ if grep -qE "unhandled|PANIC|MISSING import" "$LOG" 2>/dev/null; then ok=0; fi
 # Interactive archive open: create a zip with 7z.exe, pass to 7zFM, select rows
 # with synthetic mouse clicks, assert items/columns/texts and selection state.
 if [ -f "$SZ7" ]; then
-  ARCH_DIR="$(mktemp -d /tmp/windulator_7zfm_arch.XXXXXX)"
+  ARCH_DIR="$(mktemp -d $WTMP/windulator_7zfm_arch.XXXXXX)"
   printf 'alpha\n' > "$ARCH_DIR/a.txt"; printf 'beta\n' > "$ARCH_DIR/b.txt"
   ( cd "$ARCH_DIR" && timeout 20 "$RT" "$SZ7" a demo.zip a.txt b.txt >/dev/null 2>&1 ) || true
   PPM2="$HERE/out/7zfm_archive.ppm"; DUMP2="$HERE/out/7zfm_archive.windows"

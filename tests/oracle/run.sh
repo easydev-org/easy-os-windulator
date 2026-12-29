@@ -4,6 +4,7 @@
 # code is not vendored and no runtime dependency exists), then compare the
 # normalized output streams.  Skipped when Wine is unavailable.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 RT="$ROOT/target/release/windulator-rt"
@@ -13,7 +14,7 @@ CC="${CC:-x86_64-w64-mingw32-gcc}"
 if ! command -v "$CC" >/dev/null 2>&1; then echo "SKIP oracle (mingw compiler not present)"; exit 0; fi
 "$CC" -O1 "$HERE/probe.c" -o "$OUT/probe.exe" 2>/dev/null
 if ! command -v wine64 >/dev/null 2>&1; then echo "SKIP oracle (wine64 not present)"; exit 0; fi
-export WINEPREFIX="${WINEPREFIX:-/tmp/windulator-wineprefix}" WINEDEBUG=-all
+export WINEPREFIX="${WINEPREFIX:-$WTMP/windulator-wineprefix}" WINEDEBUG=-all
 if [ ! -d "$WINEPREFIX" ]; then timeout 120 wine64 wineboot -u >/dev/null 2>&1 || true; fi
 "$CC" -O1 "$HERE/probe2.c" -o "$OUT/probe2.exe" 2>/dev/null
 norm() { tr -d '\r' | sed -E 's/^tmpname\.ok=[0-9]+/tmpname.ok=X/'; }

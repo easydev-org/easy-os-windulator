@@ -7,6 +7,7 @@
 # ShellExecuteW launching a real PE child), and version.dll reading
 # VS_VERSION_INFO from a PE's RT_VERSION resource.
 set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -179,8 +180,8 @@ C
 RT="$ROOT/target/release/windulator-rt"
 [ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
 
-export WINDULATOR_ROOT="$(mktemp -d /tmp/windulator_shell_root.XXXXXX)"
-work="$(mktemp -d /tmp/windulator_shell_work.XXXXXX)"
+export WINDULATOR_ROOT="$(mktemp -d $WTMP/windulator_shell_root.XXXXXX)"
+work="$(mktemp -d $WTMP/windulator_shell_work.XXXXXX)"
 set +e
 out="$(WINDULATOR_RT="$RT" "$RT" "$OUT/shell.exe" "$OUT/child.exe" "$work" "$OUT/child.exe" 2>/dev/null)"; rc=$?
 set -e
