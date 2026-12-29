@@ -108,7 +108,6 @@ struct K {
     tick: u64,
     frame: Vec<u32>,
     frame_dirty: bool,
-    frame_path: Option<String>,
     menu_items: HashMap<u64, Vec<MenuItem>>,
     next_menu: u64,
     clipboard: String,
@@ -140,7 +139,6 @@ impl K {
             gdi: HashMap::new(), dcs: HashMap::new(), next_obj: 0x2000, next_dc: 0x3000,
             cursor: (0, 0), focus: 0, capture: 0, timers: Vec::new(), next_timer: 1, tick: 0,
             frame: vec![0x000000u32; (SCREEN_W * SCREEN_H) as usize], frame_dirty: false,
-            frame_path: std::env::var("WINDULATOR_FRAMEBUFFER").ok(),
             menu_items: HashMap::new(), next_menu: 0x5000, clipboard: String::new(),
             clipboard_formats: HashMap::new(), clipboard_names: HashMap::new(), next_clipboard_fmt: 0xC000,
             image_lists: HashMap::new(), next_image_list: 0x1000,
@@ -184,9 +182,7 @@ impl K {
             self.composite_window(hwnd, 0, 0);
         }
         self.frame_dirty = true;
-        if let Some(path) = self.frame_path.clone() {
-            let _ = self.flush_ppm(&path);
-        }
+        present_backend().present(SCREEN_W, SCREEN_H, &self.frame);
     }
     fn composite_window(&mut self, hwnd: u64, ox: i32, oy: i32) {
         let (visible, rect, dc_h, children, is_child, cls, title, id) = match self.windows.get(&hwnd) {
@@ -319,22 +315,51 @@ impl K {
         }
         for c in children { self.composite_window(c, ox, oy); }
     }
-    fn flush_ppm(&self, path: &str) -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::File::create(path)?;
-        write!(f, "P6\n{} {}\n255\n", SCREEN_W, SCREEN_H)?;
-        let mut buf = Vec::with_capacity((SCREEN_W * SCREEN_H * 3) as usize);
-        for &p in &self.frame {
-            buf.push(((p >> 16) & 0xff) as u8);
-            buf.push(((p >> 8) & 0xff) as u8);
-            buf.push((p & 0xff) as u8);
-        }
-        f.write_all(&buf)
-    }
     fn post(&mut self, hwnd: u64, msg: u32, wparam: u64, lparam: i64) {
         self.queue.push_back(MsgEvent { hwnd, msg, wparam, lparam, time: self.tick, pt: self.cursor });
     }
     fn find_window(&self, hwnd: u64) -> Option<&Window> { self.windows.get(&hwnd) }
+}
+
+/// Display-server presentation boundary.
+///
+/// The window manager (`K`) owns windows, DCs, menus and the desktop state in
+/// process; *presenting* the composited frame is the one operation that
+/// differs between backends:
+///
+///  * on base-linux the in-process surface writes a PPM file
+///    (`WINDULATOR_FRAMEBUFFER=<path>`) so gates can inspect rendered output;
+///  * on a microkernel backend (easyos) a separate display-server process
+///    receives the frame over a shared memory frame buffer / endpoint IPC
+///    (and input events come back from it).
+///
+/// A backend implements `Present`; `windesktop` (Linux) is the reference.
+pub trait Present: Send + Sync {
+    /// The screen was recomposited: `frame` is RGBA `width x height`.
+    fn present(&self, width: i32, height: i32, frame: &[u32]);
+}
+
+/// Linux reference backend: writes the frame to `$WINDULATOR_FRAMEBUFFER`
+/// (PPM P6) via the host-OS boundary crate.
+pub struct FilePresent { path: Option<String> }
+
+impl Present for FilePresent {
+    fn present(&self, width: i32, height: i32, frame: &[u32]) {
+        let Some(path) = &self.path else { return };
+        let mut buf: Vec<u8> = Vec::with_capacity(15 + frame.len() * 3 + 1);
+        buf.extend_from_slice(format!("P6\n{} {} 255\n", width, height).as_bytes());
+        for p in frame {
+            buf.push(((*p >> 16) & 0xff) as u8);
+            buf.push(((*p >> 8) & 0xff) as u8);
+            buf.push((*p & 0xff) as u8);
+        }
+        let _ = windulator_sys::fs::write(path, &buf);
+    }
+}
+
+fn present_backend() -> &'static dyn Present {
+    static B: OnceLock<Box<dyn Present>> = OnceLock::new();
+    B.get_or_init(|| Box::new(FilePresent { path: std::env::var("WINDULATOR_FRAMEBUFFER").ok() })).as_ref()
 }
 
 // ---- Win32 sanitized user32 exports ---------------------------------------
