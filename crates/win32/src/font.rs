@@ -265,12 +265,20 @@ impl FontData {
             poly.push(pts);
         }
         let pad = 1i32;
-        let bx0 = (minx * scale).floor() as i32 - pad;
-        let bx1 = (maxx * scale).ceil() as i32 + pad;
-        let by0 = (miny * scale).floor() as i32 - pad;
-        let by1 = (maxy * scale).ceil() as i32 + pad;
-        let w = (bx1 - bx0).max(1);
-        let h = (by1 - by0).max(1);
+        // Guard against absurd coordinates (corrupt outlines or huge px):
+        // clamp the raster box so the coverage buffer cannot overflow.
+        let clamp = |v: f64, lo: i32, hi: i32| -> i32 {
+            if !v.is_finite() { return lo; }
+            let x = v.floor();
+            if x < lo as f64 { lo } else if x > hi as f64 { hi } else { x as i32 }
+        };
+        let bx0 = clamp(minx * scale, -4096, 4096) - pad;
+        let bx1 = clamp(maxx * scale, -4096, 4096) + pad;
+        let by0 = clamp(miny * scale, -4096, 4096) - pad;
+        let by1 = clamp(maxy * scale, -4096, 4096) + pad;
+        let w = (bx1 - bx0).clamp(1, 8192);
+        let h = (by1 - by0).clamp(1, 8192);
+        if (w as i64) * (h as i64) > 16 * 1024 * 1024 { return (0, 0, 0, 0, Vec::new()); }
         let mut cov = vec![0u8; (w * h) as usize];
         // Font y grows up; bitmap y grows down.  Baseline at bitmap row = -by0.
         let to_px = |x: f64, y: f64| -> (f64, f64) { (x * scale - bx0 as f64, -(y * scale) + by1 as f64) };

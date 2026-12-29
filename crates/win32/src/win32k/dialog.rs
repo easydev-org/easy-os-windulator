@@ -221,7 +221,7 @@ fn create_dialog_from_bytes(inst: u64, bytes: &[u8], parent: u64, proc: u64, par
     // dialog proc is installed on the window right after creation).
     {
         let mut g = k().lock().unwrap();
-        g.classes.entry("#32770".into()).or_insert(Class { name: "#32770".into(), proc: 0 });
+        g.classes.entry("#32770".into()).or_insert(Class { name: "#32770".into(), proc: 0, class_extra: 0, wnd_extra: 0 });
     }
     let mut style = tpl.style | 0x8000_0000; // WS_POPUP
     if modal { style |= 0x1000_0000; } // WS_VISIBLE

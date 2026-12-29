@@ -282,6 +282,28 @@ extern "win64" fn u32_get_dpi_for_system() -> u32 { 96 }
 extern "win64" fn u32_get_dpi_for_window(_hwnd: HWND) -> u32 { 96 }
 extern "win64" fn u32_get_caret_blink_time() -> u32 { 530 }
 
+/// Direct2D / DirectWrite / D3D11 / DXGI: report failure (E_FAIL) instead of
+/// leaving an auto-stub's S_OK + null factory behind.  Scintilla (Notepad4)
+/// checks SUCCEEDED(hr) and then dereferences the factory pointer, so a
+/// "successful" null factory crashes; E_FAIL makes it fall back to GDI.
+extern "win64" fn d2d1_create_factory(_ft: u32, _riid: *const u8, _opts: *const u8, factory: *mut *mut u8) -> i32 {
+    if !factory.is_null() { unsafe { *factory = core::ptr::null_mut(); } }
+    0x8000_4005u32 as i32
+}
+extern "win64" fn dwrite_create_factory(_ft: u32, _iid: *const u8, factory: *mut *mut u8) -> i32 {
+    if !factory.is_null() { unsafe { *factory = core::ptr::null_mut(); } }
+    0x8000_4005u32 as i32
+}
+extern "win64" fn d3d11_create_device(_adapter: *mut u8, _driver: u32, _sw: *mut u8, _flags: u32,
+    _levels: *const u32, _num_levels: u32, _sdk: u32, device: *mut *mut u8, _ctx: *mut *mut u8, _flevel: *mut u32) -> i32 {
+    if !device.is_null() { unsafe { *device = core::ptr::null_mut(); } }
+    0x8000_4005u32 as i32
+}
+extern "win64" fn dxgi_create_factory1(_riid: *const u8, factory: *mut *mut u8) -> i32 {
+    if !factory.is_null() { unsafe { *factory = core::ptr::null_mut(); } }
+    0x8000_4005u32 as i32
+}
+
 pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
     vec![
         // (dll, name, addr) is built below; tuple order kept simple: (dll, name, addr)
@@ -310,5 +332,9 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("uxtheme.dll", "IsDarkModeAllowedForApp", uxtheme_is_dark_mode_allowed_for_app as usize),
         ("uxtheme.dll", "OpenThemeData", uxtheme_open_theme_data as usize),
         ("uxtheme.dll", "CloseThemeData", uxtheme_close_theme_data as usize),
+        ("d2d1.dll", "D2D1CreateFactory", d2d1_create_factory as usize),
+        ("dwrite.dll", "DWriteCreateFactory", dwrite_create_factory as usize),
+        ("d3d11.dll", "D3D11CreateDevice", d3d11_create_device as usize),
+        ("dxgi.dll", "CreateDXGIFactory1", dxgi_create_factory1 as usize),
     ]
 }

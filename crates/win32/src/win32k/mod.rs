@@ -48,7 +48,7 @@ pub const SCREEN_H: i32 = 768;
 
 // ---- objects ---------------------------------------------------------------
 
-struct Class { name: String, proc: u64 }
+struct Class { name: String, proc: u64, class_extra: i32, wnd_extra: i32 }
 struct Window {
     hwnd: u64,
     class: String,
@@ -68,6 +68,7 @@ struct Window {
     userdata: u64,
     dlg_id: i32,
     dirty: bool,
+    extra: u64,   // heap buffer of cbWndExtra bytes (zeroed), 0 if none
 }
 #[derive(Clone)]
 struct MenuItem { id: u32, text: String, flags: u32, submenu: u64, state: u32, ftype: u32, data: u64 }
@@ -148,7 +149,7 @@ impl K {
         };
         // default system classes
         for name in ["button", "edit", "static", "listbox", "combobox", "scrollbar"] {
-            kl.classes.insert(name.into(), Class { name: name.into(), proc: 0 });
+            kl.classes.insert(name.into(), Class { name: name.into(), proc: 0, class_extra: 0, wnd_extra: 0 });
         }
         if let Ok(script) = std::env::var("WINDULATOR_INPUT") {
             kl.input_script = script.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
@@ -355,7 +356,7 @@ extern "win64" fn u32_register_class_w(cls: *const u8) -> u16 {
     let name = win64_wstr(wc.lpszClassName).to_ascii_lowercase();
     if name.is_empty() { return 0; }
     let mut g = k().lock().unwrap();
-    g.classes.insert(name, Class { name: win64_wstr(wc.lpszClassName), proc: wc.lpfnWndProc });
+    g.classes.insert(name, Class { name: win64_wstr(wc.lpszClassName), proc: wc.lpfnWndProc, class_extra: wc.cbClsExtra, wnd_extra: wc.cbWndExtra });
     1
 }
 extern "win64" fn u32_register_class_w_old(cls: *const u8) -> u16 {
@@ -367,7 +368,9 @@ extern "win64" fn u32_register_class_w_old(cls: *const u8) -> u16 {
     let name_p = unsafe { *(cls.add(0x40) as *const *const u16) };
     let name = win64_wstr(name_p).to_ascii_lowercase();
     if name.is_empty() { return 0; }
-    k().lock().unwrap().classes.insert(name, Class { name: win64_wstr(name_p), proc });
+    let cb_wnd = unsafe { *(cls.add(0x14) as *const i32) };
+    let cb_cls = unsafe { *(cls.add(0x10) as *const i32) };
+    k().lock().unwrap().classes.insert(name, Class { name: win64_wstr(name_p), proc, class_extra: cb_cls, wnd_extra: cb_wnd });
     1
 }
 extern "win64" fn u32_unregister_class_w(cls: *const u16, _hinst: u64) -> i32 {
@@ -401,6 +404,7 @@ fn create_window_common(
     let _exstyle = exstyle;
     let mut g = k().lock().unwrap();
     let proc = g.class_proc(&cls_l);
+    let wnd_extra = g.classes.get(&cls_l).map(|c| c.wnd_extra.max(0) as usize).unwrap_or(0);
     let hwnd = g.next_hwnd; g.next_hwnd += 0x10;
     // CW_USEDEFAULT (0x80000000) on a top-level window: pick a cascade position
     // and default size (Windows default: 800x600-ish, cascaded by window count).
@@ -433,6 +437,7 @@ fn create_window_common(
         style, proc, id: (menu as u32) & 0x7fff_ffff, menu,
         dc: Some(dc), children: Vec::new(), destroyed: false,
         enabled: true, userdata: 0, dlg_id: (menu as u32 & 0xffff) as i32, dirty: false,
+        extra: if wnd_extra > 0 { let v = vec![0u8; wnd_extra]; let p = v.as_ptr() as u64; std::mem::forget(v); p } else { 0 },
     };
     g.windows.insert(hwnd, win);
     if parent != 0 {
@@ -481,7 +486,9 @@ extern "win64" fn u32_destroy_window(hwnd: HWND) -> i32 {
             let ch = w.children.clone();
             for c in ch { g.windows.get_mut(&c).map(|x| x.destroyed = true); }
         }
-        g.windows.remove(&h);
+        if let Some(w) = g.windows.remove(&h) {
+            if w.extra != 0 { unsafe { drop(Vec::from_raw_parts(w.extra as *mut u8, 0x10000, 0x10000)); } }
+        }
         g.order.retain(|x| *x != h);
         for w in g.windows.values_mut() { w.children.retain(|x| *x != h); }
         if g.focus == h { g.focus = 0; }
@@ -888,7 +895,16 @@ extern "win64" fn u32_message_box_w2(_text: *const u16, _cap: *const u16, _typ: 
 extern "win64" fn u32_get_system_metrics(idx: i32) -> i32 {
     match idx { 0 => 1920, 1 => 1080, 4 => 23, 5 => 23, 32 => 1, 33 => 1, _ => 0 }
 }
-extern "win64" fn u32_system_parameters_info_w(_act: u32, _p: u32, _pv: *mut c_void, _f: u32) -> i32 { 1 }
+extern "win64" fn u32_system_parameters_info_w(act: u32, _p: u32, pv: *mut c_void, _f: u32) -> i32 {
+    // SPI_GETWORKAREA (0x30) / SPI_GETCLIENTAREAANIMATION etc.  Fill the
+    // work-area rectangle for the few queries that modern apps (Notepad4)
+    // make before CreateWindow; other queries just report success.
+    if act == 0x0030 && !pv.is_null() {
+        let rc = pv as *mut i32;
+        unsafe { *rc = 0; *rc.add(1) = 0; *rc.add(2) = SCREEN_W; *rc.add(3) = SCREEN_H - 40; }
+    }
+    1
+}
 extern "win64" fn u32_load_icon_w(inst: u64, name: *const u16) -> u64 {
     // IDI_APPLICATION (32512) etc. are system ids; resource-backed icons in
     // the executable are found by id or name in RT_GROUP_ICON.
@@ -1295,6 +1311,17 @@ extern "win64" fn u32_set_window_long_ptr_w(hwnd: HWND, index: i32, val: i64) ->
         -8 => { let old = w.id as i64; w.id = val as u32; old }                // GWLP_ID
         -12 => { let old = w.dlg_id as i64; w.dlg_id = val as i32; old }
         -20 => { let old = w.userdata as i64; w.userdata = val as u64; old }
+        _ if index >= 0 => {
+            // cbWndExtra area: 8-byte slots (Scintilla stores a pointer at 0).
+            if w.extra != 0 && (index as usize) + 8 <= 0x10000 {
+                unsafe {
+                    let slot = (w.extra as *mut u8).add(index as usize);
+                    let old = core::ptr::read_unaligned(slot as *const i64);
+                    core::ptr::write_unaligned(slot as *mut i64, val);
+                    old
+                }
+            } else { 0 }
+        }
         _ => 0,
     }
 }
@@ -1306,6 +1333,11 @@ extern "win64" fn u32_get_window_long_ptr_w(hwnd: HWND, index: i32) -> i64 {
         -16 => w.proc as i64,
         -8 => w.id as i64,
         -12 => w.dlg_id as i64,
+        _ if index >= 0 => {
+            if w.extra != 0 && (index as usize) + 8 <= 0x10000 {
+                unsafe { core::ptr::read_unaligned((w.extra as *const u8).add(index as usize) as *const i64) }
+            } else { 0 }
+        }
         _ => 0,
     }
 }
