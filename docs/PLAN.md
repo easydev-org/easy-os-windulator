@@ -878,3 +878,27 @@ WinHTTP HTTPS, COM object breadth.
   errno/LoadLibrary/GetProcAddress/heap/INI, 3 runs, asserts
   `threads=8 ok=8 counters=1600 tls=1 find=1 api=1` -> `STRESS_GATE_PASS`.
 - Full gate: **39 passed, 2 skipped (easyos), 0 failed**.
+
+### P17 host-OS boundary (`windulator-sys`) + ntdll migration (2026-12-29)
+
+- New crate `crates/sys` (`windulator-sys`) is the single OS boundary: raw
+  Linux syscall primitives for memory (`mem_map/protect/unmap/advise/lookup`),
+  files (`file_open/read/write/seek/close/dup/unlink/mkdir/stat`), console,
+  clock/sleep, process id / exit / yield.  `file_open` returns `Err(errno)`;
+  raw syscall helpers record a thread-local last errno because raw `syscall`
+  does not set libc errno.
+- `crates/win32/src/ntdll.rs` migrated to `windulator_sys`:
+  `std::fs` 4->0, `std::io` (stdio) 3->0, `std::process` 2->0, `std::thread`
+  2->0, raw syscall asm 1->0, `/proc/self` 1->0 (NT file table is now
+  handle -> host fd).
+- New gate `tools/abi/host_gate.py` + `tests/abi/host_baseline.json`: counts
+  direct host-API usage outside `crates/sys` (`extern "C"`, `std::fs`,
+  `std::io` stdio, `std::process`, `std::thread`, `std::net`, `std::os::unix`,
+  `std::time`, raw `syscall` asm, `dlopen`, `/proc/self`); any increase fails,
+  improvements are printed.  Wired into `tests/run_all.sh` (`HOST_GATE_PASS`).
+  Current baseline: extern_c=117 std_fs=127 std_io=13 std_process=66
+  std_thread=18 std_net=13 std_os_unix=16 std_time=23 dlopen=2 proc_self=2.
+- Full gate: **40 passed, 2 skipped (easyos), 0 failed**.
+- Next (P18): migrate `kernel32` and `msvcrt` off `std::fs`/`std::process`
+  onto `windulator_sys` + ntdll, driving those numbers to 0; then P19
+  process/thread trait, P20 win32k display-server split.

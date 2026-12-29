@@ -93,6 +93,7 @@ cpp_msvc/run.sh          MSVC_CPP_PASS            clang-cl /MT + /MD, C++20 STL,
 autostub/run.sh          AUTOSTUB_GATE_PASS
 ../tools/abi/autostub_gate.py AUTOSTUB_RUNTIME_GATE_PASS
 oracle/run.sh            ORACLE_WINDOWS_GOLDEN_PASS  Windows 11 golden (75 lines)
+../tools/abi/host_gate.py HOST_GATE_PASS           direct host-API usage outside crates/sys
 dialog/run.sh            PHASE_P6_DIALOG_PASS
 gui_controls/run.sh      PHASE_GUI_CONTROLS_PASS
 notepad4/run.sh          PHASE_P7_NOTEPAD4_PASS   Notepad4 + Scintilla, text rendered
@@ -102,7 +103,7 @@ fuzz/run.sh              FUZZ_PE_PASS
 leak/run.sh              LEAK_GATE_PASS
 stress/run.sh            STRESS_GATE_PASS    8 threads x 200 loops shared-state stress
 perf/run.sh              PERF_GATE_PASS
-summary: 39 passed, 2 skipped, 0 failed
+summary: 40 passed, 2 skipped, 0 failed
 ```
 
 ### External assets
