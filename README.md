@@ -92,7 +92,7 @@ dotnet/run.sh            DOTNET_E2E_PASS          .NET 8 self-contained Win64 ap
 cpp_msvc/run.sh          MSVC_CPP_PASS            clang-cl /MT + /MD, C++20 STL, exceptions
 autostub/run.sh          AUTOSTUB_GATE_PASS
 ../tools/abi/autostub_gate.py AUTOSTUB_RUNTIME_GATE_PASS
-oracle/run.sh            ORACLE_WINDOWS_GOLDEN_PASS  Windows 11 golden (44 lines)
+oracle/run.sh            ORACLE_WINDOWS_GOLDEN_PASS  Windows 11 golden (75 lines)
 dialog/run.sh            PHASE_P6_DIALOG_PASS
 gui_controls/run.sh      PHASE_GUI_CONTROLS_PASS
 notepad4/run.sh          PHASE_P7_NOTEPAD4_PASS   Notepad4 + Scintilla, text rendered
@@ -100,8 +100,9 @@ putty/run.sh             PHASE_P13_PUTTY_PASS     plink/pscp 0.85
 framework/run.sh         PHASE_FRAMEWORK_PASS
 fuzz/run.sh              FUZZ_PE_PASS
 leak/run.sh              LEAK_GATE_PASS
+stress/run.sh            STRESS_GATE_PASS    8 threads x 200 loops shared-state stress
 perf/run.sh              PERF_GATE_PASS
-summary: 38 passed, 2 skipped, 0 failed
+summary: 39 passed, 2 skipped, 0 failed
 ```
 
 ### External assets

@@ -847,3 +847,34 @@ WinHTTP HTTPS, COM object breadth.
   (assets optional; suites SKIP when absent).
 - README status updated to the current 38 passed / 2 skipped; stray
   `dit2_dir/x.txt` removed (`ad79ba8`).
+
+### P16 P1 + P2 + P3 (2026-12-29)
+
+- **P1 oracle**: `tests/oracle/probe3.c` + `golden/win11_probe3.txt` (captured on
+  the Win11 VM): GetSysColor invariants, GetSystemMetrics icons, GDI
+  SetTextAlign/SaveDC/RestoreDC, GetPrivateProfile* A/W read/write + section
+  names, cbWndExtra + GWLP_USERDATA, ShowWindow WM_SIZE, PathIsUNCW/
+  PathIsRootW/PathGetDriveNumberW/GetLongPathNameW, MulDiv,
+  GetSystemDefaultLocaleName, StrFormatByteSizeW.  Fixes found by the golden:
+  MulDiv half-away-from-zero; StrFormatByteSizeW integer-truncating units;
+  ANSI PrivateProfile get/write; PrivateProfile paths through win_path;
+  section return length excludes final NUL; GetLongPathNameW 0 for missing
+  paths; PathIsUNCW(\\?\...) = 0; SM_CXICON=32/SM_CXSMICON=16; SaveDC/RestoreDC.
+  Oracle now compares **75** behavior lines (was 44).
+- **P2 observable stubs**: `msvcp140.dll`/`concrt140.dll` exports without a real
+  implementation resolve through `autostub::autostub_thunk`, so
+  `WINDULATOR_AUTOSTUB_REPORT`, `WINDULATOR_AUTOSTUB_STRICT` and
+  `tools/abi/autostub_gate.py` see calls to unimplemented C++ runtime entries.
+  `tests/autostub/probe_msvcp.c` proves it: GetProcAddress + CALL of
+  `_Lock_shared_ptr_spin_lock` logs `AUTO-STUB msvcp140.dll!...` and strict
+  mode exits 86.
+- **P3 concurrency**: converted the hot process-wide `static mut` globals to
+  `OnceLock<Mutex<...>>`/atomics/`thread_local!`: autostub thunk page, rt
+  missing-import table, kernel32 ICU bridge + dlopen handles + FIND_STATE +
+  STDHANDLES, msvcrt errno/_doserrno (per-thread), FIND_ITERS, STREAM_BUFS,
+  ATEXIT, rand state, msvcp ios_base::Init counter, dllmgr PEB_ADDR, controls
+  map, BCRYPT_NEXT, loader missing_stub page.
+  New `tests/stress` gate: 8 threads x 200 loops hammering sync/find/rand/
+  errno/LoadLibrary/GetProcAddress/heap/INI, 3 runs, asserts
+  `threads=8 ok=8 counters=1600 tls=1 find=1 api=1` -> `STRESS_GATE_PASS`.
+- Full gate: **39 passed, 2 skipped (easyos), 0 failed**.
