@@ -978,3 +978,16 @@ WinHTTP HTTPS, COM object breadth.
   and the working tree was restored from the committed state before P24.
 - verified: cpp_msvc / dotnet / gui_app / notepad4 + crt/cpp/ucrt/seh/
   exceptions/stress/l2 all PASS.
+
+### P27 host gate: every std_* / dlopen / proc_self counter at 0 (2026-12-29)
+
+- New sys helpers: `stdio_write/stdio_read`, `fs_symlink`, `fd_path`,
+  `host_dlopen/host_dlsym`, `process::stdio_from_fd`, `fs_copy` (fd-layer),
+  `fs_read_to_string/fs_write`, `Meta` dev/ino/nlink/uid/gid/rdev.
+- kernel32/msvcrt/win32/seh/desktop use those helpers instead of `std::io`
+  stdio, `std::os::unix`, `dlopen`, `/proc/self/*`, `MetadataExt`,
+  `PermissionsExt`, `symlink`.
+- host gate now: `extern_c=46 std_fs=0 std_io=0 std_process=0 std_thread=0
+  std_net=0 std_os_unix=0 std_time=0 raw_syscall=0 dlopen=0 proc_self=0`
+  (the 46 extern_c are windulator-internal cross-crate symbols).
+- Full gate `$HOME/run_tests.sh`: **40 passed, 2 skipped (easyos), 0 failed**.
