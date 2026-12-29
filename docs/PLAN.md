@@ -773,3 +773,18 @@ WinHTTP HTTPS, COM object breadth.
   file is created but filled with garbage and the stream goes to badbit);
   `std::filesystem::directory_iterator` fails on a freshly created directory.
   These are the next C++ STL items.
+
+### P12 std::fstream + stdio pushback fixes (2026-12-29)
+
+- `msvcp140`: generic facet virtual returns `codecvt_base::noconv` (3) instead
+  of 0 (`ok`), so `basic_filebuf::overflow` takes the `fputc` path instead of
+  calling `_Pcvt->out` with an uninitialised `_Dest` (which wrote 11 KiB of
+  zeros into every ofstream file).
+- `msvcrt`: real `ungetc` pushback (FileObj.pushback) with `fread` seeking the
+  fd back one byte before re-reading, cleared by fseek; `ftell` reports the
+  underlying position; `fgetpos`/`fsetpos` use 64-bit offsets and `fsetpos`
+  calls `_fseeki64`.  These fixed CoreCLR's `Invalid runtimeconfig.json`
+  (first char duplicated / truncated) -> `dotnet` gate passes again.
+- New `tests/cpp_msvc/fs.cpp`: ofstream write + append, ifstream getline,
+  binary round-trip, fseek/ftell, `std::filesystem::exists/file_size`.
+- Full gate: 36 passed, 2 skipped (easyos), 0 failed.
