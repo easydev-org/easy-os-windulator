@@ -439,3 +439,139 @@ pub fn unwind_backtrace(f: extern "C" fn(*mut c_void, *mut c_void) -> i32, arg: 
 pub fn unwind_ip(ctx: *mut c_void) -> usize { extern "C" { fn _Unwind_GetIP(ctx: *mut c_void) -> usize; } unsafe { _Unwind_GetIP(ctx) } }
 pub fn unwind_cfa(ctx: *mut c_void) -> usize { extern "C" { fn _Unwind_GetCFA(ctx: *mut c_void) -> usize; } unsafe { _Unwind_GetCFA(ctx) } }
 pub fn unwind_gr(ctx: *mut c_void, idx: i32) -> usize { extern "C" { fn _Unwind_GetGR(ctx: *mut c_void, idx: i32) -> usize; } unsafe { _Unwind_GetGR(ctx, idx) } }
+
+// ---- libc surface (the rest of the host-OS boundary) ------------------------
+//
+// Bindings to the C runtime the host provides (Linux glibc).  On a microkernel
+// backend these are supplied by the runtime library (easyrt) instead.  No
+// crate other than `windulator-sys` may declare `extern "C"` host bindings.
+pub mod libc {
+    pub use std::ffi::{c_char, c_int, c_long, c_void};
+    #[allow(dead_code)]
+    pub type size_t = usize;
+    pub type ssize_t = isize;
+    pub type off_t = i64;
+    pub type pid_t = i32;
+    pub type mode_t = u32;
+
+    extern "C" {
+        pub fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+        pub fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+        pub fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
+        pub fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize;
+        pub fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+        pub fn close(fd: i32) -> i32;
+        pub fn dup(fd: i32) -> i32;
+        pub fn dup2(from: i32, to: i32) -> i32;
+        pub fn pipe(fds: *mut i32) -> i32;
+        pub fn fstat(fd: i32, buf: *mut u8) -> i32;
+        pub fn ftruncate(fd: i32, len: i64) -> i32;
+        pub fn fsync(fd: i32) -> i32;
+        pub fn futimens(fd: i32, times: *const u64) -> i32;
+        pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        pub fn ioctl(fd: i32, req: u64, ...) -> i32;
+        pub fn isatty(fd: i32) -> i32;
+        pub fn statvfs(path: *const i8, buf: *mut u8) -> i32;
+        pub fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        pub fn munmap(addr: *mut u8, len: usize) -> i32;
+        pub fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        pub fn malloc(n: usize) -> *mut u8;
+        pub fn free(p: *mut u8);
+        pub fn gettid() -> i32;
+        pub fn sched_getcpu() -> i32;
+        pub fn sysconf(name: i32) -> i64;
+        pub fn poll(fds: *mut core::ffi::c_void, n: u64, timeout: i32) -> i32;
+        pub fn dlopen(filename: *const i8, flag: i32) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+        pub fn syscall(n: i64, ...) -> i64;
+        pub fn pthread_self() -> usize;
+        pub fn pthread_getattr_np(thread: usize, attr: *mut u8) -> i32;
+        pub fn pthread_attr_getstack(attr: *const u8, stackaddr: *mut *mut u8, stacksize: *mut usize) -> i32;
+        pub fn pthread_attr_destroy(attr: *mut u8) -> i32;
+        pub fn pthread_exit(ret: *mut c_void) -> !;
+        pub fn atexit(func: extern "C" fn()) -> i32;
+        pub fn mbsrtowcs(dst: *mut u16, src: *mut *const i8, len: usize, ps: *mut u8) -> usize;
+        pub fn _exit(code: i32) -> !;
+        pub fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32 ;
+        pub fn acosh(x: f64) -> f64 ;
+        pub fn asinh(x: f64) -> f64 ;
+        pub fn atanh(x: f64) -> f64 ;
+        pub fn atoi(s: *const u8) -> i32 ;
+        pub fn bind(fd: i32, addr: *const u8, len: u32) -> i32 ;
+        pub fn calloc(n: usize, sz: usize) -> *mut u8 ;
+        pub fn connect(fd: i32, addr: *const u8, len: u32) -> i32 ;
+        pub fn copysign(x: f64, y: f64) -> f64 ;
+        pub fn cosh(x: f64) -> f64 ;
+        pub fn erf(x: f64) -> f64 ;
+        pub fn erfc(x: f64) -> f64 ;
+        pub fn exp2(x: f64) -> f64 ;
+        pub fn expm1(x: f64) -> f64 ;
+        pub fn fdim(x: f64, y: f64) -> f64 ;
+        pub fn fma(x: f64, y: f64, z: f64) -> f64 ;
+        pub fn fmax(x: f64, y: f64) -> f64 ;
+        pub fn fmin(x: f64, y: f64) -> f64 ;
+        pub fn frexp(x: f64, e: *mut i32) -> f64 ;
+        pub fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32 ;
+        pub fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32 ;
+        pub fn getsockopt(fd: i32, level: i32, name: i32, val: *mut c_void, len: *mut u32) -> i32 ;
+        pub fn hypot(x: f64, y: f64) -> f64 ;
+        pub fn ldexp(x: f64, e: i32) -> f64 ;
+        pub fn listen(fd: i32, backlog: i32) -> i32 ;
+        pub fn log10(x: f64) -> f64 ;
+        pub fn log1p(x: f64) -> f64 ;
+        pub fn log2(x: f64) -> f64 ;
+        pub fn logb(x: f64) -> f64 ;
+        pub fn modf(x: f64, i: *mut f64) -> f64 ;
+        pub fn nearbyint(x: f64) -> f64 ;
+        pub fn nextafter(x: f64, y: f64) -> f64 ;
+        pub fn realloc(p: *mut u8, n: usize) -> *mut u8 ;
+        pub fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize ;
+        pub fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, alen: *mut u32) -> isize ;
+        pub fn remainder(x: f64, y: f64) -> f64 ;
+        pub fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize ;
+        pub fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const u8, alen: u32) -> isize ;
+        pub fn setsockopt(fd: i32, level: i32, name: i32, val: *const c_void, len: u32) -> i32 ;
+        pub fn shutdown(fd: i32, how: i32) -> i32 ;
+        pub fn sinh(x: f64) -> f64 ;
+        pub fn socket(domain: i32, ty: i32, proto: i32) -> i32 ;
+        pub fn tanh(x: f64) -> f64 ;
+        pub fn tgamma(x: f64) -> f64 ;
+        pub fn getenv(name: *const u8) -> *const u8;
+        pub fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
+        pub fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
+        pub fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8;
+        pub fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+        pub fn strlen(s: *const u8) -> usize;
+        pub fn strcmp(a: *const u8, b: *const u8) -> i32;
+        pub fn strncmp(a: *const u8, b: *const u8, n: usize) -> i32;
+        pub fn strcpy(d: *mut u8, s: *const u8) -> *mut u8;
+        pub fn strncpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
+        pub fn strchr(s: *const u8, c: i32) -> *const u8;
+        pub fn strrchr(s: *const u8, c: i32) -> *const u8;
+        pub fn strstr(a: *const u8, b: *const u8) -> *const u8;
+        pub fn strcat(d: *mut u8, s: *const u8) -> *mut u8;
+        pub fn strncat(d: *mut u8, s: *const u8, n: usize) -> *mut u8;
+        pub fn strtol(s: *const u8, e: *mut *mut u8, b: i32) -> i64;
+        pub fn strtoul(s: *const u8, e: *mut *mut u8, b: i32) -> u64;
+        pub fn strtod(s: *const u8, e: *mut *mut u8) -> f64;
+        pub fn floor(x: f64) -> f64;
+        pub fn ceil(x: f64) -> f64;
+        pub fn sqrt(x: f64) -> f64;
+        pub fn cbrt(x: f64) -> f64;
+        pub fn trunc(x: f64) -> f64;
+        pub fn round(x: f64) -> f64;
+        pub fn pow(x: f64, y: f64) -> f64;
+        pub fn exp(x: f64) -> f64;
+        pub fn log(x: f64) -> f64;
+        pub fn sin(x: f64) -> f64;
+        pub fn cos(x: f64) -> f64;
+        pub fn tan(x: f64) -> f64;
+        pub fn asin(x: f64) -> f64;
+        pub fn acos(x: f64) -> f64;
+        pub fn atan(x: f64) -> f64;
+        pub fn atan2(y: f64, x: f64) -> f64;
+        pub fn fabs(x: f64) -> f64;
+        pub fn fmod(x: f64, y: f64) -> f64;
+    }
+    pub use super::{syscall6, FUTEX_WAIT, FUTEX_WAKE};
+}

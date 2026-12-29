@@ -10,32 +10,14 @@
 #![allow(static_mut_refs)]
 
 use core::ffi::c_void;
+// host libc primitives (read/write/mmap/str*/memset/...) from the sys boundary
+use windulator_sys::libc::*;
 
 pub type DWORD = u32;
 pub type INT = i32;
 pub type SIZE_T = usize;
 
-extern "C" {
-    fn malloc(n: usize) -> *mut u8;
-    fn calloc(n: usize, sz: usize) -> *mut u8;
-    fn realloc(p: *mut u8, n: usize) -> *mut u8;
-    fn free(p: *mut u8);
-    fn getenv(name: *const u8) -> *const u8;
-    fn strlen(s: *const u8) -> usize;
-    fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-    fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-    fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8;
-    fn strcmp(a: *const u8, b: *const u8) -> i32;
-    fn strncmp(a: *const u8, b: *const u8, n: usize) -> i32;
-    fn strcpy(dst: *mut u8, src: *const u8) -> *mut u8;
-    fn strncpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
-    fn strchr(s: *const u8, c: i32) -> *const u8;
-    fn strstr(a: *const u8, b: *const u8) -> *const u8;
-    fn atoi(s: *const u8) -> i32;
-    fn strtol(s: *const u8, end: *mut *mut u8, base: i32) -> i64;
-    fn strtoul(s: *const u8, end: *mut *mut u8, base: i32) -> u64;
-    fn _exit(code: i32) -> !;
-}
+
 
 // ---- CRT globals exposed as DATA imports ------------------------------------
 
@@ -353,7 +335,7 @@ static mut FILES: Vec<u32> = Vec::new();
 
 fn from_raw_fd_dup(fd: i32) -> windulator_sys::fs::File {
     use std::os::unix::io::FromRawFd;
-    extern "C" { fn dup(fd: i32) -> i32; }
+    
     let d = unsafe { dup(fd) };
     unsafe { windulator_sys::fs::File::from_raw_fd(d) }
 }
@@ -949,12 +931,7 @@ core::arch::global_asm!(
 // (`api-ms-win-crt-*`), which map onto this table.  The functions below fill
 // in the stdio/fd/time/filesystem/string/utility surface it uses.
 
-extern "C" {
-    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
-    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
-    fn close(fd: i32) -> i32;
-    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
-}
+
 
 // _read/_write/_close/_lseeki64/_isatty/_setmode/_chsize_s/_get_osfhandle
 #[no_mangle]
@@ -1574,25 +1551,7 @@ extern "win64" fn crt_findclose(handle: isize) -> i32 {
 // Export wrappers with distinct Rust names; the exported ELF symbol name is
 // irrelevant (the symbol table maps DWARF-free Rust names), so keep the
 // functions reachable and list them in export_table().
-extern "C" {
-    fn acos(x: f64) -> f64; fn acosh(x: f64) -> f64; fn asin(x: f64) -> f64;
-    fn asinh(x: f64) -> f64; fn atan(x: f64) -> f64; fn atanh(x: f64) -> f64;
-    fn cbrt(x: f64) -> f64; fn ceil(x: f64) -> f64; fn cos(x: f64) -> f64;
-    fn cosh(x: f64) -> f64; fn erf(x: f64) -> f64; fn erfc(x: f64) -> f64;
-    fn exp(x: f64) -> f64; fn exp2(x: f64) -> f64; fn expm1(x: f64) -> f64;
-    fn floor(x: f64) -> f64; fn log(x: f64) -> f64; fn log10(x: f64) -> f64;
-    fn log1p(x: f64) -> f64; fn log2(x: f64) -> f64; fn logb(x: f64) -> f64;
-    fn nearbyint(x: f64) -> f64; fn round(x: f64) -> f64; fn sin(x: f64) -> f64;
-    fn sinh(x: f64) -> f64; fn sqrt(x: f64) -> f64; fn tan(x: f64) -> f64;
-    fn tanh(x: f64) -> f64; fn tgamma(x: f64) -> f64; fn trunc(x: f64) -> f64;
-    fn atan2(y: f64, x: f64) -> f64; fn fmod(x: f64, y: f64) -> f64;
-    fn pow(x: f64, y: f64) -> f64; fn fmax(x: f64, y: f64) -> f64;
-    fn fmin(x: f64, y: f64) -> f64; fn fdim(x: f64, y: f64) -> f64;
-    fn hypot(x: f64, y: f64) -> f64; fn fma(x: f64, y: f64, z: f64) -> f64;
-    fn remainder(x: f64, y: f64) -> f64; fn nextafter(x: f64, y: f64) -> f64;
-    fn frexp(x: f64, e: *mut i32) -> f64; fn ldexp(x: f64, e: i32) -> f64;
-    fn modf(x: f64, i: *mut f64) -> f64; fn copysign(x: f64, y: f64) -> f64;
-}
+
 
 macro_rules! m1 {
     ($($export:ident = $sys:ident),* $(,)?) => {
@@ -1651,7 +1610,7 @@ pub extern "win64" fn crt_modf(x: f64, i: *mut f64) -> f64 { unsafe { modf(x, i)
 }
 
 // Wide-char / convert / runtime bits used by MSVC-built jq.
-extern "C" { fn mbsrtowcs(dst: *mut u16, src: *mut *const u8, len: usize, ps: *mut c_void) -> usize; }
+
 #[no_mangle]
 pub extern "win64" fn crt_mbsrtowcs(dst: *mut u16, src: *mut *const u8, len: usize, _ps: *mut c_void) -> usize {
     if src.is_null() || unsafe { (*src).is_null() } { return 0; }
@@ -1966,7 +1925,7 @@ pub extern "win64" fn crt_wcscat(d: *mut u16, s: *const u16) -> *mut u16 {
 
 
 // ---- MSVC msvcrt extras needed by 7z / MSVC2015-built apps -----------------
-extern "C" { fn atexit(f: extern "C" fn()) -> i32; }
+
 #[no_mangle]
 pub extern "win64" fn crt_onexit(f: usize) -> usize {
     atexit_list().lock().unwrap().push(f);
@@ -2961,12 +2920,12 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
     unsafe { let b = s.as_bytes(); let n = b.len().min(31); BUF[..n].copy_from_slice(&b[..n]); BUF[n] = 0; BUF.as_mut_ptr() }
 }
 #[no_mangle] pub extern "win64" fn crt_dup(fd: i32) -> i32 {
-    extern "C" { fn dup(fd: i32) -> i32; }
+    
     let r = unsafe { dup(fd) };
     if r < 0 { set_errno(9); -1 } else { r }
 }
 #[no_mangle] pub extern "win64" fn crt_dup2(fd1: i32, fd2: i32) -> i32 {
-    extern "C" { fn dup2(a: i32, b: i32) -> i32; }
+    
     let r = unsafe { dup2(fd1, fd2) };
     if r < 0 { set_errno(9); -1 } else { r }
 }
@@ -2993,7 +2952,7 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
 }
 #[no_mangle] pub extern "win64" fn crt_pipe(fds: *mut i32, psize: u32, _textmode: i32) -> i32 {
     let _ = psize;
-    extern "C" { fn pipe(f: *mut i32) -> i32; }
+    
     if fds.is_null() { set_errno(22); return -1; }
     if unsafe { pipe(fds) } != 0 { set_errno(24); -1 } else { 0 }
 }
@@ -3049,7 +3008,7 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
     }
 }
 #[no_mangle] pub extern "win64" fn crt_telli64(fd: i32) -> i64 {
-    extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+    
     let r = unsafe { lseek(fd, 0, 1) };
     if r < 0 { set_errno(9); -1 } else { r }
 }

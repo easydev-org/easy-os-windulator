@@ -28,8 +28,10 @@ pub mod seh_bridge {
 }
 
 use std::collections::HashMap;
+// host libc primitives (read/write/mmap/str*/memset/...) from the sys boundary
+use windulator_sys::libc::*;
 use std::sync::Mutex;
-extern "C" { #[link_name = "mmap"] fn libc_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+
 use std::sync::OnceLock;
 use core::ffi::c_void;
 
@@ -138,26 +140,7 @@ extern "win64" fn wsa_get_last_error() -> i32 { wsa_err() }
 extern "win64" fn wsa_set_last_error(e: i32) { wsa_set_err(e); }
 
 // Host socket helpers.
-extern "C" {
-    fn socket(domain: i32, ty: i32, proto: i32) -> i32;
-    fn close(fd: i32) -> i32;
-    fn setsockopt(fd: i32, level: i32, name: i32, val: *const c_void, len: u32) -> i32;
-    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut c_void, len: *mut u32) -> i32;
-    fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
-    fn listen(fd: i32, backlog: i32) -> i32;
-    fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
-    fn connect(fd: i32, addr: *const u8, len: u32) -> i32;
-    fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
-    fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
-    fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const u8, alen: u32) -> isize;
-    fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, alen: *mut u32) -> isize;
-    fn shutdown(fd: i32, how: i32) -> i32;
-    fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
-    fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
-    fn ioctl(fd: i32, req: u64, ...) -> i32;
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    fn dup(fd: i32) -> i32;
-}
+
 
 // sockaddr_in (16) / sockaddr_in6 (28) are identical on Linux and Windows for
 // the fields we use: family (host u16), port (network u16), addr (4/16 bytes).
@@ -265,13 +248,13 @@ extern "win64" fn wsa_ioctlsocket(s: SOCKET, cmd: i32, argp: *mut u32) -> i32 {
     match cmd as u32 {
         FIONBIO => {
             let on = unsafe { *argp } != 0;
-            extern "C" { fn ioctl(fd: i32, req: u64, ...) -> i32; }
+            
             unsafe { ioctl(fd, FIONBIO as u64, &on as *const bool) };
             0
         }
         FIONREAD => {
             let mut avail: i32 = 0;
-            extern "C" { fn ioctl(fd: i32, req: u64, ...) -> i32; }
+            
             let r = unsafe { ioctl(fd, FIONREAD as u64, &mut avail as *mut i32) };
             if r == 0 { safe_setbuf(argp, avail.max(0) as u32) } else { wsa_set_err(10045); -1 }
         }
@@ -588,7 +571,7 @@ pub struct TimeVal { pub tv_sec: i32, pub tv_usec: i32 }
 
 #[repr(C)]
 struct PollFd { fd: i32, events: i16, revents: i16 }
-extern "C" { fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32; }
+
 
 fn collect_fds(set: *const WinFdSet, kind: i16, map: &mut Vec<(i32, i16, usize)>) {
     if set.is_null() { return; }
@@ -622,7 +605,7 @@ extern "win64" fn wsa_select(_nfds: i32, readfds: *mut WinFdSet, writefds: *mut 
         let t = unsafe { &*timeout };
         (t.tv_sec.saturating_mul(1000)).saturating_add(t.tv_usec / 1000).max(0)
     };
-    let r = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as u64, ms) };
+    let r = unsafe { poll(pfds.as_mut_ptr() as *mut core::ffi::c_void, pfds.len() as u64, ms) };
     if r < 0 {
         wsa_set_err(10022);
         return -1;
@@ -2216,7 +2199,7 @@ pub fn host_cpu_count() -> u32 {
     // quota: Windows reports the processor group that the process can use.
     // A guest thread can see sched_getcpu() values across the online set, so
     // clamp to the online count (capped at 64 = one Win32 processor group).
-    extern "C" { fn sysconf(name: i32) -> i64; }
+    
     let n = unsafe { sysconf(84 /* _SC_NPROCESSORS_ONLN */) };
     if n < 1 { 1 } else if n > 64 { 64 } else { n as u32 }
 }
@@ -2225,7 +2208,7 @@ pub(crate) fn host_cpu_mask() -> u64 {
     if n >= 64 { !0u64 } else { (1u64 << n) - 1 }
 }
 pub(crate) fn host_current_cpu() -> u8 {
-    extern "C" { fn sched_getcpu() -> i32; }
+    
     let c = unsafe { sched_getcpu() };
     if c < 0 { 0 } else { (c as u32 % host_cpu_count().max(1)) as u8 }
 }

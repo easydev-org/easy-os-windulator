@@ -9,6 +9,8 @@
 //! mingw-linked hello program to run under `windulator-rt` on Linux.
 
 use std::cell::{Cell, RefCell, UnsafeCell};
+// host libc primitives (read/write/mmap/str*/memset/...) from the sys boundary
+use windulator_sys::libc::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -69,7 +71,7 @@ extern "win64" fn k32_write_file(
     use std::io::Write;
     if !lp_overlapped.is_null() {
         if let Some(fd) = file_fd(h_file) {
-            extern "C" { fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize; }
+            
             let off = unsafe { overlapped_offset(lp_overlapped) };
             let r = unsafe { pwrite(fd, data.as_ptr(), data.len(), off) };
             let ok = r >= 0;
@@ -88,7 +90,7 @@ extern "win64" fn k32_write_file(
             std::io::stdout().write_all(data).is_ok()
         }
     } else if let Some(fd) = file_fd(h_file) {
-        let r = unsafe { libc_write(fd, data.as_ptr(), data.len()) };
+        let r = unsafe { windulator_sys::libc::write(fd, data.as_ptr(), data.len()) };
         if r == data.len() as isize { true } else { set_last_error(ERROR_INVALID_HANDLE); false }
     } else {
         set_last_error(ERROR_INVALID_HANDLE); false
@@ -113,13 +115,13 @@ extern "win64" fn k32_exit_process(u_exit_code: UINT) -> ! {
     // (glibc aborts in that race).
     windulator_win32::win32k::dump_windows();
     windulator_win32::autostub::emit_report_if_enabled();
-    extern "C" { fn _exit(code: i32) -> !; }
+    
     unsafe { _exit((u_exit_code & 0xff) as i32) }
 }
 extern "win64" fn k32_get_current_process_id() -> DWORD { windulator_sys::process::id() }
 extern "win64" fn k32_get_current_thread_id() -> DWORD {
     // Low 32 bits of the host pthread id are unique enough for Win32 TID use.
-    extern "C" { fn gettid() -> i32; }
+    
     unsafe { gettid() as u32 }
 }
 
@@ -166,7 +168,7 @@ extern "win64" fn k32_get_system_time(lp: *mut SYSTEMTIME) {
 extern "win64" fn k32_get_process_heap() -> HANDLE { 0x1000 as HANDLE }
 // Process heap: 16-byte header storing the allocation size, backed by libc
 // malloc/free.  HeapAlloc zeroes when HEAP_ZERO_MEMORY (0x8) is set.
-extern "C" { fn malloc(n: usize) -> *mut u8; fn free(p: *mut u8); }
+
 const HEAP_HEADER: usize = 16;
 extern "win64" fn k32_heap_alloc(_heap: HANDLE, flags: DWORD, dw_bytes: SIZE_T) -> LPVOID {
     let sz = dw_bytes.max(1);
@@ -284,7 +286,7 @@ fn icu_make_thunk(target: usize) -> usize {
     unsafe {
         let mut b = icu_bridge().lock().unwrap();
         if b.code.is_null() {
-            extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+            
             let p = mmap(core::ptr::null_mut(), 0x10000, 7, 0x22, -1, 0);
             if p == !0usize as *mut u8 || p.is_null() { return 0; }
             b.code = p;
@@ -305,7 +307,7 @@ fn icu_make_thunk(target: usize) -> usize {
     }
 }
 
-extern "C" { fn dlopen(filename: *const i8, flag: i32) -> *mut c_void; fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void; }
+
 
 struct IcuHandles(Vec<usize>);
 unsafe impl Send for IcuHandles {}
@@ -424,7 +426,7 @@ extern "win64" fn k32_tls_free(index: DWORD) -> BOOL { windulator_win32::seh::cr
 // structure (opaque to callers), and blocking parks on a global notification
 // hub so CoreCLR's GC/threadpool/JIT threads can synchronize correctly.
 fn current_tid() -> u32 {
-    extern "C" { fn gettid() -> i32; }
+    
     unsafe { gettid() as u32 }
 }
 fn spin_until<F: Fn() -> bool>(mut f: F) {
@@ -702,10 +704,7 @@ extern "win64" fn k32_get_file_type(h: HANDLE) -> DWORD {
     }
     if h.is_null() { 0 } else { 1 /* FILE_TYPE_DISK */ }
 }
-extern "C" {
-    #[link_name = "isatty"] fn isatty(fd: i32) -> i32;
-    #[link_name = "write"] fn libc_write(fd: i32, buf: *const u8, n: usize) -> isize;
-}
+
 extern "win64" fn k32_set_std_handle(which: DWORD, h: HANDLE) -> BOOL {
     let i = match which { STD_INPUT_HANDLE => 0, STD_OUTPUT_HANDLE => 1, STD_ERROR_HANDLE => 2, _ => return FALSE };
     STDHANDLES[i].store(h as u64, std::sync::atomic::Ordering::SeqCst);
@@ -745,7 +744,7 @@ extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     // File/pipe handles: close the underlying host fd.
     let fd = files_m().lock().unwrap().remove(&v);
     if let Some(fd) = fd {
-        extern "C" { fn close(fd: i32) -> i32; }
+        
         unsafe { close(fd); }
         let _ = file_paths().lock().unwrap().remove(&v);
         return TRUE;
@@ -1309,7 +1308,7 @@ fn ensure_current_thread_ctl() -> (Arc<ThreadCtl>, u64) {
     let id = new_sync(4) as u64;
     let ctl = Arc::new(ThreadCtl::new());
     unsafe {
-        extern "C" { fn gettid() -> i32; }
+        
         ctl.tid.store(gettid() as u32, Ordering::SeqCst);
     }
     CURRENT_CTL.with(|c| c.set(Arc::as_ptr(&ctl)));
@@ -1470,7 +1469,7 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
     // Duplicate file/pipe handles by duplicating the underlying fd.
     let fd = files_m().lock().unwrap().get(&v).copied();
     if let Some(fd) = fd {
-        extern "C" { fn dup(fd: i32) -> i32; }
+        
         let nfd = unsafe { dup(fd) };
         if nfd < 0 { set_last_error(8); return FALSE; }
         let nh = nfd as u64 + 0x10000;
@@ -1574,7 +1573,7 @@ extern "win64" fn k32_virtual_query(addr: LPVOID, buf: *mut c_void, len: SIZE_T)
 // cores makes it use uniprocessor synchronization assumptions under real SMP.
 pub fn host_processor_count() -> u32 { windulator_win32::host_cpu_count() }
 fn host_current_cpu() -> u8 {
-    extern "C" { fn sched_getcpu() -> i32; }
+    
     let c = unsafe { sched_getcpu() };
     if c < 0 { 0 } else { (c as u32 % host_processor_count().max(1)) as u8 }
 }
@@ -1688,7 +1687,7 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
     if buf.is_null() { return FALSE; }
     let fd = match file_fd(h) { Some(f) => f, None => { set_last_error(6); return FALSE; } };
     if !ov.is_null() {
-        extern "C" { fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize; }
+        
         let off = unsafe { overlapped_offset(ov) };
         let r = unsafe { pread(fd, buf as *mut u8, n as usize, off) };
         let ok = r >= 0;
@@ -1697,7 +1696,7 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
         if !ok { set_last_error(2); return FALSE; }
         return TRUE;
     }
-    let r = unsafe { libc_read(fd, buf as *mut u8, n as usize) };
+    let r = unsafe { windulator_sys::libc::read(fd, buf as *mut u8, n as usize) };
     if r < 0 { set_last_error(2); return FALSE; }
     if !read.is_null() { unsafe { *read = r as DWORD; } }
     TRUE
@@ -1849,7 +1848,7 @@ fn create_file_mapping_common(hfile: HANDLE, prot: DWORD, maxhi: DWORD, maxlo: D
     let mut size = size_req;
     if size == 0 {
         if let Some(fd) = fd {
-            extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+            
             let cur = unsafe { lseek(fd, 0, 1) };
             let end = unsafe { lseek(fd, 0, 2) };
             unsafe { lseek(fd, cur, 0); }
@@ -1918,7 +1917,7 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
     let base = if let Some(fd) = fd {
         // File-backed: map the host file's pages with MAP_SHARED so writes
         // through the view are visible to the file and other views.
-        extern "C" { fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+        
         let addr = if fixed.is_null() { core::ptr::null_mut() } else { fixed };
         let flags = 0x01 /* MAP_SHARED */ | if fixed.is_null() { 0 } else { 0x10 /* MAP_FIXED */ };
         let p = unsafe { mmap(addr, map_len, prot_bits, flags, fd, off as i64) };
@@ -1929,14 +1928,14 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
                 set_last_error(8); return core::ptr::null_mut();
             }
             // Copy the file bytes into the anonymous mapping.
-            extern "C" { fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize; }
+            
             let mut done = 0usize;
             while done < len {
                 let r = unsafe { pread(fd, q.add(done), len - done, (off + done) as i64) };
                 if r <= 0 { break; }
                 done += r as usize;
             }
-            if prot_bits == 1 { extern "C" { fn mprotect(a: *mut u8, l: usize, p: i32) -> i32; } unsafe { mprotect(q, map_len, 1); } }
+            if prot_bits == 1 {  unsafe { mprotect(q, map_len, 1); } }
             q
         } else { p }
     } else {
@@ -1974,7 +1973,7 @@ extern "win64" fn k32_unmap_view_of_file(addr: LPCVOID) -> BOOL {
         // Only munmap file-backed views; anonymous backing stays owned by the
         // mapping object (shared by other views).
         if is_file {
-            extern "C" { fn munmap(addr: *mut u8, len: usize) -> i32; }
+            
             unsafe { munmap(addr as *mut u8, len); }
         }
     }
@@ -1982,7 +1981,7 @@ extern "win64" fn k32_unmap_view_of_file(addr: LPCVOID) -> BOOL {
 }
 extern "win64" fn k32_peek_named_pipe(h: HANDLE, buf: *mut c_void, bufsize: DWORD, read: *mut DWORD, avail: *mut DWORD, left: *mut DWORD) -> BOOL {
     let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
-    extern "C" { fn ioctl(fd: i32, req: u64, ...) -> i32; }
+    
     let mut n: i32 = 0;
     // FIONREAD = 0x541B on Linux.
     if unsafe { ioctl(fd, 0x541B, &mut n as *mut i32) } != 0 {
@@ -1997,8 +1996,8 @@ extern "win64" fn k32_peek_named_pipe(h: HANDLE, buf: *mut c_void, bufsize: DWOR
         // Peek without consuming: read into buf only if the fd is a regular
         // file (pread) or fall back to reporting zero bytes copied.
         copied = have.min(bufsize);
-        extern "C" { fn read(fd: i32, buf: *mut u8, n: usize) -> isize; }
-        let got = unsafe { read(fd, buf as *mut u8, copied as usize) };
+        
+        let got = unsafe { windulator_sys::libc::read(fd, buf as *mut u8, copied as usize) };
         if got > 0 { copied = got as u32; } else { copied = 0; }
     }
     if !read.is_null() { unsafe { *read = copied; } }
@@ -2009,7 +2008,7 @@ extern "win64" fn k32_peek_named_pipe(h: HANDLE, buf: *mut c_void, bufsize: DWOR
 extern "win64" fn k32_wait_named_pipe_a(_name: LPCSTR, _timeout: DWORD) -> BOOL { FALSE }
 extern "win64" fn k32_get_file_time(h: HANDLE, c: *mut u64, a: *mut u64, w: *mut u64) -> BOOL {
     if let Some(fd) = file_fd(h) {
-        extern "C" { fn fstat(fd: i32, buf: *mut u8) -> i32; }
+        
         let mut st = [0u8; 144];
         if unsafe { fstat(fd, st.as_mut_ptr()) } == 0 {
             let u64_at = |o: usize| u64::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3], st[o+4], st[o+5], st[o+6], st[o+7]]);
@@ -2028,7 +2027,7 @@ extern "win64" fn k32_get_file_time(h: HANDLE, c: *mut u64, a: *mut u64, w: *mut
 }
 extern "win64" fn k32_set_file_time(h: HANDLE, c: *const u64, a: *const u64, w: *const u64) -> BOOL {
     let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
-    extern "C" { fn futimens(fd: i32, times: *const u64) -> i32; }
+    
     let to_ts = |ft: u64| -> (i64, i64) {
         let ns = ft.saturating_mul(100).wrapping_sub((11644473600u64).wrapping_mul(1_000_000_000));
         ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
@@ -2107,7 +2106,7 @@ extern "win64" fn k32_set_console_ctrl_handler(handler: usize, add: BOOL) -> BOO
 extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL {
     let v = h as u64;
     if v == 0xffff_ffff_ffff_ffff {
-        extern "C" { fn _exit(code: i32) -> !; }
+        
         unsafe { _exit((code & 0xff) as i32) }
     }
     if let Some(pid) = proc_handle_pid(v) {
@@ -2121,7 +2120,7 @@ extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL {
             return TRUE;
         }
     }
-    extern "C" { fn _exit(code: i32) -> !; }
+    
     unsafe { _exit((code & 0xff) as i32) }
 }
 extern "win64" fn k32_load_library_a(name: LPCSTR) -> HMODULE {
@@ -2334,11 +2333,7 @@ extern "win64" fn k32_get_full_path_name_a(path: LPCSTR, size: DWORD, buf: LPSTR
     n as DWORD
 }
 
-extern "C" {
-    #[link_name = "read"] fn libc_read(fd: i32, buf: *mut u8, n: usize) -> isize;
-    #[link_name = "lseek"] fn lseek(fd: i32, off: i64, whence: i32) -> i64;
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-}
+
 
 
 // Real Win64 threads: each created thread gets its own GS-based TEB (via
@@ -2410,22 +2405,13 @@ extern "win64" fn k32_set_current_directory_w(path: LPCWSTR) -> BOOL {
 // Mirrors the runner's install_teb for threads created by CreateThread: map a
 // TEB+PEB pair and point GS at the TEB so gs:[0x30]/gs:[0x60] work on the new
 // thread.  TEB frame fields: +0x30 Self, +0x60 PEB.
-extern "C" {
-    fn syscall(n: i64, ...) -> i64;
-    #[link_name = "mmap"] fn libc_mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-}
+
 const SYS_ARCH_PRCTL: i64 = 158;
 const ARCH_SET_GS: i64 = 0x1001;
-extern "C" {
-    fn pthread_self() -> usize;
-    fn pthread_getattr_np(thread: usize, attr: *mut u8) -> i32;
-    fn pthread_attr_getstack(attr: *const u8, stackaddr: *mut *mut u8, stacksize: *mut usize) -> i32;
-    fn pthread_attr_destroy(attr: *mut u8) -> i32;
-    fn gettid() -> i32;
-}
+
 pub fn install_teb_thread() -> u64 {
     unsafe {
-        let teb = libc_mmap(core::ptr::null_mut(), 0x2000, 3, 0x22, -1, 0);
+        let teb = windulator_sys::libc::mmap(core::ptr::null_mut(), 0x2000, 3, 0x22, -1, 0);
         if teb == !0usize as *mut u8 || teb.is_null() { return 0; }
         let peb = teb.add(0x1000);
         // TEB.NtTib: StackBase@0x08 (high address), StackLimit@0x10.
@@ -2469,7 +2455,7 @@ pub fn install_teb_thread() -> u64 {
 // live.
 #[repr(C)]
 struct CrtThreadArg { func: usize, arg: *mut c_void }
-extern "C" { fn pthread_exit(ret: *mut c_void) -> !; }
+
 // Per-host-thread state: the Win32 thread handle we are running as.
 thread_local! {
     static CURRENT_THREAD_HANDLE: RefCell<u64> = const { RefCell::new(0) };
@@ -2633,7 +2619,7 @@ extern "win64" fn k32_get_file_attributes_ex_w(path: LPCWSTR, _info: u32, data: 
 extern "win64" fn k32_get_file_size(h: HANDLE, hi: *mut u32) -> DWORD {
     if !hi.is_null() { unsafe { *hi = 0; } }
     if let Some(fd) = file_fd(h) {
-        extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+        
         let cur = unsafe { lseek(fd, 0, 1) };
         let end = unsafe { lseek(fd, 0, 2) };
         unsafe { lseek(fd, cur, 0); }
@@ -2782,12 +2768,12 @@ extern "win64" fn k32_get_version_ex_w(info: *mut u8) -> BOOL {
 extern "win64" fn k32_lock_file_ex(_h: HANDLE, _f: DWORD, _r: DWORD, _lo: DWORD, _hi: DWORD, _ov: *mut c_void) -> BOOL { TRUE }
 extern "win64" fn k32_unlock_file_ex(_h: HANDLE, _r: DWORD, _lo: DWORD, _hi: DWORD, _ov: *mut c_void) -> BOOL { TRUE }
 extern "win64" fn k32_flush_file_buffers(h: HANDLE) -> BOOL {
-    if let Some(fd) = file_fd(h) { extern "C" { fn fsync(fd: i32) -> i32; } let _ = unsafe { fsync(fd) }; }
+    if let Some(fd) = file_fd(h) {  let _ = unsafe { fsync(fd) }; }
     TRUE
 }
 extern "win64" fn k32_set_end_of_file(h: HANDLE) -> BOOL {
     if let Some(fd) = file_fd(h) {
-        extern "C" { fn ftruncate(fd: i32, len: i64) -> i32; fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+        
         let pos = unsafe { lseek(fd, 0, 1) };
         if pos < 0 { return FALSE; }
         return if unsafe { ftruncate(fd, pos) } == 0 { TRUE } else { FALSE };
@@ -2797,7 +2783,7 @@ extern "win64" fn k32_set_end_of_file(h: HANDLE) -> BOOL {
 extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, info: *mut c_void, len: DWORD) -> BOOL {
     if info.is_null() { return FALSE; }
     let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
-    extern "C" { fn fstat(fd: i32, buf: *mut u8) -> i32; }
+    
     let mut st = [0u8; 144];
     if unsafe { fstat(fd, st.as_mut_ptr()) } != 0 { set_last_error(6); return FALSE; }
     let u64_at = |o: usize| -> u64 { u64::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3], st[o+4], st[o+5], st[o+6], st[o+7]]) };
@@ -2853,7 +2839,7 @@ extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, inf
         }
         14 => { // FilePositionInfo
             if len < 8 { return FALSE; }
-            extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+            
             let cur = unsafe { lseek(fd, 0, 1) };
             unsafe { *(p as *mut i64) = cur; }
             TRUE
@@ -3018,7 +3004,7 @@ extern "win64" fn k32_fill_console_output_character(_h: HANDLE, _ch: u16, _len: 
 extern "win64" fn k32_fill_console_output_attribute(_h: HANDLE, _attr: u16, _len: DWORD, _cell: *mut u32, _written: *mut DWORD) -> BOOL { TRUE }
 extern "win64" fn k32_create_pipe(read: *mut HANDLE, write: *mut HANDLE, sa: *mut c_void, _size: DWORD) -> BOOL {
     // Host pipe via libc pipe(2).
-    extern "C" { fn pipe(fds: *mut i32) -> i32; }
+    
     let mut fds = [0i32; 2];
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 { set_last_error(8); return FALSE; }
     let inh = unsafe { sa_inherit(sa) };
@@ -3037,7 +3023,7 @@ extern "win64" fn k32_create_pipe(read: *mut HANDLE, write: *mut HANDLE, sa: *mu
 }
 extern "win64" fn k32_create_named_pipe_a(_name: LPCSTR, _mode: DWORD, _pmode: DWORD, _max: DWORD, _out: DWORD, _in: DWORD, _timeout: DWORD, _sa: *mut c_void) -> HANDLE { new_sync(7) }
 fn disk_free_space(path: Option<&str>, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL {
-    extern "C" { fn statvfs(path: *const i8, buf: *mut u8) -> i32; }
+    
     let p = path.unwrap_or(".");
     let c = std::ffi::CString::new(kpath(p)).unwrap_or_default();
     let mut st = [0u8; 256];
@@ -3273,7 +3259,7 @@ fn create_process_common(
         for (h, fd) in inheritable_files() {
             // Standard handles are inherited through stdio redirection below.
             if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&h) { continue; }
-            extern "C" { fn fcntl(fd: i32, cmd: i32, ...) -> i32; }
+            
             unsafe { fcntl(fd, 2 /* F_SETFD */, 0 /* clear FD_CLOEXEC */); }
             pairs.push(format!("{h}:{fd}"));
         }
@@ -3285,7 +3271,7 @@ fn create_process_common(
     // a real file/pipe (standard handles mean "inherit").
     let (hin, hout, herr) = startup_std_handles(si);
     use std::os::unix::io::{FromRawFd, IntoRawFd};
-    extern "C" { fn dup(fd: i32) -> i32; }
+    
     let dup_fd = |fd: i32| -> Option<windulator_sys::fs::File> { let d = unsafe { dup(fd) }; if d < 0 { None } else { Some(unsafe { windulator_sys::fs::File::from_raw_fd(d) }) } };
     if let Some(fd) = hin { if let Some(f) = dup_fd(fd) { cmd.stdin(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
     if let Some(fd) = hout { if let Some(f) = dup_fd(fd) { cmd.stdout(unsafe { windulator_sys::process::Stdio::from_raw_fd(f.into_raw_fd()) }); } }
@@ -3660,9 +3646,9 @@ extern "win64" fn k32_try_enter_cs(cs: *mut c_void) -> BOOL {
 }
 extern "win64" fn k32_get_thread_id(h: HANDLE) -> DWORD {
     let v = h as u64;
-    if v == PSEUDO_CURRENT_THREAD { extern "C" { fn gettid() -> i32; } return unsafe { gettid() as u32 }; }
+    if v == PSEUDO_CURRENT_THREAD {  return unsafe { gettid() as u32 }; }
     if let Some(c) = thread_ctl(v) { let t = c.tid.load(Ordering::SeqCst); if t != 0 { return t; } }
-    extern "C" { fn gettid() -> i32; }
+    
     unsafe { gettid() as u32 }
 }
 
@@ -4333,7 +4319,7 @@ pub extern "C" fn __windulator_find_first_file_w(name: *const u16, data: *mut u8
 #[no_mangle]
 pub extern "C" fn __windulator_handle_fstat(h: *mut c_void, attrs: *mut u32, size: *mut u64, ino: *mut u64, dev: *mut u64, atime: *mut i64, mtime: *mut i64, ctime: *mut i64) -> i32 {
     let Some(fd) = file_fd(h) else { return -1; };
-    extern "C" { fn fstat(fd: i32, buf: *mut u8) -> i32; }
+    
     let mut st = [0u8; 144];
     if unsafe { fstat(fd, st.as_mut_ptr()) } != 0 { return -1; }
     let u64_at = |o: usize| -> u64 { u64::from_le_bytes([st[o], st[o+1], st[o+2], st[o+3], st[o+4], st[o+5], st[o+6], st[o+7]]) };
@@ -4356,10 +4342,10 @@ pub extern "C" fn __windulator_handle_fstat(h: *mut c_void, attrs: *mut u32, siz
 pub extern "C" fn __windulator_nt_read(h: *mut c_void, buf: *mut c_void, n: u32, out: *mut u32, off: i64) -> i32 {
     let Some(fd) = file_fd(h) else { set_last_error(6); return 0; };
     let r = if off >= 0 {
-        extern "C" { fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize; }
+        
         unsafe { pread(fd, buf as *mut u8, n as usize, off) }
     } else {
-        unsafe { libc_read(fd, buf as *mut u8, n as usize) }
+        unsafe { windulator_sys::libc::read(fd, buf as *mut u8, n as usize) }
     };
     if r < 0 { set_last_error(2); return 0; }
     if !out.is_null() { unsafe { *out = r as u32; } }
@@ -4369,10 +4355,10 @@ pub extern "C" fn __windulator_nt_read(h: *mut c_void, buf: *mut c_void, n: u32,
 pub extern "C" fn __windulator_nt_write(h: *mut c_void, buf: *const c_void, n: u32, out: *mut u32, off: i64) -> i32 {
     let Some(fd) = file_fd(h) else { set_last_error(6); return 0; };
     let r = if off >= 0 {
-        extern "C" { fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize; }
+        
         unsafe { pwrite(fd, buf as *const u8, n as usize, off) }
     } else {
-        unsafe { libc_write(fd, buf as *const u8, n as usize) }
+        unsafe { windulator_sys::libc::write(fd, buf as *const u8, n as usize) }
     };
     if r < 0 { set_last_error(5); return 0; }
     if !out.is_null() { unsafe { *out = r as u32; } }
@@ -4454,7 +4440,7 @@ pub extern "C" fn __windulator_m16_set_context(h: *mut c_void, ctx: *const c_voi
 pub extern "win64" fn __windulator_delete_on_close(h: *mut c_void) -> i32 {
     let v = h as u64;
     let Some(fd) = file_fd(h) else { return 0; };
-    extern "C" { fn close(fd: i32) -> i32; }
+    
     let path = file_paths().lock().unwrap().remove(&v);
     files_m().lock().unwrap().remove(&v);
     let _ = fd;
@@ -4467,12 +4453,12 @@ pub extern "win64" fn __windulator_delete_on_close(h: *mut c_void) -> i32 {
 #[no_mangle]
 pub extern "win64" fn __windulator_seek_file(h: *mut c_void, off: i64) -> i32 {
     let Some(fd) = file_fd(h) else { return 0; };
-    extern "C" { fn lseek(fd: i32, off: i64, whence: i32) -> i64; }
+    
     if unsafe { lseek(fd, off, 0) } >= 0 { 1 } else { 0 }
 }
 #[no_mangle]
 pub extern "win64" fn __windulator_truncate_file(h: *mut c_void, size: i64) -> i32 {
     let Some(fd) = file_fd(h) else { return 0; };
-    extern "C" { fn ftruncate(fd: i32, len: i64) -> i32; }
+    
     if unsafe { ftruncate(fd, size) } == 0 { 1 } else { 0 }
 }

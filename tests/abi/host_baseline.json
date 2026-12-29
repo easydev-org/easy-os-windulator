@@ -27,8 +27,8 @@
       "std_time": 0
     },
     "crates/kernel32/src/lib.rs": {
-      "dlopen": 2,
-      "extern_c": 49,
+      "dlopen": 1,
+      "extern_c": 4,
       "proc_self": 1,
       "raw_syscall": 0,
       "std_fs": 0,
@@ -54,7 +54,7 @@
     },
     "crates/msvcrt/src/lib.rs": {
       "dlopen": 0,
-      "extern_c": 25,
+      "extern_c": 15,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
@@ -132,7 +132,7 @@
     },
     "crates/win32/src/lib.rs": {
       "dlopen": 0,
-      "extern_c": 19,
+      "extern_c": 12,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
@@ -275,8 +275,8 @@
     }
   },
   "totals": {
-    "dlopen": 2,
-    "extern_c": 116,
+    "dlopen": 1,
+    "extern_c": 54,
     "proc_self": 2,
     "raw_syscall": 0,
     "std_fs": 63,
