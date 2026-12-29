@@ -130,8 +130,8 @@ pub fn install_teb(stack_base: u64, stack_limit: u64) -> WindowsTeb {
         *(teb.add(0x08) as *mut u64) = stack_base;
         *(teb.add(0x10) as *mut u64) = stack_limit;
         *(teb.add(0x30) as *mut u64) = teb_addr;
-        *(teb.add(0x40) as *mut u64) = std::process::id() as u64;
-        *(teb.add(0x48) as *mut u64) = std::process::id() as u64;
+        *(teb.add(0x40) as *mut u64) = windulator_sys::process::id() as u64;
+        *(teb.add(0x48) as *mut u64) = windulator_sys::process::id() as u64;
         *(teb.add(0x60) as *mut u64) = peb_addr;
         // PEB minimal: ImageBaseAddress at +0x10, BeingDebugged (+2) = 0.
         *(peb.add(0x10) as *mut u64) = 0x140000000;
@@ -374,17 +374,17 @@ fn main() {
     }
     if args.len() < 2 {
         eprintln!("usage: windulator-rt <app.exe> [args...] | --dump-exports [dll] | --api-set-map");
-        std::process::exit(2);
+        windulator_sys::process::exit(2);
     }
     let path = &args[1];
-    let file = match std::fs::read(path) {
+    let file = match windulator_sys::fs::read(path) {
         Ok(f) => f,
-        Err(e) => { eprintln!("windulator: cannot read {path}: {e}"); std::process::exit(1); }
+        Err(e) => { eprintln!("windulator: cannot read {path}: {e}"); windulator_sys::process::exit(1); }
     };
 
     let pe = match loader::parse(&file) {
         Ok(pe) => pe,
-        Err(e) => { eprintln!("windulator: parse {path}: {e}"); std::process::exit(1); }
+        Err(e) => { eprintln!("windulator: parse {path}: {e}"); windulator_sys::process::exit(1); }
     };
     let verbose = std::env::var_os("WINDULATOR_VERBOSE").is_some();
     if verbose {
@@ -420,7 +420,7 @@ fn main() {
         }
     }) {
         Ok(img) => img,
-        Err(e) => { eprintln!("windulator: map {path}: {e}"); std::process::exit(1); }
+        Err(e) => { eprintln!("windulator: map {path}: {e}"); windulator_sys::process::exit(1); }
     };
     if verbose {
         eprintln!("[windulator] mapped base={:#x} entry={:#x} bound_imports={} unresolved={}",
@@ -500,5 +500,5 @@ fn main() {
         let names = windulator_win32::autostub::seen_names();
         eprintln!("[windulator] AUTOSTUB_REPORT total_hits={} distinct={} names={}", hits, names.len(), names.join(","));
     }
-    std::process::exit(rc & 0xff);
+    windulator_sys::process::exit(rc & 0xff);
 }

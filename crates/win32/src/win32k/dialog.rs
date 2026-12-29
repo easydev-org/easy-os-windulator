@@ -304,7 +304,7 @@ fn dialog_modal_loop(dlg: u64) -> i64 {
                 let g = k().lock().unwrap();
                 if g.dialog_done || g.quit { break; }
                 drop(g);
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(1));
             }
         }
         if k().lock().unwrap().dialog_done { break; }

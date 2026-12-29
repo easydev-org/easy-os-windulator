@@ -393,7 +393,7 @@ pub mod process {
 }
 
 pub mod thread {
-    pub use std::thread::{sleep, spawn, yield_now};
+    pub use std::thread::{available_parallelism, current, sleep, spawn, yield_now, ThreadId};
 }
 
 pub mod time {

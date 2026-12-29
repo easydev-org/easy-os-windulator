@@ -406,9 +406,9 @@ fn capture_now_signal(ctl: &ThreadCtl) -> bool {
     unsafe {
         sys::thread_kill(tid, SIGUSR1);
     }
-    let start = std::time::Instant::now();
+    let start = windulator_sys::time::Instant::now();
     while ctl.ack.load(Ordering::SeqCst) != my {
-        if start.elapsed() > std::time::Duration::from_millis(500) { break; }
+        if start.elapsed() > windulator_sys::time::Duration::from_millis(500) { break; }
         let cur = ctl.ack.load(Ordering::SeqCst);
         if cur == my { break; }
         unsafe {
@@ -479,9 +479,9 @@ fn suspend_signal(ctl: &ThreadCtl) -> u32 {
         unsafe {
             sys::futex(&ctl.ack, sys::FUTEX_WAKE, u32::MAX, 0);
         }
-        let start = std::time::Instant::now();
+        let start = windulator_sys::time::Instant::now();
         while ctl.ack.load(Ordering::SeqCst) != my {
-            if start.elapsed() > std::time::Duration::from_secs(5) { break; }
+            if start.elapsed() > windulator_sys::time::Duration::from_secs(5) { break; }
             let cur = ctl.ack.load(Ordering::SeqCst);
             if cur == my { break; }
             unsafe {

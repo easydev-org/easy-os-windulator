@@ -224,9 +224,9 @@ pub extern "win64" fn co_task_mem_realloc(pv: *mut c_void, cb: usize) -> *mut c_
 pub extern "win64" fn co_create_guid(out: *mut Guid) -> i32 {
     if out.is_null() { return 0x8000_4003u32 as i32; }
     let mut b = [0u8; 16];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| { use std::io::Read; f.read_exact(&mut b) }).is_err() {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        let p = std::process::id() as u64;
+    if windulator_sys::fs::File::open("/dev/urandom").and_then(|mut f| { use std::io::Read; f.read_exact(&mut b) }).is_err() {
+        let t = windulator_sys::time::SystemTime::now().duration_since(windulator_sys::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        let p = windulator_sys::process::id() as u64;
         b[..8].copy_from_slice(&t.to_le_bytes());
         b[8..16].copy_from_slice(&p.to_le_bytes());
     }

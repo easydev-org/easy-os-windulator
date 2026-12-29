@@ -1089,7 +1089,7 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
         }
     }
     eprintln!("[windulator] unhandled exception {code:#x} at rip={rip_v:#x}");
-    std::process::abort();
+    windulator_sys::process::abort();
 }
 
 /// Dispatch a hardware exception (signal) captured by the host backend.
@@ -1208,10 +1208,10 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
         let base = crate::dllmgr::main_base();
         eprintln!("[windulator] ctx rip-base={:#x} (base={:#x})", ctx.rip.wrapping_sub(base), base);
         eprintln!("[windulator] host self={:#x} abort={:#x} print={:#x}",
-            windulator_self_addr(), std::process::abort as usize, 0usize);
+            windulator_self_addr(), windulator_sys::process::abort as usize, 0usize);
         // If the faulting RIP is inside the host windulator binary, report the
         // offset from the binary's load base so it can be symbolized with nm.
-        if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        if let Ok(maps) = windulator_sys::fs::read_to_string("/proc/self/maps") {
             for line in maps.lines() {
                 let mut it = line.split_whitespace();
                 let range = it.next().unwrap_or("");
@@ -1229,7 +1229,7 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
             eprintln!("[windulator] module {} base={:#x} size={:#x}", m.name, m.base, m.size);
         }
     }
-    std::process::abort();
+    windulator_sys::process::abort();
 }
 
 #[inline(never)]
@@ -1569,9 +1569,9 @@ unsafe fn host_frame_resume(cur: &Context) -> Option<Context> {
         None
     })
 }
-static TLS_SLOTS: OnceLock<Mutex<HashMap<std::thread::ThreadId, Vec<u64>>>> = OnceLock::new();
+static TLS_SLOTS: OnceLock<Mutex<HashMap<windulator_sys::thread::ThreadId, Vec<u64>>>> = OnceLock::new();
 static TLS_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-fn tls_map() -> &'static Mutex<HashMap<std::thread::ThreadId, Vec<u64>>> {
+fn tls_map() -> &'static Mutex<HashMap<windulator_sys::thread::ThreadId, Vec<u64>>> {
     TLS_SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1598,13 +1598,13 @@ pub extern "win64" fn crt_tls_alloc() -> DWORD {
 }
 #[no_mangle]
 pub extern "win64" fn crt_tls_get_value(index: DWORD) -> *mut c_void {
-    let tid = std::thread::current().id();
+    let tid = windulator_sys::thread::current().id();
     let g = tls_map().lock().unwrap();
     g.get(&tid).and_then(|slots| slots.get(index as usize)).copied().unwrap_or(0) as *mut c_void
 }
 #[no_mangle]
 pub extern "win64" fn crt_tls_set_value(index: DWORD, val: *mut c_void) -> BOOL {
-    let tid = std::thread::current().id();
+    let tid = windulator_sys::thread::current().id();
     let mut g = tls_map().lock().unwrap();
     let slots = g.entry(tid).or_insert_with(Vec::new);
     let i = index as usize;
@@ -1900,7 +1900,7 @@ unsafe fn cxx_local_unwind(frame: u64, base: u64, control_pc: u64, fi: &FuncInfo
     while trylevel > last_level {
         if trylevel < 0 || trylevel as u32 >= fi.unwind_count {
             eprintln!("[cxx] invalid trylevel {trylevel} (count {})", fi.unwind_count);
-            std::process::abort();
+            windulator_sys::process::abort();
         }
         let ent = fi.unwind_table + trylevel as u64 * 8;
         let handler = u32_at(base, ent + 4) as u64;

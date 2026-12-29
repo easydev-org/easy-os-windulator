@@ -756,7 +756,7 @@ extern "win64" fn u32_get_message_w(msg: *mut WinMsg, _hwnd: HWND, _min: u32, _m
             if m.message == 0x0012 { return 0; }
             return 1;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(2));
         // No pending messages and no quit: stop waiting for headless tests once
         // the queue is drained (matches PeekMessage-only apps and avoids hangs).
         let g = k().lock().unwrap();
@@ -1664,7 +1664,7 @@ extern "win64" fn u32_is_iconic(hwnd: HWND) -> i32 {
 /// MsgWaitForMultipleObjects(dwCount, pHandles, fWaitAll, dwMilliseconds, dwWakeMask):
 /// wait on sync handles; if the queue has a message, return WAIT_OBJECT_0 + count.
 extern "win64" fn u32_msg_wait_for_multiple_objects(count: u32, handles: *const c_void, wait_all: i32, ms: u32, _wake_mask: u32) -> u32 {
-    let deadline = if ms == 0xffff_ffff { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)) };
+    let deadline = if ms == 0xffff_ffff { None } else { Some(windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(ms as u64)) };
     loop {
         {
             let g = k().lock().unwrap();
@@ -1676,8 +1676,8 @@ extern "win64" fn u32_msg_wait_for_multiple_objects(count: u32, handles: *const 
         if count == 0 { return 0x102; }
         let r = WAIT_FN.get().and_then(|m| *m.lock().unwrap()).map(|f| f(count, handles as *const HWND, wait_all, 0)).unwrap_or(0x102);
         if r != 0x102 { return r; }
-        if let Some(d) = deadline { if std::time::Instant::now() >= d { return 0x102; } }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        if let Some(d) = deadline { if windulator_sys::time::Instant::now() >= d { return 0x102; } }
+        windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(2));
     }
 }
 

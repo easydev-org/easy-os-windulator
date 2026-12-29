@@ -40,6 +40,7 @@ dependencies = [
  "windulator-loader",
  "windulator-msvcrt",
  "windulator-peapi",
+ "windulator-sys",
  "windulator-win32",
 ]
 

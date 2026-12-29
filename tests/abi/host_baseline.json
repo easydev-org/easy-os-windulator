@@ -70,11 +70,11 @@
       "extern_c": 2,
       "proc_self": 0,
       "raw_syscall": 0,
-      "std_fs": 1,
+      "std_fs": 0,
       "std_io": 0,
       "std_net": 0,
       "std_os_unix": 0,
-      "std_process": 7,
+      "std_process": 0,
       "std_thread": 0,
       "std_time": 0
     },
@@ -90,19 +90,6 @@
       "std_process": 0,
       "std_thread": 0,
       "std_time": 0
-    },
-    "crates/win32/src/com.rs": {
-      "dlopen": 0,
-      "extern_c": 0,
-      "proc_self": 0,
-      "raw_syscall": 0,
-      "std_fs": 1,
-      "std_io": 0,
-      "std_net": 0,
-      "std_os_unix": 0,
-      "std_process": 1,
-      "std_thread": 0,
-      "std_time": 1
     },
     "crates/win32/src/dllmgr.rs": {
       "dlopen": 0,
@@ -153,7 +140,7 @@
       "std_net": 0,
       "std_os_unix": 0,
       "std_process": 0,
-      "std_thread": 4,
+      "std_thread": 0,
       "std_time": 0
     },
     "crates/win32/src/ntdll.rs": {
@@ -169,69 +156,17 @@
       "std_thread": 0,
       "std_time": 0
     },
-    "crates/win32/src/scm.rs": {
-      "dlopen": 0,
-      "extern_c": 0,
-      "proc_self": 0,
-      "raw_syscall": 0,
-      "std_fs": 3,
-      "std_io": 0,
-      "std_net": 0,
-      "std_os_unix": 0,
-      "std_process": 1,
-      "std_thread": 0,
-      "std_time": 0
-    },
     "crates/win32/src/seh.rs": {
       "dlopen": 0,
       "extern_c": 2,
       "proc_self": 1,
       "raw_syscall": 0,
-      "std_fs": 1,
-      "std_io": 0,
-      "std_net": 0,
-      "std_os_unix": 0,
-      "std_process": 4,
-      "std_thread": 4,
-      "std_time": 0
-    },
-    "crates/win32/src/shell.rs": {
-      "dlopen": 0,
-      "extern_c": 0,
-      "proc_self": 0,
-      "raw_syscall": 0,
-      "std_fs": 14,
-      "std_io": 0,
-      "std_net": 0,
-      "std_os_unix": 0,
-      "std_process": 3,
-      "std_thread": 0,
-      "std_time": 0
-    },
-    "crates/win32/src/threads.rs": {
-      "dlopen": 0,
-      "extern_c": 0,
-      "proc_self": 0,
-      "raw_syscall": 0,
       "std_fs": 0,
       "std_io": 0,
       "std_net": 0,
       "std_os_unix": 0,
       "std_process": 0,
       "std_thread": 0,
-      "std_time": 2
-    },
-    "crates/win32/src/win32k/dialog.rs": {
-      "dlopen": 0,
-      "extern_c": 0,
-      "proc_self": 0,
-      "raw_syscall": 0,
-      "std_fs": 0,
-      "std_io": 0,
-      "std_net": 0,
-      "std_os_unix": 0,
-      "std_process": 0,
-      "std_thread": 1,
       "std_time": 0
     },
     "crates/win32/src/win32k/gdi.rs": {
@@ -246,19 +181,6 @@
       "std_process": 0,
       "std_thread": 0,
       "std_time": 0
-    },
-    "crates/win32/src/win32k/mod.rs": {
-      "dlopen": 0,
-      "extern_c": 0,
-      "proc_self": 0,
-      "raw_syscall": 0,
-      "std_fs": 0,
-      "std_io": 0,
-      "std_net": 0,
-      "std_os_unix": 0,
-      "std_process": 0,
-      "std_thread": 2,
-      "std_time": 2
     },
     "crates/win32/src/win32k/np4.rs": {
       "dlopen": 0,
@@ -279,12 +201,12 @@
     "extern_c": 46,
     "proc_self": 2,
     "raw_syscall": 0,
-    "std_fs": 63,
+    "std_fs": 43,
     "std_io": 13,
     "std_net": 0,
     "std_os_unix": 9,
-    "std_process": 35,
-    "std_thread": 11,
-    "std_time": 5
+    "std_process": 19,
+    "std_thread": 0,
+    "std_time": 0
   }
 }

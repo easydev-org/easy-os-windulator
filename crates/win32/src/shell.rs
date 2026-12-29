@@ -312,9 +312,9 @@ struct ShellExecuteInfoW {
 
 /// Launch a resolved executable using the current windulator runner
 /// (`$WINDULATOR_RT` or `windulator-rt` on PATH).
-fn launch_exec(exe: &str, args: &str, dir: Option<&str>) -> Option<std::process::Child> {
+fn launch_exec(exe: &str, args: &str, dir: Option<&str>) -> Option<windulator_sys::process::Child> {
     let rt = std::env::var("WINDULATOR_RT").unwrap_or_else(|_| "windulator-rt".into());
-    let mut cmd = std::process::Command::new(&rt);
+    let mut cmd = windulator_sys::process::Command::new(&rt);
     cmd.arg(exe);
     for a in args.split_whitespace() { cmd.arg(a); }
     if let Some(d) = dir { if !d.is_empty() { cmd.current_dir(d); } }
@@ -326,7 +326,7 @@ fn shell_execute_common(file: &str, params: &str, dir: &str, verb: &str) -> (usi
     let lower = file.to_ascii_lowercase();
     // URLs: hand to the host xdg-open if present, else report success.
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
-        let _ = std::process::Command::new("xdg-open").arg(file).spawn();
+        let _ = windulator_sys::process::Command::new("xdg-open").arg(file).spawn();
         return (42, 0);
     }
     // Resolve .lnk / .wapp / plain executables through the desktop shell layer.
@@ -335,13 +335,13 @@ fn shell_execute_common(file: &str, params: &str, dir: &str, verb: &str) -> (usi
         .or_else(|| windulator_desktop::resolve_exec(file, params));
     if let Some((exe, args)) = resolved {
         let exe_s = exe.to_string_lossy().into_owned();
-        if let Ok(st) = std::fs::metadata(&exe) {
+        if let Ok(st) = windulator_sys::fs::metadata(&exe) {
             if st.is_file() {
                 if verb.eq_ignore_ascii_case("open") || verb.is_empty() {
                     // Only spawn real PE images (MZ) or scripts; documents are
                     // handled via their association below.
                     let mut is_pe = false;
-                    if let Ok(mut f) = std::fs::File::open(&exe) {
+                    if let Ok(mut f) = windulator_sys::fs::File::open(&exe) {
                         use std::io::Read;
                         let mut mz = [0u8; 2];
                         if f.read_exact(&mut mz).is_ok() && &mz == b"MZ" { is_pe = true; }
@@ -435,7 +435,7 @@ fn csidl_to_known(csidl: i32) -> &'static str {
 }
 fn known_dir_windows_path(name: &str) -> String {
     let dir = windulator_desktop::known_folder(name);
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = windulator_sys::fs::create_dir_all(&dir);
     dir.to_string_lossy().replace('/', "\\")
 }
 pub extern "win64" fn shell_shgetfolderpath_w(_h: usize, csidl: i32, _tok: usize, _flags: u32, path: *mut u16) -> i32 {
@@ -468,7 +468,7 @@ pub extern "win64" fn shell_shgetknownfolderpath(id: *const u8, _flags: u32, _to
         else { "profile" }
     };
     let dir = windulator_desktop::known_folder(name);
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = windulator_sys::fs::create_dir_all(&dir);
     let s = dir.to_string_lossy().replace('/', "\\");
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let p = unsafe { crate::seh_bridge::crt_malloc(w.len() * 2) } as *mut u16;
@@ -479,7 +479,7 @@ pub extern "win64" fn shell_shgetknownfolderpath(id: *const u8, _flags: u32, _to
 pub extern "win64" fn shell_shcreatedirectory_ex_w(_h: usize, path: *const u16, _sa: *mut c_void) -> i32 {
     let s = unsafe { wstr(path) };
     let host = windulator_desktop::host_path(&s);
-    match std::fs::create_dir_all(&host) { Ok(_) => 0, Err(e) => e.raw_os_error().unwrap_or(2) }
+    match windulator_sys::fs::create_dir_all(&host) { Ok(_) => 0, Err(e) => e.raw_os_error().unwrap_or(2) }
 }
 /// SHFileOperationW (FO_COPY/FO_MOVE/FO_DELETE/FO_RENAME) over the host fs.
 #[repr(C)]
@@ -520,8 +520,8 @@ pub extern "win64" fn shell_shfileoperation_w(op: *mut u8) -> i32 {
                     let name = std::path::Path::new(&hs).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
                     std::path::Path::new(&hd).join(name).to_string_lossy().into_owned()
                 } else { hd };
-                if let Some(p) = std::path::Path::new(&dst_final).parent() { let _ = std::fs::create_dir_all(p); }
-                if std::fs::rename(&hs, &dst_final).is_err() { ok = false; }
+                if let Some(p) = std::path::Path::new(&dst_final).parent() { let _ = windulator_sys::fs::create_dir_all(p); }
+                if windulator_sys::fs::rename(&hs, &dst_final).is_err() { ok = false; }
             }
             if ok { 0 } else { 0x4c }
         }
@@ -535,8 +535,8 @@ pub extern "win64" fn shell_shfileoperation_w(op: *mut u8) -> i32 {
                     let name = std::path::Path::new(&hs).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
                     std::path::Path::new(&hd).join(name).to_string_lossy().into_owned()
                 } else { hd };
-                if let Some(p) = std::path::Path::new(&dst_final).parent() { let _ = std::fs::create_dir_all(p); }
-                if std::fs::copy(&hs, &dst_final).is_err() { ok = false; }
+                if let Some(p) = std::path::Path::new(&dst_final).parent() { let _ = windulator_sys::fs::create_dir_all(p); }
+                if windulator_sys::fs::copy(&hs, &dst_final).is_err() { ok = false; }
             }
             if ok { 0 } else { 0x4c }
         }
@@ -545,7 +545,7 @@ pub extern "win64" fn shell_shfileoperation_w(op: *mut u8) -> i32 {
             for src in &from {
                 let hs = windulator_desktop::host_path(src);
                 let p = std::path::Path::new(&hs);
-                let r = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+                let r = if p.is_dir() { windulator_sys::fs::remove_dir_all(p) } else { windulator_sys::fs::remove_file(p) };
                 if r.is_err() { ok = false; }
             }
             if ok { 0 } else { 0x4c }
@@ -554,7 +554,7 @@ pub extern "win64" fn shell_shfileoperation_w(op: *mut u8) -> i32 {
             if let (Some(src), Some(dst)) = (from.first(), to.first()) {
                 let hs = windulator_desktop::host_path(src);
                 let hd = windulator_desktop::host_path(dst);
-                if std::fs::rename(&hs, &hd).is_ok() { 0 } else { 0x4c }
+                if windulator_sys::fs::rename(&hs, &hd).is_ok() { 0 } else { 0x4c }
             } else { 0x57 }
         }
         _ => 0x57,
@@ -603,7 +603,7 @@ fn versions() -> &'static std::sync::Mutex<HashMap<usize, VersionInfo>> {
 /// Read the RT_VERSION resource (id 1) from a PE file.  Returns the resource
 /// bytes (VS_VERSION_INFO block).
 fn read_version_resource(path: &str) -> Option<Vec<u8>> {
-    let data = std::fs::read(path).ok()?;
+    let data = windulator_sys::fs::read(path).ok()?;
     if data.len() < 0x40 || &data[0..2] != b"MZ" { return None; }
     let pe = u32::from_le_bytes(data[0x3c..0x40].try_into().ok()?) as usize;
     if pe + 24 > data.len() || &data[pe..pe + 4] != b"PE\0\0" { return None; }
@@ -887,7 +887,7 @@ pub extern "win64" fn shell_get_file_info_w(path: *const u16, flags: u32, info: 
     let p = unsafe { wstr(path) };
     let host = windulator_desktop::host_path(&p);
     let hp = if std::path::Path::new(&host).exists() { host } else { p.replace('\\', "/") };
-    let (attr, name): (u32, String) = match std::fs::metadata(&hp) {
+    let (attr, name): (u32, String) = match windulator_sys::fs::metadata(&hp) {
         Ok(m) => (if m.is_dir() { 0x10 } else { 0x80 }, p.rsplit(['\\', '/']).next().unwrap_or(&p).to_string()),
         Err(_) => (0xffff_ffff, p.clone()),
     };

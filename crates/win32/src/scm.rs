@@ -70,7 +70,7 @@ fn db_path() -> std::path::PathBuf {
 
 fn scm_load() {
     let path = db_path();
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(text) = windulator_sys::fs::read_to_string(&path) else { return };
     let mut g = scm().lock().unwrap();
     let mut cur: Option<Service> = None;
     let mut flush = |sc: &mut Scm, cur: &mut Option<Service>| {
@@ -99,13 +99,13 @@ fn scm_load() {
 }
 fn scm_save() {
     let path = db_path();
-    if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Some(d) = path.parent() { let _ = windulator_sys::fs::create_dir_all(d); }
     let g = scm().lock().unwrap();
     let mut out = String::new();
     for s in &g.services {
         out.push_str(&format!("[{}]\ndisplay={}\nbinpath={}\nstart={}\nstate={}\n", s.name, s.display, s.binpath, s.start, s.state));
     }
-    let _ = std::fs::write(path, out);
+    let _ = windulator_sys::fs::write(path, out);
 }
 
 fn wide(p: *const u16) -> String {
@@ -208,7 +208,7 @@ extern "win64" fn scm_start_service_a(h: usize, _argc: u32, _args: *const *const
     let mut g = scm().lock().unwrap();
     let Some(name) = g.handles.get(&h).cloned() else { return 1060 /* ERROR_SERVICE_DOES_NOT_EXIST */; };
     if let Some(s) = g.services.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) {
-        s.state = 4; s.pid = std::process::id();
+        s.state = 4; s.pid = windulator_sys::process::id();
     } else { return 1060; }
     drop(g);
     scm_save();

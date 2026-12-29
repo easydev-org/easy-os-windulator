@@ -189,12 +189,12 @@ extern "win64" fn thrd_join(thr: *const ThrdT, code: *mut i32) -> i32 {
 extern "win64" fn thrd_abort(msg: *const u8) -> ! { let s = unsafe { cstr(msg) }; unsafe { fatal(&s) } }
 #[repr(C)] struct Xtime { sec: i64, nsec: i32, _pad: i32 }
 extern "win64" fn query_perf_counter() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
 }
 extern "win64" fn query_perf_frequency() -> i64 { 1_000_000_000 }
 extern "win64" fn xtime_get(t: *mut Xtime, _kind: i32) -> i32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     if t.is_null() { return 0; }
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     unsafe { (*t).sec = d.as_secs() as i64; (*t).nsec = d.subsec_nanos() as i32; }
@@ -202,25 +202,25 @@ extern "win64" fn xtime_get(t: *mut Xtime, _kind: i32) -> i32 {
 }
 extern "win64" fn xtime_diff_to_millis(t: *const Xtime) -> i32 {
     if t.is_null() { return 0; }
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     unsafe { let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(); let target = (*t).sec * 1000 + (*t).nsec as i64 / 1_000_000; (target - (d.as_secs() as i64 * 1000 + d.subsec_millis() as i64)) as i32 }
 }
 extern "win64" fn thrd_sleep(t: *const Xtime) {
     if t.is_null() { return; }
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     unsafe {
         let target = (*t).sec * 1_000_000_000 + (*t).nsec as i64;
         let now = d.as_nanos() as i64;
         match target.checked_sub(now) {
-            Some(ns) if ns > 0 => std::thread::sleep(std::time::Duration::from_nanos(ns as u64)),
-            Some(_) => std::thread::yield_now(),
+            Some(ns) if ns > 0 => windulator_sys::thread::sleep(windulator_sys::time::Duration::from_nanos(ns as u64)),
+            Some(_) => windulator_sys::thread::yield_now(),
             None => {}
         }
     }
 }
-extern "win64" fn thrd_yield() { std::thread::yield_now(); }
-extern "win64" fn thrd_hardware_concurrency() -> u32 { std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1) }
+extern "win64" fn thrd_yield() { windulator_sys::thread::yield_now(); }
+extern "win64" fn thrd_hardware_concurrency() -> u32 { windulator_sys::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1) }
 extern "win64" fn thrd_current() -> ThrdT { ThrdT { hnd: 0xfffffffffffffffeu64 as *mut c_void, id: tid(), _pad: 0 } }
 extern "win64" fn thrd_equal(a: ThrdT, b: ThrdT) -> i32 { if a.id == b.id { 1 } else { 0 } }
 extern "win64" fn thrd_exit(code: i32) -> ! {
