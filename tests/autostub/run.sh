@@ -28,4 +28,13 @@ if [ -f "$HELLO" ]; then
   hout="$(WINDULATOR_VERBOSE=1 WINDULATOR_AUTOSTUB_STRICT=1 "$RT" "$HELLO" 2>&1 >/dev/null || true)"
   if echo "$hout" | grep -q 'AUTO-STUB'; then echo "hello hit auto-stub: $hout"; ok=0; fi
 fi
+# 3. msvcp140/concrt140 generic fallbacks are observable auto-stubs too
+#    (GetProcAddress + call -> AUTO-STUB log and strict exit 86).
+x86_64-w64-mingw32-gcc -O1 "$HERE/probe_msvcp.c" -o "$OUT/probe_msvcp.exe" 2>/dev/null
+set +e
+mout="$(WINDULATOR_VERBOSE=1 WINDULATOR_AUTOSTUB_STRICT=1 "$RT" "$OUT/probe_msvcp.exe" 2>&1 >/dev/null || true)"
+mrc=$(WINDULATOR_AUTOSTUB_STRICT=1 "$RT" "$OUT/probe_msvcp.exe" >/dev/null 2>&1; echo $?)
+set -e
+echo "$mout" | grep -q 'AUTO-STUB msvcp140.dll!_Lock_shared_ptr_spin_lock' || { echo "missing msvcp AUTO-STUB log: $mout"; ok=0; }
+[ "$mrc" -eq 86 ] || { echo "msvcp strict exit=$mrc expected 86"; ok=0; }
 if [ "$ok" -eq 1 ]; then echo "AUTOSTUB_GATE_PASS"; else echo "AUTOSTUB_GATE_FAIL"; exit 1; fi

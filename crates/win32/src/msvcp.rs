@@ -1730,7 +1730,15 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
     for line in include_str!("../../../tools/abi/msvcp140_exports.txt").lines() {
         let name = line.trim();
         if name.is_empty() { continue; }
-        t.entry(name.to_string()).or_insert(generic_stub as usize as u64);
+        // Exports not implemented above go through the observable auto-stub
+        // thunk (WINDULATOR_AUTOSTUB_REPORT / STRICT / tests/abi/autostub_gate.py)
+        // instead of a silent `return 0`: a missing C++ runtime entry must be
+        // reported, not mis-typed as a successful value (codecvt::out ok,
+        // null pointer, ...).
+        if let std::collections::hash_map::Entry::Vacant(e) = t.entry(name.to_string()) {
+            let a = crate::autostub::autostub_thunk("msvcp140.dll", name);
+            if a != 0 { e.insert(a); }
+        }
     }
     for (n, a) in crate::seh::exception_ptr_symbols() { t.insert(n.to_string(), a as u64); }
     t
@@ -1741,7 +1749,9 @@ pub fn concrt140_table() -> HashMap<String, u64> {
     for line in include_str!("../../../tools/abi/concrt140_exports.txt").lines() {
         let name = line.trim();
         if name.is_empty() { continue; }
-        t.insert(name.to_string(), generic_stub as usize as u64);
+        // Observable auto-stub (see msvcp140_table).
+        let a = crate::autostub::autostub_thunk("concrt140.dll", name);
+        t.insert(name.to_string(), if a != 0 { a } else { generic_stub as usize as u64 });
     }
     t.insert("_Mtx_lock".into(), mtx_lock as usize as u64);
     t.insert("_Mtx_unlock".into(), mtx_unlock as usize as u64);

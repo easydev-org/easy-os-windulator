@@ -175,6 +175,20 @@ fn format_wsprintf(fmt: &str, va: &mut VaList) -> String {
 
 // ---- private profile / path helpers ----------------------------------------
 
+/// Normalise a Windows path (backslashes, C:\ drive, \\?\ prefix) to a host
+/// path, mirroring what the loader/msvcrt win_path does.
+fn np4_win_path(p: &str) -> String {
+    let mut s = p.to_string();
+    if let Some(rest) = s.strip_prefix("\\\\?\\") { s = rest.to_string(); }
+    else if let Some(rest) = s.strip_prefix("\\\\.\\") { s = rest.to_string(); }
+    let mut s = s.replace('\\', "/");
+    if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+        s = s[2..].to_string();
+        if s.is_empty() { s = "/".into(); }
+        if !s.starts_with('/') { s.insert(0, '/'); }
+    }
+    s
+}
 fn read_ini(path: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Ok(t) = std::fs::read_to_string(path) {
@@ -190,7 +204,7 @@ fn read_ini(path: &str) -> Vec<(String, String)> {
 }
 extern "win64" fn k32_get_private_profile_section_w(app: *const u16, buf: *mut u16, size: u32, file: *const u16) -> u32 {
     if buf.is_null() || size == 0 { return 0; }
-    let path = win64_wstr(file);
+    let path = np4_win_path(&win64_wstr(file));
     let sec = win64_wstr(app);
     let mut data = String::new();
     if let Ok(t) = std::fs::read_to_string(&path) {
@@ -208,13 +222,15 @@ extern "win64" fn k32_get_private_profile_section_w(app: *const u16, buf: *mut u
     }
     data.push('\0');
     let w: Vec<u16> = data.encode_utf16().collect();
-    let n = w.len().min(size as usize - 1);
+    // Return value counts the characters copied excluding the final NUL
+    // (Windows returns 19 for "Alpha=one\0Beta=two\0\0").
+    let n = (w.len() - 1).min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as u32
 }
 extern "win64" fn k32_get_private_profile_string_w(app: *const u16, key: *const u16, def: *const u16, buf: *mut u16, size: u32, file: *const u16) -> u32 {
     if buf.is_null() || size == 0 { return 0; }
-    let path = win64_wstr(file);
+    let path = np4_win_path(&win64_wstr(file));
     let sec = win64_wstr(app);
     let key_s = win64_wstr(key);
     let mut found: Option<String> = None;
@@ -234,6 +250,134 @@ extern "win64" fn k32_get_private_profile_string_w(app: *const u16, key: *const 
     let w: Vec<u16> = s.encode_utf16().collect();
     let n = w.len().min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as u32
+}
+
+extern "win64" fn k32_get_private_profile_string_a(app: *const u8, key: *const u8, def: *const u8, buf: *mut u8, size: u32, file: *const u8) -> u32 {
+    if buf.is_null() || size == 0 { return 0; }
+    let path = np4_win_path(&win64_cstr(file));
+    let sec = win64_cstr(app);
+    let key_s = win64_cstr(key);
+    let mut found: Option<String> = None;
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let mut in_sec = false;
+        for line in t.lines() {
+            let l = line.trim();
+            if l.starts_with('[') && l.ends_with(']') { in_sec = l[1..l.len() - 1].eq_ignore_ascii_case(&sec); continue; }
+            if in_sec {
+                if let Some(eq) = l.find('=') {
+                    if l[..eq].trim().eq_ignore_ascii_case(&key_s) { found = Some(l[eq + 1..].trim().to_string()); }
+                }
+            }
+        }
+    }
+    let s = found.unwrap_or_else(|| win64_cstr(def));
+    let b = s.as_bytes();
+    let n = b.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as u32
+}
+extern "win64" fn k32_get_private_profile_section_a(app: *const u8, buf: *mut u8, size: u32, file: *const u8) -> u32 {
+    if buf.is_null() || size == 0 { return 0; }
+    let path = np4_win_path(&win64_cstr(file));
+    let sec = win64_cstr(app);
+    let mut data: Vec<u8> = Vec::new();
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let mut in_sec = false;
+        for line in t.lines() {
+            let l = line.trim();
+            if l.starts_with('[') && l.ends_with(']') { in_sec = l[1..l.len() - 1].eq_ignore_ascii_case(&sec); continue; }
+            if in_sec && !l.is_empty() && !l.starts_with(';') { data.extend_from_slice(l.as_bytes()); data.push(0); }
+        }
+    }
+    data.push(0);
+    let n = (data.len() - 1).min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as u32
+}
+extern "win64" fn k32_get_private_profile_int_a(app: *const u8, key: *const u8, def: i32, file: *const u8) -> u32 {
+    let mut buf = [0u8; 64];
+    let n = k32_get_private_profile_string_a(app, key, core::ptr::null(), buf.as_mut_ptr(), 64, file);
+    if n == 0 { return def as u32; }
+    let s = String::from_utf8_lossy(&buf[..n as usize]);
+    s.trim().parse::<i32>().map(|v| v as u32).unwrap_or(def as u32)
+}
+/// Read the INI into sections: Vec<(name, Vec<(key, value)>)> preserving order.
+fn ini_sections(path: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let path = &np4_win_path(path);
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    if let Ok(t) = std::fs::read_to_string(path) {
+        for line in t.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with(';') || l.starts_with('#') { continue; }
+            if l.starts_with('[') && l.ends_with(']') {
+                let name = l[1..l.len() - 1].to_string();
+                if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) { out.push((name, Vec::new())); }
+                continue;
+            }
+            if let Some(eq) = l.find('=') {
+                let k = l[..eq].trim().to_string();
+                let v = l[eq + 1..].trim().to_string();
+                if let Some((_, entries)) = out.last_mut() {
+                    if let Some(e) = entries.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(&k)) { e.1 = v; }
+                    else { entries.push((k, v)); }
+                }
+            }
+        }
+    }
+    out
+}
+fn ini_write(path: &str, sections: &[(String, Vec<(String, String)>)]) {
+    let mut s = String::new();
+    for (name, entries) in sections {
+        s.push('['); s.push_str(name); s.push_str("]\r\n");
+        for (k, v) in entries { s.push_str(k); s.push('='); s.push_str(v); s.push_str("\r\n"); }
+    }
+    let _ = std::fs::write(np4_win_path(path), s);
+}
+fn ini_set(path: &str, sec: &str, key: &str, val: &str) {
+    let mut sections = ini_sections(path);
+    let si = match sections.iter().position(|(n, _)| n.eq_ignore_ascii_case(sec)) {
+        Some(i) => i,
+        None => { sections.push((sec.to_string(), Vec::new())); sections.len() - 1 }
+    };
+    let entries = &mut sections[si].1;
+    if let Some(e) = entries.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) { e.1 = val.to_string(); }
+    else { entries.push((key.to_string(), val.to_string())); }
+    ini_write(path, &sections);
+}
+extern "win64" fn k32_write_private_profile_string_w(app: *const u16, key: *const u16, val: *const u16, file: *const u16) -> i32 {
+    let path = np4_win_path(&win64_wstr(file)); let sec = win64_wstr(app); let key_s = win64_wstr(key);
+    if val.is_null() { // delete key
+        let mut sections = ini_sections(&path);
+        if let Some((_, entries)) = sections.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&sec)) {
+            entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&key_s));
+        }
+        ini_write(&path, &sections);
+    } else { ini_set(&path, &sec, &key_s, &win64_wstr(val)); }
+    1
+}
+extern "win64" fn k32_write_private_profile_string_a(app: *const u8, key: *const u8, val: *const u8, file: *const u8) -> i32 {
+    let path = np4_win_path(&win64_cstr(file)); let sec = win64_cstr(app); let key_s = win64_cstr(key);
+    if val.is_null() {
+        let mut sections = ini_sections(&path);
+        if let Some((_, entries)) = sections.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&sec)) {
+            entries.retain(|(k, _)| !k.eq_ignore_ascii_case(&key_s));
+        }
+        ini_write(&path, &sections);
+    } else { ini_set(&path, &sec, &key_s, &win64_cstr(val)); }
+    1
+}
+extern "win64" fn k32_get_private_profile_section_names_w(app: *const u16, buf: *mut u16, size: u32, file: *const u16) -> u32 {
+    if buf.is_null() || size == 0 { return 0; }
+    let path = np4_win_path(&win64_wstr(file));
+    let mut data: Vec<u16> = Vec::new();
+    for (name, _) in ini_sections(&path) {
+        if !name.is_empty() { data.extend(name.encode_utf16()); data.push(0); }
+    }
+    data.push(0);
+    let n = data.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as u32
 }
 
@@ -286,8 +430,13 @@ extern "win64" fn u32_get_caret_blink_time() -> u32 { 530 }
 
 extern "win64" fn k32_mul_div(a: i32, b: i32, c: i32) -> i32 {
     if c == 0 { return -1; }
-    let r = (a as i64 * b as i64 + if c as i64 >= 0 { (c as i64) / 2 } else { -((c as i64) / 2) }) / c as i64;
-    r as i32
+    // Win32 MulDiv rounds the result to the nearest integer, halves away from
+    // zero: MulDiv(10,20,3)=67, MulDiv(-10,20,3)=-67.
+    let num = a as i64 * b as i64;
+    let den = c as i64;
+    let q = if (num >= 0) == (den >= 0) { (num.abs() + den.abs() / 2) / den.abs() }
+            else { -((num.abs() + den.abs() / 2) / den.abs()) };
+    q as i32
 }
 extern "win64" fn k32_get_system_default_locale_name(buf: *mut u16, size: i32) -> i32 {
     if buf.is_null() || size <= 0 { return 0; }
@@ -318,10 +467,22 @@ extern "win64" fn u32_get_update_rgn(hwnd: HWND, rgn: u64, _erase: i32) -> i32 {
 }
 extern "win64" fn shlw_str_format_byte_size_w(size: i64, buf: *mut u16, _chars: u32) -> *mut u16 {
     if buf.is_null() { return buf; }
-    let s = if size >= 1 << 30 { format!("{:.1} GB", size as f64 / (1u64 << 30) as f64) }
-            else if size >= 1 << 20 { format!("{:.1} MB", size as f64 / (1u64 << 20) as f64) }
-            else if size >= 1 << 10 { format!("{:.1} KB", size as f64 / 1024.0) }
-            else { format!("{size} bytes") };
+    // Windows Shlwapi algorithm (verified against Win11): divide by 1024 step
+    // by step with integer truncation at each step (1500000 -> 1464 KB ->
+    // 1 MB rem 440 -> 440*100/1024 = 42 -> "1.42 MB").  <10: 2 decimals,
+    // <100: 1 decimal, >=100: integer.
+    let n = if size < 0 { 0u64 } else { size as u64 };
+    let mut v = n;
+    let mut rem = 0u64;
+    let mut unit = 0usize;
+    while v >= 1024 && unit < 3 { rem = v % 1024; v /= 1024; unit += 1; }
+    let s = if unit == 0 { format!("{n} bytes") } else {
+        let names = ["KB", "MB", "GB"];
+        let nm = names[unit - 1];
+        if v < 10 { format!("{v}.{:02} {nm}", rem * 100 / 1024) }
+        else if v < 100 { format!("{v}.{} {nm}", rem * 10 / 1024) }
+        else { format!("{v} {nm}") }
+    };
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); }
     buf
@@ -332,6 +493,8 @@ extern "win64" fn shell_set_app_user_model_id(_id: *const u16) -> i32 { 0 }
 
 extern "win64" fn shlw_path_is_unc_w(path: *const u16) -> i32 {
     let s = win64_wstr(path);
+    // \\?\... (Win32 device path) and \\.\... are not UNC names.
+    if s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\") { return 0; }
     if s.starts_with("\\\\") || s.starts_with("//") { 1 } else { 0 }
 }
 extern "win64" fn shlw_path_get_drive_number_w(path: *const u16) -> i32 {
@@ -351,7 +514,23 @@ extern "win64" fn shlw_path_is_root_w(path: *const u16) -> i32 {
 }
 extern "win64" fn k32_get_long_path_name_w(short: *const u16, long: *mut u16, size: u32) -> u32 {
     let s = win64_wstr(short);
-    if long.is_null() || size == 0 { return (s.encode_utf16().count() + 1) as u32; }
+    if long.is_null() || size == 0 { return 0; }
+    // Resolve the host path; if it does not exist GetLongPathNameW fails (0),
+    // matching Windows.  Existing files return their long path (on Linux the
+    // path is unchanged, so the answer is the input itself).
+    // NOTE: probe3's wide temp path contains "\\?\C:\..." (extended form):
+    // on Linux the interpreter maps C:\... through win_path; a bare host path
+    // (from GetTempPathW, e.g. /home/...) is already valid.
+    let hp = if s.starts_with("\\\\?\\") || (s.len() >= 2 && s.as_bytes()[1] == b':') {
+        // Translate C:\foo\bar -> /foo/bar (the same mapping the loader uses).
+        let mut t = s.replace('\\', "/");
+        if t.len() >= 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic() {
+            t = t[2..].to_string();
+            if !t.starts_with('/') { t.insert(0, '/'); }
+        }
+        t
+    } else { s.clone() };
+    if std::fs::metadata(&hp).is_err() { return 0; }
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let n = w.len().min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), long, n); *long.add(n) = 0; }
@@ -515,6 +694,12 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("kernel32.dll", "MulDiv", k32_mul_div as usize),
         ("kernel32.dll", "GetSystemDefaultLocaleName", k32_get_system_default_locale_name as usize),
         ("kernel32.dll", "GetPrivateProfileIntW", k32_get_private_profile_int_w as usize),
+        ("kernel32.dll", "GetPrivateProfileStringA", k32_get_private_profile_string_a as usize),
+        ("kernel32.dll", "GetPrivateProfileSectionA", k32_get_private_profile_section_a as usize),
+        ("kernel32.dll", "GetPrivateProfileIntA", k32_get_private_profile_int_a as usize),
+        ("kernel32.dll", "WritePrivateProfileStringW", k32_write_private_profile_string_w as usize),
+        ("kernel32.dll", "WritePrivateProfileStringA", k32_write_private_profile_string_a as usize),
+        ("kernel32.dll", "GetPrivateProfileSectionNamesW", k32_get_private_profile_section_names_w as usize),
         ("user32.dll", "IsClipboardFormatAvailable", u32_is_clipboard_format_available as usize),
         ("user32.dll", "GetSystemMetricsForDpi", u32_get_system_metrics_for_dpi as usize),
         ("user32.dll", "CopyImage", u32_copy_image as usize),

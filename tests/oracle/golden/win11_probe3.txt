@@ -1,0 +1,31 @@
+syscolor.window=FFFFFF text=000000 all32=1
+metrics.screen=1024,768
+metrics.icon=32,32
+metrics.smicon=16,16
+metrics.swap=0
+metrics.wheel=0
+gdi.dc=1
+gdi.textalign.prev=0 back=24
+profile.string=one n=3
+profile.default=def n=3
+profile.section.len=19 has_alpha=1 has_beta=0
+profile.int_nonnum=0
+profile.int=42
+profile.int_default=7
+profile.wide=v w
+extra.reg=1
+extra.hwnd=1
+extra.off0=0,4660 off8=0,22136
+extra.userdata=abcd
+extra.show_size count=1 wparam=0 client_pos=1
+extra.rect=200,120,0,0
+path.unc1=1 unc2=0 unc3=0
+path.root1=1 root2=0 root3=1 root4=0
+path.drive=2 25 -1
+path.long.self=1 len=43
+path.long.missing=0 same=0
+muldiv=67 -67 -1
+locale.default.len=6 nonempty=1
+strformat.1500=1.46 KB
+strformat.1500000=1.42 MB
+strformat.900=900 bytes

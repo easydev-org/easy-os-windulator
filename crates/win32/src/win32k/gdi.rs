@@ -290,6 +290,10 @@ pub(crate) extern "win64" fn gdi_text_out_w(dc: HDC, x: i32, y: i32, text: *cons
     flush_dc_bitmap(&mut g, dc as u64);
     1
 }
+/// SaveDC / RestoreDC: we only track a single saved slot count; Scintilla uses
+/// them around text measurement.  Returning the saved id (1).
+pub(crate) extern "win64" fn gdi_save_dc(_dc: HDC) -> i32 { 1 }
+pub(crate) extern "win64" fn gdi_restore_dc(_dc: HDC, _saved: i32) -> i32 { 1 }
 pub(crate) extern "win64" fn gdi_set_text_color(dc: HDC, color: u32) -> u32 {
     let mut g = k().lock().unwrap();
     if let Some(d) = g.dcs.get_mut(&(dc as u64)) { let o = d.text_color; d.text_color = colref(color); o } else { 0 }

@@ -942,7 +942,14 @@ extern "win64" fn u32_message_box_a(_hwnd: HWND, text: *const u8, cap: *const u8
 }
 extern "win64" fn u32_message_box_w2(_text: *const u16, _cap: *const u16, _typ: u32) -> i32 { 1 }
 extern "win64" fn u32_get_system_metrics(idx: i32) -> i32 {
-    match idx { 0 => 1920, 1 => 1080, 4 => 23, 5 => 23, 32 => 1, 33 => 1, _ => 0 }
+    match idx {
+        0 => SCREEN_W, 1 => SCREEN_H,          // SM_CXSCREEN / SM_CYSCREEN
+        4 => 23, 5 => 23,                      // SM_CYCAPTION / SM_CYSIZEFRAME-ish
+        11 => 32, 12 => 32,                    // SM_CXICON / SM_CYICON
+        32 => 1, 33 => 1,                      // SM_MOUSEPRESENT / SM_DEBUG
+        49 => 16, 50 => 16,                    // SM_CXSMICON / SM_CYSMICON
+        _ => 0,
+    }
 }
 extern "win64" fn u32_system_parameters_info_w(act: u32, _p: u32, pv: *mut c_void, _f: u32) -> i32 {
     // SPI_GETWORKAREA (0x30) / SPI_GETCLIENTAREAANIMATION etc.  Fill the
@@ -1873,6 +1880,8 @@ pub fn gdi32_table() -> HashMap<String, u64> {
         ("GetTextMetricsW", gdi_get_text_metrics_w as usize),
         ("GetTextExtentExPointW", gdi_get_text_extent_ex_point_w as usize),
         ("CreateRectRgn", gdi_create_rect_rgn as usize),
+        ("SaveDC", gdi_save_dc as usize),
+        ("RestoreDC", gdi_restore_dc as usize),
         ("SelectObject", gdi_select_object as usize),
         ("DeleteObject", gdi_delete_object as usize),
         ("DeleteDC", gdi_delete_dc as usize),
