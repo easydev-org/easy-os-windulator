@@ -1,14 +1,14 @@
-# develop.md — 交接文档 (easy-os-windulator)
+# Develop.md — easy-os-windulator 开发者文档
 
-> 更新时间：2026-12-29。写给接手的同事：仓库现状、目标、已完成进度、正在进行的工作、卡点与下一步。
+> 更新时间：2026-12-29。面向本仓库 `main` 分支的开发者：仓库现状、目标、已完成进度、正在进行的工作、卡点与下一步。
 
 ## 1. 仓库与分支
 
 - 仓库：`https://github.com/easydev-org/easy-os-windulator`
 - 工作目录：`/root/wrepo`
 - 分支：`main`（与 `origin/main` 同步）
-- 交接时 HEAD：`890b50b` — `docs: update P2/P3 evidence (interactive 7zFM, win32k split, SQLite 3.50 MSVC L2, symbol_gate autostub counter)`
-- 工作区：干净（无未提交改动）。本交接提交只新增本文件 `develop.md`。
+- 当前 HEAD：见 `git log -1`（本文档随提交一起更新）
+- 工作区：干净（无未提交改动）
 - 构建产物在 `target/`（已被 `.gitignore` 忽略），不要提交 `target/`、`core.*`、`tests/*/out`、`*.exe`。
 
 ## 2. 项目目标与约束
@@ -16,7 +16,7 @@
 **目标**：用纯 Rust 实现 Windows x64 ABI / PE loader / NT 服务层 / Win32 子系统 / 桌面 GUI / 系统框架，使现代 Win64 应用（UCRT、MSVC C++17/20、Win32 元数据时代 API、API set）能直接运行。
 
 - 当前宿主后端：`base-linux`（Linux 上跑 NT executive 服务与 Win32 子系统）。
-- **easyos 后端暂时冻结**（用户明确指示：不要做 easyos 后端，等 Linux 上全部完成再做）。`tests/easyos/*` 保持跳过。
+- **easyos 后端暂时冻结**（等 Linux 上全部完成再做）。`tests/easyos/*` 保持跳过。
 - 系统层只用 Rust；不引入自写 C/C++/Java 源码；不 vendoring Wine 代码。
 - **行为 oracle 必须用真实 Windows（QEMU 启动 easyvm-windows 的 Win11 磁盘），不再用 Wine**（Wine 曾是过渡方案，现已要求替换）。
 - 保持 `GetACP() == 0`。
@@ -87,13 +87,13 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 
 详细历史证据见 `docs/PLAN.md` 的 “P0-P5 completion” 一节。
 
-## 6. 交接时正在进行的工作（未完成）
+## 6. 正在进行的工作（未完成）
 
 ### 6.1 真实 Windows 11 VM oracle（QEMU，替换 Wine）
 
 - 参考仓库：`easydev-org/easyvm-windows`（已克隆在 `/tmp/easyvm-windows`；另有旧副本 `/root/sd-windows`）。
 - 已确认 ghcr 标签：`windows-11`（id 1694969645，layer 10,894,896,649 bytes）、`windows-11-ehyp`、`windows-10`、`windows-ltsc`、`iso-windows-11`、`answer-windows-11`、`iso-virtio-win`、`easyvm-agent-windows`。
-- **磁盘下载已完成**（交接后后台进程正常结束）：
+- **磁盘下载已完成**：
   - 文件：`/root/winvm/windows-11.raw.zst`，10,894,896,649 bytes（与 manifest 一致），日志 `/root/winvm/pull.log`。
   - 若以后再需要下载，命令为：
     ```bash
@@ -151,22 +151,22 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
   2. `DialogBoxParamW/A` 实现模态循环：调用 `WM_INITDIALOG(hwndDlg, lParam)`，处理 `EndDialog` 保存结果；期间泵送消息；配合 `SetTimer`/`PostMessage`；
   3. 检查 `CProgressDialog` 线程/事件（`_createDialogEvent`、线程结束、`PostMsg(kCloseMessage=WM_APP+1)`）在我们线程/消息实现下的行为；确认 `SetTimer` 参数（我们内部 `SetTimer` 有 6 参数映射，需核对 `SetTimer(kTimerID, kTimerElapse)` 的宏展开与返回值）；
   4. 用 `tests/gui_app` 增加“点击工具栏/菜单触发 Open”的断言（可用 `click:<x>,<y>` 命中 toolbar 或 `key:...` 发 Enter），确保不再出现 `Progress Error`。
-- 备注：此会话未改任何业务代码，只做了调查（`git status` 干净）。
+- 备注：目前未改任何业务代码，只做了调查（`git status` 干净）。
 
 ## 7. 下一步清单（建议顺序）
 
-1. 等 `/root/winvm/windows-11.raw.zst` 下载完成 → 解压 → QEMU TCG 启动 Win11 → 接通 guest agent（virtio-serial / HTTP hostfwd）→ 采集真实 Windows oracle 金标，替换 `tests/oracle` 的 Wine 对照。
+1. 解压 `/root/winvm/windows-11.raw.zst` → QEMU TCG 启动 Win11 → 接通 guest agent（virtio-serial / HTTP hostfwd）→ 采集真实 Windows oracle 金标，替换 `tests/oracle` 的 Wine 对照。
 2. 实现对话框资源模板 + 模态 `DialogBoxParamW` + 子控件创建，修掉 7zFM 的 `Progress Error`，扩充 `tests/gui_app` 交互断言。
 3. 增加更多经典 Win 应用到 L2 / 测试（候选：Notepad2/Notepad4、PuTTY CLI、SumatraPDF、7zG/7zFM 交互、更多 MSVC C++ 工具），更新 `tools/abi` 符号门禁与测试脚本。
 4. 全量回归 `tests/run_all.sh` + 三个 ABI gate，更新 `docs/PLAN.md`，提交并推送 `main`。
 5. easyos 后端继续 deferred，等 Linux 侧全部完成后再做。
 
-## 8. 环境与临时资产（交接给同一台机器时可用）
+## 8. 环境与临时资产（同一台机器上可用）
 
-- `/root/wrepo`：主仓库（HEAD `890b50b` + 本 `develop.md` 提交）。
+- `/root/wrepo`：主仓库（分支 `main`）。
 - `/root/winvm/`：
   - `agent.exe`：easyvm-agent Windows 二进制（sha256 `ae9e6db1a813085c...`）。
-  - `windows-11.raw.zst.part` / 完成后 `windows-11.raw.zst`、`windows-11.raw`。
+  - `windows-11.raw.zst`（已下载完成）、解压后 `windows-11.raw`。
   - `pull.log`：下载日志。
 - `/tmp/easyvm-windows`：easyvm-windows 源码（含 `.github/pull-artifact.sh`、`11/steps/install.py`、`.github/actions/ehyp-smoke/`、`scripts/stage-agent.py`）。
 - `/root/sd-windows`：easyvm-windows 的旧副本，`docs/WINDOWS-GUEST-AGENT.md` 说明 guest agent 机制与踩坑记录。
@@ -176,7 +176,7 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 - `/tmp/x64ex/`：7zFM.exe / 7z.exe / 7z.dll / 7zG.exe 等。
 - `/tmp/arch/demo.zip`：7zFM 测试 archive。
 - `/tmp/sqlite3_msvc.exe`、`/tmp/sqlite3.exe`、`/tmp/jq.exe`、`/tmp/busybox64.exe`、`/tmp/curl/` 等 L2 二进制。
-- Wine 历史上装过（`/usr/bin/wine64`），但按用户要求 **不再作为 oracle**。
+- Wine 历史上装过（`/usr/bin/wine64`），但按项目要求 **不再作为 oracle**。
 
 ## 9. 注意事项
 
