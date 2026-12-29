@@ -925,3 +925,17 @@ WinHTTP HTTPS, COM object breadth.
   longer knows about files (`frame_path` / `flush_ppm` removed).
 - Verified: crt/cpp/ucrt/seh/exceptions/stress PASS, dotnet 47 lines pass,
   gui/gui_controls/notepad4 (2605 text pixels)/l2.
+
+### P21 libc bindings into windulator_sys::libc (2026-12-29)
+
+- `windulator_sys::libc` now owns the complete host C-runtime surface used by
+  the runtime (~110 bindings: file/memory/socket/string/math/thread/dlopen/
+  syscall), so no other crate declares `extern "C"` host bindings.
+- `kernel32`, `msvcrt`, `win32`, `win32k/np4`, `msvcp`, `dllmgr` switch to
+  `windulator_sys::libc::*`; local libc `extern "C" { ... }` blocks removed.
+  Remaining `extern "C"` declarations are windulator-internal cross-crate
+  symbols (kernel32<->win32/thunk trampolines) only.
+- host gate: `extern_c 116->46`, `std_fs 127->63`, `std_process 66->35`,
+  `std_thread 18->11`, `std_net 13->0`, `std_time 23->5`, `dlopen 2->1`.
+- verified: crt/cpp/ucrt/seh/exceptions/stress/l2 PASS, dotnet
+  DOTNET_E2E_PASS, notepad4 PHASE_P7_NOTEPAD4_PASS (2652 text pixels).
