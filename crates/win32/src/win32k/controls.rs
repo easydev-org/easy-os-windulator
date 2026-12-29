@@ -1,5 +1,6 @@
 //! Common controls state, messages and rendering (split from win32k.rs).
 use super::*;
+use super::u32_get_dlg_item;
 
 // ---- P3: common controls state & messages ----------------------------------
 // ListView/TreeView/Toolbar/StatusBar/Progress/Tab are modelled as windows with

@@ -69,6 +69,11 @@ if [ -f "$SZ7" ]; then
   rc2=$?
   set -e
   [ "$rc2" -eq 0 ] || [ "$rc2" -eq 124 ] || ok=0
+  # Regression (P6): opening an archive must not pop the "Progress Error"
+  # message box that the old placeholder DialogBoxParamW produced.
+  if grep -q 'Progress Error' "$DUMP2" "$HERE/out/7zfm_archive.log" 2>/dev/null; then
+    echo "Progress Error dialog appeared"; ok=0
+  fi
   grep -q 'title="/tmp\\arch\\demo.zip\\"\|title=.*demo.zip' "$DUMP2" || true
   grep -q 'lv_items=4' "$DUMP2" || { echo "archive list not populated"; ok=0; }
   grep -q 'cols=18' "$DUMP2" || { echo "archive columns missing"; ok=0; }

@@ -354,6 +354,23 @@ pub extern "win64" fn crt_enum_resource_ids(hmodule: HMODULE, typ: u32, ids: *mu
     }
 }
 
+
+/// Raw (pointer, size) for an RT_DIALOG template given a module handle and a
+/// resource id or name pointer (low word < 0x10000 = integer id).  Used by the
+/// dialog manager in win32k to build real dialog windows.
+pub fn dialog_template(hmodule: HMODULE, name: *const u16) -> Option<(*const u8, u32)> {
+    unsafe {
+        let base = module_base(hmodule);
+        let (root, _) = resource_root(base)?;
+        let n = if name.is_null() { ResId::Id(0) }
+                else if (name as usize) < 0x10000 { ResId::Id(name as usize as u32) }
+                else { id_from_ptr_w(name) };
+        let de = find_entry(root, &ResId::Id(5), &n, 0)?;
+        let (ptr, size) = data_entry(root, base, de);
+        Some((ptr as *const u8, size))
+    }
+}
+
 pub fn extra_kernel32() -> HashMap<String, u64> {
     let mut m = HashMap::new();
     for (n, a) in [

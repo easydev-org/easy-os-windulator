@@ -18,6 +18,8 @@
 
 mod gdi;
 mod controls;
+mod dialog;
+pub(crate) use dialog::u32_get_dlg_item;
 pub(crate) use gdi::*;
 pub(crate) use controls::*;
 
@@ -119,6 +121,7 @@ struct K {
     bitmaps: HashMap<u64, Bitmap>,
     dialog_result: i64,
     dialog_done: bool,
+    modal_depth: u32,
 }
 struct Bitmap { w: i32, h: i32, px: Vec<u32>, dib: Option<usize>, top_down: bool }
 
@@ -139,7 +142,7 @@ impl K {
             image_lists: HashMap::new(), next_image_list: 0x1000,
             monitors: vec![(0, 0, SCREEN_W, SCREEN_H)],
             input_script: Vec::new(), input_pos: 0, last_error: 0, mouse_down: false,
-            bitmaps: HashMap::new(), dialog_result: 0, dialog_done: false,
+            bitmaps: HashMap::new(), dialog_result: 0, dialog_done: false, modal_depth: 0,
         };
         // default system classes
         for name in ["button", "edit", "static", "listbox", "combobox", "scrollbar"] {
@@ -607,8 +610,11 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             g.queue.push_back(MsgEvent { hwnd: h, msg: 0x000f, wparam: 0, lparam: 0, time: t, pt: cur });
         }
     }
-    // Synthetic input script.
-    if !g.quit && g.input_pos < g.input_script.len() {
+    // Synthetic input script: held back while a modal dialog is running so
+    // scripted clicks reach the application window after the dialog closes.
+    // If the app exited its message loop while the dialog was up, release the
+    // remaining input right after the modal loop unwinds.
+    if !g.quit && (g.modal_depth == 0 || g.dialog_done) && g.input_pos < g.input_script.len() {
         let ev = g.input_script[g.input_pos].clone();
         g.input_pos += 1;
         let focus = if g.focus != 0 { g.focus } else { g.order.first().copied().unwrap_or(0) };
@@ -909,23 +915,6 @@ extern "win64" fn u32_load_menu_w(inst: u64, name: *const u16) -> u64 { crate::r
 extern "win64" fn u32_load_menu_a(inst: u64, name: *const u8) -> u64 { crate::rsrc::crt_load_menu_a(inst, name) }
 extern "win64" fn u32_load_string_w(inst: u64, id: u32, buf: *mut u16, max: i32) -> i32 { crate::rsrc::crt_load_string_w(inst, id, buf, max) }
 extern "win64" fn u32_load_string_a(inst: u64, id: u32, buf: *mut u8, max: i32) -> i32 { crate::rsrc::crt_load_string_a(inst, id, buf, max) }
-extern "win64" fn u32_dialog_box_param_w(inst: u64, tmpl: *const u16, parent: HWND, proc: u64, param: i64) -> i64 {
-    if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] DialogBoxParamW tmpl={:p} proc={:#x}", tmpl, proc); }
-    // Minimal modal dialog: call the dialog proc with WM_INITDIALOG and WM_COMMAND IDOK/IDCANCEL.
-    let _ = tmpl;
-    if proc != 0 {
-        let f: extern "win64" fn(u64, u32, u64, i64) -> i64 = unsafe { core::mem::transmute(proc) };
-        f(parent as u64, 0x0110 /* WM_INITDIALOG */, 0, param);
-        return f(parent as u64, 0x0111 /* WM_COMMAND */, 1 /* IDOK */, 0);
-    }
-    let _ = inst; 1
-}
-extern "win64" fn u32_end_dialog(_dlg: HWND, _result: i64) -> i32 { 1 }
-extern "win64" fn u32_get_dlg_item(_dlg: HWND, id: i64) -> HWND {
-    let g = k().lock().unwrap();
-    for w in g.windows.values() { if w.parent != 0 && w.id == (id as u32 & 0xffff) { return w.hwnd as HWND; } }
-    core::ptr::null_mut()
-}
 extern "win64" fn u32_set_dlg_item_text_w(dlg: HWND, id: i64, text: *const u16) -> i32 {
     let h = u32_get_dlg_item(dlg, id);
     if h.is_null() { return 0; }
@@ -1601,7 +1590,8 @@ fn t(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
 }
 
 pub fn user32_table() -> HashMap<String, u64> {
-    t(vec![
+    let mut m: HashMap<String, u64> = t(dialog::dialog_exports());
+    m.extend(t(vec![
         ("RegisterClassExW", u32_register_class_w as usize),
         ("RegisterClassExA", u32_register_class_w as usize),
         ("RegisterClassW", u32_register_class_w_old as usize),
@@ -1663,15 +1653,12 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("LoadStringW", u32_load_string_w as usize),
         ("LoadStringA", u32_load_string_a as usize),
         ("LoadImageA", u32_load_image_a as usize),
-        ("DialogBoxParamW", u32_dialog_box_param_w as usize),
         ("CreateFontIndirectW", u32_create_font_indirect_w as usize),
         ("CreateFontW", u32_create_font_w as usize),
         ("GetDlgItemTextA", u32_dlg_get_item_text_a as usize),
         ("SendDlgItemMessageW", u32_send_dlg_item_message_w as usize),
         ("IsDlgButtonChecked", u32_is_dlg_button_checked as usize),
         ("CheckDlgButton", u32_check_dlg_button as usize),
-        ("EndDialog", u32_end_dialog as usize),
-        ("GetDlgItem", u32_get_dlg_item as usize),
         ("SetDlgItemTextW", u32_set_dlg_item_text_w as usize),
         ("GetDlgItemTextW", u32_get_dlg_item_text_w as usize),
         ("OpenClipboard", u32_open_clipboard as usize),
@@ -1781,7 +1768,8 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("CheckRadioButton", u32_check_radio_button as usize),
         ("GetWindowPlacement", u32_get_window_placement as usize),
         ("SetWindowPlacement", u32_set_window_placement as usize),
-    ])
+    ]));
+    m
 }
 
 pub fn user32_extra_aliases() -> Vec<(&'static str, usize)> {
