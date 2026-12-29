@@ -1014,3 +1014,44 @@ WinHTTP HTTPS, COM object breadth.
   auto-stub hits, status bar "45 Object(s)", lv_items=45, framebuffer
   nonblack 22.2% / 19 colors -> PHASE_P29_MATEPATH_PASS.
 - verified gui/gui_controls/gui_app/dialog/notepad4/matepath/framework.
+
+### P0 interaction layer + P1 GDI/fonts + P2 Direct2D-on-GDI (2026-12-29)
+
+P0 (tests/interaction, P0_INTERACTION_PASS):
+- TrackPopupMenu/TrackPopupMenuEx modal popup (ABI: hMenu,uFlags,x,y,nReserved,hWnd,lptpm)
+  draws into the frame; click selects -> TPM_RETURNCMD id or posted WM_COMMAND.
+- TranslateMessage WM_KEYDOWN -> WM_CHAR; Get/SetKeyState, GetAsyncKeyState,
+  GetKeyboardState; LoadAcceleratorsW (RT_ACCELERATOR) + CreateAcceleratorTableW
+  + TranslateAccelerator; keyup: script events.
+- Edit control WM_CHAR/backspace/EN_CHANGE; WM_COPY/PASTE/CLEAR/CUT; clipboard
+  CF_TEXT<->CF_UNICODETEXT, EnumClipboardFormats, Count, GetFormatNameW.
+- MessageBoxW/A = real modal window (Enter=IDOK, Esc=IDCANCEL, click OK).
+- GetOpenFileNameW/GetSaveFileNameW = real modal file browser (click a row, OK).
+- Stubs -> impls: SIDs (GetLengthSid/CopySid/IsValidSid/LookupAccountSidA...),
+  GetUserNameExA/W, InitCommonControls, SetActiveWindow, shcore AppUserModelID,
+  RegisterClassA/UnregisterClassA.
+- pump_next injects scripted input only when the queue is empty (WM_CHAR from
+  TranslateMessage must be delivered before the next keydown).
+
+P1 (tests/gdi p1 probe; PHASE_M11_GDI_PASS):
+- AlphaBlend (msimg32 too), TransparentBlt, GradientFill, Polyline/PolyPolyline,
+  CreatePenIndirect, CreateFontIndirectExW/A, CreateFontA, GetTextFaceW/A,
+  EnumFontFamiliesExW/A/W/A, GetGlyphOutlineW, GetTextColor/GetBkColor, real
+  SaveDC/RestoreDC stack; CreateFont/GetGlyphOutlineW honour the pixel height.
+- TrueType parser: contour end offsets never advanced the cursor -> garbage
+  outlines (glyph A was 331x125); bearing_y must be -by1 (above baseline); off-
+  curve runs/implied midpoints walked cyclically; 8x supersampling; text
+  alpha-blended over the existing pixel; fallback font chain (DejaVu primary,
+  then Mono/Noto CJK/WQY/Droid/Symbola); per-face advances.
+- syslistview32 WM_PAINT re-composites so owner-data rows appear.
+- gui_app 500k-dark threshold was calibrated to the broken rasterizer; now
+  dark>200000 and colours>=20.
+
+P2 (tests/d2d, P2_DIRECT2D_GDI_PASS):
+- Software d2d1.dll (win32k/d2d.rs): ID2D1Factory, ID2D1HwndRenderTarget,
+  ID2D1DCRenderTarget, ID2D1SolidColorBrush, ID2D1Bitmap, rectangle/ellipse
+  geometry, linear gradient + stop collection, stroke style; 4x4 AA ellipse,
+  transform, nested clip, opacity, DrawText, DrawBitmap; all entry points use
+  the MS x64 ABI (extern "win64"; extern "C" mis-passes args/returns).
+- D2D1_POINT_2F/SizeU args arrive packed in one register; GetSize/GetPixelSize
+  return a packed 8-byte struct in RAX.
