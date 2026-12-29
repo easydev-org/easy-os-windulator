@@ -54,6 +54,7 @@ pub(crate) fn control_data(hwnd: u64) -> Option<&'static mut ControlData> {
 // control notification helper
 pub(crate) fn notify_parent(hwnd: u64, code: u32) {
     let (parent, id) = { let kk = k().lock().unwrap(); match kk.windows.get(&hwnd) { Some(w) => (w.parent, w.id), None => return } };
+    if std::env::var_os("WINDULATOR_TRACE_NOTIFY").is_some() { eprintln!("[notify] hwnd={:#x} code={:#x} id={:#x} -> parent={:#x}", hwnd, code, id, parent); }
     if parent == 0 { return; }
     let (h, w) = (hwnd, id as u64);
     let packed = ((code as u64) << 16) | (id as u64);
@@ -200,7 +201,15 @@ pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64
     if msg == LVM_FIRST + 9 { return Some(lv_delete_all_items(hwnd as HWND) as i64); }
     if msg == LVM_FIRST + 27 { return Some(lv_insert_column_a(hwnd as HWND, w as i32, l as *const u8) as i64); }
     if msg == LVM_FIRST + 97 { return Some(lv_insert_column_w(hwnd as HWND, w as i32, l as *const u8) as i64); }
-    if msg == LVM_FIRST + 47 { lv_set_item_count(hwnd as HWND, w as i32); return Some(0); }
+    if msg == LVM_FIRST + 47 {
+        // LVM_SETITEMCOUNT: in owner-data mode (LVS_OWNERDATA) the list does
+        // not own item text; the control keeps the count and asks the app via
+        // LVN_GETDISPINFO.  Our lv_items vec must still be sized so the
+        // control summary / rendering can show rows.
+        lv_set_item_count(hwnd as HWND, w as i32);
+        if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] LVM_SETITEMCOUNT hwnd={:#x} n={}", hwnd, w as i32); }
+        return Some(lv_get_item_count(hwnd as HWND) as i64);
+    }
     if msg == LVM_FIRST + 19 { return Some(lv_ensure_visible(hwnd as HWND, w as i32, l as i32) as i64); }
     if msg == TVM_FIRST + 50 { return Some(tv_insert_item_w(hwnd as HWND, l as *mut u8) as i64); }
     if msg == TVM_FIRST + 0 { return Some(tv_insert_item_a(hwnd as HWND, l as *mut u8) as i64); }

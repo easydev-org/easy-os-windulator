@@ -21,6 +21,7 @@ pub mod winhttp;
 pub mod com;
 pub mod font;
 pub mod shell;
+pub mod shell_folder;
 pub mod msvcp;
 pub mod autostub;
 pub mod seh_bridge {

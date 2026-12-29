@@ -450,23 +450,39 @@ pub extern "win64" fn shell_shgetspecialfolderpath_w(_h: usize, path: *mut u16, 
     write_wstr(path, &p);
     1
 }
+/// KNOWNFOLDERID -> our short known-folder name (documents/desktop/profile/...).
+fn known_folder_name(id: *const u8) -> &'static str {
+    if id.is_null() { return "profile"; }
+    let b = unsafe { core::slice::from_raw_parts(id, 16) };
+    let d0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    // KNOWNFOLDERID first dword matches (little-endian).
+    if d0 == 0xfdd3_9ad0 { "documents" }
+    else if d0 == 0xb4bf_cc3a { "desktop" }
+    else if d0 == 0x374d_e290 { "downloads" }
+    else if d0 == 0x33e2_8168 { "profile" }
+    else if d0 == 0x5e6c_858f { "profile" }
+    else if d0 == 0x4bd8_d5cd { "pictures" }
+    else if d0 == 0x4bd8_d5ce { "music" }
+    else if d0 == 0x189d_0e4a { "videos" }
+    else if d0 == 0x0762_d1e4 { "programs" }
+    else { "profile" }
+}
+/// SHGetKnownFolderIDList(rfid, flags, hToken, ppidl): PIDL = UTF-16 path.
+pub extern "win64" fn shell_shgetknownfolderidlist(id: *const u8, _flags: u32, _tok: usize, pidl: *mut *mut c_void) -> i32 {
+    if pidl.is_null() { return 0x8007_0057u32 as i32; }
+    let name = known_folder_name(id);
+    let dir = windulator_desktop::known_folder(name);
+    let _ = windulator_sys::fs::create_dir_all(&dir);
+    let s = dir.to_string_lossy().replace('/', "\\");
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    let p = unsafe { crate::seh_bridge::crt_malloc(w.len() * 2) } as *mut u16;
+    if p.is_null() { return 0x8007_000Eu32 as i32; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); *pidl = p as *mut c_void; }
+    0
+}
 pub extern "win64" fn shell_shgetknownfolderpath(id: *const u8, _flags: u32, _tok: usize, path: *mut *mut u16) -> i32 {
     if path.is_null() { return 0x8007_0057u32 as i32; }
-    let name = if id.is_null() { "profile" } else {
-        let b = unsafe { core::slice::from_raw_parts(id, 16) };
-        let d0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        // KNOWNFOLDERID first dword matches (little-endian).
-        if d0 == 0xfdd3_9ad0 { "documents" }
-        else if d0 == 0xb4bf_cc3a { "desktop" }
-        else if d0 == 0x374d_e290 { "downloads" }
-        else if d0 == 0x33e2_8168 { "profile" }  // FOLDERID_Profile 5e6c858f? handled below
-        else if d0 == 0x5e6c_858f { "profile" }
-        else if d0 == 0x4bd8_d5cd { "pictures" }  // FOLDERID_Pictures
-        else if d0 == 0x4bd8_d5ce { "music" }     // FOLDERID_Music
-        else if d0 == 0x189d_0e4a { "videos" }    // FOLDERID_Videos
-        else if d0 == 0x0762_d1e4 { "programs" }  // FOLDERID_Programs
-        else { "profile" }
-    };
+    let name = known_folder_name(id);
     let dir = windulator_desktop::known_folder(name);
     let _ = windulator_sys::fs::create_dir_all(&dir);
     let s = dir.to_string_lossy().replace('/', "\\");
@@ -808,6 +824,7 @@ pub fn shell32_table() -> HashMap<String, u64> {
         ("SHGetFolderPathA", shell_shgetfolderpath_w as usize),
         ("SHGetSpecialFolderPathW", shell_shgetspecialfolderpath_w as usize),
         ("SHGetKnownFolderPath", shell_shgetknownfolderpath as usize),
+        ("SHGetKnownFolderIDList", shell_shgetknownfolderidlist as usize),
         ("ShellExecuteExW", shell_execute_ex as usize),
         ("ShellExecuteExA", shell_execute_ex as usize),
         ("ShellExecuteW", shell_execute_w as usize),
@@ -851,10 +868,7 @@ pub extern "win64" fn shell_browse_for_folder_w(_bi: *mut u8) -> u64 {
     0
 }
 pub extern "win64" fn shell_change_notify(_event: u32, _item1: u64, _item2: u64, _flags: u32) {}
-pub extern "win64" fn shell_get_desktop_folder(_out: *mut *mut c_void) -> i32 {
-    if !_out.is_null() { unsafe { *_out = 0x8100 as *mut c_void; } }
-    0
-}
+pub use crate::shell_folder::shell_get_desktop_folder;
 pub extern "win64" fn shell_get_special_folder_location(_hwnd: u64, _csidl: i32, pidl: *mut *mut c_void) -> i32 {
     if pidl.is_null() { return 0x8007_0057u32 as i32; }
     // Return a fake PIDL (pointer to a NUL-terminated UTF-16 path) so callers

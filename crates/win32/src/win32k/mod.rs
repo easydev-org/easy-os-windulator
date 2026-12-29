@@ -122,6 +122,7 @@ struct K {
     last_error: u32,
     mouse_down: bool,
     bitmaps: HashMap<u64, Bitmap>,
+    props: HashMap<u64, HashMap<String, u64>>, // SetPropW/GetPropW: hwnd -> atom/name -> handle
     dialog_result: i64,
     dialog_done: bool,
     modal_depth: u32,
@@ -144,7 +145,7 @@ impl K {
             image_lists: HashMap::new(), next_image_list: 0x1000,
             monitors: vec![(0, 0, SCREEN_W, SCREEN_H)],
             input_script: Vec::new(), input_pos: 0, last_error: 0, mouse_down: false,
-            bitmaps: HashMap::new(), dialog_result: 0, dialog_done: false, modal_depth: 0,
+            bitmaps: HashMap::new(), props: HashMap::new(), dialog_result: 0, dialog_done: false, modal_depth: 0,
         };
         // default system classes
         for name in ["button", "edit", "static", "listbox", "combobox", "scrollbar"] {
@@ -526,6 +527,7 @@ extern "win64" fn u32_destroy_window(hwnd: HWND) -> i32 {
         if let Some(w) = g.windows.remove(&h) {
             if w.extra != 0 { unsafe { drop(Vec::from_raw_parts(w.extra as *mut u8, 0x10000, 0x10000)); } }
         }
+        g.props.remove(&h);
         g.order.retain(|x| *x != h);
         for w in g.windows.values_mut() { w.children.retain(|x| *x != h); }
         if g.focus == h { g.focus = 0; }
@@ -650,7 +652,14 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
     // Fire due timers (default 16ms tick); stop once quit was requested so
     // queued input/messages drain and WM_QUIT is finally returned.
     let now = g.tick;
-    let due: Vec<(u64, u64, u32, u64)> = if g.quit { Vec::new() } else { g.timers.iter().filter(|t| t.2 > 0 && now.wrapping_sub(t.3) >= 1).cloned().collect() };
+    // Timer due handling: a timer's period (`elapse` in ms) is compared with
+    // the elapsed ticks.  Tick == 1 ms (the message loop sleeps ~2ms when
+    // idle, and the pump advances tick by 1 per call), so a 500ms timer fires
+    // every 500 ticks instead of on every pump call (which would starve the
+    // app in a WM_TIMER/WM_COMMAND storm).
+    let due: Vec<(u64, u64, u32, u64)> = if g.quit { Vec::new() } else {
+        g.timers.iter().filter(|t| t.2 > 0 && now.wrapping_sub(t.3) >= t.2.max(1) as u64).cloned().collect()
+    };
     for (hwnd, id, elapse, _) in due {
         g.timers.retain(|t| !(t.0 == hwnd && t.1 == id));
         g.timers.push((hwnd, id, elapse, now));
@@ -1383,6 +1392,66 @@ extern "win64" fn u32_client_to_screen(hwnd: HWND, pt: *mut i32) -> i32 {
     }
     1
 }
+fn prop_key(p: *const u16) -> Option<String> {
+    if p.is_null() { return None; }
+    let a = p as usize;
+    if a < 0x10000 { return Some(format!("#{}", a)); } // atom
+    let s = win64_wstr(p);
+    if s.is_empty() { None } else { Some(s) }
+}
+extern "win64" fn u32_set_prop_w(hwnd: HWND, name: *const u16, data: u64) -> i32 {
+    let Some(key) = prop_key(name) else { return 0; };
+    let mut g = k().lock().unwrap();
+    if g.windows.contains_key(&(hwnd as u64)) {
+        g.props.entry(hwnd as u64).or_default().insert(key, data);
+        1
+    } else { 0 }
+}
+extern "win64" fn u32_get_prop_w(hwnd: HWND, name: *const u16) -> u64 {
+    let Some(key) = prop_key(name) else { return 0; };
+    let g = k().lock().unwrap();
+    g.props.get(&(hwnd as u64)).and_then(|m| m.get(&key)).copied().unwrap_or(0)
+}
+extern "win64" fn u32_remove_prop_w(hwnd: HWND, name: *const u16) -> u64 {
+    let Some(key) = prop_key(name) else { return 0; };
+    let mut g = k().lock().unwrap();
+    g.props.get_mut(&(hwnd as u64)).and_then(|m| m.remove(&key)).unwrap_or(0)
+}
+extern "win64" fn u32_set_prop_a(hwnd: HWND, name: *const u8, data: u64) -> i32 {
+    if name.is_null() { return 0; }
+    let key = format!("{}", win64_cstr(name));
+    let mut g = k().lock().unwrap();
+    if g.windows.contains_key(&(hwnd as u64)) {
+        g.props.entry(hwnd as u64).or_default().insert(key, data);
+        1
+    } else { 0 }
+}
+extern "win64" fn u32_get_prop_a(hwnd: HWND, name: *const u8) -> u64 {
+    if name.is_null() { return 0; }
+    let key = win64_cstr(name);
+    let g = k().lock().unwrap();
+    g.props.get(&(hwnd as u64)).and_then(|m| m.get(&key)).copied().unwrap_or(0)
+}
+extern "win64" fn u32_remove_prop_a(hwnd: HWND, name: *const u8) -> u64 {
+    if name.is_null() { return 0; }
+    let key = win64_cstr(name);
+    let mut g = k().lock().unwrap();
+    g.props.get_mut(&(hwnd as u64)).and_then(|m| m.remove(&key)).unwrap_or(0)
+}
+
+// SetWindowPos batching (BeginDeferWindowPos/DeferWindowPos/EndDeferWindowPos):
+// applied immediately in order, the batch handle is just a counter.
+extern "win64" fn u32_begin_defer_window_pos(_n: i32) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x9000);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+extern "win64" fn u32_defer_window_pos(_hdwp: u64, hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> u64 {
+    u32_set_window_pos(hwnd, after, x, y, cx, cy, flags);
+    // Return the same hdwp value the caller passed in (handle is opaque).
+    _hdwp
+}
+extern "win64" fn u32_end_defer_window_pos(_hdwp: u64) -> i32 { 1 }
+
 extern "win64" fn u32_set_window_long_ptr_w(hwnd: HWND, index: i32, val: i64) -> i64 {
     let mut g = k().lock().unwrap();
     let Some(w) = g.windows.get_mut(&(hwnd as u64)) else { return 0; };
@@ -1740,6 +1809,15 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("SetWindowTextA", u32_set_window_text_a as usize),
         ("GetWindowTextW", u32_get_window_text_w as usize),
         ("SetWindowPos", u32_set_window_pos as usize),
+        ("SetPropW", u32_set_prop_w as usize),
+        ("GetPropW", u32_get_prop_w as usize),
+        ("RemovePropW", u32_remove_prop_w as usize),
+        ("SetPropA", u32_set_prop_a as usize),
+        ("GetPropA", u32_get_prop_a as usize),
+        ("RemovePropA", u32_remove_prop_a as usize),
+        ("BeginDeferWindowPos", u32_begin_defer_window_pos as usize),
+        ("DeferWindowPos", u32_defer_window_pos as usize),
+        ("EndDeferWindowPos", u32_end_defer_window_pos as usize),
         ("MoveWindow", u32_move_window as usize),
         ("IsWindowVisible", u32_is_window_visible as usize),
         ("EnableWindow", u32_enable_window as usize),
