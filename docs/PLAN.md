@@ -991,3 +991,26 @@ WinHTTP HTTPS, COM object breadth.
   std_net=0 std_os_unix=0 std_time=0 raw_syscall=0 dlopen=0 proc_self=0`
   (the 46 extern_c are windulator-internal cross-crate symbols).
 - Full gate `$HOME/run_tests.sh`: **40 passed, 2 skipped (easyos), 0 failed**.
+
+### P28–P29 interactive Notepad4 + matepath.exe gate (2026-12-29)
+
+- `tests/notepad4` now types into Scintilla (`WINDULATOR_INPUT` click:600,300 +
+  char:90/89/88): title gains `* `, rendered text pixels 2652 -> 2815;
+  PHASE_P7_NOTEPAD4_PASS.
+- `tests/putty` extended with PSFTP.EXE (asset manifest + sha256).
+- New `shell_folder.rs`: real COM IShellFolder/IEnumIDList for
+  SHGetDesktopFolder (PIDL = UTF-16 path; enumeration over windulator_sys).
+  GUID comparison uses the 4 little-endian u32 words of the in-memory layout.
+- `SHGetKnownFolderIDList`; user32 `SetProp*/GetProp*/RemoveProp*` and
+  `BeginDeferWindowPos/DeferWindowPos/EndDeferWindowPos`.
+- Timer root-cause: due check compared elapsed ticks with `>= 1` instead of
+  the timer's elapse (ms).  matepath spun in a WM_TIMER/WM_COMMAND storm
+  (~19k rounds/4s); fixed to `>= elapse`.
+- syslistview32 `LVM_SETITEMCOUNT` returns the new count; `GetAttributesOf`
+  reports SFGAO_FILESYSTEM/FOLDER/HASSUBFOLDER/BROWSABLE so matepath stops
+  filtering every entry.
+- New gate `tests/matepath/run.sh`: matepath.exe (Notepad4 bundle MSVC C++
+  file manager) — main window + syslistview32/toolbar/statusbar, zero
+  auto-stub hits, status bar "45 Object(s)", lv_items=45, framebuffer
+  nonblack 22.2% / 19 colors -> PHASE_P29_MATEPATH_PASS.
+- verified gui/gui_controls/gui_app/dialog/notepad4/matepath/framework.
