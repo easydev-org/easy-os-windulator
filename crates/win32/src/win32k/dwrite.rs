@@ -554,12 +554,11 @@ extern "win64" fn vt_text_layout() -> *const usize {
         v.push(lay_get_line_metrics as usize);
         v.push(lay_get_metrics as usize);
         v.push(lay_get_overhang_metrics as usize);
-        v.push(lay_noop_ret as usize);   // GetClusterMetrics
+        v.push(lay_get_cluster_metrics as usize);   // 62 GetClusterMetrics
         v.push(lay_determine_min_width as usize);
         v.push(lay_hit_test_point as usize);
         v.push(lay_hit_test_text_position as usize);
         v.push(lay_hit_test_text_range as usize);
-        v.push(lay_get_cluster_metrics as usize);
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }

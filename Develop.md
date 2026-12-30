@@ -117,7 +117,8 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 - `crates/win32/src/win32k/d2d.rs`：软件版 `d2d1.dll`，渲染到 win32k 软件 DC。`ID2D1RenderTarget` vtable 严格按 `d2d1.h` 的 57 槽布局（11 个 `Create*` 之后才是 Draw*，`Flush` 在 42），`ID2D1HwndRenderTarget`/`ID2D1DCRenderTarget`/`ID2D1BitmapRenderTarget` 各自追加额外槽（`CheckWindowState/Resize/GetHwnd`、`BindDC`、`GetBitmap`）。COM 入口全部 `extern "win64"`；`GetPixelFormat/GetSize/GetPixelSize` 按 MSVC C++ ABI 用 sret（隐藏返回指针在 RDX、返回值在 RAX）。Hwnd 目标在 `EndDraw` 时 composite；DC 目标绑定 bitmap 时 flush 回位图对象；`CreateCompatibleRenderTarget` 分配离屏位图缓冲（`bitmap_bufs`）。
 - `crates/win32/src/win32k/dwrite.rs`：软件版 `dwrite.dll`：`DWriteCreateFactory`、`IDWriteFactory`、`IDWriteTextFormat`、`IDWriteTextLayout`（布局/行度量/命中测试/ClusterMetrics，字宽来自 TrueType advance）、`IDWriteFontCollection/FontFamily/Font`、`IDWriteGdiInterop`。D2D 的 `DrawText`/`DrawTextLayout` 识别 `IDWriteTextFormat`，按字号、换行、对齐和段落对齐绘制 AA 文本。
 - 门禁：`tests/d2d`（`P2_DIRECT2D_GDI_PASS`，DC/Hwnd 渲染目标像素断言）、`tests/dwrite`（`P2B_DWRITE_PASS`，格式/布局/命中/左对齐与居中像素/换行带）。
-- 已知限制：Notepad4（Scintilla `SurfaceD2D`）走 DirectWrite 技术时目前只画出背景，文本路径（`DrawTextCommon` 未被调用）尚未打通；`tests/notepad4` 用临时目录里的便携 `Notepad4.ini` 固定 `RenderingTechnology=0`（GDI）来测 GDI 文本路径。
+- Notepad4（Scintilla `SurfaceD2D`）走 DirectWrite 技术（`RenderingTechnology=1`）现在可以真正绘制文本：`IDWriteTextLayout::GetClusterMetrics` 必须在槽 62（`MeasureWidths` 通过它取逐字 advance，槽位错位会让所有 span 宽度为 0，`DrawForeground` 因此跳过全部文本绘制）。`tests/notepad4` 同时跑 GDI（`RenderingTechnology=0`）与 DirectWrite（`=1`）两遍，各自验证初始帧文本像素和打字后的新增文本；两遍都用临时目录里的便携 UTF-16 `Notepad4.ini`，不依赖共享 assets 配置。
+- 脚本化输入注入（`pump_next`）：不再要求消息队列完全为空，只要求没有待处理的键盘/鼠标消息和 `WM_PAINT`，队列里只允许 `WM_TIMER`，否则应用自发的定时器/唤醒消息会饿死输入脚本（DirectWrite 模式下 `quit` 无法送达）。
 - `np4.rs` 的 `GetPrivateProfile*` 现在按 Windows 行为解码 UTF-16LE/BE INI（`read_ini_text`），Notepad4 自带的 UTF-16 `Notepad4.ini` 能被正确读取。
 
 ## 7. 下一步清单（建议顺序）
