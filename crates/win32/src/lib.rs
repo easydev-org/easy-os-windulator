@@ -3169,7 +3169,7 @@ extern "win64" fn k32_set_file_information_by_handle(h: HANDLE, cls: i32, info: 
             let off = unsafe { *(info as *const i64) };
             if unsafe { __windulator_seek_file(h as *mut c_void, off) } != 0 { TRUE } else { set_last_error_win(6); FALSE }
         }
-        21 => { // FileEndOfFileInfo: LARGE_INTEGER EndOfFile
+        6 | 21 => { // FileEndOfFileInfo: LARGE_INTEGER EndOfFile
             if len < 8 { set_last_error_win(87); return FALSE; }
             let size = unsafe { *(info as *const i64) };
             if unsafe { __windulator_truncate_file(h as *mut c_void, size) } != 0 { TRUE } else { set_last_error_win(6); FALSE }

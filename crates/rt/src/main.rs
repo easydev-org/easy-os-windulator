@@ -410,6 +410,22 @@ fn main() {
         dump_exports(args.get(2).map(|s| s.as_str()));
         return;
     }
+    if args.len() >= 2 && args[1] == "--export-stats" {
+        let tables = build_symbol_tables();
+        let mut dlls: Vec<&String> = tables.keys().collect();
+        dlls.sort();
+        let (mut tr, mut ts, mut tt) = (0usize, 0usize, 0usize);
+        for dll in dlls {
+            let (mut real, mut stub) = (0usize, 0usize);
+            for (_n, a) in &tables[dll] {
+                if windulator_win32::autostub::is_autostub(*a as usize) { stub += 1; } else { real += 1; }
+            }
+            tr += real; ts += stub; tt += real + stub;
+            println!("{dll} real={real} stub={stub} total={}", real + stub);
+        }
+        println!("TOTAL real={tr} stub={ts} total={tt}");
+        return;
+    }
     if args.len() >= 2 && args[1] == "--api-set-map" {
         // Print the API-set contract -> implementing DLL map used at bind time.
         for (contract, target) in API_SET_MAP {

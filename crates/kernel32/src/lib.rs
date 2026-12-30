@@ -2530,10 +2530,30 @@ extern "win64" fn k32_set_file_information_by_handle2(h: HANDLE, class: u32, buf
             let _ = (fd, attrs, size);
             TRUE
         }
-        4 => { // FileEndOfFileInfo: i64 new size
+        4 => { // FILE_DISPOSITION_INFO: BOOLEAN DeleteFile
+            if size < 1 { set_last_error(87); return FALSE; }
+            let del = unsafe { *(buf as *const u8) } != 0;
+            if !del { return TRUE; }
+            // Mark-delete: remove the host path now (Windows removes on the last
+            // close; a path-based remove keeps std::filesystem::remove working
+            // even while our handle is still open).
+            let v = h as u64;
+            if let Some(p) = file_paths().lock().unwrap().get(&v).cloned() {
+                let ok = windulator_sys::fs::remove_file(&p).is_ok() || windulator_sys::fs::remove_dir(&p).is_ok();
+                if ok { TRUE } else { set_last_error(5); FALSE }
+            } else { set_last_error(6); FALSE }
+        }
+        6 => { // FILE_END_OF_FILE_INFO: LARGE_INTEGER EndOfFile
+            if size < 8 { set_last_error(87); return FALSE; }
             let newlen = unsafe { *(buf as *const i64) };
-            let r = unsafe { lseek(fd, 0, 1) };
-            let ok = r >= 0 && unsafe { ftruncate(fd, newlen) } == 0;
+            let ok = unsafe { ftruncate(fd, newlen) } == 0;
+            if !ok { set_last_error(6); }
+            if ok { TRUE } else { FALSE }
+        }
+        14 => { // FILE_POSITION_INFO: LARGE_INTEGER CurrentByteOffset
+            if size < 8 { set_last_error(87); return FALSE; }
+            let off = unsafe { *(buf as *const i64) };
+            let ok = unsafe { lseek(fd, off, 0) } >= 0;
             if !ok { set_last_error(6); }
             if ok { TRUE } else { FALSE }
         }

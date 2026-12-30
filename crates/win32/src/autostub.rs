@@ -128,6 +128,19 @@ pub fn autostub_thunk(dll: &str, name: &str) -> u64 {
     addr
 }
 
+/// Range [start, end) of the mmap'd thunk page: any address inside is an
+/// auto-stub, anything else in a DLL table is a real implementation.
+pub fn thunk_range() -> (usize, usize) {
+    let page = page_lock().lock().unwrap();
+    if page.base == 0 { return (0, 0); }
+    (page.base, page.base + page.next * 32)
+}
+/// True when `addr` is an auto-stub thunk.
+pub fn is_autostub(addr: usize) -> bool {
+    let (s, e) = thunk_range();
+    s != 0 && addr >= s && addr < e
+}
+
 pub fn total_hits() -> u64 {
     state().lock().map(|g| g.hits).unwrap_or(0)
 }
