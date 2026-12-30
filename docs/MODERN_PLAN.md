@@ -24,6 +24,13 @@
 > minimal WinRT activation (Uri/PropertyValue/ValueSet/WwwFormUrlDecoder) +
 > MSIX package identity APIs; real-app gate (jq/sqlite3/busybox/ripgrep/curl/
 > plink); easyos loader backend (no_std EasyHost + simulated-microkernel gate).
+>
+> **P4 completion pass (2026-12-30, `Develop.md` §6.9, `d2c168c..8160be2`)**:
+> HTTPS through the named proxy (CONNECT tunnel + TLS over it); drag borders /
+> caption drag-move / WM_NCHITTEST defaults / modal input queue; real RPC/NDR
+> server dispatch (NdrServerCall2/NdrStubCall2 + RpcServerRegisterIf/Listen)
+> and client NdrClientCall2 over a named-pipe transport with an -Oicf format
+> interpreter (scalars, simple refs, strings, fixed arrays, structs).
 
 This plan lists every capability needed to run *modern* Windows 64-bit desktop
 and CLI applications on windulator (base-linux first; easyos deferred), beyond
