@@ -1180,7 +1180,8 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
             }
         }
     }
-    eprintln!("[windulator] unhandled hardware exception {code:#x} at rip={:#x}", ctx.rip);
+    let modinfo = crate::dllmgr::find_module_by_addr(ctx.rip).map(|m| format!("{} + {:#x}", m.path, ctx.rip.wrapping_sub(m.base))).unwrap_or_else(|| "?".into());
+    eprintln!("[windulator] unhandled hardware exception {code:#x} at rip={:#x} ({})", ctx.rip, modinfo);
     if std::env::var_os("WINDULATOR_DUMP_CONTEXT").is_some() {
         // Try to symbolize the faulting RIP against the loaded PE modules by
         // reading the mapped image at ctx.rip (the module base is the PE
