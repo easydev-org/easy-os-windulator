@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use core::ffi::c_void;
+mod threadpool;
 
 use windulator_peapi::*;
 
@@ -55,6 +56,13 @@ unsafe fn overlapped_complete(ov: *mut c_void, bytes: u32, ok: bool) {
     let ev = *(p.add(24) as *const u64) as HANDLE;
     if !ev.is_null() { k32_set_event(ev); }
 }
+/// Complete an overlapped operation on file handle `h`: sets the OVERLAPPED
+/// status/bytes + event and, when the handle is associated with an I/O
+/// completion port, queues a completion packet (key, ov, bytes, status).
+unsafe fn overlapped_complete_h(h: u64, ov: *mut c_void, bytes: u32, ok: bool) {
+    overlapped_complete(ov, bytes, ok);
+    crate::iocp_post_for(h, ov as u64, bytes, if ok { 0 } else { 0xC000_0001 });
+}
 extern "win64" fn k32_write_file(
     h_file: HANDLE,
     lp_buffer: LPCVOID,
@@ -75,7 +83,7 @@ extern "win64" fn k32_write_file(
             let off = unsafe { overlapped_offset(lp_overlapped) };
             let r = unsafe { pwrite(fd, data.as_ptr(), data.len(), off) };
             let ok = r >= 0;
-            unsafe { overlapped_complete(lp_overlapped, if ok { r as u32 } else { 0 }, ok); }
+            unsafe { overlapped_complete_h(h_file as u64, lp_overlapped, if ok { r as u32 } else { 0 }, ok); }
             if !lp_number_of_bytes_written.is_null() { unsafe { *lp_number_of_bytes_written = if ok { r as u32 } else { 0 }; } }
             return if ok { TRUE } else { set_last_error(5); FALSE };
         }
@@ -917,7 +925,7 @@ extern "win64" fn k32_get_environment_variable_a(name: LPCSTR, buf: LPSTR, size:
 }
 extern "win64" fn k32_get_current_process() -> HANDLE { 0xffffffffffffffffu64 as HANDLE }
 extern "win64" fn k32_get_current_thread() -> HANDLE { 0xfffffffffffffffeu64 as HANDLE }
-extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
+pub(crate) extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     let v = h as u64;
     // Process/thread handles live in the process table.
     if let Some(pid) = proc_handle_pid(v) {
@@ -1406,7 +1414,7 @@ fn wait_notified(timeout: windulator_sys::time::Duration, poll: bool) {
 }
 
 // synchronization objects (events/mutexes/semaphores are ids)
-fn new_sync(kind: u32) -> HANDLE {
+pub(crate) fn new_sync(kind: u32) -> HANDLE {
     let id = SYNC_NEXT_M.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     sync_types().lock().unwrap().insert(id, kind);
     register_handle(id, HandleKind::Sync, false);
@@ -1519,7 +1527,7 @@ extern "win64" fn k32_set_waitable_timer(h: HANDLE, _due: *const i64, _period: i
     k32_set_event(h)
 }
 extern "win64" fn k32_cancel_waitable_timer(h: HANDLE) -> BOOL { k32_reset_event(h) }
-extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
+pub(crate) extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
     sync_events().lock().unwrap().insert(h as u64, true);
     notify_waiters();
     TRUE
@@ -1572,7 +1580,7 @@ extern "win64" fn k32_release_mutex(h: HANDLE) -> BOOL {
     TRUE
 }
 #[inline(never)]
-extern "win64" fn k32_wait_for_single_object_impl(h: HANDLE, ms: DWORD) -> DWORD {
+pub(crate) extern "win64" fn k32_wait_for_single_object_impl(h: HANDLE, ms: DWORD) -> DWORD {
     k32_wait_for_multiple_objects_impl(1, &h as *const HANDLE, TRUE, ms)
 }
 #[inline(never)]
@@ -1877,7 +1885,7 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
         let off = unsafe { overlapped_offset(ov) };
         let r = unsafe { pread(fd, buf as *mut u8, n as usize, off) };
         let ok = r >= 0;
-        unsafe { overlapped_complete(ov, if ok { r as u32 } else { 0 }, ok); }
+        unsafe { overlapped_complete_h(h as u64, ov, if ok { r as u32 } else { 0 }, ok); }
         if !read.is_null() { unsafe { *read = if ok { r as u32 } else { 0 }; } }
         if !ok { set_last_error(2); return FALSE; }
         return TRUE;
@@ -2374,29 +2382,31 @@ extern "win64" fn k32_app_policy_get_process_termination_method(_token: HANDLE, 
 extern "win64" fn k32_set_default_dll_directories(_flags: u32) -> BOOL { TRUE }
 extern "win64" fn k32_add_dll_directory(_path: LPCWSTR) -> HANDLE { 0x1234_0001 as HANDLE }
 extern "win64" fn k32_remove_dll_directory(_h: HANDLE) -> BOOL { TRUE }
-extern "win64" fn k32_close_threadpool_work(_p: *mut c_void) {}
-extern "win64" fn k32_close_threadpool_timer(_p: *mut c_void) {}
-extern "win64" fn k32_close_threadpool_wait(_p: *mut c_void) {}
-extern "win64" fn k32_submit_threadpool_work(_p: *mut c_void) {}
-extern "win64" fn k32_wait_for_threadpool_work(_p: *mut c_void, _cancel: BOOL) {}
-extern "win64" fn k32_wait_for_threadpool_timer_callbacks(_t: *mut c_void, _cancel: BOOL) {}
-extern "win64" fn k32_set_threadpool_wait(_w: *mut c_void, _h: HANDLE, _t: *const i64) {}
-extern "win64" fn k32_set_threadpool_timer(_t: *mut c_void, _due: *const i64, _period: u32, _cb: usize) {}
-extern "win64" fn k32_create_threadpool_work(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void {
-    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
-    let _ = (cb, ctx);
-    unsafe { __windulator_new_sync(5) }
-}
-extern "win64" fn k32_create_threadpool_timer(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void {
-    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
-    let _ = (cb, ctx);
-    unsafe { __windulator_new_sync(5) }
-}
-extern "win64" fn k32_create_threadpool_wait(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void {
-    extern "C" { fn __windulator_new_sync(kind: u32) -> *mut c_void; }
-    let _ = (cb, ctx);
-    unsafe { __windulator_new_sync(5) }
-}
+extern "win64" fn k32_close_threadpool_work(p: *mut c_void) { threadpool::close_work(p) }
+extern "win64" fn k32_close_threadpool_timer(p: *mut c_void) { threadpool::close_timer(p) }
+extern "win64" fn k32_close_threadpool_wait(p: *mut c_void) { threadpool::close_wait(p) }
+extern "win64" fn k32_submit_threadpool_work(p: *mut c_void) { threadpool::submit_work(p) }
+extern "win64" fn k32_wait_for_threadpool_work(p: *mut c_void, cancel: BOOL) { threadpool::wait_work(p, cancel) }
+extern "win64" fn k32_wait_for_threadpool_timer_callbacks(p: *mut c_void, cancel: BOOL) { threadpool::wait_timer(p, cancel) }
+extern "win64" fn k32_set_threadpool_wait(p: *mut c_void, h: HANDLE, t: *const i64) { threadpool::set_wait(p, h, t) }
+extern "win64" fn k32_set_threadpool_timer_cb(t: *mut c_void, due: *const i64, period: u32, cb: usize) { threadpool::set_timer(t, due, period, cb) }
+extern "win64" fn k32_create_threadpool_work(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void { threadpool::create_work(cb, ctx) }
+extern "win64" fn k32_create_threadpool_timer(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void { threadpool::create_timer(cb, ctx) }
+extern "win64" fn k32_create_threadpool_wait(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> *mut c_void { threadpool::create_wait(cb, ctx) }
+extern "win64" fn k32_try_submit_callback(cb: usize, ctx: *mut c_void, _env: *mut c_void) -> i32 { threadpool::submit_callback(cb, ctx) }
+extern "win64" fn k32_queue_user_work_item(cb: usize, ctx: *mut c_void, _flags: u32) -> i32 { threadpool::queue_work_item(cb, ctx) }
+extern "win64" fn k32_register_wait(out: *mut *mut c_void, h: HANDLE, cb: usize, ctx: *mut c_void, timeout: u32, flags: u32) -> i32 { threadpool::register_wait(out, h, cb, ctx, timeout, flags) }
+extern "win64" fn k32_unregister_wait(h: *mut c_void) { threadpool::unregister_wait(h, 1) }
+extern "win64" fn k32_unregister_wait_ex(h: *mut c_void, ev: HANDLE) -> i32 { threadpool::unregister_wait(h, if ev.is_null() { 0 } else { 1 }); 1 }
+extern "win64" fn k32_create_timer_queue() -> HANDLE { threadpool::create_timer_queue() }
+extern "win64" fn k32_create_timer_queue_timer(out: *mut *mut c_void, q: HANDLE, cb: usize, ctx: *mut c_void, due: u32, period: u32, flags: u32) -> i32 { threadpool::create_timer_queue_timer(out, q, cb, ctx, due, period, flags) }
+extern "win64" fn k32_delete_timer_queue_timer(h: *mut c_void, ev: HANDLE, wait: i32) -> i32 { threadpool::delete_timer_queue_timer(h, ev, wait) }
+
+extern "win64" fn k32_create_threadpool_placeholder(_r: *mut c_void) -> *mut c_void { 0x7200 as *mut c_void }
+extern "win64" fn k32_create_tp_cleanup_group() -> *mut c_void { 0x7201 as *mut c_void }
+extern "win64" fn k32_close_threadpool_placeholder(_p: *mut c_void) {}
+extern "win64" fn k32_close_tp_group_members(_g: *mut c_void, _c: i32, _t: *const i64) {}
+extern "win64" fn k32_delete_timer_queue_ex(_q: *mut c_void, _ev: *mut c_void) -> i32 { 1 }
 extern "win64" fn k32_copy_file_w(a: LPCWSTR, b: LPCWSTR, fail: BOOL) -> BOOL {
     let sa = unsafe { wstr_to_string(a) }; let sb = unsafe { wstr_to_string(b) };
     match windulator_sys::fs::copy(kpath(&sa), kpath(&sb)) { Ok(_) => TRUE, Err(_) => { if fail == 0 { set_last_error(2); } FALSE } }
@@ -3827,10 +3837,25 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("WaitForThreadpoolWorkCallbacks", k32_wait_for_threadpool_work as usize),
         ("WaitForThreadpoolTimerCallbacks", k32_wait_for_threadpool_timer_callbacks as usize),
         ("SetThreadpoolWait", k32_set_threadpool_wait as usize),
-        ("SetThreadpoolTimer", k32_set_threadpool_timer as usize),
+        ("SetThreadpoolTimer", k32_set_threadpool_timer_cb as usize),
         ("CreateThreadpoolWork", k32_create_threadpool_work as usize),
         ("CreateThreadpoolTimer", k32_create_threadpool_timer as usize),
         ("CreateThreadpoolWait", k32_create_threadpool_wait as usize),
+        ("TrySubmitThreadpoolCallback", k32_try_submit_callback as usize),
+        ("QueueUserWorkItem", k32_queue_user_work_item as usize),
+        ("RegisterWaitForSingleObject", k32_register_wait as usize),
+        ("UnregisterWait", k32_unregister_wait as usize),
+        ("UnregisterWaitEx", k32_unregister_wait_ex as usize),
+        ("CreateTimerQueue", k32_create_timer_queue as usize),
+        ("CreateTimerQueueTimer", k32_create_timer_queue_timer as usize),
+        ("DeleteTimerQueueTimer", k32_delete_timer_queue_timer as usize),
+        ("DeleteTimerQueueEx", k32_delete_timer_queue_ex as usize),
+        ("CreateThreadpool", k32_create_threadpool_placeholder as usize),
+        ("CloseThreadpool", k32_close_threadpool_placeholder as usize),
+        ("CreateThreadpoolCleanupGroup", k32_create_tp_cleanup_group as usize),
+        ("CloseThreadpoolCleanupGroup", k32_close_threadpool_placeholder as usize),
+        ("CloseThreadpoolCleanupGroupMembers", k32_close_tp_group_members as usize),
+
         ("CopyFileW", k32_copy_file_w as usize),
         ("CreateSymbolicLinkW", k32_create_symbolic_link_w as usize),
         ("MoveFileExW", k32_move_file_ex_w as usize),
@@ -4032,17 +4057,35 @@ fn iocp() -> &'static (std::sync::Mutex<IocpState>, std::sync::Condvar) {
     IOCP.get_or_init(|| (std::sync::Mutex::new(IocpState { queue: std::collections::VecDeque::new(), port: 0 }), std::sync::Condvar::new()))
 }
 static IOCP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5000);
+static IOCP_ASSOC: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (u64, u64)>>> = std::sync::OnceLock::new();
+fn iocp_assoc() -> &'static std::sync::Mutex<HashMap<u64, (u64, u64)>> { IOCP_ASSOC.get_or_init(|| std::sync::Mutex::new(HashMap::new())) }
+/// Push a completion packet for `h` if it is associated with a port.
+pub(crate) fn iocp_post_for(h: u64, ov: u64, bytes: u32, status: u64) {
+    if let Some(&(port, key)) = iocp_assoc().lock().unwrap().get(&h) {
+        let (m, cv) = iocp();
+        let mut st = m.lock().unwrap();
+        if st.port == 0 || st.port == port {
+            st.queue.push_back(IocpPacket { key, ov, status, bytes });
+            cv.notify_all();
+        }
+    }
+}
 extern "win64" fn k32_create_io_completion_port(file: HANDLE, existing: *mut c_void, key: usize, _threads: u32) -> HANDLE {
     let (m, _) = iocp();
     let mut st = m.lock().unwrap();
     if !existing.is_null() {
-        // Associate a handle with the existing port.
-        register_handle(file as u64, HandleKind::File, false);
+        // Associate the file handle with the existing port + completion key.
+        iocp_assoc().lock().unwrap().insert(file as u64, (existing as u64, key as u64));
         return existing as HANDLE;
     }
     let id = IOCP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if st.port == 0 { st.port = id; }
-    let _ = key;
+    st.port = id;
+    if !file.is_null() && (file as u64) != 0xffff_ffff_ffff_ffff {
+        // CreateIoCompletionPort(newfile, NULL, key, n) creates the port and
+        // associates the file with it.
+        iocp_assoc().lock().unwrap().insert(file as u64, (id, key as u64));
+    }
     register_handle(id, HandleKind::Sync, false);
     id as HANDLE
 }
