@@ -50,5 +50,14 @@ echo "$rout" | grep -qx 'server protseq=0 register=0' || { echo "RPC server regi
 echo "$rout" | grep -qx 'client compose=0 binding=0 handle=1' || { echo "RPC binding failed"; ok=0; }
 echo "$rout" | grep -qx 'add=42 mul=42 swap=20/10 strlen=5 sum3=123 sumarray=50' || { echo "RPC/NDR calls failed"; ok=0; }
 echo "$rout" | grep -qx 'listen_stopped=0' || { echo "RPC server stop failed"; ok=0; }
+# P5.4b COM LocalServer32: CoCreateInstance starts the out-of-proc server
+# (registered under HKCR\CLSID\{...}\LocalServer32) and talks to it over
+# \.\pipe\comls_<clsid>; the proxy returns the server's value (0x1234).
+"$CC" -O1 "$HERE/ls_server.c" -o "$OUT/ls_server.exe" -lole32 -luser32 2>/dev/null
+"$CC" -O1 "$HERE/ls_probe.c" -o "$OUT/ls_probe.exe" -lole32 -ladvapi32 2>/dev/null
+REGF2="$WROOT/reg_ls.txt"
+lout="$(WINDULATOR_REGISTRY="$REGF2" WINDULATOR_ROOT="$WROOT" timeout 25 "$RT" "$OUT/ls_probe.exe" "$OUT/ls_server.exe" 2>/dev/null | tr -d '\r')"
+echo "$lout"
+echo "$lout" | grep -qx 'localserver hr=00000000 value=4660' || { echo "COM LocalServer32 activation failed"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_IPC_PASS"; else echo "P4_MODERN_IPC_FAIL"; exit 1; fi

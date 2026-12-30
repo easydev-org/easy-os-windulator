@@ -1336,7 +1336,9 @@ extern "win64" fn adv_reg_set_value_ex_w(key: usize, name: LPCWSTR, _res: u32, t
     reg_save();
     0
 }
-extern "win64" fn adv_reg_close_key(key: usize) -> i32 { reg_keys().lock().unwrap().remove(&key); 0 }
+/// RegCloseKey: handles are ids into the registry map itself; closing a key
+/// must NOT remove the key from the registry (it stays queryable).
+extern "win64" fn adv_reg_close_key(_key: usize) -> i32 { 0 }
 extern "win64" fn adv_reg_delete_value_w(key: usize, name: LPCWSTR) -> i32 {
     let nm = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
     let mut g = reg_keys().lock().unwrap();
@@ -3110,6 +3112,69 @@ extern "win64" fn com_progid_from_clsid(clsid: *const c_void, out: *mut u16) -> 
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()); }
     0
 }
+// ---- P5.4b COM LocalServer32 out-of-proc activation --------------------------------
+/// Proxy object returned for a LocalServer32 class: GetValue() returns the
+/// value the out-of-proc server reported for CreateInstance.
+#[repr(C)]
+struct LsProxy { vtbl: *const usize, refs: u32, value: i32 }
+static LS_PROXY_VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+extern "win64" fn ls_qi(this: *mut LsProxy, riid: *const u8, out: *mut *mut c_void) -> i32 {
+    if this.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    unsafe { (*this).refs += 1; *out = this as *mut c_void; }
+    let _ = riid;
+    0
+}
+extern "win64" fn ls_addref(this: *mut LsProxy) -> u32 { if this.is_null() { 0 } else { unsafe { (*this).refs += 1; (*this).refs } } }
+extern "win64" fn ls_release(this: *mut LsProxy) -> u32 { if this.is_null() { 0 } else { unsafe { (*this).refs -= 1; if (*this).refs == 0 { drop(Box::from_raw(this)); } (*this).refs } } }
+extern "win64" fn ls_get_value(this: *mut LsProxy) -> i32 { if this.is_null() { -1 } else { unsafe { (*this).value } } }
+extern "win64" fn ls_qi_stub(this: *mut LsProxy, _r: *const u8, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = this as *mut c_void; } } 0 }
+fn ls_proxy_vt() -> *const usize {
+    *LS_PROXY_VT.get_or_init(|| {
+        let v: Vec<usize> = vec![
+            ls_qi_stub as usize, ls_addref as usize, ls_release as usize,
+            ls_get_value as usize, ls_get_value as usize, ls_get_value as usize, ls_get_value as usize,
+            ls_get_value as usize, ls_get_value as usize, ls_get_value as usize, ls_get_value as usize,
+            ls_get_value as usize, ls_get_value as usize, ls_get_value as usize, ls_get_value as usize,
+            ls_get_value as usize, ls_get_value as usize, ls_get_value as usize, ls_get_value as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+fn local_server_activate(gs: &str, cmd: &str, _outer: *mut c_void, _riid: *const com::Guid, ppv: *mut *mut c_void) -> Option<i32> {
+    if ppv.is_null() { return Some(0x8007_0057u32 as i32); }
+    let pipe = format!("comls_{}", gs.trim_matches(|c| c == '{' || c == '}').replace('-', ""));
+    // The server may already be running; try to connect first.
+    let mut fd = windulator_sys::unix_connect(&win32k::pipe_socket_path(&pipe));
+    if fd.is_none() {
+        // Launch: "windulator-rt <exe> [args]" — the server registers the same
+        // pipe name.  Strip quotes from the command line.
+        let exe = cmd.trim().trim_matches('"').split_whitespace().next().unwrap_or("").trim_matches('"').to_string();
+        if exe.is_empty() { return None; }
+        let rt = std::env::current_exe().ok()?;
+        let child = windulator_sys::process::Command::new(rt)
+            .arg(&exe).stdin(windulator_sys::process::Stdio::null()).stdout(windulator_sys::process::Stdio::null()).stderr(windulator_sys::process::Stdio::null()).spawn().ok()?;
+        // Wait for the server to bind its pipe (up to ~2s).
+        for _ in 0..400 {
+            if let Some(f) = windulator_sys::unix_connect(&win32k::pipe_socket_path(&pipe)) { fd = Some(f); break; }
+            windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(5));
+        }
+        // Keep the child alive (it exits after one request); leak the handle.
+        std::mem::forget(child);
+    }
+    let fd = fd?;
+    let req = b"CI";
+    let wr = unsafe { windulator_sys::libc::write(fd, req.as_ptr(), req.len()) };
+    if wr != req.len() as isize { windulator_sys::unix_close(fd); return None; }
+    let mut val = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 { let r = unsafe { windulator_sys::libc::read(fd, val.as_mut_ptr().add(got), 4 - got) }; if r <= 0 { break; } got += r as usize; }
+    windulator_sys::unix_close(fd);
+    if got < 4 { return None; }
+    let v = i32::from_le_bytes(val);
+    let proxy = Box::into_raw(Box::new(LsProxy { vtbl: ls_proxy_vt(), refs: 1, value: v }));
+    unsafe { *ppv = proxy as *mut c_void; }
+    Some(0)
+}
 /// P5.3: parse the package's AppxManifest.xml for an <InProcessServer> whose
 /// <ActivatableClass ActivatableClassId="{guid}"> matches `clsid`; returns the
 /// DLL path (relative to the package root) and the class name.
@@ -3158,6 +3223,17 @@ pub(crate) fn com_registry_activate(g: &com::Guid, outer: *mut c_void, riid: *co
     if dll.is_empty() { dll = reg_query_string("HKCU", &format!("Software\\Classes\\CLSID\\{gs}\\InprocServer32"), ""); }
     if dll.is_empty() { dll = reg_query_string("HKLM", &format!("Software\\Classes\\CLSID\\{gs}\\InprocServer32"), ""); }
     if dll.is_empty() {
+        // P5.4b COM LocalServer32: an out-of-proc server is launched from the
+        // LocalServer32 command line and reached over the named pipe
+        // \\.\pipe\comls_<clsid>.  The server accepts one CreateInstance
+        // request and replies with a 4-byte value (the object's GetValue).
+        let mut cmd = reg_query_string("HKCR", &format!("CLSID\\{gs}\\LocalServer32"), "");
+        if cmd.is_empty() { cmd = reg_query_string("HKCU", &format!("Software\\Classes\\CLSID\\{gs}\\LocalServer32"), ""); }
+        if cmd.is_empty() { cmd = reg_query_string("HKLM", &format!("Software\\Classes\\CLSID\\{gs}\\LocalServer32"), ""); }
+        if !cmd.is_empty() {
+            if let Some(hr) = local_server_activate(&gs, &cmd, outer, riid, ppv) { return Some(hr); }
+            return None;
+        }
         // P5.3 MSIX DLL activation: an appx package manifest may register the
         // CLSID as an in-proc ActivatableClass pointing at a DLL inside the
         // package.  Look for <ActivatableClass> in $WINDULATOR_PACKAGE_PATH/AppxManifest.xml

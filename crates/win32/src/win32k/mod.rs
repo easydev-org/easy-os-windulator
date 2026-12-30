@@ -3389,6 +3389,7 @@ pub fn ipc_exports() -> Vec<(&'static str, usize)> { ipc::ipc_exports() }
 pub fn rpc_exports() -> Vec<(&'static str, usize)> { let mut v = ipc::rpc_exports(); v.extend(ndr::ndr_exports()); v }
 /// Connect to a named pipe (bare name after \\.\pipe\); returns a host fd.
 pub fn pipe_connect(bare: &str) -> Option<i32> { ipc::pipe_connect(bare) }
+pub fn pipe_socket_path(bare: &str) -> String { ipc::pipe_socket_path(bare) }
 pub fn dxgi_exports() -> Vec<(&'static str, usize)> { d3d::dxgi_table() }
 pub fn input_exports() -> Vec<(&'static str, usize)> { input::input_exports() }
 pub(crate) use input::imm_get_composition_string_w as input_imm_get_composition_string_w;
