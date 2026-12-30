@@ -1985,6 +1985,7 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("GetModuleHandleExW", k32_get_module_handle_ex_w as usize),
         ("GetModuleHandleExA", k32_get_module_handle_ex_w as usize),
         ("GetFinalPathNameByHandleW", k32_get_final_path_name_by_handle_w as usize),
+        ("GetFinalPathNameByHandleA", k32_get_final_path_name_by_handle_a as usize),
         ("WriteFileEx", k32_write_file_ex as usize),
         ("ReadFileEx", k32_read_file_ex as usize),
         ("SetFileInformationByHandle", k32_set_file_information_by_handle as usize),
@@ -3345,6 +3346,17 @@ extern "win64" fn k32_get_final_path_name_by_handle_w(h: HANDLE, buf: LPWSTR, si
     let n = unsafe { __windulator_file_final_path_w(h, buf, size) };
     if n == 0 { crate::set_last_error_win(6); }
     n
+}
+extern "win64" fn k32_get_final_path_name_by_handle_a(h: HANDLE, buf: LPSTR, size: DWORD, flags: DWORD) -> DWORD {
+    if buf.is_null() || size == 0 { crate::set_last_error_win(87); return 0; }
+    let mut w = vec![0u16; (size as usize).min(32768)];
+    let n = k32_get_final_path_name_by_handle_w(h, w.as_mut_ptr(), w.len() as DWORD, flags);
+    if n == 0 { return 0; }
+    let s: String = String::from_utf16_lossy(&w[..(n as usize).min(w.len())].iter().take_while(|&&c| c != 0).copied().collect::<Vec<u16>>());
+    let b = s.as_bytes();
+    let cp = (size as usize - 1).min(b.len());
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf as *mut u8, cp); *(buf as *mut u8).add(cp) = 0; }
+    cp as DWORD
 }
 extern "win64" fn k32_write_file_ex(h: HANDLE, buf: *const c_void, n: DWORD, _ov: *mut c_void, _cb: usize) -> BOOL {
     // Use WriteFile from kernel32 via the resolved export table (avoid crate cycle).
