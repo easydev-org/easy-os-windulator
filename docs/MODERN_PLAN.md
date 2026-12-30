@@ -424,6 +424,14 @@ degrade cleanly; packaging/updaters behave.
    metadata (fix mismatches before commit).
 5. Docs: update `Develop.md` §6 and `docs/PLAN.md` with the stream evidence.
 
+**P6 plan (2026-12-30)**: the next phase — modern application *development*
+(WinUI 3, Flutter, Electron, Unity, WPF) inside windulator and cross-platform
+behaviour parity — is planned in `docs/P6_PLAN.md` (P6.0 strictness +
+differential oracle, P6.1 toolchain bootstrap, P6.2 real GPU stack, P6.3
+text/composition, P6.4 WinRT/WinUI/MSIX, P6.5 .NET desktop incl. WPF, P6.6
+application matrix).  WPF is explicitly *not* legacy and is a required P6.5
+acceptance target.
+
 **Explicit non-goals** (do not spend time here): 32-bit/WOW64, ARM64, Win9x,
 .NET Framework CLR, MSI as a first-class installer, GPU Direct3D/DXGI,
 full UWP/WinRT app container, kernel drivers, multi-user sessions.

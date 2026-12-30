@@ -1,0 +1,110 @@
+# P6 — Modern application development & parity plan (2026-12-30)
+
+> **Goal (user)**: on windulator one can *develop and compile* modern Windows
+> applications (WinUI 3, Flutter, Electron, Unity, WPF, …) and the binaries
+> built on windulator run on native Windows with identical behaviour, while
+> non-legacy native Windows applications built on real Windows run on
+> windulator.
+>
+> **Non-goal for P6**: 32-bit/WOW64, ARM64, kernel drivers, MSI engine.
+>
+> This document is the plan; `Develop.md §6.11` records the evidence of what
+> is actually done (each item has a commit + gate output).
+
+## Why P6 (gap vs. the goal)
+
+| Goal | Today | Gap |
+|---|---|---|
+| Develop/compile inside windulator | only host-side `clang-cl + lld-link + xwin` headers (`tests/cpp_msvc`); windulator-rt runs the product | `dotnet.exe`/MSBuild, `cl.exe`/`link.exe`/`rc.exe`/`midl.exe`/`lib.exe`, CMake/Ninja not yet run inside windulator-rt |
+| windulator-built binaries behave identically on native Windows | standard PE64; `tests/oracle` = 5 probes + live Win11 VM (`tests/oracle/run_real.sh`) | parity coverage is 95 lines; no systematic gate for "windulator accepts what real Windows rejects" (fake DXBC, WinRT HRESULT, registry `RegCloseKey`, …); no app-level "same exe diff on Win11 vs windulator" gate |
+| Native non-legacy apps run on windulator | window manager/controls, software D3D11 (no real DXBC), placeholder D2D1/DWrite, WIC, WinHTTP, CoreCLR console hello, COM/RPC/NDR subset | real D3D11/D3D12/DXGI swapchain, real HLSL→DXBC (`d3dcompiler_47`), HarfBuzz/FreeType text shaping, DirectComposition/DWM, XAML/WinUI 3, MSIX/AppContainer/restricted tokens, ALPC, WinForms/WPF, WebView2/Chromium |
+
+**Principle (P6.0)**: *windulator must reject everything real Windows
+rejects.* Accepting something Windows refuses is a bug; parity is measured
+against the live Windows 11 guest (`ghcr.io/easydev-org/easyvm-windows:windows-11`
+booted under QEMU/KVM, `$HOME/winvm/startvm.sh`).
+
+**Asset note**: windulator executes x64 user code natively on Linux x64 (Wine-like
+syscall emulation), so CoreCLR / Unity JIT-generated code runs natively — that
+is not the blocker. Host has `libvulkan.so.1`, Mesa lavapipe (`lvp_icd.json`),
+`libGL`/`libEGL_nvidia`; apt is broken in this pod (`redis` statoverride), so
+DXVK/vkd3d-compiler must be built with mingw from source or taken as
+pre-built PE DLLs.
+
+## Workstreams
+
+| ID | Name | Deliverable | Gate |
+|---|---|---|---|
+| **P6.0** | Strictness + differential oracle | `tests/oracle/run_real.sh` extended from 5 golden probes to all P3–P5 probes on the live Win11 guest; `tests/oracle/diff_real.sh` runs the *same* exe on real Win11 and on windulator and diffs normalized output (exit non-zero on drift); strictness rule documented | `REAL_WINDOWS_ORACLE_PASS` (all probes), `ORACLE_DIFF_REAL_PASS`; VM not running → clean `SKIP` |
+| **P6.1** | Toolchain bootstrap | Real Windows toolchain binaries run *inside* windulator-rt: `dotnet.exe` (hostfxr/hostpolicy/CoreCLR) → `dotnet build` of a console project; CMake/Ninja; `cl.exe`/`link.exe`/`lib.exe`/`rc.exe`/`midl.exe`; gate compiles a Win32 C++ program inside windulator and runs the product on both real Win11 and windulator | `tests/toolchain/run.sh` → `P6_TOOLCHAIN_PASS` (parts that cannot run yet are reported as explicit `GAP` lines, never silent) |
+| P6.2 | Real GPU stack (highest priority) | `vulkan-1.dll` PE forwarding to host `libvulkan.so.1` via generic `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr` trampolines; `VK_KHR_win32_surface` mapped to windulator window backing store; DXVK `d3d11.dll`/`dxgi.dll`/`d3d10*` and vkd3d-proton `d3d12.dll` as system DLLs; real `d3dcompiler_47.dll` (HLSL→DXBC); swapchain `Present` into the windulator compositor | real-DXBC D3D11 render test pixel-identical on Win11 and windulator; a D3D11 sample app runs on both |
+| P6.3 | Text / 2D / composition | DWrite on HarfBuzz+FreeType (shaping, fallback); D2D1 on D3D11; DirectComposition + DWM composition (transparency, layered windows, animations); input/DPI/clipboard loop | DWrite shaping probe + layered-window/composition app on both |
+| P6.4 | WinRT / WinUI 3 + MSIX / AppContainer | Windows App SDK runtime classes (XAML, Composition, Controls, Storage, Async), minimal XAML parser/layout for `Windows.UI.Xaml`; MSIX install/activation/package identity; AppContainer restricted token, ALPC sandbox | WinUI 3 template app builds and runs on both |
+| P6.5 | .NET desktop + WebView2 | `dotnet build`/MSBuild in windulator; WinForms (GDI+ present); **WPF** (`PresentationCore`/`PresentationFramework`/`WindowsBase`, MILCore on D3D9Ex + DXGI, `wpfgfx_cor3`/`PresentationNative_cor3`, DirectWrite, WIC, UIAutomation, Media Foundation); WebView2/Chromium path last | WPF hello (`RenderMode.SoftwareOnly` first, then GPU path) + WinForms hello on both; `dotnet build` inside windulator produces the exe |
+| P6.6 | Application matrix | One minimal real project per stack: WinUI 3 template, Flutter Windows hello, Electron hello, Unity empty scene, WPF hello, WinForms hello; one script: build inside windulator → run product on real Win11 and windulator → diff output/screenshot | `tests/apps_matrix/run.sh` → `P6_APP_MATRIX_PASS` |
+
+## WPF decision (2026-12-30)
+
+WPF is **not legacy**: it ships and is serviced in .NET 8/9/10
+(`Microsoft.WindowsDesktop.App`), Visual Studio keeps the WPF template, and
+XAML/binding/styles/DPI-awareness are actively maintained. It is not the
+newest direction (WinUI 3 / Windows App SDK is), so WPF is a **required
+acceptance target for the ".NET desktop" line (P6.5)**, not the first thing
+to build: it depends on P6.2 (D3D9Ex + DXGI) and P6.3 (DirectWrite, WIC,
+composition, UIA/Media), which are shared with WinUI/Flutter/Electron/Unity.
+Cheap early probe: a self-contained WPF hello can be published on the Linux
+host with the .NET 8 SDK (`dotnet publish -r win-x64 --self-contained
+-p:EnableWindowsTargeting=true`) to enumerate missing DLLs/exports before
+P6.2 lands.
+
+## P6.0 details (strictness + differential oracle)
+
+- `tests/oracle/run_real.sh`: keeps the 5 golden probes (`probe`, `probe2`,
+  `probe3`, `probe_gui`, `probe4`) and additionally uploads/runs the P3–P5
+  probes on the live Win11 guest, comparing with the committed golden where
+  one exists (`tests/oracle/golden/p5_*.txt`) or asserting a deterministic
+  contract line set.
+- `tests/oracle/diff_real.sh`: for each probe/real app, runs the *same* exe on
+  real Win11 (agent channel) and on `windulator-rt`, normalizes volatile fields
+  (timings, PIDs, memory, temp paths, random bytes, line order where the
+  platform does not guarantee it) and diffs. Any drift fails the gate. Known
+  environment-only differences (e.g. `sys3_probe` runs as SYSTEM in the agent
+  session) are listed in `docs/REAL_WINDOWS_DIFFS.md` and skipped with an
+  explicit note rather than silently ignored.
+- Strictness rule: a probe that windulator accepts while real Windows rejects
+  is a P6.0 bug; the diff gate catches it.
+
+## P6.1 details (toolchain bootstrap)
+
+Order (cheapest / most informative first):
+
+1. **.NET SDK (win-x64) inside windulator-rt**: download the real Windows SDK
+   zip to `$HOME/tmp/dotnet-win`, run `dotnet.exe --info`, then
+   `dotnet build` of a minimal `net8.0` console project; the produced exe must
+   also run on real Win11 and on windulator with identical output.
+2. **CMake + Ninja (win-x64)**: `cmake --version` / `ninja --version` inside
+   windulator-rt, then configure+build a tiny CMake C project using the
+   `clang-cl`/`lld-link` (or MSVC) toolchain.
+3. **MSVC Build Tools** (`cl.exe`/`link.exe`/`lib.exe`/`rc.exe`/`midl.exe`):
+   the real Windows SDK/Build Tools binaries are large; start with the
+   smallest set needed for `cl.exe /c hello.c` + `link.exe` and `rc.exe`, then
+   add `midl.exe` for IDL → C stubs. The gate compiles a Win32 C++ program
+   inside windulator, then runs the product on real Win11 and windulator.
+4. `tests/toolchain/run.sh` prints one line per tool (`dotnet`, `cmake`,
+   `ninja`, `cl`, `link`, `rc`, `midl`) with `OK` / `GAP` and a final
+   `P6_TOOLCHAIN_PASS` only when every part either passes or has an explicit
+   documented `GAP` (so progress is visible, never hidden).
+
+## Gate summary (what "P6.0 + P6.1 done" means)
+
+- `tests/oracle/run_real.sh` → `REAL_WINDOWS_ORACLE_PASS` on the live VM
+  (5 golden + P3–P5 probes).
+- `tests/oracle/diff_real.sh` → `ORACLE_DIFF_REAL_PASS` (same exe, real Win11
+  vs windulator, normalized diff clean).
+- `tests/toolchain/run.sh` → `P6_TOOLCHAIN_PASS` with `dotnet build` executed
+  inside windulator-rt (and CMake/Ninja/cl/link/rc/midl attempted with
+  explicit OK/GAP lines).
+- `tests/run_all.sh` includes the new gates (VM-dependent ones skip cleanly
+  when the VM/agent is not running).
+- `Develop.md §6.11` records the evidence; `docs/REAL_WINDOWS_DIFFS.md`
+  updated with everything the diff gate found.

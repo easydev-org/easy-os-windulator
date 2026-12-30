@@ -233,6 +233,18 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 - **P5.9 D3D11 探针与管线对齐**：`d3d11_probe2` 改为嵌入 4 个真实 DXBC 着色器（在 Windows 11 客户机上用 `d3dcompiler_47` 编译 vs_tex/ps_tex/vs_col/ps_col），深度纹理用 `DXGI_FORMAT_D32_FLOAT` + 显式 `D3D11_DEPTH_STENCIL_VIEW_DESC`，depth/blend pass 用 `CULL_NONE` 光栅状态、blend pass 显式关闭深度并清深度，采样点改到三角形内 (8,24)；windulator 侧修 `D3D11_FILTER_MIN_MAG_MIP_POINT = 0`（之前把 filter=1 当 POINT 导致 POINT 采样成双线性）、`OMSetDepthStencilState(NULL)` 恢复默认深度状态（DepthEnable=TRUE/WriteMask=ALL/LESS）、`FrontCounterClockwise` 语义（TRUE 时 CCW 为正面）。现在 `d3d11_probe2` 在真实 Windows 11 与 windulator 上输出逐字节一致：`tex srv=00000000 point TL=255,0,0 TR=0,255,0 BL=0,0,255 BR=255,255,255`、`tex linear mid=128,120,120`、`depth pixel=0,0,255`、`blend pixel=128,128,0`、`cull back pixel=0,0,255`、`cull front pixel=0,0,0`、`RESULT tex=1 linear=1 depth=1 blend=1 cull=1/1` → `P4_MODERN_D3D11_PASS`。
 - **P5.7 测试基础设施**：`tests/perf`（hello 启动 31.5ms，预算 1500ms）与 `tests/fuzz`（120 变异 PE、D2D fuzz/leak）冒烟通过；**真实 Windows 11 oracle 已落地**：本机 `$HOME/winvm/windows-11.raw`（即 `ghcr.io/easydev-org/easyvm-windows:windows-11` 解压盘）由 `winvm/startvm.sh`（QEMU/KVM，`-cpu Skylake-Client-v4 -smp 4 -m 8192`，OVMF 4M，virtio-blk + user-net guestfwd relay）启动，easyvm-agent 经 guestfwd 连回 `agentserver.py`，`g.py exec/put/get` 驱动；新增 `tests/oracle/run_real.sh` 把 5 个探针上传到真实 Win11 运行并与 golden 比对（`real-windows win11_probe*.txt: N lines match` → `REAL_WINDOWS_ORACLE_PASS`，VM 未启动时 SKIP）。`tests/oracle/REAL_WINDOWS.md` 记录启动、通道、重采 golden 的步骤。
 
+### 6.11 P6 计划（2026-12-30 起）— 详见 `docs/P6_PLAN.md`
+
+P6 目标：在 windulator 上开发/编译现代 Windows 应用（WinUI 3、Flutter、Electron、Unity、WPF…），windulator 编译产物在原生 Windows 行为一致，原生非 legacy 应用在 windulator 上可运行。
+
+- **P6.0 严格性 + 差分 oracle**：`tests/oracle/run_real.sh` 扩到 P3–P5 全部探针；新增 `tests/oracle/diff_real.sh` 做同一 exe 在真实 Win11 与 windulator 上的归一化输出 diff；原则：windulator 必须拒绝真实 Windows 拒绝的一切。
+- **P6.1 工具链自举**：在 windulator-rt 内运行真实 Windows 工具链——`dotnet.exe`（`--info`、`dotnet build`）、CMake/Ninja、`cl.exe`/`link.exe`/`lib.exe`/`rc.exe`/`midl.exe`；门禁 `tests/toolchain/run.sh`（逐工具 OK/GAP，最终 `P6_TOOLCHAIN_PASS`）。
+- **P6.2 真实 GPU 栈**（最高优先）：`vulkan-1.dll` 转发宿主 `libvulkan.so.1` + `VK_KHR_win32_surface`；DXVK（`d3d11.dll`/`dxgi.dll`/`d3d9.dll`）、vkd3d-proton（`d3d12.dll`）、真实 `d3dcompiler_47.dll`；DXGI `Present` 接入合成器。
+- **P6.3 文本/2D/合成**：DWrite 用 HarfBuzz+FreeType；D2D1 建在 D3D11 上；DirectComposition + DWM 合成。
+- **P6.4 WinRT/WinUI 3 + MSIX/AppContainer**：Windows App SDK runtime class、最小 XAML、MSIX 激活、受限令牌/ALPC。
+- **P6.5 .NET 桌面 + WebView2**：windulator 内 `dotnet build`/MSBuild；WinForms；**WPF**（非 legacy，.NET 8/9/10 仍在维护；MILCore 基于 D3D9Ex+DXGI，依赖 DirectWrite/WIC/UIA/Media；是 ".NET 桌面" 线的必过验收项，但依赖 P6.2/P6.3）；WebView2/Chromium 最后。
+- **P6.6 应用矩阵**：WinUI 3、Flutter、Electron、Unity、WPF、WinForms 各一个最小真实工程，统一"windulator 内编译 → 真实 Win11 与 windulator 双跑 diff"。
+
 ## 7. 下一步清单（建议顺序）
 
 1. 解压 `/root/winvm/windows-11.raw.zst` → QEMU TCG 启动 Win11 → 接通 guest agent（virtio-serial / HTTP hostfwd）→ 采集真实 Windows oracle 金标，替换 `tests/oracle` 的 Wine 对照。
