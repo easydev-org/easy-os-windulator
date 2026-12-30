@@ -22,6 +22,7 @@ if ! command -v "$CC" >/dev/null 2>&1; then echo "SKIP oracle (mingw compiler no
 "$CC" -O1 "$HERE/probe2.c" -o "$OUT/probe2.exe" 2>/dev/null
 "$CC" -O1 "$HERE/probe3.c" -o "$OUT/probe3.exe" -lshlwapi -lgdi32 2>/dev/null
 "$CC" -O1 "$HERE/probe_gui.c" -o "$OUT/probe_gui.exe" -luser32 -lgdi32 -lcomctl32 2>/dev/null
+"$CC" -O1 "$HERE/probe4.c" -o "$OUT/probe4.exe" -lole32 -luser32 -lgdi32 2>/dev/null
 
 # Normalization applied to both sides:
 #  * strip CR (the probe writes \r\n on Windows, \n on Linux stdout)
@@ -49,21 +50,27 @@ norm_gui() { tr -d '\r' | grep -vE '^gdi (text|unicode) '; }
 ( cd "$ROOT" && "$RT" "$OUT/probe2.exe" 2>/dev/null ) > "$OUT/ours2_raw.txt"
 ( cd "$ROOT" && "$RT" "$OUT/probe3.exe" 2>/dev/null ) > "$OUT/ours3_raw.txt"
 ( cd "$ROOT" && "$RT" "$OUT/probe_gui.exe" 2>/dev/null ) > "$OUT/ours_gui_raw.txt"
+( cd "$ROOT" && "$RT" "$OUT/probe4.exe" 2>/dev/null ) > "$OUT/ours4_raw.txt"
 norm < "$OUT/ours_raw.txt" > "$OUT/ours.txt"
 norm < "$HERE/golden/win11_probe.txt" > "$OUT/win.txt"
 norm2 < "$OUT/ours2_raw.txt" > "$OUT/ours2.txt"
 norm2 < "$HERE/golden/win11_probe2.txt" > "$OUT/win2.txt"
 norm3 < "$OUT/ours3_raw.txt" > "$OUT/ours3.txt"
 norm3 < "$HERE/golden/win11_probe3.txt" > "$OUT/win3.txt"
+# probe4: registry types / UTF-16 INI / COM / clipboard; the INI file path is
+# not printed (only lengths/values), so the output is deterministic.
+norm4() { tr -d '\r'; }
+norm4 < "$OUT/ours4_raw.txt" > "$OUT/ours4.txt"
+norm4 < "$HERE/golden/win11_probe4.txt" > "$OUT/win4.txt"
 norm_gui < "$OUT/ours_gui_raw.txt" > "$OUT/ours_gui.txt"
 norm_gui < "$HERE/golden/win11_gui.txt" > "$OUT/win_gui.txt"
-if diff -u "$OUT/win.txt" "$OUT/ours.txt" > "$OUT/diff.txt" && diff -u "$OUT/win2.txt" "$OUT/ours2.txt" >> "$OUT/diff.txt" && diff -u "$OUT/win3.txt" "$OUT/ours3.txt" >> "$OUT/diff.txt" && diff -u "$OUT/win_gui.txt" "$OUT/ours_gui.txt" >> "$OUT/diff.txt"; then
+if diff -u "$OUT/win.txt" "$OUT/ours.txt" > "$OUT/diff.txt" && diff -u "$OUT/win2.txt" "$OUT/ours2.txt" >> "$OUT/diff.txt" && diff -u "$OUT/win3.txt" "$OUT/ours3.txt" >> "$OUT/diff.txt" && diff -u "$OUT/win_gui.txt" "$OUT/ours_gui.txt" >> "$OUT/diff.txt" && diff -u "$OUT/win4.txt" "$OUT/ours4.txt" >> "$OUT/diff.txt"; then
   # GUI probe text pixels (font-dependent, sanity range only)
   gui_text="$(tr -d '\r' < "$OUT/ours_gui_raw.txt" | grep -E '^gdi (text|unicode) ' || true)"
   echo "oracle gui: $(echo "$gui_text" | tr '\n' ' ')"
   echo "$gui_text" | grep -qE '^gdi text dark=[1-9][0-9]* nonwhite=[1-9][0-9]*$' || { echo "gui text not rendered"; echo ORACLE_WINDOWS_GOLDEN_FAIL; exit 1; }
   echo "$gui_text" | grep -qE '^gdi unicode nonwhite=[1-9][0-9]*$' || { echo "gui unicode text not rendered"; echo ORACLE_WINDOWS_GOLDEN_FAIL; exit 1; }
-  echo "oracle: $(cat "$OUT/ours.txt" "$OUT/ours2.txt" "$OUT/ours3.txt" "$OUT/ours_gui.txt" | wc -l) behavior lines match the Windows 11 golden"
+  echo "oracle: $(cat "$OUT/ours.txt" "$OUT/ours2.txt" "$OUT/ours3.txt" "$OUT/ours_gui.txt" "$OUT/ours4.txt" | wc -l) behavior lines match the Windows 11 golden"
   echo "ORACLE_WINDOWS_GOLDEN_PASS"
 else
   echo "--- windows golden vs windulator diff"; head -60 "$OUT/diff.txt"; echo "ORACLE_WINDOWS_GOLDEN_FAIL"; exit 1

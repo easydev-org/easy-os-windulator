@@ -1,0 +1,11 @@
+reg create rc=0 ok=1
+reg query r1=0 type=1 val=hello-reg
+reg dword r2=0 type=4 val=12345678
+reg bin r3=0 type=3 size=3 bytes=010203
+reg missing r4=2
+gdi dc=1
+ini key n=7 val=Value42
+ini num n=1 val=7
+ini absent n=8 val=fallback
+com init=00000000 hr=80004002 ppv_null=1
+clip avail_uni=1 count=1

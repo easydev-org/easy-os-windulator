@@ -159,6 +159,7 @@ struct K {
     filedlg: Option<filedlg::FileDlgState>,
     clipboard_owner: u64,
     clipboard_open: bool,
+    clipboard_has_text: bool,
     active: u64,
 }
 struct Bitmap { w: i32, h: i32, px: Vec<u32>, dib: Option<usize>, top_down: bool }
@@ -181,7 +182,7 @@ impl K {
             input_script: Vec::new(), input_pos: 0, last_error: 0, mouse_down: false,
             bitmaps: HashMap::new(), props: HashMap::new(), dialog_result: 0, dialog_done: false, modal_depth: 0,
             popup: None, popup_result: 0, popup_done: false,
-            key_state: [0; 256], key_async: [0; 256], accel: HashMap::new(), msgbox: None, filedlg: None, clipboard_owner: 0, clipboard_open: false, active: 0,
+            key_state: [0; 256], key_async: [0; 256], accel: HashMap::new(), msgbox: None, filedlg: None, clipboard_owner: 0, clipboard_open: false, clipboard_has_text: false, active: 0,
         };
         // default system classes
         for name in ["button", "edit", "static", "listbox", "combobox", "scrollbar"] {
@@ -2262,19 +2263,26 @@ extern "win64" fn u32_get_clipboard_data(fmt: u32) -> u64 {
 extern "win64" fn u32_set_clipboard_data(fmt: u32, mem: u64) -> u64 {
     if mem == 0 { return 0; }
     if fmt == 13 {
-        // CF_UNICODETEXT: pointer to NUL-terminated UTF-16.
+        // CF_UNICODETEXT: pointer to NUL-terminated UTF-16.  Like Windows, the
+        // clipboard then holds only CF_UNICODETEXT (not an implicit CF_TEXT).
         let p = mem as *const u16;
         let mut n = 0usize;
         unsafe { while n < 65536 && *p.add(n) != 0 { n += 1; } }
         let s = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n) });
-        k().lock().unwrap().clipboard = s;
+        let mut g = k().lock().unwrap();
+        g.clipboard = s;
+        g.clipboard_has_text = false;
+        g.clipboard_formats.insert(13, Vec::new());
     } else if fmt == 1 {
         // CF_TEXT: ANSI NUL-terminated string.
         let p = mem as *const u8;
         let mut n = 0usize;
         unsafe { while n < 65536 && *p.add(n) != 0 { n += 1; } }
         let bytes = unsafe { core::slice::from_raw_parts(p, n) };
-        k().lock().unwrap().clipboard = String::from_utf8_lossy(bytes).into_owned();
+        let mut g = k().lock().unwrap();
+        g.clipboard = String::from_utf8_lossy(bytes).into_owned();
+        g.clipboard_has_text = true;
+        g.clipboard_formats.insert(1, Vec::new());
     } else {
         // Generic handle: treat as HGLOBAL pointer to bytes; copy up to 4 KiB.
         let p = mem as *const u8;
@@ -2286,21 +2294,16 @@ extern "win64" fn u32_set_clipboard_data(fmt: u32, mem: u64) -> u64 {
 extern "win64" fn u32_open_clipboard2(_hwnd: HWND) -> i32 { 1 }
 extern "win64" fn u32_is_clipboard_format_available(fmt: u32) -> i32 {
     let g = k().lock().unwrap();
-    if fmt == 13 { return (!g.clipboard.is_empty()) as i32; }
-    if fmt == 1 { return (!g.clipboard.is_empty()) as i32; } // CF_TEXT
+    if fmt == 13 || fmt == 1 { return g.clipboard_formats.contains_key(&fmt) as i32; }
     g.clipboard_formats.contains_key(&fmt) as i32
 }
 extern "win64" fn u32_count_clipboard_formats() -> i32 {
     let g = k().lock().unwrap();
-    let mut n = 0;
-    if !g.clipboard.is_empty() { n += 2; } // CF_TEXT + CF_UNICODETEXT
-    n + g.clipboard_formats.len() as i32
+    g.clipboard_formats.len() as i32
 }
 extern "win64" fn u32_enum_clipboard_formats(fmt: u32) -> u32 {
     let g = k().lock().unwrap();
-    let mut list: Vec<u32> = Vec::new();
-    if !g.clipboard.is_empty() { list.push(1); list.push(13); }
-    list.extend(g.clipboard_formats.keys().cloned());
+    let mut list: Vec<u32> = g.clipboard_formats.keys().cloned().collect();
     list.sort();
     list.dedup();
     for f in list { if f > fmt { return f; } }

@@ -1154,7 +1154,7 @@ extern "win64" fn wldap_err2string(_err: i32) -> LPCSTR { b"windulator ldap stub
 // ============================================================================
 
 #[derive(Clone)]
-struct RegKey { path: String, values: HashMap<String, Vec<u8>> }
+struct RegKey { path: String, values: HashMap<String, (u32, Vec<u8>)> }
 static REG_KEYS: OnceLock<Mutex<HashMap<usize, RegKey>>> = OnceLock::new();
 static REG_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000);
 fn reg_keys() -> &'static Mutex<HashMap<usize, RegKey>> { REG_KEYS.get_or_init(|| Mutex::new(HashMap::new())) }
@@ -1208,9 +1208,9 @@ extern "win64" fn adv_reg_query_value_ex_w(key: usize, name: LPCWSTR, _res: *mut
     let nm = if name.is_null() { String::new() } else { unsafe { wstr(name) } };
     let g = reg_keys().lock().unwrap();
     if let Some(k) = g.get(&key) {
-        if let Some(v) = k.values.get(&nm) {
+        if let Some((vtype, v)) = k.values.get(&nm) {
             let need = v.len() as u32;
-            if !typ.is_null() { unsafe { *typ = 1; } } // REG_SZ
+            if !typ.is_null() { unsafe { *typ = *vtype; } }
             if data.is_null() { if !len.is_null() { unsafe { *len = need; } } return 0; }
             let cap = if len.is_null() { 0 } else { unsafe { *len } } as usize;
             if cap < v.len() { if !len.is_null() { unsafe { *len = need; } } return 122; }
@@ -1227,8 +1227,7 @@ extern "win64" fn adv_reg_set_value_ex_w(key: usize, name: LPCWSTR, _res: u32, t
         let mut g = reg_keys().lock().unwrap();
         if let Some(k) = g.get_mut(&key) {
             let v = if data.is_null() || len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, len as usize).to_vec() } };
-            let _ = typ;
-            k.values.insert(nm, v);
+            k.values.insert(nm, (typ, v));
         } else { return 6; }
     }
     reg_save();
@@ -1367,9 +1366,9 @@ fn reg_load() {
         } else if let Some((name, rest)) = line.split_once('=') {
             if let (Some(_), Some((typ, hex))) = (&cur_path, rest.split_once(':')) {
                 let bytes: Vec<u8> = (0..hex.len()/2).filter_map(|i| u8::from_str_radix(&hex[i*2..i*2+2], 16).ok()).collect();
+                let t: u32 = typ.parse().unwrap_or(1);
                 if let Some(k) = g.values_mut().find(|k| k.path == cur_path.clone().unwrap()) {
-                    k.values.insert(name.to_string(), bytes);
-                    let _ = typ;
+                    k.values.insert(name.to_string(), (t, bytes));
                 }
             }
         }
@@ -1385,8 +1384,8 @@ fn reg_save() {
         if seen.contains(&k.path.as_str()) { continue; }
         seen.push(&k.path);
         out.push_str(&format!("[{}]\n", k.path));
-        for (n, v) in &k.values {
-            out.push_str(&format!("{}:{}", n, v.iter().map(|b| format!("{:02x}", b)).collect::<String>()));
+        for (n, (t, v)) in &k.values {
+            out.push_str(&format!("{}={}:{}", n, t, v.iter().map(|b| format!("{:02x}", b)).collect::<String>()));
             out.push('\n');
         }
     }

@@ -56,7 +56,6 @@ impl Guid {
     }
 }
 
-pub const IID_IUNKNOWN: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
 pub const IID_ICLASSFACTORY: Guid = Guid { d1: 1, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
 
 /// One registration from CoRegisterClassObject.
@@ -153,6 +152,45 @@ pub extern "win64" fn co_get_class_object(clsid: *const Guid, ctx: u32, _reserve
     let want = if riid.is_null() { &IID_ICLASSFACTORY as *const Guid } else { riid };
     qi(factory as *mut c_void, want, ppv)
 }
+// ---- CLSID_ShellLink minimal object (IUnknown + IPersistFile + IShellLinkW) ----
+const IID_IUNKNOWN: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+const IID_IPERSIST: Guid = Guid { d1: 0x0000_010c, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+const IID_IPERSISTFILE: Guid = Guid { d1: 0x0000_010b, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+const IID_ISHELLLINKW: Guid = Guid { d1: 0x0002_1401, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+const IID_ISHELLLINK: Guid = Guid { d1: 0x0002_14ee, d2: 0, d3: 0, d4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46] };
+#[repr(C)]
+struct ShellLink { vtbl: *const usize, refs: AtomicU32 }
+static SHELLLINK_VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn shelllink_vt() -> *const usize {
+    *SHELLLINK_VT.get_or_init(|| {
+        // 3 IUnknown + 5 IPersist + 8 IPersistFile + 20 IShellLinkW (first 20 of 21)
+        let mut v: Vec<usize> = vec![shelllink_qi as usize, shelllink_addref as usize, shelllink_release as usize];
+        for _ in 0..5 { v.push(shelllink_ok as usize); }        // IPersist
+        for _ in 0..8 { v.push(shelllink_ok as usize); }        // IPersistFile
+        for _ in 0..21 { v.push(shelllink_ok as usize); }       // IShellLinkW
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn shelllink_ok(_this: *mut ShellLink) -> i32 { 0 }
+extern "win64" fn shelllink_qi(this: *mut ShellLink, riid: *const Guid, out: *mut *mut c_void) -> i32 {
+    if riid.is_null() || out.is_null() { return 0x8000_4003u32 as i32; }
+    let g = unsafe { *riid };
+    let ok = g == IID_IUNKNOWN || g == IID_IPERSIST || g == IID_IPERSISTFILE || g == IID_ISHELLLINKW || g == IID_ISHELLLINK;
+    if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
+    else { unsafe { *out = core::ptr::null_mut(); } 0x8000_4002u32 as i32 }
+}
+extern "win64" fn shelllink_addref(this: *mut ShellLink) -> u32 { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst) + 1 } }
+extern "win64" fn shelllink_release(this: *mut ShellLink) -> u32 {
+    let n = unsafe { (*this).refs.fetch_sub(1, Ordering::SeqCst) - 1 };
+    if n == 0 { drop(unsafe { Box::from_raw(this) }); }
+    n
+}
+fn shelllink_create_instance(riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    let obj = Box::into_raw(Box::new(ShellLink { vtbl: shelllink_vt(), refs: AtomicU32::new(1) }));
+    let hr = shelllink_qi(obj, riid, ppv);
+    if hr < 0 { shelllink_release(obj); }
+    hr
+}
 pub extern "win64" fn co_create_instance(clsid: *const Guid, outer: *mut c_void, ctx: u32, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
     if clsid.is_null() || ppv.is_null() { return 0x8000_4003u32 as i32; }
     let g = unsafe { *clsid };
@@ -162,6 +200,13 @@ pub extern "win64" fn co_create_instance(clsid: *const Guid, outer: *mut c_void,
         r.iter().rev().find(|r| r.clsid == g).map(|r| r.factory)
     };
     let Some(factory) = reg else {
+        // CLSID_ShellLink {00021401-0000-0000-c000-000000000046}: a registered
+        // in-proc class on Windows.  We expose a minimal object implementing
+        // IUnknown + IPersistFile + IShellLinkW so QueryInterface semantics
+        // (E_NOINTERFACE for unrelated IIDs) match the real system.
+        if g.d1 == 0x0002_1401 && g.d2 == 0 && g.d3 == 0 && g.d4 == [0xc0, 0, 0, 0, 0, 0, 0, 0x46] {
+            return shelllink_create_instance(riid, ppv);
+        }
         if g.d1 == 0 && g.d2 == 0 && g.d3 == 0 && g.d4[0..7] == [0, 0, 0, 0, 0, 0, 0] && g.d4[7] == 1 {
             // Built-in test object.
             let obj = Box::into_raw(Box::new(BuiltinObject { vtable: builtin_vtbl(), refs: AtomicU32::new(1), name: "windulator.builtin".into() }));

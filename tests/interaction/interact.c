@@ -88,8 +88,14 @@ int main(void) {
             wchar_t wbuf[64] = L"clip-data";
             HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sizeof wbuf);
             memcpy(GlobalLock(g), wbuf, sizeof wbuf); GlobalUnlock(g);
+            char abuf[64] = "clip-data";
+            HGLOBAL ga = GlobalAlloc(GMEM_MOVEABLE, sizeof abuf);
+            memcpy(GlobalLock(ga), abuf, sizeof abuf); GlobalUnlock(ga);
             EmptyClipboard();
+            /* Windows stores only the formats the app places on the clipboard;
+               set both CF_UNICODETEXT and CF_TEXT explicitly (as real apps do). */
             SetClipboardData(CF_UNICODETEXT, g);
+            SetClipboardData(CF_TEXT, ga);
             UINT fmt = 0; int n = 0;
             while ((fmt = EnumClipboardFormats(fmt)) != 0) n++;
             char* ansi = (char*)GlobalLock(GetClipboardData(CF_TEXT));
