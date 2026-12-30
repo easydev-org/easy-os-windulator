@@ -1911,6 +1911,12 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("RoUninitialize", k32_ro_uninitialize as usize),
         ("SetThreadErrorMode", k32_set_thread_error_mode as usize),
         ("GetCurrentPackageId", k32_get_current_package_id as usize),
+        ("GetCurrentPackageFullName", k32_get_current_package_full_name as usize),
+        ("GetPackageFamilyName", k32_get_package_family_name as usize),
+        ("GetCurrentApplicationUserModelId", k32_get_current_app_user_model_id as usize),
+        ("IsWow64Process2", k32_is_wow64_process2 as usize),
+        ("WinVerifyTrust", k32_win_verify_trust as usize),
+        ("WinVerifyTrustEx", k32_win_verify_trust as usize),
         ("GetSystemTimePreciseAsFileTime", k32_get_system_time_precise_as_file_time as usize),
         ("GetTempPath2W", k32_get_temp_path2_w as usize),
         ("InitializeContext2", k32_initialize_context2 as usize),
@@ -2721,6 +2727,32 @@ extern "win64" fn combase_ro_register_activatable_class(_clsid: *const u8, _fact
 extern "win64" fn k32_ro_uninitialize() {}
 extern "win64" fn k32_set_thread_error_mode(_mode: u32, old: *mut u32) -> BOOL { if !old.is_null() { unsafe { *old = 0; } } TRUE }
 extern "win64" fn k32_get_current_package_id(_len: *mut u32, _buf: *mut u8) -> i32 { 15700 /* APPMODEL_ERROR_NO_PACKAGE */ }
+/// GetCurrentPackageFullName(*len, NULL): APPMODEL_ERROR_NO_PACKAGE (15700).
+extern "win64" fn k32_get_current_package_full_name(len: *mut u32, _buf: *mut u16) -> i32 {
+    if !len.is_null() { unsafe { *len = 0; } }
+    15700
+}
+extern "win64" fn k32_get_package_family_name(_proc: HANDLE, len: *mut u32, _buf: *mut u16) -> i32 {
+    if !len.is_null() { unsafe { *len = 0; } }
+    15700
+}
+extern "win64" fn k32_get_current_app_user_model_id(len: *mut u32, _buf: *mut u16) -> i32 {
+    if !len.is_null() { unsafe { *len = 0; } }
+    15700
+}
+/// IsWow64Process2: a native x64 process on x64 (ProcessMachine=0, NativeMachine=AMD64=0x8664).
+extern "win64" fn k32_is_wow64_process2(_proc: HANDLE, p: *mut u16, n: *mut u16) -> BOOL {
+    if !p.is_null() { unsafe { *p = 0; } }
+    if !n.is_null() { unsafe { *n = 0x8664; } }
+    TRUE
+}
+/// WinVerifyTrust: no catalog/signature infrastructure -> TRUST_E_NOSIGNATURE (0x800B0100)
+/// for unsigned files (a signed file would also fail since Authenticode is not modelled).
+extern "win64" fn k32_win_verify_trust(_hwnd: *mut c_void, _action: *const u8, data: *mut u8) -> i32 {
+    if data.is_null() { return 0x8009_2001u32 as i32; /* TRUST_E_SUBJECT_FORM_UNKNOWN */ }
+    // STATEACTION_CLOSE (2): just return; VERIFY: no signature.
+    0x800B_0100u32 as i32
+}
 #[no_mangle]
 pub extern "win64" fn k32_dump_missing_imports() {}
 extern "win64" fn k32_get_system_time_precise_as_file_time(lp: *mut u64) {
@@ -3683,6 +3715,10 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     ]);
     for (k, v) in crypt32_modern::table() { crypt32.insert(k, v as u64); }
     dlls.insert("crypt32.dll".into(), crypt32);
+    dlls.insert("wintrust.dll".into(), table(vec![
+        ("WinVerifyTrust", k32_win_verify_trust as usize),
+        ("WinVerifyTrustEx", k32_win_verify_trust as usize),
+    ]));
     dlls.insert("normaliz.dll".into(), table(vec![
         ("IdnToAscii", normaliz_idn_to_ascii as usize), ("IdnToUnicode", normaliz_idn_to_unicode as usize),
     ]));
