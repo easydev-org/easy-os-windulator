@@ -98,6 +98,21 @@ def proxy_handle(c):
             if not d: return
             data+=d
         line=data.split(b'\r\n',1)[0].decode('latin1')
+        if line.startswith('CONNECT '):
+            # HTTPS proxy tunnel: connect to the requested origin and relay bytes.
+            import select
+            host,port=line.split()[1].rsplit(':',1)
+            up=socket.create_connection((host,int(port)),timeout=5)
+            c.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+            socks=[c,up]
+            while True:
+                r,_,_=select.select(socks,[],[],10)
+                if not r: break
+                for x in r:
+                    y=up if x is c else c
+                    d=x.recv(65536)
+                    if not d: return
+                    y.sendall(d)
         body=('proxied:'+line).encode()
         c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body)
     except Exception: pass

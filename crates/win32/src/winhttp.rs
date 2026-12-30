@@ -91,17 +91,23 @@ impl Stream {
             }
         }
     }
+    /// Read up to `buf.len()` bytes from either a plain or TLS stream.
+    fn read_some(&mut self, buf: &mut [u8]) -> usize {
+        match self {
+            Stream::Plain(t) => match t.read(buf) { Ok(n) => n, Err(_) => 0 },
+            Stream::Tls { ssl: ssl_h, .. } => {
+                let Some(s) = ssl() else { return 0; };
+                let n = unsafe { (s.ssl_read)(*ssl_h, buf.as_mut_ptr() as *mut c_void, buf.len() as i32) };
+                if n <= 0 { 0 } else { n as usize }
+            }
+        }
+    }
     /// Read bytes until the end of the HTTP header block (\r\n\r\n).
     fn read_headers(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
-        match self {
-            Stream::Plain(t) => {
-                let mut b = [0u8; 1];
-                while out.len() < 65536 {
-                    match t.read(&mut b) { Ok(1) => { out.push(b[0]); if out.ends_with(b"\r\n\r\n") { break; } } _ => break }
-                }
-            }
-            Stream::Tls { .. } => {}
+        let mut b = [0u8; 1];
+        while out.len() < 65536 {
+            if self.read_some(&mut b) == 1 { out.push(b[0]); if out.ends_with(b"\r\n\r\n") { break; } } else { break; }
         }
         out
     }
@@ -162,6 +168,11 @@ fn connect_stream(host: &str, port: u16, secure: bool) -> Option<Stream> {
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
     if !secure { return Some(Stream::Plain(tcp)); }
+    connect_stream_tls(tcp, host)
+}
+/// Upgrade an existing TCP connection (possibly a proxy CONNECT tunnel) to TLS
+/// with SNI `host`; returns the Stream::Tls wrapper.
+fn connect_stream_tls(tcp: TcpStream, host: &str) -> Option<Stream> {
     let Some(s) = ssl() else { if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] ssl dlopen failed"); } return None; };
     unsafe {
         let ctx = (s.ctx_new)((s.tls_client_method)());
@@ -266,15 +277,19 @@ pub extern "win64" fn wh_send_request(req: usize, headers: *const u16, hlen: i32
     let Some(mut stream) = connect_stream(&target.0, target.1, use_tls) else { if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] connect_stream failed"); } return 0; };
     crate::winhttp::fire_chain(&cb_handles, 0x0000_0008 /* CONNECTED */, core::ptr::null_mut(), 0);
     if r.proxy.is_some() && r.secure {
-        // CONNECT tunnel, then TLS over the tunnel.
-        let connect_req = format!("CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n", r.host, r.port, r.host, r.port);
+        // HTTPS through the proxy: CONNECT tunnel to host:port, then TLS over
+        // the tunnel (SNI = origin host, as a browser would send).
+        let connect_req = format!("CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: keep-alive\r\n\r\n", r.host, r.port, r.host, r.port);
         if !stream.write_all(connect_req.as_bytes()) { return 0; }
         let hdr = stream.read_headers();
-        if !hdr.starts_with(b"HTTP/1.") || !String::from_utf8_lossy(&hdr).contains(" 200") { return 0; }
-        // Wrap the existing TCP stream in TLS: we need the TcpStream, so the
-        // proxy tunnel only works for plain HTTP in this model; report failure
-        // for HTTPS-over-proxy (documented limitation).
-        return 0;
+        let htxt = String::from_utf8_lossy(&hdr);
+        if !htxt.starts_with("HTTP/1.") || !htxt.split('\r').next().map(|l| l.contains(" 200")).unwrap_or(false) {
+            if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] proxy CONNECT failed: {:?}", htxt); }
+            return 0;
+        }
+        let tcp = match stream { Stream::Plain(t) => t, _ => return 0 };
+        let Some(tls) = connect_stream_tls(tcp, &r.host) else { return 0; };
+        stream = tls;
     }
     let mut head = if r.proxy.is_some() {
         // absolute URI for proxy requests
