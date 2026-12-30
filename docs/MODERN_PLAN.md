@@ -4,6 +4,14 @@
 > the Linux backend, each with a gate under `tests/modern/` (see `Develop.md`
 > §6.6 for the per-stream summary).  easyos-specific display service work
 > (P3 / `Present` service) remains deferred as agreed.
+>
+> **Depth pass (2026-12-30, `Develop.md` §6.7)**: BCrypt multi-hash/HMAC/
+> AES-128/192/256-CBC/GCM/RSA-PSS/OAEP; certificate chain verification,
+> CertFindCertificateInStore, PKCS#12 import, CryptHashCertificate; HDROP/
+> IFileOperation/IShellItemImageFactory/ITaskbarList3; PostThreadMessage,
+> WM_UNICHAR, menu mnemonics, ReadConsoleInput; STARTUPINFOEX attribute lists
+> and AddDllDirectory/LoadLibraryExW; WSAIoctl + WinHTTP timeouts/options;
+> WIC clipper/flip-rotator/color-context/metadata-reader.
 
 This plan lists every capability needed to run *modern* Windows 64-bit desktop
 and CLI applications on windulator (base-linux first; easyos deferred), beyond

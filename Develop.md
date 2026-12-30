@@ -184,6 +184,19 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 - **P3.10 COM/存储**（c280b79）：CoInitializeEx 引用计数、类工厂注册/查询/创建/撤销、CLSIDFromProgID/ProgIDFromCLSID、IStream 内存流、IStorage 目录存储（CreateStream/OpenStream/Commit，写穿文件）、OleSetClipboard/OleGetClipboard。
 - **P3.12 打包/WinRT 桩/系统**（8270330）：包标识返回 `APPMODEL_ERROR_NO_PACKAGE`、`IsWow64Process2` 报原生 AMD64、`WinVerifyTrust` 未签名 `TRUST_E_NOSIGNATURE`、`GetVersionExW` 10.0.19045；CreateProcessW 子进程退出码正确。
 
+### 6.7 P3 深度补强（2026-12-30，cae9321..82dec71）
+
+在 6.6 的 12 条工作流基础上继续补齐 modern 应用最常踩的深度缺口，每项都扩展了既有 `tests/modern/*` 门禁：
+
+- **BCrypt 广度**（cae9321）：`BCryptCreateHash`/`HashData`/`FinishHash` 支持 SHA1/SHA256/SHA384/SHA512/MD5 与 HMAC（secret 或 `BCRYPT_ALG_HANDLE_HMAC_FLAG`），`BCryptHash` 一次性哈希；AES-128/192/256-CBC（PKCS#7）与 GCM（`BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`，tag 错误返回 `STATUS_AUTH_TAG_MISMATCH` 0xC000A002）；RSA-PSS 签验与 RSA-OAEP 加解密（`BCRYPT_PAD_PSS`/`BCRYPT_PAD_OAEP`）；`BCryptGetProperty` 返回 HashDigestLength/BlockLength。修复 `BCryptSetProperty(ChainingMode)` 覆盖算法名表导致 GCM 失败的 bug；`md_by_name` 之前返回的是 EVP_sha* 函数指针而不是调用结果（会崩）。
+- **证书深度**（a84fcf0）：`CertGetCertificateChain`（OpenSSL X509_STORE_CTX 验证 leaf 对 CA/中间证书）、`CertVerifyCertificateChainPolicy`（4 参 ABI，映射为 0 / CERT_E_UNTRUSTEDROOT 0x800B0109 等）、`CertFindCertificateInStore`（真实 6 参 ABI，支持 SUBJECT/ISSUER_STR_A/W 与 HASH/SHA1 指纹）、`PFXImportCertStore`（d2i_PKCS12 + PKCS12_parse，导入后可用 CertEnumCertificatesInStore 枚举）、`PFXVerifyPassword`、`CryptHashCertificate`（MD5/SHA1/256/384/512）、`CryptDecodeObjectEx` 透传。
+- **Shell 深度**（35a74c5）：`DragAcceptFiles`/`DragQueryFileW/A`/`DragQueryPoint`/`DragFinish`（同时解析运行时 HDROP 与原始 DROPFILES 块）；`IFileOperation`（CLSID_FileOperation，Copy/Move/Rename/Delete 队列 + `PerformOperations` 在宿主机真实执行 + 进度 sink 通知）；`IShellItemImageFactory::GetImage`（WIC 解码 + 缩放 + 返回 HBITMAP）；`ITaskbarList3`（进度/状态/叠加图标/提示，CLSID_TaskbarList）。
+- **输入深度**（bb3ab42）：`PostThreadMessageW/A`（hwnd=0 消息入 UI 队列，非法 tid 返回 1444）、`WM_UNICHAR`（脚本 `unichar:<cp>`）、Alt+字母菜单助记键（查 `&X` 发 `WM_COMMAND`）、`ReadConsoleInputW`/`PeekConsoleInputW`/`FlushConsoleInputBuffer`/`GetNumberOfConsoleInputEvents` + 脚本 `conkey:<vk>:<char>:<ctrl>`。
+- **系统深度**（9fc2223）：`InitializeProcThreadAttributeList`/`UpdateProcThreadAttribute`/`DeleteProcThreadAttributeList`（`procattr.rs`，`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`）；`CreateProcessW(EXTENDED_STARTUPINFO_PRESENT)` 读取 `STARTUPINFOEXW+104` 属性列表；`AddDllDirectory`/`RemoveDllDirectory` 记录真实目录，`LoadLibraryExW(LOAD_LIBRARY_SEARCH_USER_DIRS/DEFAULT_DIRS)` 从用户目录解析并加载 DLL。
+- **网络深度**（5e8e9c1）：`WSAIoctl`（FIONBIO、FIONREAD、SIO_KEEPALIVE_VALS、SIO_GET_EXTENSION_FUNCTION_POINTER → WSAID_WSAPOLL 返回真实 WSAPoll 指针，未实现的扩展返回 WSAEOPNOTSUPP）；`WinHttpSetTimeouts`/`WinHttpQueryOption`（RESOLVE/CONNECT/SEND/RECEIVE）/`WinHttpSetStatusCallback`。
+- **成像深度**（82dec71）：`IWICBitmapClipper`、`IWICBitmapFlipRotator`（旋转/翻转像素变换）、`IWICColorContext`（内存/文件/Exif 初始化、GetType/GetProfileBytes/GetExifColorSpace）、`IWICMetadataQueryReader`（PNG `/ihdr/width|height|bitdepth|colortype`、JPEG 尺寸，未知属性返回 WINCODEC_ERR_PROPERTYNOTFOUND）；修正 `GUID_ContainerFormatPng` 字节序。
+- **回归修复**：`SetFileInformationByHandle` 类号修正（FileBasicInfo=0/Disposition=4/EndOfFile=6/Position=14，之前把 4 当 EOF 导致 `/MD` `std::filesystem::remove` 失败）→ `cpp_msvc` 重新全绿（6e84fa3）；`host_gate` 把 P3.8/P3.9 的 dlopen/std::net 收归 `crates/sys`，`extern_c 46→43`（24fd953）。
+
 ## 7. 下一步清单（建议顺序）
 
 1. 解压 `/root/winvm/windows-11.raw.zst` → QEMU TCG 启动 Win11 → 接通 guest agent（virtio-serial / HTTP hostfwd）→ 采集真实 Windows oracle 金标，替换 `tests/oracle` 的 Wine 对照。
