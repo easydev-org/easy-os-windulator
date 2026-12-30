@@ -1081,7 +1081,15 @@ extern "win64" fn crt_isatty(fd: i32) -> i32 { unsafe { windulator_sys::libc::is
 #[no_mangle]
 extern "win64" fn crt_setmode(fd: i32, _mode: i32) -> i32 { let _ = fd; 0x4000 /* _O_BINARY */ }
 #[no_mangle]
-extern "win64" fn crt_get_osfhandle(fd: i32) -> isize { (fd + 1) as isize }
+extern "win64" fn crt_get_osfhandle(fd: i32) -> isize {
+    // P6.1: the CRT's stdout/stdin/stderr OS handles must match what
+    // GetStdHandle returns (windulator STD handles are 0x100+fd).  CMake's
+    // EnsureStdPipes calls SetStdHandle(GetStdHandle, _get_osfhandle(fd)) and
+    // later writes through GetStdHandle; returning fd+1 made every later
+    // WriteFile fail (std::cout bad -> cmDocumentation retry loop).
+    if (0..=2).contains(&fd) { return (0x100 + fd) as isize; }
+    (fd + 1) as isize
+}
 #[no_mangle]
 extern "win64" fn crt_chsize_s(fd: i32, size: i64) -> i32 {
     let r = unsafe {
