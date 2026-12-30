@@ -1935,6 +1935,7 @@ extern "win64" fn k32_get_file_attributes_a(path: LPCSTR) -> DWORD {
 }
 extern "win64" fn k32_get_file_attributes_w(path: LPCWSTR) -> DWORD {
     let s = unsafe { wstr_to_string(path) };
+    if std::env::var_os("WINDULATOR_TRACE_FIND").is_some() { eprintln!("[attr] w {:?}", s); }
     let p = kpath(&s);
     match windulator_sys::fs::metadata(&p) {
         Ok(m) => if m.is_dir() { 0x10 } else { 0x20 },
@@ -3034,7 +3035,31 @@ fn file_attr_data(p: &str, data: *mut u8) -> BOOL {
     // WIN32_FILE_ATTRIBUTE_DATA (36 bytes): dwFileAttributes(4),
     // ftCreationTime(8)@4, ftLastAccessTime(8)@12, ftLastWriteTime(8)@20,
     // nFileSizeHigh(4)@28, nFileSizeLow(4)@32.
-    match windulator_sys::stat(&kpath(p)) {
+    //
+    // P6.1: MSBuild's FileMatcher calls GetFileAttributesExW on a WILDCARD
+    // path ("...\ImportAfter\*") to test whether the directory has matches;
+    // real Windows returns the attributes of the first matching entry (a
+    // directory's attributes when only dirs match), so a stat() of the literal
+    // path fails and the wildcard import is dropped.  Implement the wildcard
+    // case by enumerating.
+    let host = kpath(p);
+    if p.contains('*') || p.contains('?') {
+        if let Some(entries) = find_first_entries(p) {
+            if let Some((name, is_dir, size)) = entries.first() {
+                unsafe {
+                    for i in 0..36 { *data.add(i) = 0; }
+                    *(data as *mut u32) = if *is_dir { 0x10 } else { 0x20 };
+                    *(data.add(28) as *mut u32) = (*size >> 32) as u32;
+                    *(data.add(32) as *mut u32) = *size as u32;
+                    let _ = name;
+                }
+                return TRUE;
+            }
+        }
+        set_last_error(2);
+        return FALSE;
+    }
+    match windulator_sys::stat(&host) {
         Some(m) => unsafe {
             let ft = |secs: i64| ((secs as i64 + 11644473600i64) as u64).wrapping_mul(10_000_000);
             for i in 0..36 { *data.add(i) = 0; }
@@ -3058,8 +3083,10 @@ extern "win64" fn k32_get_file_attributes_ex_a(path: LPCSTR, _info: u32, data: *
 extern "win64" fn k32_get_file_attributes_ex_w(path: LPCWSTR, _info: u32, data: *mut c_void) -> BOOL {
     if data.is_null() { return FALSE; }
     let p = unsafe { wstr_to_string(path) };
+    if std::env::var_os("WINDULATOR_TRACE_FIND").is_some() { eprintln!("[attr] ex {:?}", p); }
     file_attr_data(&p, data as *mut u8)
 }
+
 extern "win64" fn k32_get_file_size(h: HANDLE, hi: *mut u32) -> DWORD {
     if !hi.is_null() { unsafe { *hi = 0; } }
     if let Some(fd) = file_fd(h) {

@@ -123,6 +123,7 @@ pub unsafe extern "win64" fn crt_nt_create_file(
     let oa = &*object_attributes;
     let name = read_unicode(oa.object_name);
     let path = win_to_host(&name);
+    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() && (name.contains("ImportAfter") || name.contains("Current")) { eprintln!("[nt] create name={:?}", name); }
     let mut flags = 0i32;
     let read_access = desired_access & 0x8000_0000 != 0 || desired_access & 0x1 != 0;
     let write_access = desired_access & 0x4000_0000 != 0 || desired_access & 0x2 != 0;
@@ -206,6 +207,8 @@ pub unsafe extern "win64" fn crt_nt_query_directory_file(
     // Optional filter pattern (FileName) — .NET passes NULL (it filters itself)
     // or a pattern for FindFirstFile-style calls.
     let pattern: Option<String> = if file_name.is_null() { None } else { let s = read_unicode(file_name); if s.is_empty() { None } else { Some(s) } };
+    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() && host.contains("ImportAfter") { eprintln!("[nt] qdir ImportAfter pattern={:?} class={}", pattern, class); }
+    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() && std::env::var("WINDULATOR_TRACE_NT").map(|v| v == "2").unwrap_or(false) { eprintln!("[nt] qdir2 h={:x} host={:?} class={} pattern={:?}", h, host, class, pattern); }
     let mut g = ds.lock().unwrap();
     let same_dir = g.get(&h).map(|(hd, _, _)| hd == &host).unwrap_or(false);
     if restart_scan != 0 || !same_dir {
