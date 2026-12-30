@@ -1842,6 +1842,8 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("DisconnectNamedPipe", k32_disconnect_named_pipe as usize),
         ("K32GetProcessMemoryInfo", k32_k32_get_process_memory_info as usize),
         ("RaiseFailFastException", k32_raise_fail_fast_exception as usize),
+        ("AddVectoredContinueHandler", k32_add_vectored_continue_handler as usize),
+        ("RemoveVectoredContinueHandler", k32_remove_vectored_continue_handler as usize),
         ("RtlRestoreContext", k32_rtl_restore_context as usize),
         ("RtlUnwind", seh::crt_rtl_unwind as usize),
         ("RtlInstallFunctionTableCallback", k32_rtl_install_function_table_callback as usize),
@@ -2574,6 +2576,60 @@ extern "win64" fn k32_copy_context(dst: *mut c_void, mask: u64, src: *const c_vo
 extern "win64" fn k32_set_xstate_features_mask(_ctx: *mut c_void, _mask: u64) -> BOOL { TRUE }
 extern "win64" fn k32_queue_user_apc(_t: HANDLE, _f: usize, _p: *mut c_void) -> BOOL { TRUE }
 extern "win64" fn k32_ro_initialize(_t: u32) -> i32 { 0 }
+// ---- WinRT minimal (combase): HSTRING helpers + activation failure --------
+#[repr(C)]
+pub struct HString { len: u32, buf: *mut u16 }
+extern "win64" fn combase_windows_create_string(src: *const u16, len: u32, out: *mut *mut HString) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let n = if len == u32::MAX { 0 } else { len as usize };
+    let mut v: Vec<u16> = if src.is_null() { Vec::new() } else { unsafe { core::slice::from_raw_parts(src, n) }.to_vec() };
+    v.push(0);
+    let p = v.as_ptr();
+    core::mem::forget(v);
+    let h = Box::into_raw(Box::new(HString { len: n as u32, buf: p as *mut u16 }));
+    unsafe { *out = h; }
+    0
+}
+extern "win64" fn combase_windows_create_string_reference(src: *const u16, len: u32, out: *mut *mut HString, _hdr: *mut c_void) -> i32 {
+    // Reference HSTRING: a header pointing at the caller's buffer (must not be deleted).
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let n = if len == u32::MAX { 0 } else { len as usize };
+    let h = Box::into_raw(Box::new(HString { len: n as u32, buf: src as *mut u16 }));
+    unsafe { *out = h; }
+    0
+}
+extern "win64" fn combase_windows_delete_string(h: *mut HString) -> i32 {
+    if !h.is_null() { unsafe { drop(Box::from_raw(h)); } }
+    0
+}
+extern "win64" fn combase_windows_get_string_raw_buffer(h: *mut HString, _len: *mut u32) -> *const u16 {
+    if h.is_null() { return core::ptr::null(); }
+    unsafe { (*h).buf as *const u16 }
+}
+extern "win64" fn combase_windows_get_string_length(h: *mut HString) -> u32 {
+    if h.is_null() { return 0; }
+    unsafe { (*h).len }
+}
+extern "win64" fn combase_windows_duplicate_string(h: *mut HString, out: *mut *mut HString) -> i32 {
+    if h.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    let (len, buf) = unsafe { ((*h).len, (*h).buf) };
+    let mut v = unsafe { core::slice::from_raw_parts(buf, len as usize) }.to_vec();
+    v.push(0);
+    let p = v.as_ptr(); core::mem::forget(v);
+    unsafe { *out = Box::into_raw(Box::new(HString { len, buf: p as *mut u16 })); }
+    0
+}
+extern "win64" fn combase_windows_compare_string(_a: *mut HString, _b: *mut HString, out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 0 }
+extern "win64" fn combase_ro_get_activation_factory(_class: *mut HString, _iid: *const u8, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    // Not a WinRT host: report class-not-registered so callers fall back to Win32.
+    0x8004_0154u32 as i32
+}
+extern "win64" fn combase_ro_activate_instance(_class: *mut HString, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    0x8004_0154u32 as i32
+}
+extern "win64" fn combase_ro_register_activatable_class(_clsid: *const u8, _factory: *mut c_void, _flags: u32, _a: u32) -> i32 { 0x8000_4001u32 as i32 }
 extern "win64" fn k32_ro_uninitialize() {}
 extern "win64" fn k32_set_thread_error_mode(_mode: u32, old: *mut u32) -> BOOL { if !old.is_null() { unsafe { *old = 0; } } TRUE }
 extern "win64" fn k32_get_current_package_id(_len: *mut u32, _buf: *mut u8) -> i32 { 15700 /* APPMODEL_ERROR_NO_PACKAGE */ }
@@ -3104,6 +3160,8 @@ extern "win64" fn k32_global_unlock(_h: u64) -> BOOL { TRUE }
 extern "win64" fn k32_find_first_change_notification_w(_path: LPCWSTR, _watch: BOOL, _filter: DWORD) -> HANDLE { 0x9999 as HANDLE }
 extern "win64" fn k32_find_close_change_notification(_h: HANDLE) -> BOOL { TRUE }
 extern "win64" fn k32_unhandled_exception_filter(_ep: *mut c_void) -> i32 { 0 /* EXCEPTION_CONTINUE_SEARCH */ }
+extern "win64" fn k32_add_vectored_continue_handler(_h: *mut c_void, _first: u32) -> *mut c_void { core::ptr::null_mut() }
+extern "win64" fn k32_remove_vectored_continue_handler(_h: *mut c_void) -> u32 { 0 }
 
 extern "win64" fn k32_lstrlen_w(s: LPCWSTR) -> i32 {
     if s.is_null() { return 0; }
@@ -3474,6 +3532,20 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("WSAAddressToStringA", wsa_address_to_string_a as usize),
         ("getnameinfo", wsa_getnameinfo as usize),
         ("gethostbyaddr", wsa_gethostbyaddr as usize),
+    ]));
+    dlls.insert("combase.dll".into(), table(vec![
+        ("RoInitialize", k32_ro_initialize as usize),
+        ("RoUninitialize", k32_ro_uninitialize as usize),
+        ("WindowsCreateString", combase_windows_create_string as usize),
+        ("WindowsCreateStringReference", combase_windows_create_string_reference as usize),
+        ("WindowsDeleteString", combase_windows_delete_string as usize),
+        ("WindowsGetStringRawBuffer", combase_windows_get_string_raw_buffer as usize),
+        ("WindowsGetStringLength", combase_windows_get_string_length as usize),
+        ("WindowsDuplicateString", combase_windows_duplicate_string as usize),
+        ("WindowsCompareStringOrdinal", combase_windows_compare_string as usize),
+        ("RoGetActivationFactory", combase_ro_get_activation_factory as usize),
+        ("RoActivateInstance", combase_ro_activate_instance as usize),
+        ("RoRegisterActivationFactories", combase_ro_register_activatable_class as usize),
     ]));
     dlls.insert("bcryptprimitives.dll".into(), table(vec![("ProcessPrng", k32_process_prng as usize)]));
     dlls.insert("userenv.dll".into(), table(vec![("GetUserProfileDirectoryW", k32_get_user_profile_directory_w as usize)]));

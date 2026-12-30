@@ -475,7 +475,13 @@ extern "win64" fn k32_init_cs(cs: *mut c_void) -> () {
 extern "win64" fn k32_delete_cs(cs: *mut c_void) -> () { let _ = cs; }
 #[inline(never)]
 extern "win64" fn k32_sleep_impl(ms: DWORD) -> () { windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(ms as u64)); }
-extern "win64" fn k32_set_uef(f: *mut c_void) -> *mut c_void { let _ = f; core::ptr::null_mut() }
+/// Process-wide unhandled-exception filter (last installed wins).
+static UEF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+extern "win64" fn k32_set_uef(f: *mut c_void) -> *mut c_void {
+    UEF.swap(f as u64, std::sync::atomic::Ordering::SeqCst) as *mut c_void
+}
+/// Current filter (used by the SEH dispatcher when no frame handles an exception).
+pub fn unhandled_exception_filter() -> u64 { UEF.load(std::sync::atomic::Ordering::SeqCst) }
 extern "win64" fn k32_is_dbcs_lead_byte_ex(_cp: UINT, _b: DWORD) -> BOOL { FALSE }
 
 // MultiByteToWideChar / WideCharToMultiByte (CP_ACP=0, CP_UTF8=65001).

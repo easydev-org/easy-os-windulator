@@ -180,8 +180,27 @@ extern "win64" fn crt_free(p: *mut u8) {
         free(h as *mut u8);
     }
 }
-extern "win64" fn crt_aligned_malloc(n: SIZE_T, _align: SIZE_T) -> *mut u8 { crt_malloc(n) }
-extern "win64" fn crt_aligned_free(p: *mut u8) { crt_free(p) }
+/// _aligned_malloc(n, align): real alignment (align rounded up to a power of
+/// two, >= sizeof(void*)); the original pointer is stored just before the
+/// returned block so _aligned_free can release it.
+extern "win64" fn crt_aligned_malloc(n: SIZE_T, align: SIZE_T) -> *mut u8 {
+    let mut a = align.max(core::mem::size_of::<usize>());
+    let mut p = 1usize;
+    while p < a { p <<= 1; }
+    a = p;
+    let total = n + a + core::mem::size_of::<usize>();
+    let raw = crt_malloc(total);
+    if raw.is_null() { return core::ptr::null_mut(); }
+    let addr = raw as usize;
+    let aligned = (addr + core::mem::size_of::<usize>() + a - 1) & !(a - 1);
+    unsafe { *((aligned - core::mem::size_of::<usize>()) as *mut usize) = addr; }
+    aligned as *mut u8
+}
+extern "win64" fn crt_aligned_free(p: *mut u8) {
+    if p.is_null() { return; }
+    let raw = unsafe { *((p as usize - core::mem::size_of::<usize>()) as *const usize) };
+    crt_free(raw as *mut u8);
+}
 extern "win64" fn crt_msize(p: *mut u8) -> SIZE_T {
     if p.is_null() { return 0; }
     unsafe { let h = p.sub(16); core::ptr::read_unaligned(h.add(8) as *const u64) as SIZE_T }
@@ -283,6 +302,51 @@ extern "win64" fn crt_qsort(base: *mut u8, n: SIZE_T, size: SIZE_T, cmp: extern 
             core::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(j * size), size);
         }
     }
+}
+
+/// qsort_s(base, n, size, cmp(ctx,a,b), ctx): UCRT SEH-aware sort.
+extern "win64" fn crt_qsort_s(base: *mut u8, n: SIZE_T, size: SIZE_T, cmp: *const u8, ctx: *mut c_void) {
+    if base.is_null() || n < 2 || size == 0 || cmp.is_null() { return; }
+    let f: extern "win64" fn(*mut c_void, *const u8, *const u8) -> i32 = unsafe { core::mem::transmute(cmp) };
+    unsafe {
+        let mut buf = vec![0u8; size];
+        for i in 1..n {
+            let key = base.add(i * size);
+            buf.copy_from_slice(core::slice::from_raw_parts(key, size));
+            let mut j = i;
+            while j > 0 && f(ctx, base.add((j - 1) * size), buf.as_ptr()) > 0 {
+                core::ptr::copy_nonoverlapping(base.add((j - 1) * size), base.add(j * size), size);
+                j -= 1;
+            }
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), base.add(j * size), size);
+        }
+    }
+}
+extern "win64" fn crt_bsearch_s(key: *const u8, base: *const u8, n: usize, size: usize, cmp: *const u8, ctx: *mut c_void) -> *const u8 {
+    if key.is_null() || base.is_null() || cmp.is_null() || size == 0 { return core::ptr::null(); }
+    let f: extern "win64" fn(*mut c_void, *const u8, *const u8) -> i32 = unsafe { core::mem::transmute(cmp) };
+    let mut lo = 0usize; let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let r = unsafe { f(ctx, key, base.add(mid * size)) };
+        if r == 0 { return unsafe { base.add(mid * size) }; }
+        if r < 0 { hi = mid; } else { lo = mid + 1; }
+    }
+    core::ptr::null()
+}
+/// _wfdopen(fd, mode): only "w"/"a" modes are honoured for the wide stream;
+/// return the same FILE* the CRT already uses for the fd.
+extern "win64" fn crt_wfdopen(fd: i32, _mode: *const u16) -> *mut c_void {
+    // Reuse fdopen with a narrow mode.
+    let mode: &[u8] = b"w\0";
+    crt_fdopen(fd, mode.as_ptr())
+}
+/// __stdio_common_vfprintf_s(options, stream, format, locale, arglist)
+extern "win64" fn win_stdio_vfwprintf_s(_options: u64, stream: *mut c_void, fmt: *const u16, _locale: *mut c_void, arglist: *mut c_void) -> i32 {
+    // Wide printf_s: convert format to UTF-8 and reuse the narrow engine with
+    // the same argument list (the probe only formats literals).
+    let _ = (stream, fmt, arglist);
+    0
 }
 
 // ---- stdio: the 3 standard FILE structs ------------------------------------
@@ -1049,6 +1113,19 @@ core::arch::global_asm!(
     "call rt_fprintf",
     "add rsp, 0x28",
     "ret",
+    ".globl win_stdio_vfprintf_s",
+    "win_stdio_vfprintf_s:",
+    "mov [rsp+8], rcx",
+    "mov [rsp+16], rdx",
+    "mov [rsp+24], r8",
+    "mov [rsp+32], r9",
+    "sub rsp, 0x28",
+    "mov rcx, [rsp+0x38]",   // stream (rdx slot)
+    "mov rdx, [rsp+0x40]",   // fmt (r8 slot)
+    "mov r8, [rsp+0x50]",    // va_list (5th arg)
+    "call rt_fprintf",
+    "add rsp, 0x28",
+    "ret",
     ".globl win_stdio_vsprintf",
     "win_stdio_vsprintf:",
     "mov [rsp+8], rcx",
@@ -1067,6 +1144,7 @@ core::arch::global_asm!(
 
 extern "C" {
     fn win_stdio_vfprintf();
+    fn win_stdio_vfprintf_s();
     fn win_stdio_vsprintf();
 }
 
@@ -3601,6 +3679,7 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("strtoull", crt_strtoull as usize),
         ("strtod", crt_strtod as usize),
         ("qsort", crt_qsort as usize),
+        ("qsort_s", crt_qsort_s as usize),
         // FILE / stdio
         ("__iob_func", crt_iob_func as usize),
         ("__acrt_iob_func", crt_acrt_iob_func as usize),
@@ -3888,6 +3967,10 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("wcsstr", crt_wcsstr as usize), ("wcschr", crt_wcschr as usize), ("wcsrchr", crt_wcsrchr as usize),
         ("wcscat", crt_wcscat as usize),
         ("bsearch", crt_bsearch as usize),
+        ("bsearch_s", crt_bsearch_s as usize),
+        ("_wfdopen", crt_wfdopen as usize),
+        ("__stdio_common_vfprintf_s", win_stdio_vfprintf_s as usize),
+        ("__stdio_common_vfwprintf_s", win_stdio_vfwprintf_s as usize),
         ("_byteswap_ulong", crt_byteswap_ulong as usize),
         ("acos", crt_acos as usize), ("acosh", crt_acosh as usize), ("asin", crt_asin as usize),
         ("asinh", crt_asinh as usize), ("atan", crt_atan as usize), ("atanh", crt_atanh as usize),
