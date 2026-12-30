@@ -3663,6 +3663,10 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     for (n, f) in win32k::input_exports() { u32t.insert(n.to_string(), f as u64); }
     dlls.insert("user32.dll".into(), u32t);
     dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
+    dlls.insert("winhttp.dll".into(), winhttp::table());
+    dlls.insert("wininet.dll".into(), winhttp::inet_table());
+    { let mut w = dlls.get("ws2_32.dll").cloned().unwrap_or_default(); for (k, v) in winhttp::ws_ext_table() { w.insert(k, v); } dlls.insert("ws2_32.dll".into(), w); }
+    { let mut d = dlls.get("dnsapi.dll").cloned().unwrap_or_default(); for (k, v) in winhttp::ws_ext_table() { if k.starts_with("Dns") { d.insert(k, v); } } dlls.insert("dnsapi.dll".into(), d); }
     dlls.insert("gdiplus.dll".into(), win32k::gdiplus_table());
     dlls.insert("dwmapi.dll".into(), win32k::dwm_table());
     dlls.insert("uxtheme.dll".into(), win32k::uxtheme_table());
@@ -3774,8 +3778,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ] { ver.insert(n.to_string(), a as u64); }
         dlls.insert("version.dll".into(), ver);
     }
-    dlls.insert("winhttp.dll".into(), winhttp::table());
-    // shcore.dll: DPI / scale helpers (headless defaults: 96 DPI, scale 100%).
+        // shcore.dll: DPI / scale helpers (headless defaults: 96 DPI, scale 100%).
     let mut shcore = table(vec![
         ("SetProcessDpiAwareness", shcore_set_process_dpi_awareness as usize),
         ("GetProcessDpiAwareness", shcore_get_process_dpi_awareness as usize),

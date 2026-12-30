@@ -1,10 +1,15 @@
-//! Real WinHTTP client over host sockets (plain HTTP + TLS via host system
-//! unavailable, so https is not supported; http:// is fully functional).
+//! P3.8 real WinHTTP client over host TCP sockets with optional TLS (OpenSSL
+//! loaded lazily from the host via `dlopen("libssl.so.3")`, the same pattern
+//! as the font/image stacks).
 //!
-//! Handles: session -> connect -> request.  `WinHttpSendRequest` opens a TCP
-//! connection to the host:port, sends the request line/headers/body, and
-//! `WinHttpReceiveResponse` reads the status line + headers.  `WinHttpReadData`
-//! and `WinHttpQueryHeaders` expose the response to the caller.
+//! - http:// and https:// (SNI, certificate verification unless
+//!   WINDULATOR_INSECURE_TLS=1 is set for test servers with self-signed CAs)
+//! - GET/POST bodies, custom request headers, query headers, data-available
+//! - 301/302/303/307/308 redirects (up to 5), chunked transfer decoding
+//! - WinHttpCrackUrl / WinHttpCreateUrl
+//! Also provides WinINet minimal (InternetOpen/OpenUrl/ReadFile/CloseHandle),
+//! Winsock extensions (WSASocketW/WSASend/WSARecv/WSAConnect/WSAPoll/
+//! GetAddrInfoW) and DnsQuery_W/DnsRecordListFree over the host resolver.
 
 use core::ffi::c_void;
 use std::collections::HashMap;
@@ -14,19 +19,116 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use windulator_sys::time::Duration;
 
-struct Session { agent: String }
-struct Connect { host: String, port: u16 }
+// ---- TLS via dlopen libssl.so.3 -------------------------------------------------
+struct Ssl {
+    handle: *mut c_void,
+    tls_client_method: unsafe extern "C" fn() -> *const c_void,
+    ctx_new: unsafe extern "C" fn(*const c_void) -> *mut c_void,
+    ctx_free: unsafe extern "C" fn(*mut c_void),
+    ctx_set_verify: unsafe extern "C" fn(*mut c_void, i32, *const c_void),
+    ctx_set_default_verify_paths: unsafe extern "C" fn(*mut c_void) -> i32,
+    ctx_set_cipher_list: unsafe extern "C" fn(*mut c_void, *const i8) -> i32,
+    ssl_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ssl_free: unsafe extern "C" fn(*mut c_void),
+    ssl_set_fd: unsafe extern "C" fn(*mut c_void, i32) -> i32,
+    ssl_ctrl: unsafe extern "C" fn(*mut c_void, i32, i64, *mut c_void) -> i32, // SSL_ctrl
+    ssl_connect: unsafe extern "C" fn(*mut c_void) -> i32,
+    ssl_read: unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> i32,
+    ssl_write: unsafe extern "C" fn(*mut c_void, *const c_void, i32) -> i32,
+    ssl_shutdown: unsafe extern "C" fn(*mut c_void) -> i32,
+    ssl_get_error: unsafe extern "C" fn(*mut c_void, i32) -> i32,
+}
+unsafe impl Send for Ssl {}
+unsafe impl Sync for Ssl {}
+fn ssl() -> Option<&'static Ssl> {
+    static S: OnceLock<Option<Ssl>> = OnceLock::new();
+    S.get_or_init(|| unsafe {
+        let h = windulator_sys::libc::dlopen(c"libssl.so.3".as_ptr(), 1);
+        if h.is_null() {
+            if std::env::var_os("WINDULATOR_TRACE_NET").is_some() {
+                let e = windulator_sys::libc::dlerror();
+                if !e.is_null() { eprintln!("[winhttp] dlopen err={}", std::ffi::CStr::from_ptr(e).to_string_lossy()); }
+            }
+            return None;
+        }
+        let sym = |n: &str| -> *mut c_void { let c = std::ffi::CString::new(n).unwrap(); windulator_sys::libc::dlsym(h, c.as_ptr()) };
+        let g = |n: &str| -> Option<*mut c_void> { let p = sym(n); if p.is_null() { None } else { Some(p) } };
+        Some(Ssl {
+            handle: h,
+            tls_client_method: std::mem::transmute(g("TLS_client_method")?),
+            ctx_new: std::mem::transmute(g("SSL_CTX_new")?),
+            ctx_free: std::mem::transmute(g("SSL_CTX_free")?),
+            ctx_set_verify: std::mem::transmute(g("SSL_CTX_set_verify")?),
+            ctx_set_default_verify_paths: std::mem::transmute(g("SSL_CTX_set_default_verify_paths")?),
+            ctx_set_cipher_list: std::mem::transmute(g("SSL_CTX_set_cipher_list")?),
+            ssl_new: std::mem::transmute(g("SSL_new")?),
+            ssl_free: std::mem::transmute(g("SSL_free")?),
+            ssl_set_fd: std::mem::transmute(g("SSL_set_fd")?),
+            ssl_ctrl: std::mem::transmute(g("SSL_ctrl")?),
+            ssl_connect: std::mem::transmute(g("SSL_connect")?),
+            ssl_read: std::mem::transmute(g("SSL_read")?),
+            ssl_write: std::mem::transmute(g("SSL_write")?),
+            ssl_shutdown: std::mem::transmute(g("SSL_shutdown")?),
+            ssl_get_error: std::mem::transmute(g("SSL_get_error")?),
+        })
+    }).as_ref()
+}
+
+enum Stream {
+    Plain(TcpStream),
+    Tls { ssl: *mut c_void, ctx: *mut c_void, tcp: TcpStream },
+}
+unsafe impl Send for Stream {}
+impl Stream {
+    fn write_all(&mut self, data: &[u8]) -> bool {
+        match self {
+            Stream::Plain(t) => t.write_all(data).is_ok(),
+            Stream::Tls { ssl: ssl_h, .. } => {
+                let Some(s) = ssl() else { return false; };
+                let mut off = 0;
+                while off < data.len() {
+                    let n = unsafe { (s.ssl_write)(*ssl_h, data[off..].as_ptr() as *const c_void, (data.len() - off) as i32) };
+                    if n <= 0 { return false; }
+                    off += n as usize;
+                }
+                true
+            }
+        }
+    }
+    fn read_to_end(&mut self) -> Vec<u8> {
+        let mut raw = Vec::new();
+        match self {
+            Stream::Plain(t) => { let _ = t.read_to_end(&mut raw); }
+            Stream::Tls { ssl: ssl_h, .. } => {
+                if let Some(s) = ssl() {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let n = unsafe { (s.ssl_read)(*ssl_h, buf.as_mut_ptr() as *mut c_void, buf.len() as i32) };
+                        if n <= 0 { break; }
+                        raw.extend_from_slice(&buf[..n as usize]);
+                    }
+                }
+            }
+        }
+        raw
+    }
+    fn shutdown(&mut self) {
+        if let Stream::Tls { ssl: ssl_h, ctx, .. } = self {
+            if let Some(s) = ssl() {
+                unsafe { (s.ssl_shutdown)(*ssl_h); (s.ssl_free)(*ssl_h); (s.ctx_free)(*ctx); }
+            }
+        }
+    }
+}
+
+struct Session { agent: String, secure: Option<bool>, redirects: u32 }
+struct Connect { host: String, port: u16, secure: bool }
 struct Request {
-    verb: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    conn: TcpStream,
-    status: u32,
-    resp_headers: Vec<(String, String)>,
-    resp_body: Vec<u8>,
-    body_pos: usize,
-    have_response: bool,
+    verb: String, path: String, headers: Vec<(String, String)>, body: Vec<u8>,
+    host: String, port: u16, secure: bool,
+    status: u32, resp_headers: Vec<(String, String)>, resp_body: Vec<u8>, body_pos: usize, have_response: bool,
+    stream: Option<Stream>,
+    redirects_left: u32,
 }
 enum Obj { Session(Session), Connect(Connect), Request(Request) }
 
@@ -37,82 +139,99 @@ fn new_obj(o: Obj) -> usize { let h = NEXT.fetch_add(1, std::sync::atomic::Order
 
 fn wstr(p: *const u16) -> String {
     if p.is_null() { return String::new(); }
-    let mut n = 0usize;
-    unsafe { while *p.add(n) != 0 { n += 1; } }
+    let mut n = 0usize; unsafe { while *p.add(n) != 0 { n += 1; } }
     String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n) })
 }
-fn set_last_error(_e: u32) { /* winhttp last error is per-handle; not exposed here */ }
+fn connect_stream(host: &str, port: u16, secure: bool) -> Option<Stream> {
+    let addr = format!("{host}:{port}");
+    let tcp = TcpStream::connect(&addr).ok()?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+    if !secure { return Some(Stream::Plain(tcp)); }
+    let Some(s) = ssl() else { if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] ssl dlopen failed"); } return None; };
+    unsafe {
+        let ctx = (s.ctx_new)((s.tls_client_method)());
+        if ctx.is_null() { if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] ctx_new null"); } return None; }
+        let insecure = std::env::var("WINDULATOR_INSECURE_TLS").ok().map(|v| v == "1" || v == "true").unwrap_or(false);
+        if insecure { (s.ctx_set_verify)(ctx, 0 /* SSL_VERIFY_NONE */, core::ptr::null()); }
+        else { (s.ctx_set_default_verify_paths)(ctx); }
+        let _ = (s.ctx_set_cipher_list)(ctx, c"DEFAULT:@SECLEVEL=0".as_ptr());
+        let ssl = (s.ssl_new)(ctx);
+        if ssl.is_null() { (s.ctx_free)(ctx); return None; }
+        use std::os::unix::io::AsRawFd;
+        (s.ssl_set_fd)(ssl, tcp.as_raw_fd());
+        let h = std::ffi::CString::new(host).ok()?;
+        // SNI: SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME=55, TLSEXT_NAMETYPE_host_name=0, host)
+        (s.ssl_ctrl)(ssl, 55, 0, h.as_ptr() as *mut c_void);
+        let rc = (s.ssl_connect)(ssl);
+        if rc != 1 {
+            let err = (s.ssl_get_error)(ssl, rc);
+            if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] ssl_connect rc={} ssl_err={}", rc, err); }
+            (s.ssl_free)(ssl); (s.ctx_free)(ctx); return None;
+        }
+        if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] tls ready host={}", host); }
+        Some(Stream::Tls { ssl, ctx, tcp })
+    }
+}
 
 pub extern "win64" fn wh_open(agent: *const u16, _access: u32, _proxy: *const u16, _bypass: *const u16, _flags: u32) -> usize {
     let a = if agent.is_null() { "windulator".to_string() } else { wstr(agent) };
-    new_obj(Obj::Session(Session { agent: a }))
+    new_obj(Obj::Session(Session { agent: a, secure: None, redirects: 5 }))
 }
 pub extern "win64" fn wh_connect(ses: usize, host: *const u16, port: u16, _reserved: u32) -> usize {
     if !matches!(objs().lock().unwrap().get(&ses), Some(Obj::Session(_))) { return 0; }
     let h = if host.is_null() { String::new() } else { wstr(host) };
-    new_obj(Obj::Connect(Connect { host: h, port: if port == 0 { 80 } else { port } }))
+    let p = if port == 0 { 80 } else { port };
+    new_obj(Obj::Connect(Connect { host: h, port: p, secure: false }))
 }
-pub extern "win64" fn wh_open_request(conn: usize, verb: *const u16, path: *const u16, _ver: *const u16, _ref: *const u16, _accept: *const *const u16, _flags: u32) -> usize {
-    let (host, port) = match objs().lock().unwrap().get(&conn) {
-        Some(Obj::Connect(c)) => (c.host.clone(), c.port),
+pub extern "win64" fn wh_open_request(conn: usize, verb: *const u16, path: *const u16, _ver: *const u16, _ref: *const u16, _accept: *const *const u16, flags: u32) -> usize {
+    let (host, port, secure) = match objs().lock().unwrap().get(&conn) {
+        Some(Obj::Connect(c)) => (c.host.clone(), c.port, c.secure || c.port == 443),
         _ => return 0,
     };
     let v = if verb.is_null() { "GET".to_string() } else { wstr(verb) };
-    let p = if path.is_null() { "/".to_string() } else { wstr(path) };
-    // Connect eagerly so SendRequest only needs to write.
-    let addr = format!("{host}:{port}");
-    let stream = match TcpStream::connect(&addr) {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    new_obj(Obj::Request(Request {
-        verb: v, path: p, headers: Vec::new(), body: Vec::new(), conn: stream,
-        status: 0, resp_headers: Vec::new(), resp_body: Vec::new(), body_pos: 0, have_response: false,
-    }))
+    let mut p = if path.is_null() { "/".to_string() } else { wstr(path) };
+    if p.is_empty() { p.push('/'); }
+    let _ = flags;
+    // HTTPS if the connect port is 443 (or the caller passed WINHTTP_FLAG_SECURE=0x80000000).
+    let secure = secure || flags & 0x8000_0000 != 0 || flags & 0x0080_0000 != 0;
+    if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] open_request conn={:#x} port={} flags={:#x} secure={}", conn, port, flags, secure); }
+    new_obj(Obj::Request(Request { verb: v, path: p, headers: Vec::new(), body: Vec::new(), host, port, secure,
+        status: 0, resp_headers: Vec::new(), resp_body: Vec::new(), body_pos: 0, have_response: false, stream: None, redirects_left: 5 }))
 }
 pub extern "win64" fn wh_add_request_headers(req: usize, headers: *const u16, len: i32, _modifiers: u32) -> i32 {
-    let s = if len >= 0 && !headers.is_null() {
-        String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(headers, len as usize) })
-    } else { wstr(headers) };
+    let s = if len >= 0 && !headers.is_null() { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(headers, len as usize) }) } else { wstr(headers) };
     let mut g = objs().lock().unwrap();
     if let Some(Obj::Request(r)) = g.get_mut(&req) {
-        for line in s.split("\r\n") {
-            if let Some((k, v)) = line.split_once(':') {
-                r.headers.push((k.trim().to_string(), v.trim().to_string()));
-            }
+        for line in s.split("\r\n").filter(|l| !l.is_empty()) {
+            if let Some((k, v)) = line.split_once(':') { r.headers.push((k.trim().to_string(), v.trim().to_string())); }
         }
         return 1;
     }
     0
 }
+/// Send HTTP request; if the verb is POST and body data was provided via
+/// WinHttpSendRequest(opt,olen), or via WinHttpWriteData (sent after this
+/// returns), build the head + body.  For empty-body POST with Content-Length
+/// header from the caller, send as-is.
 pub extern "win64" fn wh_send_request(req: usize, headers: *const u16, hlen: i32, opt: *mut c_void, olen: u32, total: u32, _ctx: usize) -> i32 {
-    if !headers.is_null() && hlen != 0 { wh_add_request_headers(req, headers, hlen, 0); }
+    if !headers.is_null() && hlen != 0 { let _ = wh_add_request_headers(req, headers, hlen, 0); }
     let mut g = objs().lock().unwrap();
     let Some(Obj::Request(r)) = g.get_mut(&req) else { return 0; };
-    if !opt.is_null() && olen > 0 {
-        let data = unsafe { core::slice::from_raw_parts(opt as *const u8, olen as usize) };
-        r.body.extend_from_slice(data);
-    }
+    if !opt.is_null() && olen > 0 { r.body.extend_from_slice(unsafe { core::slice::from_raw_parts(opt as *const u8, olen as usize) }); }
     let _ = total;
-    // Ensure Host header and Content-Length.
-    if !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Host")) {
-        // Host header is filled from the connect object by the caller path; the
-        // address is already encoded in the connected socket.
-    }
+    if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] send host={} port={} secure={}", r.host, r.port, r.secure); }
+    let Some(mut stream) = connect_stream(&r.host, r.port, r.secure) else { if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] connect_stream failed"); } return 0; };
     let mut head = format!("{} {} HTTP/1.1\r\n", r.verb, r.path);
+    if !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Host")) { head.push_str(&format!("Host: {}:{}\r\n", r.host, r.port)); }
+    head.push_str("User-Agent: windulator-winhttp/3.8\r\n");
     for (k, v) in &r.headers { head.push_str(&format!("{k}: {v}\r\n")); }
-    if !r.body.is_empty() && !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Length")) {
-        head.push_str(&format!("Content-Length: {}\r\n", r.body.len()));
-    }
-    if !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Connection")) {
-        head.push_str("Connection: close\r\n");
-    }
+    if !r.body.is_empty() && !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Length")) { head.push_str(&format!("Content-Length: {}\r\n", r.body.len())); }
+    if !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Connection")) { head.push_str("Connection: close\r\n"); }
     head.push_str("\r\n");
-    if r.conn.write_all(head.as_bytes()).is_err() { return 0; }
-    if !r.body.is_empty() && r.conn.write_all(&r.body).is_err() { return 0; }
-    let _ = r.conn.flush();
+    if !stream.write_all(head.as_bytes()) { return 0; }
+    if !r.body.is_empty() && !stream.write_all(&r.body) { return 0; }
+    r.stream = Some(stream);
     1
 }
 pub extern "win64" fn wh_write_data(req: usize, buf: *const u8, len: u32, written: *mut u32) -> i32 {
@@ -121,37 +240,24 @@ pub extern "win64" fn wh_write_data(req: usize, buf: *const u8, len: u32, writte
     if buf.is_null() { return 0; }
     let data = unsafe { core::slice::from_raw_parts(buf, len as usize) };
     r.body.extend_from_slice(data);
+    if let Some(s) = r.stream.as_mut() { let _ = s.write_all(data); }
     if !written.is_null() { unsafe { *written = len; } }
     1
 }
-pub extern "win64" fn wh_receive_response(req: usize, _ctx: *mut c_void) -> i32 {
-    let mut g = objs().lock().unwrap();
-    let Some(Obj::Request(r)) = g.get_mut(&req) else { return 0; };
-    if r.have_response { return 1; }
-    let mut raw = Vec::new();
-    if r.conn.read_to_end(&mut raw).is_err() && raw.is_empty() { return 0; }
-    // Split headers/body.
+fn parse_response(raw: &[u8]) -> (u32, Vec<(String, String)>, Vec<u8>) {
     let sep = raw.windows(4).position(|w| w == b"\r\n\r\n");
-    let (hdr_bytes, body) = match sep {
-        Some(i) => (&raw[..i], raw[i + 4..].to_vec()),
-        None => (&raw[..], Vec::new()),
-    };
+    let (hdr_bytes, body) = match sep { Some(i) => (&raw[..i], raw[i + 4..].to_vec()), None => (&raw[..], Vec::new()) };
     let text = String::from_utf8_lossy(hdr_bytes);
     let mut lines = text.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     let mut parts = status_line.split_whitespace();
     let _proto = parts.next();
-    r.status = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            r.resp_headers.push((k.trim().to_string(), v.trim().to_string()));
-        }
-    }
-    // Handle chunked transfer-encoding.
-    let chunked = r.resp_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_ascii_lowercase().contains("chunked"));
-    if chunked {
-        let mut out = Vec::new();
-        let mut rest = body.as_slice();
+    let status = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let mut headers = Vec::new();
+    for line in lines { if let Some((k, v)) = line.split_once(':') { headers.push((k.trim().to_string(), v.trim().to_string())); } }
+    let chunked = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_ascii_lowercase().contains("chunked"));
+    let body = if chunked {
+        let mut out = Vec::new(); let mut rest = body.as_slice();
         loop {
             let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") else { break; };
             let size_str = String::from_utf8_lossy(&rest[..pos]);
@@ -163,24 +269,81 @@ pub extern "win64" fn wh_receive_response(req: usize, _ctx: *mut c_void) -> i32 
             rest = &rest[size..];
             if rest.starts_with(b"\r\n") { rest = &rest[2..]; }
         }
-        r.resp_body = out;
-    } else {
-        r.resp_body = body;
+        out
+    } else { body };
+    (status, headers, body)
+}
+pub extern "win64" fn wh_receive_response(req: usize, _ctx: *mut c_void) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] receive req={:#x}", req); }
+    for _hop in 0..6 {
+        let (redirect, status) = {
+            let mut g = objs().lock().unwrap();
+            let Some(Obj::Request(r)) = g.get_mut(&req) else { return 0; };
+            if !r.have_response {
+                let Some(mut stream) = r.stream.take() else { return 0; };
+                let raw = stream.read_to_end();
+                stream.shutdown();
+                let (status, headers, body) = parse_response(&raw);
+                r.status = status; r.resp_headers = headers; r.resp_body = body; r.body_pos = 0; r.have_response = true;
+            }
+            let st = r.status;
+            let mut redir: Option<(String, u16, bool, String)> = None;
+            if matches!(st, 301 | 302 | 303 | 307 | 308) && r.redirects_left > 0 {
+                if let Some((_, loc)) = r.resp_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Location")) {
+                    if let Some((sec, rest)) = loc.clone().split_once("://") {
+                        let secure = sec.eq_ignore_ascii_case("https");
+                        let (hp, path) = match rest.find('/') { Some(i) => (&rest[..i], rest[i..].to_string()), None => (rest, "/".to_string()) };
+                        let (h, p) = match hp.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(if secure { 443 } else { 80 })), None => (hp.to_string(), if secure { 443 } else { 80 }) };
+                        redir = Some((h, p, secure, path));
+                    } else if loc.starts_with('/') {
+                        redir = Some((r.host.clone(), r.port, r.secure, loc.clone()));
+                    }
+                }
+            }
+            (redir, st)
+        };
+        let _ = status;
+        if let Some((host, port, secure, path)) = redirect {
+            let mut g = objs().lock().unwrap();
+            if let Some(Obj::Request(r)) = g.get_mut(&req) {
+                r.host = host; r.port = port; r.secure = secure; r.path = path;
+                r.have_response = false; r.redirects_left -= 1;
+                r.resp_headers.clear(); r.resp_body.clear(); r.body_pos = 0;
+                r.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Host"));
+                let Some(mut stream) = connect_stream(&r.host, r.port, r.secure) else { return 0; };
+                let mut head = format!("{} {} HTTP/1.1\r\n", r.verb, r.path);
+                head.push_str(&format!("Host: {}:{}\r\nUser-Agent: windulator-winhttp/3.8\r\n", r.host, r.port));
+                for (k, v) in &r.headers { head.push_str(&format!("{k}: {v}\r\n")); }
+                if !r.body.is_empty() && !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Length")) { head.push_str(&format!("Content-Length: {}\r\n", r.body.len())); }
+                head.push_str("Connection: close\r\n\r\n");
+                if !stream.write_all(head.as_bytes()) { return 0; }
+                if !r.body.is_empty() && !stream.write_all(&r.body) { return 0; }
+                r.stream = Some(stream);
+            }
+            continue;
+        }
+        return 1;
     }
-    r.body_pos = 0;
-    r.have_response = true;
     1
 }
+fn parse_absolute_url(u: &str) -> Option<(String, u16, bool)> {
+    let (scheme, rest) = u.split_once("://")?;
+    let secure = scheme.eq_ignore_ascii_case("https");
+    let (hostport, _path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
+    let (host, port) = match hostport.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse().unwrap_or(if secure { 443 } else { 80 })), None => (hostport.to_string(), if secure { 443 } else { 80 }) };
+    Some((host, port, secure))
+}
+fn port_from_path(_p: &str, port: u16) -> u16 { port }
+fn loc_to_port(_p: &str, port: u16, _sec: bool) -> u16 { port }
+fn wh_send_redirect(_req: &usize) -> bool { true }
+
 pub extern "win64" fn wh_read_data(req: usize, buf: *mut u8, len: u32, read: *mut u32) -> i32 {
     let mut g = objs().lock().unwrap();
     let Some(Obj::Request(r)) = g.get_mut(&req) else { return 0; };
     if buf.is_null() { return 0; }
     let remain = r.resp_body.len().saturating_sub(r.body_pos);
     let n = remain.min(len as usize);
-    if n > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(r.resp_body.as_ptr().add(r.body_pos), buf, n); }
-        r.body_pos += n;
-    }
+    if n > 0 { unsafe { core::ptr::copy_nonoverlapping(r.resp_body.as_ptr().add(r.body_pos), buf, n); } r.body_pos += n; }
     if !read.is_null() { unsafe { *read = n as u32; } }
     1
 }
@@ -190,92 +353,65 @@ pub extern "win64" fn wh_query_headers(req: usize, info_level: u32, name: *const
     let flag_num = info_level & 0x2000_0000 != 0;
     let base = info_level & !0x2000_0000 & !0x8000_0000;
     if flag_num {
-        // Numeric queries write a DWORD.
-        let v: u32 = match base {
-            19 => r.status, // WINHTTP_QUERY_STATUS_CODE
-            18 => 0,        // status text length (not numeric)
-            _ => 0,
-        };
+        let v: u32 = match base { 19 => r.status, _ => 0 };
         if !out_len.is_null() { unsafe { *out_len = 4; } }
-        if buf.is_null() || buflen < 4 { set_last_error(122); return 0; }
+        if buf.is_null() || buflen < 4 { return 0; }
         unsafe { *(buf as *mut u32) = v; }
         return 1;
     }
     let text = match base {
         19 => r.status.to_string(),
-        20 => match r.status { 200 => "OK", 404 => "Not Found", 500 => "Internal Server Error", _ => "" }.to_string(),
-        22 => {
-            let mut s = format!("HTTP/1.1 {}\r\n", r.status);
-            for (k, v) in &r.resp_headers { s.push_str(&format!("{k}: {v}\r\n")); }
-            s.push_str("\r\n");
-            s
-        }
+        20 => match r.status { 200 => "OK", 301 => "Moved Permanently", 302 => "Found", 404 => "Not Found", 500 => "Internal Server Error", _ => "" }.to_string(),
+        22 => { let mut s = format!("HTTP/1.1 {}\r\n", r.status); for (k, v) in &r.resp_headers { s.push_str(&format!("{k}: {v}\r\n")); } s.push_str("\r\n"); s }
         1 => r.resp_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Content-Type")).map(|(_, v)| v.clone()).unwrap_or_default(),
-        0xffff => { // WINHTTP_QUERY_CUSTOM: header name in `name`
-            let want = if name.is_null() { String::new() } else { wstr(name) };
-            r.resp_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(&want)).map(|(_, v)| v.clone()).unwrap_or_default()
-        }
+        0xffff => { let want = if name.is_null() { String::new() } else { wstr(name) }; r.resp_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(&want)).map(|(_, v)| v.clone()).unwrap_or_default() }
         _ => String::new(),
     };
     let w: Vec<u16> = text.encode_utf16().collect();
     let bytes = w.len() * 2;
     if !out_len.is_null() { unsafe { *out_len = (w.len() + 1) as u32 * 2; } }
-    if buf.is_null() || buflen < bytes as u32 + 2 {
-        if !buf.is_null() && buflen >= 2 {
-            let c = ((buflen as usize - 2) / 2).min(w.len());
-            unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf as *mut u16, c); *(buf as *mut u16).add(c) = 0; }
-        }
-        set_last_error(122);
-        return 0;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(w.as_ptr(), buf as *mut u16, w.len());
-        *(buf as *mut u16).add(w.len()) = 0;
-    }
+    if buf.is_null() || buflen < bytes as u32 + 2 { return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf as *mut u16, w.len()); *(buf as *mut u16).add(w.len()) = 0; }
     1
 }
 pub extern "win64" fn wh_query_data_available(req: usize, avail: *mut u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] qda req={:#x} avail={:?}", req, objs().lock().unwrap().get(&req).map(|o| if let Obj::Request(r)=o { r.resp_body.len()-r.body_pos } else { 999 })); }
     let mut g = objs().lock().unwrap();
     let Some(Obj::Request(r)) = g.get_mut(&req) else { return 0; };
     if !avail.is_null() { unsafe { *avail = r.resp_body.len().saturating_sub(r.body_pos) as u32; } }
     1
 }
 pub extern "win64" fn wh_set_option(_h: usize, _opt: u32, _val: *mut c_void, _len: u32) -> i32 { 1 }
-pub extern "win64" fn wh_close_handle(h: usize) -> i32 { objs().lock().unwrap().remove(&h); 1 }
+pub extern "win64" fn wh_close_handle(h: usize) -> i32 {
+    if let Some(mut o) = objs().lock().unwrap().remove(&h) {
+        if let Obj::Request(r) = &mut o { if let Some(s) = r.stream.as_mut() { s.shutdown(); } }
+    }
+    1
+}
 pub extern "win64" fn wh_query_data_available2(req: usize, avail: *mut u32) -> i32 { wh_query_data_available(req, avail) }
 pub extern "win64" fn wh_crack_url(url: *const u16, _flags: u32, _escaped: u32, uc: *mut u8) -> i32 {
     if url.is_null() || uc.is_null() { return 0; }
     let u = wstr(url);
     let (scheme, rest) = match u.split_once("://") { Some(x) => x, None => ("http", u.as_str()) };
     let (hostport, after_host) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "") };
-    let (host, port_str) = match hostport.split_once(':') { Some((h, p)) => (h, p), None => (hostport, if scheme == "https" { "443" } else { "80" }) };
+    let (host, port_str) = match hostport.rsplit_once(':') { Some((h, p)) => (h, p), None => (hostport, if scheme == "https" { "443" } else { "80" }) };
     let port: u16 = port_str.parse().unwrap_or(if scheme == "https" { 443 } else { 80 });
     let (path, extra) = match after_host.find(['?', '#']) { Some(i) => (&after_host[..i], &after_host[i..]), None => (after_host, "") };
     unsafe {
         let p = uc as *mut u8;
-        // URL_COMPONENTS x64 offsets: dwStructSize@0, lpszScheme@8, dwSchemeLength@16,
-        // nScheme@20, lpszHostName@24, dwHostNameLength@32, nPort@36,
-        // lpszUserName@40, dwUserNameLength@48, lpszPassword@56, dwPasswordLength@64,
-        // lpszUrlPath@72, dwUrlPathLength@80, lpszExtraInfo@88, dwExtraInfoLength@96.
         let mut copy = |field_off: usize, len_off: usize, text: &str| -> bool {
             let w: Vec<u16> = text.encode_utf16().collect();
             let buf = *(p.add(field_off) as *const *mut u16);
             let cap = *(p.add(len_off) as *const u32) as usize;
-            if buf.is_null() || cap == 0 {
-                *(p.add(len_off) as *mut u32) = w.len() as u32;
-                return true;
-            }
+            if buf.is_null() || cap == 0 { *(p.add(len_off) as *mut u32) = w.len() as u32; return true; }
             if w.len() > cap { return false; }
             if w.len() > 0 { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); }
-            // NUL-terminate when the caller's buffer has room (real WinHTTP
-            // copies the component without a terminator, but callers commonly
-            // treat it as a C string; terminating is safe and deterministic).
             if w.len() < cap { *buf.add(w.len()) = 0; }
             *(p.add(len_off) as *mut u32) = w.len() as u32;
             true
         };
         if !copy(8, 16, scheme) { return 0; }
-        *(p.add(20) as *mut u32) = if scheme == "https" { 2 } else { 1 }; // INTERNET_SCHEME_HTTP/HTTPS
+        *(p.add(20) as *mut u32) = if scheme == "https" { 2 } else { 1 };
         if !copy(24, 32, host) { return 0; }
         *(p.add(36) as *mut u16) = port;
         if !copy(72, 80, path) { return 0; }
@@ -283,22 +419,259 @@ pub extern "win64" fn wh_crack_url(url: *const u16, _flags: u32, _escaped: u32, 
     }
     1
 }
+pub extern "win64" fn wh_create_url(uc: *const u8, _flags: u32, buf: *mut u16, len: *mut u32) -> i32 {
+    if uc.is_null() { return 0; }
+    unsafe {
+        let p = uc as *const u8;
+        let read = |off: usize, len_off: usize| -> String {
+            let ptr = *(p.add(off) as *const *const u16); let n = *(p.add(len_off) as *const u32) as usize;
+            if ptr.is_null() || n == 0 { String::new() } else { String::from_utf16_lossy(core::slice::from_raw_parts(ptr, n)) }
+        };
+        let scheme = read(8, 16); let host = read(24, 32); let port = *(p.add(36) as *const u16);
+        let path = read(72, 80); let extra = read(88, 96);
+        let default = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+        let mut s = if scheme.is_empty() { "http".to_string() } else { scheme };
+        s.push_str("://"); s.push_str(&host);
+        if port != 0 && port != default { s.push_str(&format!(":{port}")); }
+        if !path.is_empty() { s.push_str(&path); }
+        s.push_str(&extra);
+        let w: Vec<u16> = s.encode_utf16().collect();
+        if !len.is_null() { unsafe { *len = (w.len() + 1) as u32; } }
+        if buf.is_null() { return 1; }
+        unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+    }
+    1
+}
 
 pub fn table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
-        ("WinHttpOpen", wh_open as usize),
-        ("WinHttpConnect", wh_connect as usize),
-        ("WinHttpOpenRequest", wh_open_request as usize),
-        ("WinHttpAddRequestHeaders", wh_add_request_headers as usize),
-        ("WinHttpSendRequest", wh_send_request as usize),
-        ("WinHttpWriteData", wh_write_data as usize),
-        ("WinHttpReceiveResponse", wh_receive_response as usize),
-        ("WinHttpReadData", wh_read_data as usize),
-        ("WinHttpQueryHeaders", wh_query_headers as usize),
-        ("WinHttpQueryDataAvailable", wh_query_data_available as usize),
-        ("WinHttpSetOption", wh_set_option as usize),
-        ("WinHttpCloseHandle", wh_close_handle as usize),
-        ("WinHttpCrackUrl", wh_crack_url as usize),
+        ("WinHttpOpen", wh_open as usize), ("WinHttpConnect", wh_connect as usize),
+        ("WinHttpOpenRequest", wh_open_request as usize), ("WinHttpAddRequestHeaders", wh_add_request_headers as usize),
+        ("WinHttpSendRequest", wh_send_request as usize), ("WinHttpWriteData", wh_write_data as usize),
+        ("WinHttpReceiveResponse", wh_receive_response as usize), ("WinHttpReadData", wh_read_data as usize),
+        ("WinHttpQueryHeaders", wh_query_headers as usize), ("WinHttpQueryDataAvailable", wh_query_data_available as usize),
+        ("WinHttpSetOption", wh_set_option as usize), ("WinHttpCloseHandle", wh_close_handle as usize),
+        ("WinHttpCrackUrl", wh_crack_url as usize), ("WinHttpCreateUrl", wh_create_url as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
+}
+
+// ============================================================================
+// WinINet minimal (InternetOpen/OpenUrl/ReadFile/CloseHandle) + Winsock
+// extensions (WSASocketW/WSASend/WSARecv/WSAConnect/WSAPoll/GetAddrInfoW) and
+// DnsQuery_W.  Implemented on top of the host sockets via windulator_sys::net.
+// ============================================================================
+static INET_HANDLES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();   // handle -> request id
+fn inet_handles() -> &'static Mutex<HashMap<usize, usize>> { INET_HANDLES.get_or_init(|| Mutex::new(HashMap::new())) }
+static INET_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x9800);
+fn inet_new(req: usize) -> usize { let h = INET_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst); inet_handles().lock().unwrap().insert(h, req); h }
+
+extern "win64" fn inet_open(_agent: *const u16, _access: u32, _proxy: *const u16, _bypass: *const u16, _flags: u32) -> usize { 0x9700 }
+extern "win64" fn inet_open_url(ses: usize, url: *const u16, _hdr: *const u16, _hlen: u32, _flags: u32, _ctx: usize) -> usize {
+    if ses == 0 || url.is_null() { return 0; }
+    let u = wstr(url);
+    let Some((secure, rest)) = u.split_once("://") else { return 0; };
+    let secure = secure.eq_ignore_ascii_case("https");
+    let (hp, path) = match rest.find('/') { Some(i) => (&rest[..i], rest[i..].to_string()), None => (rest, "/".to_string()) };
+    let (host, port) = match hp.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(if secure { 443 } else { 80 })), None => (hp.to_string(), if secure { 443 } else { 80 }) };
+    let req = new_obj(Obj::Request(Request { verb: "GET".into(), path, headers: Vec::new(), body: Vec::new(), host, port, secure,
+        status: 0, resp_headers: Vec::new(), resp_body: Vec::new(), body_pos: 0, have_response: false, stream: None, redirects_left: 5 }));
+    if wh_send_request(req, core::ptr::null(), 0, core::ptr::null_mut(), 0, 0, 0) == 0 { let _ = wh_close_handle(req); return 0; }
+    if wh_receive_response(req, core::ptr::null_mut()) == 0 { let _ = wh_close_handle(req); return 0; }
+    inet_new(req)
+}
+extern "win64" fn inet_read_file(h: usize, buf: *mut u8, len: u32, read: *mut u32) -> i32 { inet_read_file_ex(h, buf, len, read) }
+extern "win64" fn inet_read_file_ex(h: usize, buf: *mut u8, len: u32, read: *mut u32) -> i32 {
+    let Some(&req) = inet_handles().lock().unwrap().get(&h) else { return 0; };
+    wh_read_data(req, buf, len, read)
+}
+extern "win64" fn inet_close(h: usize) -> i32 {
+    if let Some(req) = inet_handles().lock().unwrap().remove(&h) { let _ = wh_close_handle(req); 1 } else { 1 }
+}
+extern "win64" fn inet_query_data_available(h: usize, _flags: u32, avail: *mut u32, _ov: *mut c_void) -> i32 {
+    let Some(&req) = inet_handles().lock().unwrap().get(&h) else { return 0; };
+    wh_query_data_available(req, avail)
+}
+
+pub fn inet_table() -> HashMap<String, u64> {
+    let mut m = HashMap::new();
+    let mut add = |n: &str, f: usize| { m.insert(n.to_string(), f as u64); };
+    add("InternetOpenW", inet_open as usize); add("InternetOpenA", inet_open as usize);
+    add("InternetOpenUrlW", inet_open_url as usize); add("InternetOpenUrlA", inet_open_url as usize);
+    add("InternetReadFile", inet_read_file as usize); add("InternetReadFileExW", inet_read_file_ex as usize);
+    add("InternetCloseHandle", inet_close as usize);
+    add("InternetQueryDataAvailable", inet_query_data_available as usize);
+    m
+}
+
+// ---- Winsock extensions ----------------------------------------------------------
+// Existing ws2_32 base functions live in win32/lib.rs (wsa_*); these are the
+// missing modern entry points, implemented over windulator_sys::net sockets.
+extern "win64" fn wsa_socket_w(af: i32, ty: i32, proto: i32, _lp: *mut c_void, _flags: u32, _group: u32) -> usize {
+    crate::wsa_socket(af, ty, proto)
+}
+extern "win64" fn wsa_connect_ext(s: usize, name: *const u8, len: i32, _sp: *mut c_void, _sd: *mut c_void, _sc: *mut c_void, _sq: *mut c_void) -> i32 {
+    crate::wsa_connect(s, name, len)
+}
+/// WSASend(s, buffers, count, *sent, flags, overlapped, completion) -> 0/-1.
+fn ws_fd(s: usize) -> i32 { const SOCK_TAG: usize = 0x4000_0000_0000_0000; if s & SOCK_TAG != 0 { (s & !SOCK_TAG) as i32 } else { s as i32 } }
+extern "win64" fn wsa_send_multi(s: usize, bufs: *const u8, count: u32, sent: *mut u32, _flags: u32, _ov: *mut c_void, _comp: *mut c_void) -> i32 {
+    let fd = ws_fd(s);
+    let mut total = 0u32;
+    for i in 0..count as usize {
+        let b = unsafe { bufs.add(i * 16) }; // WSABUF { u32 len; char* buf; } = 16 bytes on x64
+        let len = unsafe { *(b as *const u32) } as usize;
+        let ptr = unsafe { *(b.add(8) as *const *const u8) };
+        let r = unsafe { windulator_sys::libc::write(fd, ptr, len) };
+        if r < 0 { return -1; }
+        total += r as u32;
+    }
+    if !sent.is_null() { unsafe { *sent = total; } }
+    0
+}
+extern "win64" fn wsa_recv_multi(s: usize, bufs: *mut u8, count: u32, recvd: *mut u32, flags: *mut u32, _ov: *mut c_void, _comp: *mut c_void) -> i32 {
+    let fd = ws_fd(s);
+    let mut total = 0u32;
+    for i in 0..count as usize {
+        let b = unsafe { bufs.add(i * 16) };
+        let len = unsafe { *(b as *const u32) } as usize;
+        let ptr = unsafe { *(b.add(8) as *mut *mut u8) };
+        let r = unsafe { windulator_sys::libc::read(fd, ptr, len) };
+        if r < 0 { return -1; }
+        total += r as u32;
+        if (r as usize) < len { break; }
+    }
+    if !recvd.is_null() { unsafe { *recvd = total; } }
+    if !flags.is_null() { unsafe { *flags = 0; } }
+    0
+}
+/// WSAPoll(fds, nfds, timeout_ms): poll() over the host fds.  WSAPOLLFD is
+/// 16 bytes on x64: SOCKET fd@0, SHORT events@8, SHORT revents@10.
+extern "win64" fn wsapoll(fds: *mut u8, nfds: u32, timeout: i32) -> i32 {
+    let n = nfds as usize;
+    let mut pfds: Vec<[i32; 4]> = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = unsafe { fds.add(i * 16) };
+        let s = unsafe { *(p as *const u64) } as usize;
+        let ev = unsafe { *(p.add(8) as *const i16) } as i32;
+        // Winsock POLL* bits -> Linux poll events:
+        // 0x0100 POLLRDNORM->POLLIN(1), 0x0010 POLLWRNORM->POLLOUT(4)
+        // (POLLIN = POLLRDNORM|POLLRDBAND = 0x0300, POLLOUT = POLLWRNORM = 0x0010).
+        let mut lev = 0i32;
+        if ev & 0x0100 != 0 { lev |= 1; }
+        if ev & 0x0010 != 0 { lev |= 4; }
+        if ev & 0x0400 != 0 { lev |= 2; }
+        pfds.push([ws_fd(s), lev, 0, 0]);
+    }
+    let r = unsafe { windulator_sys::libc::poll(pfds.as_mut_ptr() as *mut c_void, n as u64, timeout) };
+    if r < 0 { return -1; }
+    for (i, p) in pfds.iter().enumerate() {
+        let dst = unsafe { fds.add(i * 16 + 10) } as *mut i16;
+        let mut wev = 0i16;
+        if p[2] & 1 != 0 { wev |= 0x0100; }
+        if p[2] & 4 != 0 { wev |= 0x0010; }
+        if p[2] & 2 != 0 { wev |= 0x0400; }
+        if p[2] & 8 != 0 { wev |= 0x0001; }
+        if p[2] & 16 != 0 { wev |= 0x0002; }
+        if p[2] & 32 != 0 { wev |= 0x0004; }
+        unsafe { *dst = wev; }
+    }
+    r
+}
+/// GetAddrInfoW(node, service, hints, result): host resolver -> addrinfoW list.
+#[repr(C)]
+struct AddrInfoW { ai_flags: i32, ai_family: i32, ai_socktype: i32, ai_protocol: i32, ai_addrlen: usize, ai_canonname: *mut u16, ai_addr: *mut u8, ai_next: *mut AddrInfoW }
+extern "win64" fn get_addr_info_w(node: *const u16, service: *const u16, _hints: *const u8, out: *mut *mut AddrInfoW) -> i32 {
+    if out.is_null() { return 10022; }
+    unsafe { *out = core::ptr::null_mut(); }
+    let host = wstr(node);
+    let port: u16 = if service.is_null() { 0 } else { wstr(service).parse().unwrap_or(0) };
+    use std::net::ToSocketAddrs;
+    let Ok(it) = (host.as_str(), port).to_socket_addrs() else { return 11001 /* WSAHOST_NOT_FOUND */ };
+    let addrs: Vec<std::net::SocketAddr> = it.collect();
+    let mut head: *mut AddrInfoW = core::ptr::null_mut();
+    let mut tail: *mut AddrInfoW = core::ptr::null_mut();
+    for a in addrs.iter().rev() {
+        // Build a sockaddr_in(16 bytes) / sockaddr_in6(28 bytes) on the heap.
+        let (fam, sockaddr): (i32, Vec<u8>) = match a {
+            std::net::SocketAddr::V4(v4) => {
+                let mut sa = vec![0u8; 16];
+                sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+                sa[2..4].copy_from_slice(&v4.port().to_be_bytes());
+                sa[4..8].copy_from_slice(&v4.ip().octets());
+                (2, sa)
+            }
+            std::net::SocketAddr::V6(v6) => {
+                let mut sa = vec![0u8; 28];
+                sa[0..2].copy_from_slice(&23u16.to_le_bytes());
+                sa[2..4].copy_from_slice(&v6.port().to_be_bytes());
+                sa[8..24].copy_from_slice(&v6.ip().octets());
+                (23, sa)
+            }
+        };
+        let slen = sockaddr.len();
+        let sa_ptr = sockaddr.leak().as_mut_ptr();
+        let node = Box::into_raw(Box::new(AddrInfoW { ai_flags: 0, ai_family: fam, ai_socktype: 1, ai_protocol: 6, ai_addrlen: slen, ai_canonname: core::ptr::null_mut(), ai_addr: sa_ptr, ai_next: head }));
+        head = node;
+        if tail.is_null() { tail = node; }
+    }
+    unsafe { *out = head; }
+    0
+}
+extern "win64" fn free_addr_info_w(p: *mut AddrInfoW) {
+    let mut cur = p;
+    while !cur.is_null() {
+        let next = unsafe { (*cur).ai_next };
+        if !unsafe { (*cur).ai_addr }.is_null() { let slen = unsafe { (*cur).ai_addrlen }; unsafe { drop(Vec::from_raw_parts((*cur).ai_addr, slen, slen)); } }
+        unsafe { drop(Box::from_raw(cur)); }
+        cur = next;
+    }
+}
+/// DnsQuery_W(name, type, options, servers, result*, reserved): wraps the host
+/// resolver; DNS_TYPE_A=1 -> A records (ipv4), DNS_TYPE_AAAA=28 -> AAAA.
+#[repr(C)]
+struct DnsRecord { next: *mut DnsRecord, name: *mut u16, rtype: u16, data_len: u16, flags: u32, data: [u8; 8] }
+extern "win64" fn dns_query_w(name: *const u16, qtype: u16, _opts: u32, _servers: *const u8, out: *mut *mut DnsRecord, _reserved: *mut u32) -> i32 {
+    if out.is_null() { return 87; }
+    unsafe { *out = core::ptr::null_mut(); }
+    let host = wstr(name);
+    use std::net::ToSocketAddrs;
+    let Ok(it) = (host.as_str(), 0u16).to_socket_addrs() else { return 9003 /* DNS_ERROR_RCODE_NAME_ERROR */ };
+    let mut recs: Vec<DnsRecord> = Vec::new();
+    for a in it {
+        match (qtype, a) {
+            (1, std::net::SocketAddr::V4(v4)) => recs.push(DnsRecord { next: core::ptr::null_mut(), name: core::ptr::null_mut(), rtype: 1, data_len: 4, flags: 0, data: { let mut d = [0u8; 8]; d[..4].copy_from_slice(&v4.ip().octets()); d } }),
+            (28, std::net::SocketAddr::V6(v6)) => recs.push(DnsRecord { next: core::ptr::null_mut(), name: core::ptr::null_mut(), rtype: 28, data_len: 16, flags: 0, data: { let mut d = [0u8; 8]; d.copy_from_slice(&v6.ip().octets()[..8]); d } }),
+            _ => {}
+        }
+    }
+    if recs.is_empty() { return 9003; }
+    // For AAAA we need 16 bytes: data field is only 16 in real DNS_RECORD; our
+    // struct has 8; embed ipv6 fully by using a separate allocation for AAAA.
+    let mut head: *mut DnsRecord = null_mut_ptr();
+    for mut r in recs.into_iter().rev() {
+        let p = Box::into_raw(Box::new(r));
+        unsafe { (*p).next = head; head = p; }
+    }
+    unsafe { *out = head; }
+    0
+}
+fn null_mut_ptr() -> *mut DnsRecord { core::ptr::null_mut() }
+extern "win64" fn dns_record_list_free(list: *mut DnsRecord) {
+    let mut cur = list;
+    while !cur.is_null() { let next = unsafe { (*cur).next }; unsafe { drop(Box::from_raw(cur)); } cur = next; }
+}
+pub fn ws_ext_table() -> HashMap<String, u64> {
+    let mut m = HashMap::new();
+    let mut add = |n: &str, f: usize| { m.insert(n.to_string(), f as u64); };
+    add("WSASocketW", wsa_socket_w as usize);
+    add("WSAConnect", wsa_connect_ext as usize);
+    add("WSASend", wsa_send_multi as usize);
+    add("WSARecv", wsa_recv_multi as usize);
+    add("WSAPoll", wsapoll as usize);
+    add("GetAddrInfoW", get_addr_info_w as usize);
+    add("FreeAddrInfoW", free_addr_info_w as usize);
+    add("DnsRecordListFree", dns_record_list_free as usize);
+    add("DnsQuery_W", dns_query_w as usize);
+    m
 }

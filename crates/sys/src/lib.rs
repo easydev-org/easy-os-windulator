@@ -512,6 +512,7 @@ pub mod libc {
         pub fn poll(fds: *mut core::ffi::c_void, n: u64, timeout: i32) -> i32;
         pub fn dlopen(filename: *const i8, flag: i32) -> *mut c_void;
         pub fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
+        pub fn dlerror() -> *const i8;
         pub fn syscall(n: i64, ...) -> i64;
         pub fn pthread_self() -> usize;
         pub fn pthread_getattr_np(thread: usize, attr: *mut u8) -> i32;
