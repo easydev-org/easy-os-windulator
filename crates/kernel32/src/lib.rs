@@ -184,8 +184,38 @@ extern "win64" fn k32_get_process_heap() -> HANDLE { 0x1000 as HANDLE }
 // malloc/free.  HeapAlloc zeroes when HEAP_ZERO_MEMORY (0x8) is set.
 
 const HEAP_HEADER: usize = 16;
+/// Debug mode (WINDULATOR_HEAP_GUARD=1): every HeapAlloc gets its own mmap
+/// region whose end is aligned to a page boundary followed by a PROT_NONE
+/// guard page, so a guest write past the block faults immediately (and the
+/// glibc heap is never in a position to be corrupted).  For locating
+/// heap-corruption bugs only — allocates a page-floored block per request.
+fn heap_guard() -> bool {
+    static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var_os("WINDULATOR_HEAP_GUARD").is_some())
+}
+/// map: [data pages][guard page]; returns (user_ptr, map_base, map_len)
+fn heap_guard_alloc(sz: usize) -> (*mut u8, *mut u8, usize) {
+    use windulator_sys::libc::{mmap, mprotect};
+    let need = HEAP_HEADER + sz;
+    let pages = (need + 0xfff) / 0x1000;
+    let len = (pages + 1) * 0x1000;
+    // mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    let base = unsafe { mmap(core::ptr::null_mut(), len, 3, 0x22, -1, 0) };
+    if base.is_null() || base as usize == usize::MAX { return (core::ptr::null_mut(), core::ptr::null_mut(), 0); }
+    unsafe { mprotect(base.add(pages * 0x1000), 0x1000, 0); }
+    // user pointer = end of data area - sz (so block end is page-aligned)
+    let user = unsafe { base.add(pages * 0x1000 - sz) };
+    unsafe { core::ptr::write_unaligned((user as *mut u8).sub(HEAP_HEADER) as *mut usize, sz); }
+    (user, base, len)
+}
 extern "win64" fn k32_heap_alloc(_heap: HANDLE, flags: DWORD, dw_bytes: SIZE_T) -> LPVOID {
     let sz = dw_bytes.max(1);
+    if heap_guard() {
+        let (user, _base, _len) = heap_guard_alloc(sz);
+        if user.is_null() { return core::ptr::null_mut(); }
+        if flags & 0x8 != 0 { unsafe { core::ptr::write_bytes(user, 0, sz); } }
+        return user as LPVOID;
+    }
     let p = unsafe { malloc(sz + HEAP_HEADER) };
     if p.is_null() { return core::ptr::null_mut(); }
     unsafe {
@@ -197,11 +227,28 @@ extern "win64" fn k32_heap_alloc(_heap: HANDLE, flags: DWORD, dw_bytes: SIZE_T) 
 }
 extern "win64" fn k32_heap_free(_heap: HANDLE, _flags: DWORD, mem: LPVOID) -> BOOL {
     if mem.is_null() { return TRUE; }
+    if heap_guard() {
+        // Find the mapping by scanning our own allocations (small table).
+        let user = mem as *mut u8;
+        let sz = unsafe { core::ptr::read_unaligned(user.sub(HEAP_HEADER) as *const usize) };
+        let pages = (HEAP_HEADER + sz + 0xfff) / 0x1000;
+        let base = unsafe { user.add(sz).sub(pages * 0x1000) };
+        unsafe { windulator_sys::libc::munmap(base, (pages + 1) * 0x1000); }
+        return TRUE;
+    }
     unsafe { free((mem as *mut u8).sub(HEAP_HEADER)); }
     TRUE
 }
 extern "win64" fn k32_heap_realloc(_heap: HANDLE, flags: DWORD, mem: LPVOID, bytes: SIZE_T) -> LPVOID {
     if mem.is_null() { return k32_heap_alloc(_heap, flags, bytes); }
+    if heap_guard() {
+        let old = unsafe { core::ptr::read_unaligned((mem as *const u8).sub(HEAP_HEADER) as *const usize) };
+        let np = k32_heap_alloc(_heap, flags, bytes);
+        if np.is_null() { return core::ptr::null_mut(); }
+        unsafe { core::ptr::copy_nonoverlapping(mem as *const u8, np as *mut u8, old.min(bytes)); }
+        k32_heap_free(_heap, 0, mem);
+        return np;
+    }
     let old = unsafe { core::ptr::read_unaligned((mem as *const u8).sub(HEAP_HEADER) as *const usize) };
     let np = k32_heap_alloc(_heap, flags, bytes);
     if np.is_null() { return core::ptr::null_mut(); }
@@ -211,6 +258,7 @@ extern "win64" fn k32_heap_realloc(_heap: HANDLE, flags: DWORD, mem: LPVOID, byt
 }
 extern "win64" fn k32_heap_size(_heap: HANDLE, _flags: DWORD, mem: LPVOID) -> SIZE_T {
     if mem.is_null() { return 0; }
+    if heap_guard() { return unsafe { core::ptr::read_unaligned((mem as *const u8).sub(HEAP_HEADER) as *const usize) }; }
     unsafe { core::ptr::read_unaligned((mem as *const u8).sub(HEAP_HEADER) as *const usize) }
 }
 
