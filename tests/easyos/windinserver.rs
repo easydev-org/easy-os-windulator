@@ -89,50 +89,36 @@ unsafe fn alloc(ut: u64, slot: u64, ty: u64, size_bits: u64) -> bool {
 /// Frames are allocated from the boot Untyped and dual-mapped: into the
 /// server's scratch window (writable in our VSpace) and into the guest VSpace
 /// at the PE's ImageBase.
-struct EasyHost {
+/// easyrt-backed `EasySpace`: retypes 4K frames from the boot untyped and
+/// maps them into the server scratch window and the guest VSpace.
+struct EasyrtSpace {
     ut: u64,
-    vs: u64,
     next_slot: u64,
     next_scratch: u64,
-    maps: Vec<(u64, u64)>, // (guest page, scratch page)
 }
-impl loader::Host for EasyHost {
-    fn alloc(&mut self, preferred: u64, len: usize) -> Option<u64> {
-        if preferred == 0 || len == 0 { return None; }
-        let pages = (len + 4095) / 4096;
-        let base = preferred & !0xfff;
-        for i in 0..pages as u64 {
-            let slot = self.next_slot;
-            self.next_slot += 1;
-            if !unsafe { alloc(self.ut, slot, e::OT_X86_4K, 12) } { return None; }
-            let scratch = self.next_scratch;
-            self.next_scratch += 4096;
-            if unsafe { e::frame_map(slot, e::SELF_VSPACE, scratch, e::CAP_READ_WRITE, 0) }.is_err() { return None; }
-            unsafe { core::ptr::write_bytes(scratch as *mut u8, 0, 4096); }
-            if unsafe { e::frame_map(slot, self.vs, base + i * 4096, e::CAP_READ_WRITE, 0) }.is_err() { return None; }
-            self.maps.push((base + i * 4096, scratch));
-        }
-        Some(base)
+impl loader::easyos::EasySpace for EasyrtSpace {
+    fn alloc_frame(&mut self) -> Option<u64> {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        if unsafe { alloc(self.ut, slot, e::OT_X86_4K, 12) } { Some(slot) } else { None }
     }
-    fn writable(&mut self, addr: u64) -> *mut u8 {
-        let page = addr & !0xfff;
-        for &(g, s) in self.maps.iter() {
-            if g == page { return (s + (addr & 0xfff)) as *mut u8; }
-        }
-        core::ptr::null_mut()
+    fn map_scratch(&mut self, frame: u64, va: u64) -> bool {
+        unsafe { e::frame_map(frame, e::SELF_VSPACE, va, e::CAP_READ_WRITE, 0) }.is_ok()
     }
-    fn protect(&mut self, _addr: u64, _len: usize, _prot: i32) {}
-    fn resolve(&mut self, dll: &str, name: Option<&str>, _ordinal: u16, by_ordinal: bool) -> Option<u64> {
-        if by_ordinal { return Some(STUB_VA); }
-        let n = name.unwrap_or("");
-        if dll.starts_with("kernel32") || dll.starts_with("kernelbase") {
-            if n == "GetStdHandle" { return Some(STUB_VA); }
-            if n == "WriteFile" { return Some(STUB_VA + 0x100); }
-        }
-        Some(STUB_VA)
+    fn map_guest(&mut self, frame: u64, vs: u64, va: u64) -> bool {
+        unsafe { e::frame_map(frame, vs, va, e::CAP_READ_WRITE, 0) }.is_ok()
     }
-    fn missing(&mut self, _dll: &str, _name: Option<&str>, _ordinal: u16, _by_ordinal: bool) -> u64 { STUB_VA }
 }
+fn easy_resolve(dll: &str, name: Option<&str>, _ordinal: u16, by_ordinal: bool) -> Option<u64> {
+    if by_ordinal { return Some(STUB_VA); }
+    let n = name.unwrap_or("");
+    if dll.starts_with("kernel32") || dll.starts_with("kernelbase") {
+        if n == "GetStdHandle" { return Some(STUB_VA); }
+        if n == "WriteFile" { return Some(STUB_VA + 0x100); }
+    }
+    Some(STUB_VA)
+}
+fn easy_missing(_dll: &str, _name: Option<&str>, _ordinal: u16, _by_ordinal: bool) -> u64 { STUB_VA }
 
 /// Run one PE guest in a fresh VSpace; returns true when it produced output.
 unsafe fn run_guest(pe: &[u8], label: &str, slot_base: u64, scratch_base: u64) -> bool {
@@ -146,7 +132,8 @@ unsafe fn run_guest(pe: &[u8], label: &str, slot_base: u64, scratch_base: u64) -
     let vs_slot = slot_base;
     if !alloc(ut, vs_slot, e::OT_X64_PML4, 12) { put("vspace alloc failed\n"); return false; }
     let vs = vs_slot;
-    let mut host = EasyHost { ut, vs, next_slot: slot_base + 16, next_scratch: scratch_base, maps: Vec::new() };
+    let space = EasyrtSpace { ut, next_slot: slot_base + 16, next_scratch: scratch_base };
+    let mut host = loader::easyos::EasyHost::new(space, vs, slot_base + 16, scratch_base, easy_resolve, easy_missing);
     let img = match loader::map_image_with(&mut host, pe, &parsed) {
         Ok(i) => i,
         Err(_) => { put("map failed\n"); return false; }
@@ -158,6 +145,9 @@ unsafe fn run_guest(pe: &[u8], label: &str, slot_base: u64, scratch_base: u64) -
     let s_out = slot_base + 3;
     let s_stack0 = slot_base + 4;
     let stub_scr = host.next_scratch;
+    // Keep the frame allocator's scratch cursor in sync with the stub/output/
+    // stack pages allocated below (they bypass EasyHost::alloc).
+    host.next_scratch = stub_scr;
     if !alloc(ut, s_stub, e::OT_X86_4K, 12) { put(" stub alloc failed\n"); return false; }
     if e::frame_map(s_stub, e::SELF_VSPACE, stub_scr, e::CAP_READ_WRITE, 0).is_err() { put(" stub scratch map failed\n"); return false; }
     core::ptr::write_bytes(stub_scr as *mut u8, 0, 4096);
