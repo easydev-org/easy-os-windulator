@@ -31,6 +31,14 @@
 > server dispatch (NdrServerCall2/NdrStubCall2 + RpcServerRegisterIf/Listen)
 > and client NdrClientCall2 over a named-pipe transport with an -Oicf format
 > interpreter (scalars, simple refs, strings, fixed arrays, structs).
+>
+> **P5 follow-up priorities (2026-12-30, `Develop.md` §6.10, `7faf286..cf2e083`)**:
+> real-app set + auto-stub zero-hit allowlist gate; D3D11 texture sampling,
+> depth buffer, alpha blending, culling; WinRT Storage/Async/Package + MSIX
+> manifest DLL activation; NDR conformant arrays + COM LocalServer32; ECDH
+> P-256 / ECDSA P-384 + WinHTTP proxy Basic auth + chunked upload; token info,
+> Job process list, SCM enumeration; perf/fuzz smoke and real-Windows oracle
+> notes.
 
 This plan lists every capability needed to run *modern* Windows 64-bit desktop
 and CLI applications on windulator (base-linux first; easyos deferred), beyond
