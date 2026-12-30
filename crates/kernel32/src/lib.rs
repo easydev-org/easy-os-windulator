@@ -184,6 +184,44 @@ extern "win64" fn k32_get_process_heap() -> HANDLE { 0x1000 as HANDLE }
 // malloc/free.  HeapAlloc zeroes when HEAP_ZERO_MEMORY (0x8) is set.
 
 const HEAP_HEADER: usize = 16;
+const HEAP_REDZONE: usize = 16;
+const HEAP_HDR_MAGIC: u64 = 0x5749_4E44_48454150; // "WINDHEAP"
+const HEAP_RZ_MAGIC: u64 = 0x5245_445A_4F4E_4531; // "REDZONE1"
+fn heap_redzone() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var_os("WINDULATOR_HEAP_REDZONE").is_some())
+}
+/// Write the redzone after a block (requires the allocator to have reserved
+/// HEAP_REDZONE extra bytes; see heap_rz_alloc).
+unsafe fn heap_redzone_write(p: *mut u8, sz: usize) {
+    if heap_redzone() {
+        core::ptr::write_unaligned(p.add(HEAP_HEADER + sz) as *mut u64, HEAP_RZ_MAGIC);
+        core::ptr::write_unaligned(p.add(HEAP_HEADER + sz + 8) as *mut u64, HEAP_RZ_MAGIC);
+    }
+}
+unsafe fn heap_redzone_check(p: *mut u8, sz: usize, where_: &str) -> bool {
+    if !heap_redzone() { return true; }
+    if core::ptr::read_unaligned(p.sub(8) as *const u64) != HEAP_HDR_MAGIC { return true; }
+    let a = core::ptr::read_unaligned(p.add(HEAP_HEADER + sz) as *const u64);
+    let b = core::ptr::read_unaligned(p.add(HEAP_HEADER + sz + 8) as *const u64);
+    if a != HEAP_RZ_MAGIC || b != HEAP_RZ_MAGIC {
+        if std::env::var("WINDULATOR_HEAP_REDZONE").map(|v| v == "abort").unwrap_or(false) {
+            let msg = format!("[heap-rdz] OVERFLOW at {} mem={:p} size={} rz={:#x}/{:?}\n", where_, p.add(HEAP_HEADER), sz, a, b);
+            let _ = windulator_sys::stdio_write(2, msg.as_bytes());
+            return false;
+        }
+        // log only (rate-limited)
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 40 {
+            let mut hex = String::new();
+            let show = sz.min(48);
+            for i in 0..show { hex.push_str(&format!("{:02x}", *p.add(HEAP_HEADER + i))); }
+            eprintln!("[heap-rdz] #{} overflow at {} size={} rz={:#x}/{:?} data={} bt:\n{}", n, where_, sz, a, b, hex, std::backtrace::Backtrace::force_capture());
+        }
+    }
+    true
+}
 /// Debug mode (WINDULATOR_HEAP_GUARD=1): every HeapAlloc gets its own mmap
 /// region whose end is aligned to a page boundary followed by a PROT_NONE
 /// guard page, so a guest write past the block faults immediately (and the
@@ -216,12 +254,18 @@ extern "win64" fn k32_heap_alloc(_heap: HANDLE, flags: DWORD, dw_bytes: SIZE_T) 
         if flags & 0x8 != 0 { unsafe { core::ptr::write_bytes(user, 0, sz); } }
         return user as LPVOID;
     }
-    let p = unsafe { malloc(sz + HEAP_HEADER) };
+    let reserve = if heap_redzone() { HEAP_HEADER + HEAP_REDZONE } else { HEAP_HEADER };
+    let p = unsafe { malloc(sz + reserve) };
     if p.is_null() { return core::ptr::null_mut(); }
     unsafe {
         core::ptr::write_unaligned(p as *mut usize, sz);
+        core::ptr::write_unaligned(p.add(8) as *mut u64, HEAP_HDR_MAGIC);
         let out = p.add(HEAP_HEADER);
         if flags & 0x8 != 0 { core::ptr::write_bytes(out, 0, sz); }
+        // Optional debug redzone (WINDULATOR_HEAP_REDZONE=1): 16-byte guard
+        // after the block so an overrun is reported at free/realloc time
+        // instead of silently corrupting the glibc heap.
+        heap_redzone_write(p, sz);
         out as LPVOID
     }
 }
@@ -236,7 +280,12 @@ extern "win64" fn k32_heap_free(_heap: HANDLE, _flags: DWORD, mem: LPVOID) -> BO
         unsafe { windulator_sys::libc::munmap(base, (pages + 1) * 0x1000); }
         return TRUE;
     }
-    unsafe { free((mem as *mut u8).sub(HEAP_HEADER)); }
+    unsafe {
+        let mem = mem as *mut u8;
+        let sz = core::ptr::read_unaligned(mem.sub(HEAP_HEADER) as *const usize);
+        if !heap_redzone_check(mem, sz, "free") { windulator_sys::process::abort(); }
+        free(mem.sub(HEAP_HEADER));
+    }
     TRUE
 }
 extern "win64" fn k32_heap_realloc(_heap: HANDLE, flags: DWORD, mem: LPVOID, bytes: SIZE_T) -> LPVOID {
@@ -250,6 +299,7 @@ extern "win64" fn k32_heap_realloc(_heap: HANDLE, flags: DWORD, mem: LPVOID, byt
         return np;
     }
     let old = unsafe { core::ptr::read_unaligned((mem as *const u8).sub(HEAP_HEADER) as *const usize) };
+    unsafe { if !heap_redzone_check(mem as *mut u8, old, "realloc") { windulator_sys::process::abort(); } }
     let np = k32_heap_alloc(_heap, flags, bytes);
     if np.is_null() { return core::ptr::null_mut(); }
     unsafe { core::ptr::copy_nonoverlapping(mem as *const u8, np as *mut u8, old.min(bytes)); }
