@@ -79,6 +79,11 @@ struct Window {
     extra: u64,   // heap buffer of cbWndExtra bytes (zeroed), 0 if none
     /// Scrollbar state per orientation (0=H, 1=V): [min, max, pos, page, enabled]
     scroll: [[i32; 5]; 2],
+    exstyle: u32,
+    instance: u64,
+    owner: u64,
+    /// Set while a modal dialog owned by this window is running.
+    modal_disabled: bool,
 }
 #[derive(Clone)]
 struct MenuItem { id: u32, text: String, flags: u32, submenu: u64, state: u32, ftype: u32, data: u64 }
@@ -226,11 +231,63 @@ impl K {
         let w = self.windows.get(&hwnd)?;
         Some((w.client.0, w.client.1))
     }
+    /// Raise `hwnd` to the top of the z-order (or to the bottom).
+    fn z_raise(&mut self, hwnd: u64) {
+        self.order.retain(|x| *x != hwnd);
+        // Topmost windows always sit above normal ones: order = bottom..top.
+        let topmost = self.windows.get(&hwnd).map(|w| w.exstyle & 0x8 != 0).unwrap_or(false);
+        if topmost { self.order.push(hwnd); return; }
+        // Insert directly below the lowest topmost window (i.e. at the top of
+        // the normal band).
+        let mut idx = self.order.len();
+        for (i, h) in self.order.iter().enumerate() {
+            if self.windows.get(h).map(|w| w.exstyle & 0x8 != 0).unwrap_or(false) { idx = i; break; }
+        }
+        self.order.insert(idx, hwnd);
+    }
+    fn z_lower(&mut self, hwnd: u64) {
+        self.order.retain(|x| *x != hwnd);
+        self.order.insert(0, hwnd);
+    }
+    /// Insert `hwnd` directly after `after` (the Win32 SetWindowPos hWndInsertAfter semantics).
+    /// HWND_TOP = 0, HWND_BOTTOM = 1, HWND_TOPMOST = (HWND)-1, HWND_NOTOPMOST = (HWND)-2.
+    fn z_insert_after(&mut self, hwnd: u64, after: u64) {
+        if after == 0 { self.z_raise(hwnd); return; }
+        if after == 1 { self.z_lower(hwnd); return; }
+        if after == u64::MAX { // HWND_TOPMOST
+            if let Some(w) = self.windows.get_mut(&hwnd) { w.exstyle |= 0x8; }
+            self.z_raise(hwnd); return;
+        }
+        if after == u64::MAX - 1 { // HWND_NOTOPMOST
+            if let Some(w) = self.windows.get_mut(&hwnd) { w.exstyle &= !0x8; }
+            self.z_raise(hwnd); return;
+        }
+        self.order.retain(|x| *x != hwnd);
+        if let Some(pos) = self.order.iter().position(|x| *x == after) {
+            // Win32: the window is placed *above* hWndInsertAfter (i.e. later in bottom..top).
+            self.order.insert(pos + 1, hwnd);
+        } else {
+            self.z_raise(hwnd);
+        }
+    }
+    /// True when an ancestor of `hwnd` has WS_CLIPCHILDREN (0x02000000): the
+    /// parent's own client pixels must not paint over child windows.
+    fn ancestor_clips_children(&self, hwnd: u64) -> bool {
+        let mut cur = hwnd;
+        let mut depth = 0;
+        while depth < 64 {
+            let Some(w) = self.windows.get(&cur) else { return false; };
+            if w.style & 0x0200_0000 != 0 { return true; }
+            if w.parent == 0 { break; }
+            cur = w.parent; depth += 1;
+        }
+        false
+    }
     fn composite(&mut self) {
         // Draw all visible top-level windows (and their children) into frame.
         let order = self.order.clone();
         for hwnd in order {
-            self.composite_window(hwnd, 0, 0);
+            self.composite_window(hwnd, 0, 0, &[]);
         }
         // Popup menu is composed on top of all windows (it is an owned popup
         // window in Win32, drawn above the owner and its children).
@@ -240,12 +297,16 @@ impl K {
         self.frame_dirty = true;
         present_backend().present(SCREEN_W, SCREEN_H, &self.frame);
     }
-    fn composite_window(&mut self, hwnd: u64, ox: i32, oy: i32) {
-        let (visible, rect, dc_h, children, is_child, cls, title, id) = match self.windows.get(&hwnd) {
-            Some(w) => (w.visible, w.rect, w.dc, w.children.clone(), w.parent != 0, w.class.clone(), w.title.clone(), w.id),
+    fn composite_window(&mut self, hwnd: u64, ox: i32, oy: i32, clip: &[RECT]) {
+        let (visible, rect, dc_h, children, is_child, cls, title, id, style) = match self.windows.get(&hwnd) {
+            Some(w) => (w.visible, w.rect, w.dc, w.children.clone(), w.parent != 0, w.class.clone(), w.title.clone(), w.id, w.style),
             None => return,
         };
         if !visible && !is_child { return; }
+        // Effective clip for this window's own pixels: inherited clip plus, when
+        // an ancestor has WS_CLIPCHILDREN, the union of sibling/child rects is
+        // applied at paint time below (children paint after the parent).
+        let my_clip: Vec<RECT> = clip.to_vec();
         // P3.3 DWM: dark/caption-colored title bar + rounded corners for top-level windows.
         if !is_child {
             let _ = theme::paint_window_chrome(&mut self.frame, hwnd, rect, &title);
@@ -386,17 +447,45 @@ impl K {
             let (cx, cy) = (rect.0 + ox, rect.1 + oy);
             let (w, h, px) = match self.dcs.get(&dc_h) { Some(d) => (d.w, d.h, d.px.clone()), None => (0, 0, vec![]) };
             if w <= 0 || h <= 0 { return; }
+            // WS_CLIPCHILDREN: this window's own pixels are masked out where its
+            // visible children live.  WS_CLIPSIBLINGS: masked out where a higher
+            // sibling overlaps.
+            let mut holes: Vec<RECT> = Vec::new();
+            if style & 0x0200_0000 != 0 {
+                for c in children.iter() {
+                    if let Some(cw) = self.windows.get(c) { if cw.visible { holes.push(cw.rect); } }
+                }
+            }
+            if style & 0x0400_0000 != 0 {
+                if let Some(parent) = self.windows.get(&hwnd).map(|w| w.parent) {
+                    if parent != 0 {
+                        if let Some(pw) = self.windows.get(&parent) {
+                            let after = pw.children.iter().position(|x| *x == hwnd).map(|i| i + 1).unwrap_or(pw.children.len());
+                            for c in pw.children.iter().skip(after) {
+                                if let Some(cw) = self.windows.get(c) { if cw.visible { holes.push(cw.rect); } }
+                            }
+                        }
+                    }
+                }
+            }
             for y in 0..h {
                 let sy = cy + y;
                 if sy < 0 || sy >= SCREEN_H { continue; }
                 for x in 0..w {
                     let sx = cx + x;
                     if sx < 0 || sx >= SCREEN_W { continue; }
+                    let mut skip = false;
+                    for r in my_clip.iter().chain(holes.iter()) {
+                        if sx >= r.0 && sx < r.2 && sy >= r.1 && sy < r.3 { skip = true; break; }
+                    }
+                    if skip { continue; }
                     self.frame[(sy * SCREEN_W + sx) as usize] = px[(y * w + x) as usize];
                 }
             }
         }
-        for c in children { self.composite_window(c, ox, oy); }
+        // Children paint above the parent; each child inherits this window's
+        // clip (so a child never draws outside its parent's clipped region).
+        for c in children { self.composite_window(c, ox, oy, &my_clip); }
     }
     /// Paint the active popup menu into the composited frame.
     fn draw_popup(&mut self) {
@@ -629,6 +718,9 @@ fn create_window_common(
         enabled: true, userdata: 0, dlg_id: (menu as u32 & 0xffff) as i32, dirty: false,
         extra: if wnd_extra > 0 { let v = vec![0u8; wnd_extra]; let p = v.as_ptr() as u64; std::mem::forget(v); p } else { 0 },
         scroll: [[0, 0, 0, 0, 1], [0, 0, 0, 0, 1]],
+        exstyle: _exstyle, instance: 0,
+        owner: if parent != 0 && (style & 0x4000_0000 /* WS_CHILD */ == 0) { parent } else { 0 },
+        modal_disabled: false,
     };
     g.windows.insert(hwnd, win);
     dpi::win_track_created(hwnd, (ax, ay, ax + cw, ay + ch));
@@ -693,12 +785,30 @@ extern "win64" fn u32_destroy_window(hwnd: HWND) -> i32 {
 extern "win64" fn u32_show_window(hwnd: HWND, cmd: i32) -> i32 {
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] ShowWindow hwnd={:p} cmd={}", hwnd, cmd); }
     let show = cmd != 0; // SW_HIDE=0
+    // ShowWindow commands (winuser.h): 0 HIDE, 1 SHOWNORMAL, 2 SHOWMINIMIZED,
+    // 3 SHOWMAXIMIZED, 4 SHOWNOACTIVATE, 5 SHOW, 6 MINIMIZE, 7 SHOWMINNOACTIVE,
+    // 8 SHOWNA, 9 RESTORE, 10 SHOWDEFAULT, 11 FORCEMINIMIZE.
+    let noactivate = matches!(cmd, 4 | 7 | 8);
+    let topmost = cmd == 8; // SW_SHOWNA: show in current state, no activate
     {
         let mut g = k().lock().unwrap();
+        let (was_visible, is_top, is_topmost) = match g.windows.get(&(hwnd as u64)) {
+            Some(w) => (w.visible, w.parent == 0, w.exstyle & 0x8 != 0),
+            None => return 0,
+        };
         if let Some(w) = g.windows.get_mut(&(hwnd as u64)) { w.visible = show; }
-        else { return 0; }
+        if show && is_top {
+            // First show raises to the top of the z-order (above other windows);
+            // an already-visible window is not reordered (Win32 ShowWindow).
+            if !was_visible && !is_topmost { g.z_raise(hwnd as u64); }
+            if topmost { if let Some(w) = g.windows.get_mut(&(hwnd as u64)) { w.exstyle |= 0x8; } g.z_raise(hwnd as u64); }
+        }
         g.composite();
     }
+    // NOTE: ShowWindow changes visibility + z-order only; activation is driven
+    // explicitly by SetForegroundWindow/SetActiveWindow/SetWindowPos (without
+    // SWP_NOACTIVATE) so headless probes keep deterministic active-window state.
+    let _ = noactivate;
     // WM_SIZE with the window's real client size (LOWORD=width, HIWORD=height)
     // and wParam = SIZE_RESTORED (0) / SIZE_MAXIMIZED (2) / SIZE_MINIMIZED (1).
     let (cw, ch, wparam) = {
@@ -1223,6 +1333,15 @@ extern "win64" fn u32_get_window_text_w(hwnd: HWND, buf: *mut u16, max: i32) -> 
 }
 extern "win64" fn u32_set_window_pos(hwnd: HWND, _after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 {
     let mut g = k().lock().unwrap();
+    // Z-order: SWP_NOZORDER (0x0004) keeps the current order; otherwise the
+    // window is inserted relative to hWndInsertAfter (0=TOP, 1=BOTTOM,
+    // 2=TOPMOST, 3=NOTOPMOST, or a sibling HWND).  Top-level windows only.
+    let is_top = g.windows.get(&(hwnd as u64)).map(|w| w.parent == 0).unwrap_or(false);
+    if flags & 0x0004 == 0 && is_top {
+        g.z_insert_after(hwnd as u64, _after as u64);
+    }
+    // SWP_NOACTIVATE (0x0010): do not activate the window when shown/raised.
+    let activate = flags & 0x0010 == 0 && is_top && (flags & 0x0080 /* SWP_HIDEWINDOW */ == 0);
     // For child windows, x/y are relative to the parent's client area.
     let parent = g.windows.get(&(hwnd as u64)).map(|w| w.parent).unwrap_or(0);
     let (px, py) = if parent != 0 { g.windows.get(&parent).map(|p| (p.client.0, p.client.1)).unwrap_or((0, 0)) } else { (0, 0) };
@@ -1256,6 +1375,10 @@ extern "win64" fn u32_set_window_pos(hwnd: HWND, _after: HWND, x: i32, y: i32, c
     if do_size && hc != 0 {
         send_message_inner(hwnd as u64, 0x0005 /* WM_SIZE */, 0, ((hc as i64 & 0xffff) << 16) | (wc as i64 & 0xffff));
     }
+    if activate && !hwnd.is_null() {
+        // Raise to foreground + activate (SetWindowPos without SWP_NOACTIVATE).
+        let _ = crate::win32k::input::foreground_set(hwnd as u64);
+    }
     k().lock().unwrap().composite();
     // P3.5: report WM_DPICHANGED when the window lands on a different-DPI monitor.
     if !hwnd.is_null() { dpi::notify_dpi_change(hwnd as u64); }
@@ -1268,7 +1391,21 @@ extern "win64" fn u32_move_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, re
 extern "win64" fn u32_is_window_visible(hwnd: HWND) -> i32 {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.visible as i32).unwrap_or(0)
 }
-extern "win64" fn u32_enable_window(_hwnd: HWND, _enable: i32) -> i32 { 1 }
+extern "win64" fn u32_enable_window(hwnd: HWND, enable: i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let h = hwnd as u64;
+    if let Some(w) = g.windows.get_mut(&h) {
+        let was = w.enabled;
+        w.enabled = enable != 0;
+        if was != w.enabled {
+            // EN_CHANGE-like notifications are not sent for EnableWindow; just
+            // make sure the window repaints.
+            w.dirty = true;
+        }
+        return was as i32;
+    }
+    0
+}
 extern "win64" fn u32_invalidate_rect(hwnd: HWND, _rc: *const c_void, erase: i32) -> i32 {
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] InvalidateRect hwnd={:p} erase={}", hwnd, erase); }
     let mut g = k().lock().unwrap();
@@ -1278,13 +1415,22 @@ extern "win64" fn u32_invalidate_rect(hwnd: HWND, _rc: *const c_void, erase: i32
 }
 extern "win64" fn u32_get_desktop_window() -> HWND { 0x100 as HWND }
 extern "win64" fn u32_get_foreground_window() -> HWND {
+    let fg = crate::win32k::input::foreground_get();
+    if fg != 0 { return fg as HWND; }
     let g = k().lock().unwrap();
     g.order.last().map(|h| *h as HWND).unwrap_or(core::ptr::null_mut())
 }
 extern "win64" fn u32_set_active_window(hwnd: HWND) -> HWND {
     let mut g = k().lock().unwrap();
     let old = g.active;
-    g.active = hwnd as u64;
+    let new = hwnd as u64;
+    g.active = new;
+    if new != 0 { crate::win32k::input::set_foreground_raw(new); }
+    let t = g.tick; let cur = g.cursor;
+    if old != new {
+        if old != 0 { g.queue.push_back(MsgEvent { hwnd: old, msg: 0x0006 /* WM_ACTIVATE */, wparam: 0, lparam: new as i64, time: t, pt: cur }); }
+        if new != 0 { g.queue.push_back(MsgEvent { hwnd: new, msg: 0x0006 /* WM_ACTIVATE */, wparam: 1, lparam: old as i64, time: t, pt: cur }); }
+    }
     old as HWND
 }
 extern "win64" fn u32_get_active_window() -> HWND { k().lock().unwrap().active as HWND }
@@ -2207,10 +2353,12 @@ extern "win64" fn u32_set_window_long_ptr_w(hwnd: HWND, index: i32, val: i64) ->
     let Some(w) = g.windows.get_mut(&(hwnd as u64)) else { return 0; };
     match index {
         -21 => { let old = w.userdata as i64; w.userdata = val as u64; old }   // GWLP_USERDATA
-        -16 => { let old = w.proc as i64; w.proc = val as u64; old }           // GWLP_WNDPROC
-        -8 => { let old = w.id as i64; w.id = val as u32; old }                // GWLP_ID
-        -12 => { let old = w.dlg_id as i64; w.dlg_id = val as i32; old }
-        -20 => { let old = w.userdata as i64; w.userdata = val as u64; old }
+        -4 => { let old = w.proc as i64; w.proc = val as u64; old }            // GWLP_WNDPROC
+        -6 => { let old = w.instance as i64; w.instance = val as u64; old }    // GWLP_HINSTANCE
+        -8 => { let old = w.owner as i64; w.owner = val as u64; old }          // GWLP_HWNDPARENT (owner)
+        -12 => { let old = w.id as i64; w.id = val as u32; old }               // GWLP_ID
+        -16 => { let old = w.style as i64; w.style = val as u32; old }         // GWL_STYLE
+        -20 => { let old = w.exstyle as i64; w.exstyle = val as u32; old }     // GWL_EXSTYLE
         _ if index >= 0 => {
             // cbWndExtra area: 8-byte slots (Scintilla stores a pointer at 0).
             if w.extra != 0 && (index as usize) + 8 <= 0x10000 {
@@ -2229,10 +2377,13 @@ extern "win64" fn u32_get_window_long_ptr_w(hwnd: HWND, index: i32) -> i64 {
     let g = k().lock().unwrap();
     let Some(w) = g.windows.get(&(hwnd as u64)) else { return 0; };
     match index {
-        -21 | -20 => w.userdata as i64,
+        -21 => w.userdata as i64,
+        -4 => w.proc as i64,
+        -6 => w.instance as i64,
+        -8 => w.owner as i64,
+        -12 => w.id as i64,
         -16 => w.style as i64,
-        -8 => w.id as i64,
-        -12 => w.dlg_id as i64,
+        -20 => w.exstyle as i64,
         _ if index >= 0 => {
             if w.extra != 0 && (index as usize) + 8 <= 0x10000 {
                 unsafe { core::ptr::read_unaligned((w.extra as *const u8).add(index as usize) as *const i64) }
@@ -2256,7 +2407,7 @@ extern "win64" fn u32_map_dialog_rect(_hwnd: HWND, rc: *mut i32) -> i32 {
     1
 }
 extern "win64" fn u32_is_window_enabled(hwnd: HWND) -> i32 {
-    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.enabled as i32).unwrap_or(0)
+    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| (w.enabled && !w.modal_disabled) as i32).unwrap_or(0)
 }
 extern "win64" fn u32_is_window(hwnd: HWND) -> i32 {
     k().lock().unwrap().windows.contains_key(&(hwnd as u64)) as i32
@@ -2510,8 +2661,81 @@ extern "win64" fn comctl_property_sheet_w(psh: *mut u8) -> i32 {
 }
 extern "win64" fn u32_set_windows_hook_ex_w(_id: i32, _proc: u64, _inst: u64, _thread: u32) -> u64 { 0x6000 }
 extern "win64" fn u32_unhook_windows_hook_ex(_hook: u64) -> i32 { 1 }
-extern "win64" fn u32_find_window_w(_cls: *const u16, _title: *const u16) -> HWND { core::ptr::null_mut() }
-extern "win64" fn u32_find_window_a(_cls: *const u8, _title: *const u8) -> HWND { core::ptr::null_mut() }
+/// FindWindowW(class, title): case-insensitive match over top-level windows
+/// (and their children) in z-order (topmost first); NULL matches anything.
+extern "win64" fn u32_find_window_w(cls: *const u16, title: *const u16) -> HWND {
+    let c = if cls.is_null() { None } else { Some(win64_wstr(cls).to_ascii_lowercase()) };
+    let t = if title.is_null() { None } else { Some(win64_wstr(title)) };
+    let g = k().lock().unwrap();
+    let mut cands: Vec<u64> = g.order.iter().rev().copied().collect();
+    for h in g.order.iter().rev() { if let Some(w) = g.windows.get(h) { cands.extend(w.children.iter().copied()); } }
+    for h in cands {
+        let Some(w) = g.windows.get(&h) else { continue; };
+        if let Some(cc) = &c { if &w.class != cc && w.class != cc.trim_start_matches('#') { continue; } }
+        if let Some(tt) = &t { if &w.title != tt { continue; } }
+        return h as HWND;
+    }
+    core::ptr::null_mut()
+}
+extern "win64" fn u32_find_window_a(cls: *const u8, title: *const u8) -> HWND {
+    let c: Vec<u16> = if cls.is_null() { Vec::new() } else { win64_cstr(cls).encode_utf16().chain(Some(0)).collect() };
+    let t: Vec<u16> = if title.is_null() { Vec::new() } else { win64_cstr(title).encode_utf16().chain(Some(0)).collect() };
+    u32_find_window_w(if cls.is_null() { core::ptr::null() } else { c.as_ptr() }, if title.is_null() { core::ptr::null() } else { t.as_ptr() })
+}
+/// GetTopWindow(hwnd): first child of hwnd (or the top window of the desktop).
+extern "win64" fn u32_get_top_window(hwnd: HWND) -> HWND {
+    let g = k().lock().unwrap();
+    let h = hwnd as u64;
+    if h == 0 || h == 0x100 { return g.order.first().copied().unwrap_or(0) as HWND; }
+    g.windows.get(&h).and_then(|w| w.children.first().copied()).unwrap_or(0) as HWND
+}
+/// GetWindow(hwnd, cmd): GW_HWNDFIRST=0, GW_HWNDLAST=1, GW_HWNDNEXT=2,
+/// GW_HWNDPREV=3, GW_OWNER=4, GW_CHILD=5, GW_ENABLEDPOPUP=6.
+extern "win64" fn u32_get_window(hwnd: HWND, cmd: u32) -> HWND {
+    let g = k().lock().unwrap();
+    let h = hwnd as u64;
+    let Some(w) = g.windows.get(&h) else { return core::ptr::null_mut(); };
+    let r = match cmd {
+        0 => { if w.parent != 0 { g.windows.get(&w.parent).and_then(|p| p.children.first().copied()) } else { g.order.first().copied() } }
+        1 => { if w.parent != 0 { g.windows.get(&w.parent).and_then(|p| p.children.last().copied()) } else { g.order.last().copied() } }
+        2 => { // next in z-order (lower)
+            if w.parent != 0 {
+                g.windows.get(&w.parent).and_then(|p| { let i = p.children.iter().position(|x| *x == h)?; p.children.get(i + 1).copied() })
+            } else { let i = g.order.iter().position(|x| *x == h); i.and_then(|i| g.order.get(i + 1).copied()) }
+        }
+        3 => { // previous in z-order (higher)
+            if w.parent != 0 {
+                g.windows.get(&w.parent).and_then(|p| { let i = p.children.iter().position(|x| *x == h)?; if i == 0 { None } else { p.children.get(i - 1).copied() } })
+            } else { let i = g.order.iter().position(|x| *x == h); i.and_then(|i| if i == 0 { None } else { g.order.get(i - 1).copied() }) }
+        }
+        4 => if w.owner != 0 { Some(w.owner) } else { None },
+        5 => w.children.first().copied(),
+        6 => if w.owner != 0 { Some(w.owner) } else { None },
+        _ => None,
+    };
+    r.unwrap_or(0) as HWND
+}
+extern "win64" fn u32_get_ancestor(hwnd: HWND, flags: u32) -> HWND {
+    let g = k().lock().unwrap();
+    let mut cur = hwnd as u64;
+    if cur == 0 { return core::ptr::null_mut(); }
+    match flags {
+        1 /* GA_PARENT */ => g.windows.get(&cur).map(|w| w.parent as HWND).unwrap_or(core::ptr::null_mut()),
+        2 /* GA_ROOT */ | 3 /* GA_ROOTOWNER */ => {
+            let mut d = 0;
+            while d < 64 { let Some(w) = g.windows.get(&cur) else { break; }; if w.parent == 0 { break; } cur = w.parent; d += 1; }
+            cur as HWND
+        }
+        _ => core::ptr::null_mut(),
+    }
+}
+extern "win64" fn u32_is_child(parent: HWND, hwnd: HWND) -> i32 {
+    let g = k().lock().unwrap();
+    let mut cur = hwnd as u64;
+    let mut d = 0;
+    while d < 64 { let Some(w) = g.windows.get(&cur) else { return 0; }; if w.parent == parent as u64 { return 1; } if w.parent == 0 { break; } cur = w.parent; d += 1; }
+    0
+}
 extern "win64" fn u32_char_prev_ex_a(_cp: u32, _flags: u32, start: *const u8, cur: *const u8) -> *const u8 {
     if cur.is_null() || start.is_null() { return start; }
     let (c, s) = (cur as usize, start as usize);
@@ -2879,6 +3103,10 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("UnhookWindowsHookEx", u32_unhook_windows_hook_ex as usize),
         ("FindWindowW", u32_find_window_w as usize),
         ("FindWindowA", u32_find_window_a as usize),
+        ("GetTopWindow", u32_get_top_window as usize),
+        ("GetWindow", u32_get_window as usize),
+        ("GetAncestor", u32_get_ancestor as usize),
+        ("IsChild", u32_is_child as usize),
         ("EnumWindows", u32_enum_windows as usize),
         ("ShowCursor", u32_show_cursor as usize),
         ("SetCursor", u32_set_cursor as usize),

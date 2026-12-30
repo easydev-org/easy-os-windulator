@@ -84,7 +84,18 @@ pub(crate) fn try_hotkey(g: &mut K, vk: u32) -> bool {
 
 // ---- foreground / activation ---------------------------------------------------
 static FOREGROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-extern "win64" fn u_get_foreground_window() -> HWND { FOREGROUND.load(std::sync::atomic::Ordering::SeqCst) as HWND }
+extern "win64" fn u_get_foreground_window() -> HWND {
+    let fg = FOREGROUND.load(std::sync::atomic::Ordering::SeqCst);
+    if fg != 0 { return fg as HWND; }
+    // Fall back to the active window, else the topmost visible top-level window.
+    let g = k().lock().unwrap();
+    if g.active != 0 { return g.active as HWND; }
+    g.order.last().map(|h| *h as HWND).unwrap_or(core::ptr::null_mut())
+}
+/// Public helpers used by the window manager (ShowWindow/SetWindowPos).
+pub(crate) fn foreground_set(hwnd: u64) -> i32 { u_set_foreground_window(hwnd as HWND) }
+pub(crate) fn foreground_get() -> u64 { FOREGROUND.load(std::sync::atomic::Ordering::SeqCst) }
+pub(crate) fn set_foreground_raw(hwnd: u64) { FOREGROUND.store(hwnd, std::sync::atomic::Ordering::SeqCst); }
 extern "win64" fn u_set_foreground_window(hwnd: HWND) -> i32 {
     let old = FOREGROUND.swap(hwnd as u64, std::sync::atomic::Ordering::SeqCst);
     if old != hwnd as u64 {
