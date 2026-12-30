@@ -23,6 +23,7 @@ pub mod crypto_bcrypt2;
 pub mod procattr;
 pub mod crypt32_modern;
 pub mod com;
+pub mod winrt_modern;
 pub mod font;
 pub mod shell;
 pub mod shell_folder;
@@ -2045,8 +2046,13 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("SetThreadErrorMode", k32_set_thread_error_mode as usize),
         ("GetCurrentPackageId", k32_get_current_package_id as usize),
         ("GetCurrentPackageFullName", k32_get_current_package_full_name as usize),
+        ("GetCurrentPackageFamilyName", k32_get_current_package_family_name as usize),
         ("GetPackageFamilyName", k32_get_package_family_name as usize),
+        ("GetPackageFullName", k32_get_package_full_name as usize),
+        ("GetPackagePathByFullName", k32_get_package_path_by_full_name as usize),
         ("GetCurrentApplicationUserModelId", k32_get_current_app_user_model_id as usize),
+        ("AppPolicyGetWindowingModel", k32_app_policy_get_windowing_model as usize),
+        ("AppPolicyGetLifecycleType", k32_app_policy_get_lifecycle as usize),
         ("IsWow64Process2", k32_is_wow64_process2 as usize),
         ("WinVerifyTrust", k32_win_verify_trust as usize),
         ("WinVerifyTrustEx", k32_win_verify_trust as usize),
@@ -2841,32 +2847,25 @@ extern "win64" fn combase_windows_duplicate_string(h: *mut HString, out: *mut *m
     0
 }
 extern "win64" fn combase_windows_compare_string(_a: *mut HString, _b: *mut HString, out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 0 }
-extern "win64" fn combase_ro_get_activation_factory(_class: *mut HString, _iid: *const u8, out: *mut *mut c_void) -> i32 {
-    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
-    // Not a WinRT host: report class-not-registered so callers fall back to Win32.
-    0x8004_0154u32 as i32
+extern "win64" fn combase_ro_get_activation_factory(class: *mut HString, iid: *const u8, out: *mut *mut c_void) -> i32 {
+    winrt_modern::ro_get_activation_factory(class as *mut c_void, iid, out)
 }
-extern "win64" fn combase_ro_activate_instance(_class: *mut HString, out: *mut *mut c_void) -> i32 {
-    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
-    0x8004_0154u32 as i32
+extern "win64" fn combase_ro_activate_instance(class: *mut HString, out: *mut *mut c_void) -> i32 {
+    winrt_modern::ro_activate_instance(class as *mut c_void, out)
 }
 extern "win64" fn combase_ro_register_activatable_class(_clsid: *const u8, _factory: *mut c_void, _flags: u32, _a: u32) -> i32 { 0x8000_4001u32 as i32 }
 extern "win64" fn k32_ro_uninitialize() {}
 extern "win64" fn k32_set_thread_error_mode(_mode: u32, old: *mut u32) -> BOOL { if !old.is_null() { unsafe { *old = 0; } } TRUE }
-extern "win64" fn k32_get_current_package_id(_len: *mut u32, _buf: *mut u8) -> i32 { 15700 /* APPMODEL_ERROR_NO_PACKAGE */ }
-/// GetCurrentPackageFullName(*len, NULL): APPMODEL_ERROR_NO_PACKAGE (15700).
-extern "win64" fn k32_get_current_package_full_name(len: *mut u32, _buf: *mut u16) -> i32 {
-    if !len.is_null() { unsafe { *len = 0; } }
-    15700
-}
-extern "win64" fn k32_get_package_family_name(_proc: HANDLE, len: *mut u32, _buf: *mut u16) -> i32 {
-    if !len.is_null() { unsafe { *len = 0; } }
-    15700
-}
-extern "win64" fn k32_get_current_app_user_model_id(len: *mut u32, _buf: *mut u16) -> i32 {
-    if !len.is_null() { unsafe { *len = 0; } }
-    15700
-}
+// P4.5: MSIX / package identity (implemented in winrt_modern).
+extern "win64" fn k32_get_current_package_id(len: *mut u32, buf: *mut u8) -> i32 { winrt_modern::k32_get_current_package_id(len, buf) }
+extern "win64" fn k32_get_current_package_full_name(len: *mut u32, buf: *mut u16) -> i32 { winrt_modern::k32_get_current_package_full_name(len, buf) }
+extern "win64" fn k32_get_package_family_name(proc: HANDLE, len: *mut u32, buf: *mut u16) -> i32 { winrt_modern::k32_get_package_family_name(proc, len, buf) }
+extern "win64" fn k32_get_current_app_user_model_id(len: *mut u32, buf: *mut u16) -> i32 { winrt_modern::k32_get_current_app_user_model_id(len, buf) }
+extern "win64" fn k32_get_package_full_name(proc: HANDLE, len: *mut u32, buf: *mut u16) -> i32 { winrt_modern::k32_get_package_full_name(proc, len, buf) }
+extern "win64" fn k32_get_package_path_by_full_name(full: *const u16, len: *mut u32, buf: *mut u16) -> i32 { winrt_modern::k32_get_package_path_by_full_name(full, len, buf) }
+extern "win64" fn k32_app_policy_get_windowing_model(tok: *mut c_void, out: *mut u32) -> i32 { winrt_modern::k32_app_policy_get_windowing_model(tok, out) }
+extern "win64" fn k32_app_policy_get_lifecycle(tok: *mut c_void, out: *mut u32) -> i32 { winrt_modern::k32_app_policy_get_lifecycle(tok, out) }
+extern "win64" fn k32_get_current_package_family_name(len: *mut u32, buf: *mut u16) -> i32 { winrt_modern::k32_get_current_package_family_name(len, buf) }
 /// IsWow64Process2: a native x64 process on x64 (ProcessMachine=0, NativeMachine=AMD64=0x8664).
 extern "win64" fn k32_is_wow64_process2(_proc: HANDLE, p: *mut u16, n: *mut u16) -> BOOL {
     if !p.is_null() { unsafe { *p = 0; } }

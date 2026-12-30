@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# P4.5 WinRT + MSIX gate: RoGetActivationFactory built-in runtime classes
+# (Windows.Foundation.Uri + IUriRuntimeClassFactory CreateUri/CreateWithRelativeUri
+# -> IUriRuntimeClass props/Equals/CombineUri, PropertyValue statics ->
+# IPropertyValue, Collections.ValueSet via RoActivateInstance IMap ops,
+# WwwFormUrlDecoder -> GetFirstValueByName with percent-decoding), unknown class
+# -> REGDB_E_CLASSNOTREG; package identity: unpackaged -> APPMODEL_ERROR_NO_PACKAGE
+# (15700), packaged (WINDULATOR_PACKAGE_FAMILY/FULL_NAME/PATH) -> length
+# negotiation ERROR_INSUFFICIENT_BUFFER then ERROR_SUCCESS for
+# GetCurrentPackageFullName/FamilyName/Id/AUMID/GetPackagePathByFullName/
+# AppPolicyGetWindowingModel.
+set -eu
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
+RT="$ROOT/target/release/windulator-rt"
+[ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
+CC="${CC:-x86_64-w64-mingw32-gcc}"
+if ! command -v "$CC" >/dev/null 2>&1; then echo "SKIP modern_winrt (mingw compiler not present)"; exit 0; fi
+OUT="$HERE/out"; mkdir -p "$OUT"
+"$CC" -O1 "$HERE/winrt_probe.c" -o "$OUT/winrt_probe.exe" -lole32 -luser32 2>/dev/null
+WROOT="$(mktemp -d "$WTMP/windulator_modern_winrt.XXXXXX")"
+ok=1
+set +e
+out="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/winrt_probe.exe" 2>/dev/null | tr -d '\r')"
+rc=$?
+set -e
+echo "$out"
+[ "$rc" -eq 0 ] || { echo "exit $rc"; ok=0; }
+echo "$out" | grep -qx 'uri fac=00000000 create=00000000 abs=https://user:pw@www.contoso.com:8443/a/b/file.txt?x=1&y=2#frag' || { echo "Uri activation failed"; ok=0; }
+echo "$out" | grep -qx 'uri parts scheme=https host=www.contoso.com port=8443 path=/a/b/file.txt query=x=1&y=2 frag=frag ext=.txt user=user dom=contoso.com susp=0' || { echo "Uri properties failed"; ok=0; }
+echo "$out" | grep -qx 'uri rel=00000000 eq=0 combined=https://example.com/dir/sub/../z.txt' || { echo "Uri relative/Equals/CombineUri failed"; ok=0; }
+echo "$out" | grep -qx 'pv fac=00000000 create=00000000/00000000/00000000 type=19 u32=12345 str=hello bool=1' || { echo "PropertyValue failed"; ok=0; }
+echo "$out" | grep -qx 'valueset create=00000000 size=1 has=1 lookup=12345' || { echo "ValueSet IMap failed"; ok=0; }
+echo "$out" | grep -qx 'decoder fac=00000000 size=3 b=two x' || { echo "WwwFormUrlDecoder failed"; ok=0; }
+echo "$out" | grep -qx 'unknown hr=80040154 ptr=0' || { echo "unknown class should be REGDB_E_CLASSNOTREG"; ok=0; }
+echo "$out" | grep -qx 'pkg unpackaged full=15700 len=0' || { echo "unpackaged identity failed"; ok=0; }
+echo "$out" | grep -qx 'pkg full=15700 len=0 () fam=15700 () aumid=15700 () id=15700 wm=0' || { echo "unpackaged API failed"; ok=0; }
+echo "$out" | grep -qx 'pkg idlen=0 path=15700 ()' || { echo "unpackaged path failed"; ok=0; }
+# packaged process identity
+set +e
+out2="$(WINDULATOR_PACKAGE_FAMILY=Windulator.Demo_8wekyb3d8bbwe \
+  WINDULATOR_PACKAGE_FULL_NAME=Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe \
+  WINDULATOR_PACKAGE_PATH='C:\Program Files\WindowsApps\Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe' \
+  WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/winrt_probe.exe" 2>/dev/null | tr -d '\r')"
+rc=$?
+set -e
+echo "$out2" | tail -4
+[ "$rc" -eq 0 ] || { echo "packaged exit $rc"; ok=0; }
+echo "$out2" | grep -qx 'pkg unpackaged full=122 len=43' || { echo "packaged length negotiation failed"; ok=0; }
+echo "$out2" | grep -qx 'pkg full=0 len=43 (Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe) fam=0 (Windulator.Demo_8wekyb3d8bbwe) aumid=0 (Windulator.Demo!App) id=0 wm=1' || { echo "packaged identity APIs failed"; ok=0; }
+echo "$out2" | grep -Fqx 'pkg idlen=56 path=0 (C:\Program Files\WindowsApps\Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe)' || { echo "package path/package id failed"; ok=0; }
+rm -rf "$WROOT"
+if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi
