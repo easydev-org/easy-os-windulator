@@ -12,6 +12,18 @@
 > WM_UNICHAR, menu mnemonics, ReadConsoleInput; STARTUPINFOEX attribute lists
 > and AddDllDirectory/LoadLibraryExW; WSAIoctl + WinHTTP timeouts/options;
 > WIC clipper/flip-rotator/color-context/metadata-reader.
+>
+> **P4 (2026-12-30, `Develop.md` §6.8, `2c855aa..d363c10`)**: real window
+> manager (GWL indices, z-order, WS_CLIPCHILDREN compositing, activation,
+> navigation, FindWindow); software D3D11 + DXGI (factory/adapter/device/
+> context/textures/RTV/buffers/shaders/swapchain, software rasteriser, Present);
+> MSVC STL /MD breadth (std::thread, std::async via _Schedule_chore, codecvt +
+> locale facets, filesystem); named pipes server/client + rpcrt4 UUID/runtime +
+> registry-driven COM activation (InprocServer32 → DllGetClassObject); WinHTTP
+> status callbacks, named proxy, RFC 6455 WebSocket, WinINet session API;
+> minimal WinRT activation (Uri/PropertyValue/ValueSet/WwwFormUrlDecoder) +
+> MSIX package identity APIs; real-app gate (jq/sqlite3/busybox/ripgrep/curl/
+> plink); easyos loader backend (no_std EasyHost + simulated-microkernel gate).
 
 This plan lists every capability needed to run *modern* Windows 64-bit desktop
 and CLI applications on windulator (base-linux first; easyos deferred), beyond
