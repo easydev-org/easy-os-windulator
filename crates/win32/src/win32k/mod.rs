@@ -25,6 +25,7 @@ mod dwrite;
 mod wic;
 mod theme;
 mod dpi;
+mod d3d;
 mod input;
 pub fn wic_factory() -> *mut c_void { wic::create_factory() }
 mod np4;
@@ -3213,6 +3214,8 @@ pub(crate) mod gdiplus;
 pub fn gdiplus_table() -> HashMap<String, u64> { gdiplus::table() }
 pub fn dwm_table() -> HashMap<String, u64> { theme::dwm_table() }
 pub fn dpi_exports() -> Vec<(&'static str, usize)> { dpi::dpi_exports() }
+pub fn d3d11_exports() -> Vec<(&'static str, usize)> { d3d::d3d11_table() }
+pub fn dxgi_exports() -> Vec<(&'static str, usize)> { d3d::dxgi_table() }
 pub fn input_exports() -> Vec<(&'static str, usize)> { input::input_exports() }
 pub(crate) use input::imm_get_composition_string_w as input_imm_get_composition_string_w;
 pub fn shcore_dpi_exports() -> Vec<(&'static str, usize)> { dpi::shcore_dpi_exports() }

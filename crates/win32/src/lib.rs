@@ -3956,6 +3956,16 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         if dll.eq_ignore_ascii_case("user32.dll") && dlls.get("user32.dll").map(|m| m.contains_key(name)).unwrap_or(false) { continue; }
         dlls.entry(dll.to_string()).or_insert_with(HashMap::new).insert(name.to_string(), addr as u64);
     }
+    // P4.1: real software D3D11/DXGI implementations take precedence over any
+    // compat stub entries above.
+    {
+        let mut d3 = dlls.get("d3d11.dll").cloned().unwrap_or_default();
+        for (n, a) in win32k::d3d11_exports() { d3.insert(n.to_string(), a as u64); }
+        dlls.insert("d3d11.dll".into(), d3);
+        let mut dx = dlls.get("dxgi.dll").cloned().unwrap_or_default();
+        for (n, a) in win32k::dxgi_exports() { dx.insert(n.to_string(), a as u64); }
+        dlls.insert("dxgi.dll".into(), dx);
+    }
     {
         let mut ole32 = com::table();
         for (n, a) in [
