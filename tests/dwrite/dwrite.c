@@ -95,6 +95,9 @@ typedef HRESULT (WINAPI *PFN_DW)(UINT32, const IID*, void**);
 typedef HRESULT (WINAPI *PFN_D2)(UINT32, const IID*, const void*, void**);
 static const GUID IID_DW_FACTORY = {0xb859ee5a,0xd838,0x4b5b,{0xa2,0xe8,0x1a,0xdc,0x7d,0x93,0xdb,0x48}};
 static const GUID IID_D2D_FACTORY = {0x06152247,0x6f50,0x465a,{0x92,0x45,0x11,0x8b,0xfd,0x3b,0x60,0x07}};
+static const GUID IID_DW_FACTORY1 = {0x30572f99,0xdac6,0x41db,{0xa1,0x6e,0x04,0x86,0x30,0x7e,0x60,0x6a}};
+static const GUID IID_DW_FACTORY2 = {0x0439fc60,0xca44,0x4994,{0x8d,0xee,0x3a,0x9a,0xf7,0xb7,0x32,0xec}};
+static const GUID IID_DW_FACTORY3 = {0x9a1b41c3,0xd3bb,0x466a,{0x87,0xfc,0xfe,0x67,0x55,0x6a,0x3b,0x65}};
 
 #define W(s) s, (UINT32)wcslen(s)
 
@@ -129,6 +132,19 @@ int main(void) {
     void *bad = (void*)0x1234;
     hr = pDW(0, &IID_D2D_FACTORY, &bad);
     printf("bad-iid=%08lx untouched=%d\n", (unsigned long)hr, bad == (void*)0x1234 ? 1 : 0);
+    /* IDWriteFactory1/2/3 (DWrite 1/2/3) must create and QI back */
+    DFac *f1 = NULL, *f2 = NULL, *f3 = NULL;
+    HRESULT hr1 = pDW(0, &IID_DW_FACTORY1, (void**)&f1);
+    HRESULT hr2 = pDW(0, &IID_DW_FACTORY2, (void**)&f2);
+    HRESULT hr3 = pDW(0, &IID_DW_FACTORY3, (void**)&f3);
+    void *q1 = NULL, *q2 = NULL, *q3 = NULL;
+    if (f1) ((HRESULT(*)(DFac*,const GUID*,void**))f1->vt->qi)(f1, &IID_DW_FACTORY1, &q1);
+    if (f2) ((HRESULT(*)(DFac*,const GUID*,void**))f2->vt->qi)(f2, &IID_DW_FACTORY2, &q2);
+    if (f3) ((HRESULT(*)(DFac*,const GUID*,void**))f3->vt->qi)(f3, &IID_DW_FACTORY3, &q3);
+    printf("factory1=%08lx/%d qi=%d factory2=%08lx/%d qi=%d factory3=%08lx/%d qi=%d\n",
+           (unsigned long)hr1, f1 != NULL, q1 != NULL,
+           (unsigned long)hr2, f2 != NULL, q2 != NULL,
+           (unsigned long)hr3, f3 != NULL, q3 != NULL);
 
     DColl *coll = NULL;
     hr = ((HRESULT(*)(DFac*,void**,int))fac->vt->get_system_font_collection)(fac, &coll, 0);

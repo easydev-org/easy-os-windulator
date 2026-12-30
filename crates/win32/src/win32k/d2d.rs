@@ -54,6 +54,19 @@ extern "win64" fn f32_at(p: *const u8, o: usize) -> f32 { unsafe { *(p.add(o) as
 const IID_IUNKNOWN: [u32; 4] = [0, 0, 0x0000_00C0, 0x4600_0000];
 // {06152247-6f50-465a-9245-118bfd3b6007} ID2D1Factory
 const IID_ID2D1FACTORY: [u32; 4] = [0x0615_2247, 0x465a_6f50, 0x8b11_4592, 0x0760_3bfd];
+// {bb12d362-daee-4b9a-aa1d-14ba401cfa1f} ID2D1Factory1
+const IID_ID2D1FACTORY1: [u32; 4] = [0xbb12_d362, 0x4b9a_daee, 0xba14_1daa, 0x1ffa_1c40];
+// {94f81a73-9212-4376-9c58-b16a3a0d3992} ID2D1Factory2
+const IID_ID2D1FACTORY2: [u32; 4] = [0x94f8_1a73, 0x4376_9212, 0x6ab1_589c, 0x9239_0d3a];
+// {0869759f-4f00-413f-b03e-2bda45404d0f} ID2D1Factory3
+const IID_ID2D1FACTORY3: [u32; 4] = [0x0869_759f, 0x413f_4f00, 0xda2b_3eb0, 0x0f4d_4045];
+/// True when `riid` names ID2D1Factory or a derived factory interface
+/// (Factory1/2/3).  The factory object exposes the base vtable; newer slots
+/// are no-ops/not-implemented so callers degrade cleanly.
+pub(crate) fn is_d2d_factory_iid(riid: *const u8) -> bool {
+    guid_eq(riid, IID_ID2D1FACTORY) || guid_eq(riid, IID_ID2D1FACTORY1)
+        || guid_eq(riid, IID_ID2D1FACTORY2) || guid_eq(riid, IID_ID2D1FACTORY3)
+}
 // {2cd90694-12e2-11dc-9fed-001143a055f9} ID2D1RenderTarget
 const IID_ID2D1RENDERTARGET: [u32; 4] = [0x2cd9_0694, 0x11dc_12e2, 0x1100_ed9f, 0xf955_a043];
 // {e0db51c3-6f77-4bae-b755-713265f9d935} ID2D1HwndRenderTarget
@@ -141,6 +154,12 @@ unsafe impl Sync for D2dObj {}
 pub(crate) struct D2dBrush { pub color: ColorF, pub opacity: f32, pub transform: [f32; 6] }
 pub(crate) struct D2dRectGeom { pub rc: (f32, f32, f32, f32) }
 pub(crate) struct D2dEllipseGeom { pub e: (f32, f32, f32, f32) } // cx cy rx ry
+/// Path geometry: list of figures, each a closed polygon (line/curve points
+/// already sampled into line segments at sink-add time).
+#[derive(Clone, Default)]
+pub(crate) struct D2dPathGeom { pub figures: Vec<Vec<(f32, f32)>> }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct D2dGeomSink { pub geom: *mut D2dObj, pub cur: Option<(usize, (f32, f32))>, pub closed: bool }
 pub(crate) struct D2dBitmap { pub w: u32, pub h: u32, pub px: Vec<u32>, pub dpi: f32 }
 pub(crate) struct D2dGradientStop { pub pos: f32, pub color: ColorF }
 pub(crate) struct D2dGradientStops { pub stops: Vec<D2dGradientStop>, pub gamma: u32, pub extend: u32 }
@@ -358,6 +377,36 @@ extern "win64" fn rt_draw_geometry(this: *mut D2dObj, geom: *mut D2dObj, brush: 
     match kind {
         K_RECT => { let g = unsafe { &*(payload as *const D2dRectGeom) }; let rc = [g.rc.0, g.rc.1, g.rc.2, g.rc.3]; rt_draw_rectangle(this, rc.as_ptr() as *const u8, brush, width, 0); }
         K_ELLIPSE => { let g = unsafe { &*(payload as *const D2dEllipseGeom) }; let e = [g.e.0, g.e.1, g.e.2, g.e.3]; rt_draw_ellipse(this, e.as_ptr() as *const u8, brush, width); }
+        K_PATH_GEOM => {
+            let g = unsafe { &*(payload as *const D2dPathGeom) };
+            let Some(col) = brush_color(brush) else { return };
+            let tgt = rt_target(this);
+            let (rgb, a) = col.rgb();
+            let w = width.max(1.0);
+            with_target_dc(&tgt, |dc| {
+                for fig in &g.figures {
+                    let n = fig.len();
+                    for i in 0..n {
+                        let (x0, y0) = fig[i]; let (x1, y1) = fig[(i + 1) % n];
+                        let (ax, ay) = target_apply(&tgt, x0, y0);
+                        let (bx, by) = target_apply(&tgt, x1, y1);
+                        let steps = (ax - bx).abs().max((ay - by).abs()).max(1) * 2;
+                        for s in 0..=steps {
+                            let t = s as f32 / steps as f32;
+                            let x = (ax as f32 + (bx - ax) as f32 * t).round() as i32;
+                            let y = (ay as f32 + (by - ay) as f32 * t).round() as i32;
+                            let half = (w / 2.0).floor() as i32;
+                            for dy in -half..=half { for dx in -half..=half {
+                                let (xx, yy) = (x + dx, y + dy);
+                                if xx < 0 || yy < 0 || xx >= dc.w || yy >= dc.h { continue; }
+                                let idx = (yy * dc.w + xx) as usize;
+                                dc.px[idx] = blend(dc.px[idx], rgb, a);
+                            } }
+                        }
+                    }
+                }
+            });
+        }
         _ => {}
     }
 }
@@ -367,6 +416,49 @@ extern "win64" fn rt_fill_geometry(this: *mut D2dObj, geom: *mut D2dObj, brush: 
     match kind {
         K_RECT => { let g = unsafe { &*(payload as *const D2dRectGeom) }; let rc = [g.rc.0, g.rc.1, g.rc.2, g.rc.3]; rt_fill_rectangle(this, rc.as_ptr() as *const u8, brush); }
         K_ELLIPSE => { let g = unsafe { &*(payload as *const D2dEllipseGeom) }; let e = [g.e.0, g.e.1, g.e.2, g.e.3]; rt_fill_ellipse(this, e.as_ptr() as *const u8, brush); }
+        K_PATH_GEOM => {
+            let g = unsafe { &*(payload as *const D2dPathGeom) };
+            let Some(col) = brush_color(brush) else { return };
+            let tgt = rt_target(this);
+            let (rgb, a) = col.rgb();
+            with_target_dc(&tgt, |dc| {
+                for fig in &g.figures {
+                    let n = fig.len();
+                    if n < 3 { continue; }
+                    // Transform the polygon into pixel space once (float).
+                    let pts: Vec<(f32, f32)> = fig.iter().map(|&(x, y)| {
+                        let (px, py) = target_apply(&tgt, x, y);
+                        (px as f32, py as f32)
+                    }).collect();
+                    let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                    for &(x, y) in &pts { if x < b.0 { b.0 = x; } if y < b.1 { b.1 = y; } if x > b.2 { b.2 = x; } if y > b.3 { b.3 = y; } }
+                    let (cl, ct, cr, cb2) = clip_bounds(&tgt);
+                    let y0 = (b.1.floor() as i32).max(ct); let y1 = (b.3.ceil() as i32).min(cb2);
+                    let x0 = (b.0.floor() as i32).max(cl); let x1 = (b.2.ceil() as i32).min(cr);
+                    for y in y0..=y1 {
+                        if y < 0 || y >= dc.h { continue; }
+                        for x in x0..=x1 {
+                            if x < 0 || x >= dc.w { continue; }
+                            let mut hits = 0u32;
+                            for sy in 0..4 { for sx in 0..4 {
+                                let px = x as f32 + (sx as f32 + 0.5) / 4.0;
+                                let py = y as f32 + (sy as f32 + 0.5) / 4.0;
+                                let mut c = false;
+                                for i in 0..n {
+                                    let (ax, ay) = pts[i]; let (bx, by) = pts[(i + 1) % n];
+                                    if ((ay > py) != (by > py)) && (px < (bx - ax) * (py - ay) / (by - ay) + ax) { c = !c; }
+                                }
+                                if c { hits += 1; }
+                            } }
+                            if hits > 0 {
+                                let idx = (y * dc.w + x) as usize;
+                                dc.px[idx] = blend(dc.px[idx], rgb, a * hits / 16);
+                            }
+                        }
+                    }
+                }
+            });
+        }
         _ => {}
     }
 }
@@ -742,6 +834,18 @@ extern "win64" fn vt_factory() -> *const usize {
         a[15] = factory_create_dxgi_surface_render_target as usize;
         // CreateDCRenderTarget is slot 16
         let mut v: Vec<usize> = a; v.push(factory_create_dc_render_target as usize);
+        // ID2D1Factory1 extras (slots 17..): CreateDevice, CreateStrokeStyle
+        // (PROPERTIES1), CreatePathGeometry, CreateStrokeStyle, CreatePathGeometry...
+        // We expose the same CreateStrokeStyle/CreatePathGeometry where the
+        // signature is compatible and a clean E_NOTIMPL stub elsewhere.
+        v.push(factory_stub_notimpl as usize); // 17 CreateDevice
+        v.push(factory_create_stroke_style as usize); // 18 CreateStrokeStyle(PROPERTIES1)
+        v.push(factory_stub_notimpl as usize); // 19 CreatePathGeometry
+        v.push(factory_stub_notimpl as usize); // 20 CreateStrokeStyle
+        v.push(factory_stub_notimpl as usize); // 21 CreatePathGeometry
+        v.push(factory_stub_notimpl as usize); // 22 CreateGeometryGroup
+        v.push(factory_stub_notimpl as usize); // 23 CreateTransformedGeometry
+        v.push(factory_stub_notimpl as usize); // 24 CreateGeometryGroup
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -924,6 +1028,228 @@ extern "win64" fn vt_ellipse_geometry() -> *const usize {
         Box::leak(a.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
+/// ID2D1PathGeometry vtable: IUnknown(3) + GetFactory + ID2D1Geometry
+/// (GetBounds/GetWidenedBounds/StrokeContainsPoint/FillContainsPoint/
+/// CompareWithGeometry/Simplify/Outline/Tessellate/CombineWithGeometry/
+/// ComputeLength/ComputePointAtLength/Widen) + Open.
+extern "win64" fn vt_path_geometry() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // Exact ID2D1PathGeometry vtable (21 slots):
+        //  0..2 IUnknown, 3 GetFactory, 4 GetBounds, 5 GetWidenedBounds,
+        //  6 StrokeContainsPoint, 7 FillContainsPoint, 8 CompareWithGeometry,
+        //  9 Simplify, 10 Tessellate, 11 CombineWithGeometry, 12 Outline,
+        //  13 ComputeArea, 14 ComputeLength, 15 ComputePointAtLength,
+        //  16 Widen, 17 Open, 18 Stream, 19 GetSegmentCount, 20 GetFigureCount.
+        let mut v: Vec<usize> = vec![geom_noop as usize; 21];
+        v[0] = common_query_interface as usize;
+        v[1] = common_add_ref as usize;
+        v[2] = common_release as usize;
+        v[3] = resource_get_factory as usize;
+        v[4] = pathgeom_get_bounds as usize;      // GetBounds
+        v[7] = pathgeom_fill_contains as usize;   // FillContainsPoint
+        v[17] = pathgeom_open as usize;           // Open
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn geom_noop(_this: *mut D2dObj) -> i32 { e_notimpl() }
+/// ID2D1GeometrySink vtable: IUnknown(3) + ID2D1SimplifiedGeometrySink
+/// (SetFillMode/SetSegmentFlags/BeginFigure/EndFigure/AddLines/AddBeziers/
+/// AddQuadraticBeziers/Close) + ID2D1GeometrySink (AddLine/AddBezier/
+/// AddQuadraticBezier/AddArc/AddArc/SetSegmentFlags...).  Exact slot order:
+///  3 SetFillMode, 4 SetSegmentFlags, 5 BeginFigure, 6 EndFigure,
+///  7 AddLines, 8 AddBeziers, 9 AddQuadraticBeziers, 10 Close,
+///  11 AddLine, 12 AddBezier, 13 AddQuadraticBezier, 14 AddArc, 15 AddArc.
+extern "win64" fn vt_geom_sink() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // Exact ID2D1GeometrySink vtable (16 slots):
+        //  0..2 IUnknown, 3 SetFillMode, 4 SetSegmentFlags, 5 BeginFigure,
+        //  6 AddLines, 7 AddBeziers, 8 EndFigure, 9 Close, 10 AddLine,
+        //  11 AddBezier, 12 AddQuadraticBezier, 13 AddQuadraticBeziers,
+        //  14 AddArc, 15 (unused/arc variant).
+        let v: Vec<usize> = vec![
+            common_query_interface as usize, common_add_ref as usize, common_release as usize,
+            sink_set_fill_mode as usize, sink_set_segment_flags as usize,
+            sink_begin_figure as usize, sink_add_lines as usize,
+            sink_add_beziers as usize, sink_end_figure as usize, sink_close as usize,
+            sink_add_line as usize, sink_add_bezier as usize,
+            sink_add_quadratic_bezier as usize, sink_add_quadratic_beziers as usize,
+            sink_add_arc as usize, sink_add_arc as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn sink_set_fill_mode(_this: *mut D2dObj, _m: u32) -> i32 { 0 }
+extern "win64" fn sink_set_segment_flags(_this: *mut D2dObj, _f: u32) -> i32 { 0 }
+extern "win64" fn sink_begin_figure(this: *mut D2dObj, pt: *const u8, _begin: u32, _closed: u32) -> i32 {
+    if pt.is_null() { return e_invalidarg(); }
+    let (x, y) = (f32_at(pt, 0), f32_at(pt, 4));
+    obj_payload_mut::<D2dGeomSink>(this, |sk| {
+        if !sk.geom.is_null() {
+            if let Some(g) = obj_payload_mut_get::<D2dPathGeom>(sk.geom) {
+                g.figures.push(vec![(x, y)]);
+                sk.cur = Some((g.figures.len() - 1, (x, y)));
+            }
+        }
+    });
+    0
+}
+extern "win64" fn sink_end_figure(this: *mut D2dObj, _end: u32) -> i32 {
+    obj_payload_mut::<D2dGeomSink>(this, |sk| { sk.cur = None; });
+    0
+}
+extern "win64" fn sink_add_line(this: *mut D2dObj, pt: *const u8) -> i32 {
+    if pt.is_null() { return e_invalidarg(); }
+    let (x, y) = (f32_at(pt, 0), f32_at(pt, 4));
+    obj_payload_mut::<D2dGeomSink>(this, |sk| {
+        if let (Some((fi, _)), true) = (sk.cur, !sk.geom.is_null()) {
+            if let Some(g) = obj_payload_mut_get::<D2dPathGeom>(sk.geom) {
+                if let Some(fig) = g.figures.get_mut(fi) { fig.push((x, y)); }
+                sk.cur = Some((fi, (x, y)));
+            }
+        }
+    });
+    0
+}
+extern "win64" fn sink_add_lines(this: *mut D2dObj, pts: *const u8, count: u32) -> i32 {
+    if pts.is_null() { return e_invalidarg(); }
+    for i in 0..count as usize { sink_add_line(this, unsafe { pts.add(i * 8) }); }
+    0
+}
+extern "win64" fn sink_add_bezier(this: *mut D2dObj, p1: *const u8, p2: *const u8, p3: *const u8) -> i32 {
+    if p1.is_null() || p2.is_null() || p3.is_null() { return e_invalidarg(); }
+    let (x1, y1, x2, y2, x3, y3) = (f32_at(p1, 0), f32_at(p1, 4), f32_at(p2, 0), f32_at(p2, 4), f32_at(p3, 0), f32_at(p3, 4));
+    obj_payload_mut::<D2dGeomSink>(this, |sk| {
+        if let (Some((fi, (x0, y0))), true) = (sk.cur, !sk.geom.is_null()) {
+            if let Some(g) = obj_payload_mut_get::<D2dPathGeom>(sk.geom) {
+                if let Some(fig) = g.figures.get_mut(fi) {
+                    let n = 16;
+                    for i in 1..=n {
+                        let t = i as f32 / n as f32;
+                        let u = 1.0 - t;
+                        let x = u * u * u * x0 + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3;
+                        let y = u * u * u * y0 + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3;
+                        fig.push((x, y));
+                    }
+                }
+                sk.cur = Some((fi, (x3, y3)));
+            }
+        }
+    });
+    0
+}
+extern "win64" fn sink_add_beziers(this: *mut D2dObj, segs: *const u8, count: u32) -> i32 {
+    if segs.is_null() { return e_invalidarg(); }
+    for i in 0..count as usize {
+        let p = unsafe { segs.add(i * 24) };
+        sink_add_bezier(this, p, unsafe { p.add(8) }, unsafe { p.add(16) });
+    }
+    0
+}
+extern "win64" fn sink_add_quadratic_bezier(this: *mut D2dObj, p1: *const u8, p2: *const u8) -> i32 {
+    if p1.is_null() || p2.is_null() { return e_invalidarg(); }
+    let (x1, y1, x2, y2) = (f32_at(p1, 0), f32_at(p1, 4), f32_at(p2, 0), f32_at(p2, 4));
+    obj_payload_mut::<D2dGeomSink>(this, |sk| {
+        if let (Some((fi, (x0, y0))), true) = (sk.cur, !sk.geom.is_null()) {
+            if let Some(g) = obj_payload_mut_get::<D2dPathGeom>(sk.geom) {
+                if let Some(fig) = g.figures.get_mut(fi) {
+                    let n = 12;
+                    for i in 1..=n {
+                        let t = i as f32 / n as f32;
+                        let u = 1.0 - t;
+                        let x = u * u * x0 + 2.0 * u * t * x1 + t * t * x2;
+                        let y = u * u * y0 + 2.0 * u * t * y1 + t * t * y2;
+                        fig.push((x, y));
+                    }
+                }
+                sk.cur = Some((fi, (x2, y2)));
+            }
+        }
+    });
+    0
+}
+extern "win64" fn sink_add_quadratic_beziers(this: *mut D2dObj, segs: *const u8, count: u32) -> i32 {
+    if segs.is_null() { return e_invalidarg(); }
+    for i in 0..count as usize {
+        let p = unsafe { segs.add(i * 16) };
+        sink_add_quadratic_bezier(this, p, unsafe { p.add(8) });
+    }
+    0
+}
+extern "win64" fn sink_add_arc(this: *mut D2dObj, arc: *const u8) -> i32 {
+    // D2D1_ARC_SEGMENT { point(x,y) size(w,h) rotationAngle sweepDirection arcSize }
+    if arc.is_null() { return e_notimpl(); }
+    let (px, py) = (f32_at(arc, 0), f32_at(arc, 4));
+    let (rx, ry) = (f32_at(arc, 8).abs().max(0.5), f32_at(arc, 12).abs().max(0.5));
+    obj_payload_mut::<D2dGeomSink>(this, |sk| {
+        if let (Some((fi, (x0, y0))), true) = (sk.cur, !sk.geom.is_null()) {
+            if let Some(g) = obj_payload_mut_get::<D2dPathGeom>(sk.geom) {
+                if let Some(fig) = g.figures.get_mut(fi) {
+                    // simple quarter-ish arc approximation: sample a circle
+                    // centred so that it passes through the current point and
+                    // the target point.
+                    let cx = (x0 + px) / 2.0; let cy = (y0 + py) / 2.0;
+                    let a0 = (y0 - cy).atan2(x0 - cx); let a1 = (py - cy).atan2(px - cx);
+                    let mut da = a1 - a0; if da <= 0.0 { da += std::f32::consts::TAU; }
+                    let n = 12;
+                    for i in 1..=n { let a = a0 + da * i as f32 / n as f32; fig.push((cx + rx * a.cos(), cy + ry * a.sin())); }
+                }
+                sk.cur = Some((fi, (px, py)));
+            }
+        }
+    });
+    0
+}
+extern "win64" fn sink_close(this: *mut D2dObj) -> i32 { obj_payload_mut::<D2dGeomSink>(this, |sk| { sk.cur = None; }); 0 }
+
+extern "win64" fn obj_payload_mut_get<T>(o: *mut D2dObj) -> Option<&'static mut T> {
+    if o.is_null() { return None; }
+    let (_, p) = obj_kind_payload(o);
+    if p.is_null() { return None; }
+    Some(unsafe { &mut *(p as *mut T) })
+}
+extern "win64" fn pathgeom_open(this: *mut D2dObj, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let sk = D2dGeomSink { geom: this, cur: None, closed: false };
+    let o = new_obj(vt_geom_sink(), K_GEOM_SINK, fac, Box::into_raw(Box::new(sk)) as *mut u8);
+    unsafe { *out = o; }
+    0
+}
+extern "win64" fn pathgeom_bounds(this: *mut D2dObj) -> Option<(f32, f32, f32, f32)> {
+    obj_payload::<D2dPathGeom, _>(this, |g| {
+        let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for fig in &g.figures { for &(x, y) in fig {
+            if x < b.0 { b.0 = x; } if y < b.1 { b.1 = y; } if x > b.2 { b.2 = x; } if y > b.3 { b.3 = y; }
+        } }
+        if b.0 == f32::MAX { (0.0, 0.0, 0.0, 0.0) } else { b }
+    })
+}
+extern "win64" fn pathgeom_get_bounds(this: *mut D2dObj, out: *mut u8, _xform: *const u8) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let b = pathgeom_bounds(this).unwrap_or((0.0, 0.0, 0.0, 0.0));
+    unsafe { *(out as *mut f32) = b.0; *(out.add(4) as *mut f32) = b.1; *(out.add(8) as *mut f32) = b.2; *(out.add(12) as *mut f32) = b.3; }
+    0
+}
+extern "win64" fn pathgeom_fill_contains(this: *mut D2dObj, pt: *const u8, _xform: *const u8, _tol: f32, contains: *mut i32) -> i32 {
+    if pt.is_null() || contains.is_null() { return e_invalidarg(); }
+    let (px, py) = (f32_at(pt, 0), f32_at(pt, 4));
+    let inside = obj_payload::<D2dPathGeom, _>(this, |g| {
+        let mut c = false;
+        for fig in &g.figures {
+            let n = fig.len();
+            for i in 0..n {
+                let (x1, y1) = fig[i]; let (x2, y2) = fig[(i + 1) % n];
+                if ((y1 > py) != (y2 > py)) && (px < (x2 - x1) * (py - y1) / (y2 - y1) + x1) { c = !c; }
+            }
+        }
+        c
+    }).unwrap_or(false);
+    unsafe { *contains = if inside { 1 } else { 0 }; }
+    0
+}
+
 extern "win64" fn vt_gradient_stops() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -963,6 +1289,8 @@ pub(crate) const K_LINEAR: u32 = 9;
 pub(crate) const K_STROKE_STYLE: u32 = 10;
 pub(crate) const K_TEXTFORMAT: u32 = 11;
 pub(crate) const K_BITMAP_RT: u32 = 12;
+pub(crate) const K_PATH_GEOM: u32 = 13;
+pub(crate) const K_GEOM_SINK: u32 = 14;
 
 extern "win64" fn new_obj(vtbl: *const usize, kind: u32, factory: *const u8, payload: *mut u8) -> *mut D2dObj {
     Box::into_raw(Box::new(D2dObj { vtbl, refs: std::sync::atomic::AtomicU32::new(1), factory, payload, kind }))
@@ -987,6 +1315,8 @@ extern "win64" fn common_release(this: *mut D2dObj) -> u32 {
                     K_BITMAP => drop(Box::from_raw(o.payload as *mut D2dBitmap)),
                     K_RECT => drop(Box::from_raw(o.payload as *mut D2dRectGeom)),
                     K_ELLIPSE => drop(Box::from_raw(o.payload as *mut D2dEllipseGeom)),
+                    K_PATH_GEOM => drop(Box::from_raw(o.payload as *mut D2dPathGeom)),
+                    K_GEOM_SINK => drop(Box::from_raw(o.payload as *mut D2dGeomSink)),
                     K_GRADIENT_STOPS => drop(Box::from_raw(o.payload as *mut D2dGradientStops)),
                     K_LINEAR => drop(Box::from_raw(o.payload as *mut D2dLinear)),
                     K_STROKE_STYLE => drop(Box::from_raw(o.payload as *mut D2dStrokeStyle)),
@@ -1006,7 +1336,7 @@ extern "win64" fn common_query_interface(this: *mut D2dObj, riid: *const u8, out
     let ok = guid_eq(riid, IID_IUNKNOWN) || {
         let kind = unsafe { (*this).kind };
         match kind {
-            K_FACTORY => guid_eq(riid, IID_ID2D1FACTORY),
+            K_FACTORY => is_d2d_factory_iid(riid),
             K_HWND_RT => guid_eq(riid, IID_ID2D1RENDERTARGET) || guid_eq(riid, IID_ID2D1HWNDRENDERTARGET),
             K_DC_RT => guid_eq(riid, IID_ID2D1RENDERTARGET) || guid_eq(riid, IID_ID2D1DCRENDERTARGET),
             K_SOLID_BRUSH => guid_eq(riid, IID_ID2D1SOLIDCOLORBRUSH),
@@ -1170,9 +1500,14 @@ extern "win64" fn factory_create_transformed_geometry(_this: *mut D2dObj, _src: 
     if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
     e_notimpl()
 }
-extern "win64" fn factory_create_path_geometry(_this: *mut D2dObj, out: *mut *mut D2dObj) -> i32 {
-    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
-    e_notimpl()
+extern "win64" fn factory_stub_notimpl(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 { e_notimpl() }
+extern "win64" fn factory_create_path_geometry(this: *mut D2dObj, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let g = D2dPathGeom::default();
+    let o = new_obj(vt_path_geometry(), K_PATH_GEOM, fac, Box::into_raw(Box::new(g)) as *mut u8);
+    unsafe { *out = o; }
+    0
 }
 extern "win64" fn factory_create_stroke_style(this: *mut D2dObj, props: *const u8, _dashes: *const f32, _n: u32, out: *mut *mut D2dObj) -> i32 {
     if out.is_null() { return e_invalidarg(); }
@@ -1232,7 +1567,7 @@ extern "win64" fn factory_create_dc_render_target(this: *mut D2dObj, rtp: *const
 /// D2D1CreateFactory(factoryType, riid, factoryOptions, ppIFactory)
 pub(crate) extern "win64" fn d2d1_create_factory(_ft: u32, riid: *const u8, _opts: *const u8, factory: *mut *mut u8) -> i32 {
     if factory.is_null() { return e_invalidarg(); }
-    if !riid.is_null() && !guid_eq(riid, IID_ID2D1FACTORY) && !guid_eq(riid, IID_IUNKNOWN) {
+    if !riid.is_null() && !is_d2d_factory_iid(riid) && !guid_eq(riid, IID_IUNKNOWN) {
         unsafe { *factory = core::ptr::null_mut(); }
         return e_nointerface();
     }

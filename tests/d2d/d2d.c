@@ -11,6 +11,7 @@ typedef struct { float r, g, b, a; } ColorF;
 typedef struct { float width, height; } SizeF;
 typedef struct { UINT32 width, height; } SizeU;
 typedef struct { float x, y; } Point2F;
+typedef Point2F PtF;
 typedef struct { float left, top, right, bottom; } RectF;
 typedef struct { float m[6]; } Mat3x2;
 typedef struct { Point2F center; float rx, ry; } EllipseF;
@@ -74,6 +75,9 @@ static DWORD px_at(HDC dc, HBITMAP bm, int x, int y, int w, int h) {
 typedef HRESULT (WINAPI *PFN_CreateFactory)(UINT32, const IID*, const void*, void**);
 static const GUID IID_Factory = {0x06152247,0x6f50,0x465a,{0x92,0x45,0x11,0x8b,0xfd,0x3b,0x60,0x07}};
 static const GUID IID_RenderTarget = {0x2cd90694,0x12e2,0x11dc,{0x9f,0xed,0x00,0x11,0x43,0xa0,0x55,0xf9}};
+static const GUID IID_Factory1 = {0xbb12d362,0xdaee,0x4b9a,{0xaa,0x1d,0x14,0xba,0x40,0x1c,0xfa,0x1f}};
+static const GUID IID_Factory2 = {0x94f81a73,0x9212,0x4376,{0x9c,0x58,0xb1,0x6a,0x3a,0x0d,0x39,0x92}};
+static const GUID IID_Factory3 = {0x0869759f,0x4f00,0x413f,{0xb0,0x3e,0x2b,0xda,0x45,0x40,0x4d,0x0f}};
 
 int main(void) {
     HMODULE d2dlib = LoadLibraryA("d2d1.dll");
@@ -90,6 +94,19 @@ int main(void) {
     void *bad = (void*)0x1234;
     hr = ((HRESULT(*)(Factory*,const GUID*,void**))fac->vt->qi)(fac, &IID_RenderTarget, &bad);
     printf("qi-rt=%08lx bad=%d\n", (unsigned long)hr, bad == (void*)0x1234 ? 1 : 0);
+    /* Factory1/2/3 creation + QI (D2D 1.1/1.2/1.3 apps) */
+    Factory *g1 = NULL, *g2 = NULL, *g3 = NULL;
+    HRESULT h1 = pCreate(0, &IID_Factory1, NULL, (void**)&g1);
+    HRESULT h2 = pCreate(0, &IID_Factory2, NULL, (void**)&g2);
+    HRESULT h3 = pCreate(0, &IID_Factory3, NULL, (void**)&g3);
+    void *r1 = NULL, *r2 = NULL, *r3 = NULL;
+    if (g1) ((HRESULT(*)(Factory*,const GUID*,void**))g1->vt->qi)(g1, &IID_Factory1, &r1);
+    if (g2) ((HRESULT(*)(Factory*,const GUID*,void**))g2->vt->qi)(g2, &IID_Factory2, &r2);
+    if (g3) ((HRESULT(*)(Factory*,const GUID*,void**))g3->vt->qi)(g3, &IID_Factory3, &r3);
+    printf("factory1=%08lx/%d qi=%d factory2=%08lx/%d qi=%d factory3=%08lx/%d qi=%d\n",
+           (unsigned long)h1, g1 != NULL, r1 != NULL,
+           (unsigned long)h2, g2 != NULL, r2 != NULL,
+           (unsigned long)h3, g3 != NULL, r3 != NULL);
 
     HDC screen = GetDC(NULL);
     HDC mem = CreateCompatibleDC(screen);
@@ -149,6 +166,53 @@ int main(void) {
     ((void(*)(Rt*,Mat3x2*))dcrt->vt->set_transform)(dcrt, &xf);
     ((void(*)(Rt*,RectGeom*,Brush*,void*))dcrt->vt->fill_geometry)(dcrt, rg, red, NULL);
     printf("geom red=%06lx\n", px_at(mem, bm, 6, 36, 64, 64));
+
+    /* P0-2: ID2D1PathGeometry + ID2D1GeometrySink: filled triangle, stroked
+       line, cubic bezier curve and FillContainsPoint. */
+    typedef struct { void *qi,*addref,*release,*get_factory; void *m[40]; } GeomVt;
+    /* exact ID2D1GeometrySink order: 3 SetFillMode 4 SetSegmentFlags
+       5 BeginFigure 6 AddLines 7 AddBeziers 8 EndFigure 9 Close 10 AddLine
+       11 AddBezier 12 AddQuadraticBezier 13 AddQuadraticBeziers 14 AddArc */
+    typedef struct { void *qi,*addref,*release,*set_fill_mode,*set_seg_flags,*begin_figure,*add_lines,*add_beziers,*end_figure,*close,*add_line,*add_bezier,*add_quad,*add_quads,*add_arc,*add_arc2; } SinkVt;
+    typedef struct { GeomVt *vt; } Geom;
+    typedef struct { SinkVt *vt; } Sink;
+    Geom *pg = NULL;
+    HRESULT hg = ((HRESULT(*)(Factory*,Geom**))fac->vt->create_path)(fac, &pg);
+    Sink *sk = NULL;
+    HRESULT hs = pg ? ((HRESULT(*)(Geom*,Sink**))pg->vt->m[13])(pg, &sk) : E_FAIL;
+    if (sk) {
+        PtF p0 = {2, 2}, p1 = {14, 2}, p2 = {8, 14};
+        ((HRESULT(*)(Sink*,PtF*,UINT32,UINT32))sk->vt->begin_figure)(sk, &p0, 0, 0);
+        ((HRESULT(*)(Sink*,PtF*))sk->vt->add_line)(sk, &p1);
+        ((HRESULT(*)(Sink*,PtF*))sk->vt->add_line)(sk, &p2);
+        ((HRESULT(*)(Sink*,UINT32))sk->vt->end_figure)(sk, 0);
+        ((HRESULT(*)(Sink*))sk->vt->close)(sk);
+    }
+    ((void(*)(Rt*))dcrt->vt->begin_draw)(dcrt);
+    ((void(*)(Rt*,ColorF*))dcrt->vt->clear)(dcrt, &cw);
+    Mat3x2 pid = {{1,0,0,1,0,0}};
+    ((void(*)(Rt*,Mat3x2*))dcrt->vt->set_transform)(dcrt, &pid);
+    ((void(*)(Rt*,Geom*,Brush*,void*))dcrt->vt->fill_geometry)(dcrt, pg, red, NULL);
+    DWORD pg_in = px_at(mem, bm, 8, 5, 64, 64);
+    DWORD pg_out = px_at(mem, bm, 2, 12, 64, 64);
+    int inside = 0;
+    PtF test = {8, 5};
+    ((HRESULT(*)(Geom*,PtF*,void*,float,int*))pg->vt->m[3])(pg, &test, NULL, 0.25f, &inside);
+    /* stroked bezier curve in green across the bottom */
+    if (sk) {
+        PtF b0 = {2, 20}, c1 = {6, 30}, c2 = {12, 10}, b3 = {20, 20};
+        ((HRESULT(*)(Sink*,PtF*,UINT32,UINT32))sk->vt->begin_figure)(sk, &b0, 0, 0);
+        ((HRESULT(*)(Sink*,PtF*,PtF*,PtF*))sk->vt->add_bezier)(sk, &c1, &c2, &b3);
+        ((HRESULT(*)(Sink*,UINT32))sk->vt->end_figure)(sk, 0);
+        ((HRESULT(*)(Sink*))sk->vt->close)(sk);
+    }
+    ((void(*)(Rt*,Geom*,Brush*,float,void*))dcrt->vt->draw_geometry)(dcrt, pg, green, 2.0f, NULL);
+    int curve_px = 0;
+    for (int y = 16; y < 28; y++) for (int x = 2; x < 22; x++) if (px_at(mem, bm, x, y, 64, 64) != 0xffffff) curve_px++;
+    ((HRESULT(*)(Rt*,UINT64*,UINT64*))dcrt->vt->end_draw)(dcrt, NULL, NULL);
+    printf("path geom=%08lx sink=%08lx in=%06lx out=%06lx contains=%d curve=%d\n",
+           (unsigned long)hg, (unsigned long)hs, (unsigned long)pg_in, (unsigned long)pg_out, inside, curve_px);
+    ((HRESULT(*)(Rt*,ColorF*))dcrt->vt->clear)(dcrt, &cw);
     Mat3x2 ident = {{1,0,0,1,0,0}};
     ((void(*)(Rt*,Mat3x2*))dcrt->vt->set_transform)(dcrt, &ident);
     ((void(*)(Brush*,float))red->vt->set_opacity)(red, 0.5f);

@@ -26,6 +26,7 @@ ok=1
 [ "$rc" -eq 0 ] || ok=0
 echo "$out" | grep -qx 'd2d1.dll=1 proc=1' || ok=0
 echo "$out" | grep -qx 'factory hr=00000000 ok=1' || ok=0
+echo "$out" | grep -qx 'factory1=00000000/1 qi=1 factory2=00000000/1 qi=1 factory3=00000000/1 qi=1' || ok=0
 echo "$out" | grep -qx 'dpi=96,96' || ok=0
 echo "$out" | grep -qx 'qi-rt=80004002 bad=0' || ok=0
 echo "$out" | grep -qx 'dcrt hr=00000000 ok=1' || ok=0
@@ -33,6 +34,7 @@ echo "$out" | grep -qx 'bind hr=00000000' || ok=0
 echo "$out" | grep -qx 'brushes=1111' || ok=0
 echo "$out" | grep -qx 'fill red=ff0000 white=ffffff ellipse=0000ff stroke=00ff00 line=ff0000' || ok=0
 echo "$out" | grep -qE '^aa_edge=[1-9][0-9]*$' || ok=0
+echo "$out" | grep -qx 'path geom=00000000 sink=00000000 in=ff0000 out=ffffff contains=1 curve=[1-9][0-9]*' || ok=0
 echo "$out" | grep -qx 'geom hr=00000000 ok=1' || ok=0
 echo "$out" | grep -qx 'geom red=ff0000' || ok=0
 echo "$out" | grep -qx 'opacity=0.50 pink=ff7f7f' || ok=0

@@ -24,6 +24,7 @@ ok=1
 [ "$rc" -eq 0 ] || ok=0
 echo "$out" | grep -qx 'dwrite.dll=1 proc=1' || ok=0
 echo "$out" | grep -qx 'dwfactory hr=00000000 ok=1' || ok=0
+echo "$out" | grep -qx 'factory1=00000000/1 qi=1 factory2=00000000/1 qi=1 factory3=00000000/1 qi=1' || ok=0
 echo "$out" | grep -qx 'bad-iid=80004002 untouched=0' || ok=0
 echo "$out" | grep -qx 'collection hr=00000000 families=1' || ok=0
 echo "$out" | grep -qx 'format hr=00000000 ok=1' || ok=0

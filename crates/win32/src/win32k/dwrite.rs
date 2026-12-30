@@ -34,6 +34,19 @@ extern "win64" fn f32_at(p: *const u8, o: usize) -> f32 { unsafe { *(p.add(o) as
 
 // {b859ee5a-d838-4b5b-a2e8-1adc7d93db48} IDWriteFactory
 const IID_IDWRITEFACTORY: [u32; 4] = [0xb859_ee5a, 0x4b5b_d838, 0xdc1a_e8a2, 0x48db_937d];
+// {30572f99-dac6-41db-a16e-0486307e606a} IDWriteFactory1
+const IID_IDWRITEFACTORY1: [u32; 4] = [0x3057_2f99, 0x41db_dac6, 0x8604_6ea1, 0x6a60_7e30];
+// {0439fc60-ca44-4994-8dee-3a9af7b732ec} IDWriteFactory2
+const IID_IDWRITEFACTORY2: [u32; 4] = [0x0439_fc60, 0x4994_ca44, 0x9a3a_ee8d, 0xec32_b7f7];
+// {9a1b41c3-d3bb-466a-87fc-fe67556a3b65} IDWriteFactory3
+const IID_IDWRITEFACTORY3: [u32; 4] = [0x9a1b_41c3, 0x466a_d3bb, 0x67fe_fc87, 0x653b_6a55];
+/// True when `riid` names IDWriteFactory or a derived factory interface
+/// (Factory1/2/3).  The factory object exposes the base vtable; newer slots
+/// are no-ops/not-implemented so callers degrade cleanly.
+pub(crate) fn is_dwrite_factory_iid(riid: *const u8) -> bool {
+    guid_eq(riid, IID_IDWRITEFACTORY) || guid_eq(riid, IID_IDWRITEFACTORY1)
+        || guid_eq(riid, IID_IDWRITEFACTORY2) || guid_eq(riid, IID_IDWRITEFACTORY3)
+}
 const IID_IUNKNOWN: [u32; 4] = [0, 0, 0x0000_00C0, 0x4600_0000];
 
 // ---- objects ---------------------------------------------------------------
@@ -173,7 +186,7 @@ extern "win64" fn common_qi(this: *mut DwObj, riid: *const u8, out: *mut *mut c_
     if this.is_null() { unsafe { *out = core::ptr::null_mut(); } return e_nointerface(); }
     let kind = unsafe { (*this).kind };
     let ok = guid_eq(riid, IID_IUNKNOWN) || match kind {
-        K_DW_FACTORY => guid_eq(riid, IID_IDWRITEFACTORY),
+        K_DW_FACTORY => is_dwrite_factory_iid(riid),
         _ => true,
     };
     if ok { add_ref(this); unsafe { *out = this as *mut c_void; } 0 } else { unsafe { *out = core::ptr::null_mut(); } e_nointerface() }
@@ -651,7 +664,7 @@ extern "win64" fn vt_rendering() -> *const usize {
 
 pub(crate) extern "win64" fn dwrite_create_factory(_ft: u32, riid: *const u8, factory: *mut *mut u8) -> i32 {
     if factory.is_null() { return e_invalidarg(); }
-    if !riid.is_null() && !guid_eq(riid, IID_IDWRITEFACTORY) && !guid_eq(riid, IID_IUNKNOWN) {
+    if !riid.is_null() && !is_dwrite_factory_iid(riid) && !guid_eq(riid, IID_IUNKNOWN) {
         unsafe { *factory = core::ptr::null_mut(); }
         return e_nointerface();
     }
