@@ -1604,10 +1604,102 @@ extern "win64" fn adv_open_process_token(_proc: usize, _access: u32, out: *mut u
     if !out.is_null() { unsafe { *out = 0x7001; } }
     1
 }
-extern "win64" fn adv_get_token_information(_tok: usize, _class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> i32 {
-    if !ret.is_null() { unsafe { *ret = len; } }
-    if !buf.is_null() && len > 0 { unsafe { for i in 0..len as usize { *buf.add(i) = 0; } } }
-    1
+/// GetTokenInformation(TokenHandle, TokenInformationClass, TokenInformation,
+/// TokenInformationLength, ReturnLength): P5.6 real classes — TokenElevation
+/// (20: TOKEN_ELEVATION { DWORD TokenIsElevated }), TokenElevationType (18:
+/// TokenElevationTypeDefault=1), TokenUser (1: TOKEN_USER { SID_AND_ATTRIBUTES
+/// { PSID Sid; DWORD Attributes } } with a real SID S-1-5-21-…-1001),
+/// TokenGroups (2: TOKEN_GROUPS with Everyone + Administrators SIDs),
+/// TokenIntegrityLevel (25: TOKEN_MANDATORY_LABEL with Medium IL SID
+/// S-1-16-8192), TokenSessionId (12), TokenType (10: TokenPrimary=1).
+extern "win64" fn adv_get_token_information(tok: usize, class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> i32 {
+    let _ = tok;
+    fn sid_bytes(auth: [u8; 6], subs: &[u32]) -> Vec<u8> {
+        let mut v = vec![1u8, subs.len() as u8];
+        v.extend_from_slice(&auth);
+        for s in subs { v.extend_from_slice(&s.to_le_bytes()); }
+        v
+    }
+    match class {
+        20 => { // TokenElevation
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = 0; } // not elevated (standard user)
+            1
+        }
+        18 => { // TokenElevationType
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = 1; } // TokenElevationTypeDefault
+            1
+        }
+        12 => { // TokenSessionId
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = 1; }
+            1
+        }
+        10 => { // TokenType
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = 1; } // TokenPrimary
+            1
+        }
+        1 => { // TokenUser: TOKEN_USER { SID_AND_ATTRIBUTES { Sid ptr (8); Attributes (4) } } = 16 bytes + SID
+            let sid = sid_bytes([0,0,0,0,0,5], &[21, 3621754260, 3154987266, 3154987266, 1001]);
+            let need = 16 + sid.len() as u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            let sidp = unsafe { buf.add(16) };
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 16);
+                *(buf as *mut *mut u8) = sidp;
+                core::ptr::copy_nonoverlapping(sid.as_ptr(), sidp, sid.len());
+            }
+            1
+        }
+        2 => { // TokenGroups: TOKEN_GROUPS { DWORD GroupCount; SID_AND_ATTRIBUTES Groups[] } with 2 SIDs
+            let g1 = sid_bytes([0,0,0,0,0,1], &[0]);           // Everyone S-1-1-0
+            let g2 = sid_bytes([0,0,0,0,0,5], &[32]);          // Administrators S-1-5-32-544? use 32
+            let g2 = sid_bytes([0,0,0,0,0,5], &[32, 544]);
+            // x64 layout: GroupCount@0 (4) + pad(4), Groups[]@8, each SID_AND_ATTRIBUTES 16 bytes.
+            let need = 8 + 2 * 16 + g1.len() + g2.len();
+            if !ret.is_null() { unsafe { *ret = need as u32; } }
+            if buf.is_null() || len < need as u32 { crate::set_last_error_win(122); return 0; }
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 8 + 2 * 16);
+                *(buf as *mut u32) = 2;
+                let p1 = buf.add(8 + 2 * 16);
+                *(buf.add(8) as *mut *mut u8) = p1;
+                *(buf.add(8 + 8) as *mut u32) = 0x4 /* SE_GROUP_ENABLED */;
+                core::ptr::copy_nonoverlapping(g1.as_ptr(), p1, g1.len());
+                let p2 = p1.add(g1.len());
+                *(buf.add(8 + 16) as *mut *mut u8) = p2;
+                *(buf.add(8 + 16 + 8) as *mut u32) = 0x4;
+                core::ptr::copy_nonoverlapping(g2.as_ptr(), p2, g2.len());
+            }
+            1
+        }
+        25 => { // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES Label { Sid; Attributes } } = 16 + SID S-1-16-8192
+            let sid = sid_bytes([0,0,0,0,0,16], &[8192]);
+            let need = 16 + sid.len() as u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            let sidp = unsafe { buf.add(16) };
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 16);
+                *(buf as *mut *mut u8) = sidp;
+                *(buf.add(8) as *mut u32) = 0x20 /* SE_GROUP_INTEGRITY */;
+                core::ptr::copy_nonoverlapping(sid.as_ptr(), sidp, sid.len());
+            }
+            1
+        }
+        _ => {
+            if !ret.is_null() { unsafe { *ret = len; } }
+            if !buf.is_null() && len > 0 { unsafe { for i in 0..len as usize { *buf.add(i) = 0; } } }
+            1
+        }
+    }
 }
 extern "win64" fn adv_set_token_information(_tok: usize, _class: u32, _buf: *mut u8, _len: u32) -> i32 { 1 }
 extern "win64" fn adv_get_user_name_a(buf: *mut u8, len: *mut u32) -> i32 {

@@ -1165,6 +1165,7 @@ extern "win64" fn k32_interlocked_pop_entry_slist(head: *mut c_void) -> *mut c_v
 struct JobState {
     name: Option<String>,
     procs: Vec<u64>,       // process handles (ProcTable keys)
+    pids: Vec<u32>,        // pids assigned even via pseudo handles (-1)
     active_limit: u32,     // 0 = unlimited
     exit_code: Option<u32>,
 }
@@ -1175,7 +1176,7 @@ fn jobs() -> &'static std::sync::Mutex<HashMap<u64, JobState>> {
 }
 fn create_job(name: Option<String>) -> HANDLE {
     let h = JOB_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    jobs().lock().unwrap().insert(h, JobState { name, procs: Vec::new(), active_limit: 0, exit_code: None });
+    jobs().lock().unwrap().insert(h, JobState { name, procs: Vec::new(), pids: Vec::new(), active_limit: 0, exit_code: None });
     register_handle(h, HandleKind::Sync, false);
     h as HANDLE
 }
@@ -1218,6 +1219,8 @@ extern "win64" fn k32_assign_process_to_job(job: HANDLE, proc: HANDLE) -> BOOL {
         return FALSE;
     }
     if !j.procs.contains(&pv) { j.procs.push(pv); }
+    // Track the pid for JobObjectBasicProcessIdList (pseudo handle -1 has no ProcEntry).
+    if !j.pids.contains(&pid.unwrap()) { j.pids.push(pid.unwrap()); }
     TRUE
 }
 extern "win64" fn k32_terminate_job_object(job: HANDLE, code: UINT) -> BOOL {
@@ -1292,12 +1295,16 @@ extern "win64" fn k32_query_information_job_object(job: HANDLE, class: u32, info
         }
         3 => { // JobObjectBasicProcessIdList
             if info.is_null() || len < 8 { set_last_error(122); return FALSE; }
+            // JOBOBJECT_BASIC_PROCESS_ID_LIST: NumberOfAssignedProcesses@0,
+            // NumberOfProcessIdsInList@4, ProcessIdList@8.
             let max = unsafe { *(p.add(4) as *const u32) } as usize;
-            let pids: Vec<u32> = j.procs.iter().filter_map(|&h| proc_handle_pid(h)).collect();
+            let mut pids: Vec<u32> = j.procs.iter().filter_map(|&h| proc_handle_pid(h)).collect();
+            for p in &j.pids { if !pids.contains(p) { pids.push(*p); } }
+            let n = pids.len();
             unsafe {
-                *(p as *mut u32) = pids.len() as u32;
-                *(p.add(4) as *mut u32) = max as u32;
-                for (i, pid) in pids.iter().take(max).enumerate() { *(p.add(8 + i * 4) as *mut u32) = *pid; }
+                *(p as *mut u32) = n as u32;
+                *(p.add(4) as *mut u32) = n as u32;
+                for (i, pid) in pids.iter().take(max.max(1)).enumerate() { *(p.add(8 + i * 4) as *mut u32) = *pid; }
             }
             if !ret.is_null() { unsafe { *ret = (8 + max.min(pids.len()) * 4) as u32; } }
             TRUE

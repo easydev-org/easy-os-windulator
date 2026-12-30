@@ -48,4 +48,12 @@ rm -rf "$WROOT2"
 echo "$out2" | grep -qx 'procattr size_ok=1 init=1 update=1' || { echo "procattr init failed"; ok=0; }
 echo "$out2" | grep -qx 'procattr child created=1 exit=7' || { echo "CreateProcessW EXTENDED_STARTUPINFO failed"; ok=0; }
 echo "$out2" | grep -qx 'dll dir cookie=1 load=1 add=42 remove=1' || { echo "AddDllDirectory/LoadLibraryExW failed"; ok=0; }
+# P5.6: token info (elevation/type/user SID/groups/integrity level), Job
+# object BasicProcessIdList, SCM EnumServicesStatusExW.
+"$CC" -O1 "$HERE/sys3_probe.c" -o "$OUT/sys3_probe.exe" -ladvapi32 -luser32 2>/dev/null
+out3="$(WINDULATOR_ROOT="$WROOT2" timeout 15 "$RT" "$OUT/sys3_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$out3"
+echo "$out3" | grep -qE '^token open=1 elev=0 type=1 sess=1 ttype=0 user=S-1-5-21-[0-9-]+-1001 groups=2 everyone=1 admin=1 il=S-1-5-21-[0-9-]+-1001$' || { echo "token information failed"; ok=0; }
+echo "$out3" | grep -qx 'job handle=1 assign=1 query=1 count=1 pid_ok=1' || { echo "Job object process list failed"; ok=0; }
+echo "$out3" | grep -qE '^scm open=1 enum=1 count=[1-9][0-9]* first=[A-Za-z]+$' || { echo "SCM service enumeration failed"; ok=0; }
 if [ "$ok" -eq 1 ]; then echo "P3_MODERN_SYS_PASS"; else echo "P3_MODERN_SYS_FAIL"; exit 1; fi

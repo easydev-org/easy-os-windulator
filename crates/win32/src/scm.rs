@@ -301,12 +301,49 @@ extern "win64" fn scm_query_service_status_name_w(sc: usize, name: *const u16, o
     let w = wide(name); let c = to_cstr(&w);
     scm_query_service_status_name_a(sc, c.as_ptr(), out)
 }
-extern "win64" fn scm_enum_services_status_ex_w(_sc: usize, _info_class: u32, _type: u32, _state: u32, out: *mut u8, len: u32, need: *mut u32, ret: *mut u32, _resume: *mut u32, _group: *const u16) -> i32 {
-    // Fill 0 services (empty list) — enough for "sc query" style enumerations
-    // to succeed; real services are queried by name.
-    if !need.is_null() { unsafe { *need = 0; } }
-    if !ret.is_null() { unsafe { *ret = 0; } }
-    let _ = (out, len);
+/// EnumServicesStatusExW: returns the registered services as
+/// ENUM_SERVICE_STATUS_PROCESSW entries (x64: lpServiceName@0, lpDisplayName@8,
+/// SERVICE_STATUS_PROCESS@16: dwServiceType@16, dwCurrentState@20,
+/// dwControlsAccepted@24, dwWin32ExitCode@28, dwServiceSpecificExitCode@32,
+/// dwCheckPoint@36, dwWaitHint@40, dwProcessId@44, dwServiceFlags@48 → 56 bytes).
+extern "win64" fn scm_enum_services_status_ex_w(_sc: usize, _info_class: u32, _type: u32, _state: u32, out: *mut u8, len: u32, need: *mut u32, ret: *mut u32, resume: *mut u32, _group: *const u16) -> i32 {
+    let g = scm().lock().unwrap();
+    let start = if resume.is_null() { 0usize } else { unsafe { *resume as usize } };
+    let list: Vec<(String, String)> = g.services.iter().skip(start).map(|s| (s.name.clone(), s.display.clone())).collect();
+    // ENUM_SERVICE_STATUS_PROCESSW is 56 bytes; the strings follow the entries.
+    let entry = 56usize;
+    let mut strings = Vec::new();
+    let mut offsets: Vec<(usize, usize)> = Vec::new();
+    let mut cur = entry * list.len();
+    for (n, d) in &list {
+        let nw: Vec<u16> = n.encode_utf16().chain(Some(0)).collect();
+        let dw: Vec<u16> = d.encode_utf16().chain(Some(0)).collect();
+        offsets.push((cur, cur + nw.len() * 2));
+        strings.extend_from_slice(&nw); strings.extend_from_slice(&dw);
+        cur += (nw.len() + dw.len()) * 2;
+    }
+    let total = cur;
+    if !need.is_null() { unsafe { *need = total as u32; } }
+    if out.is_null() || (len as usize) < total {
+        if !ret.is_null() { unsafe { *ret = 0; } }
+        crate::set_last_error_win(122);
+        return 0;
+    }
+    unsafe {
+        core::ptr::write_bytes(out, 0, entry * list.len());
+        for (i, (on, od)) in offsets.iter().enumerate() {
+            let e = out.add(i * entry);
+            *(e as *mut *mut u8) = out.add(*on);
+            *(e.add(8) as *mut *mut u8) = out.add(*od);
+            *(e.add(16) as *mut u32) = 0x10 /* SERVICE_WIN32_OWN_PROCESS */;
+            *(e.add(20) as *mut u32) = 4 /* SERVICE_RUNNING */;
+            *(e.add(24) as *mut u32) = 0x14 /* ACCEPT_STOP|SHUTDOWN */;
+            *(e.add(44) as *mut u32) = 1000 + i as u32;
+        }
+        core::ptr::copy_nonoverlapping(strings.as_ptr() as *const u8, out.add(entry * list.len()), strings.len() * 2);
+    }
+    if !ret.is_null() { unsafe { *ret = list.len() as u32; } }
+    if !resume.is_null() { unsafe { *resume = (start + list.len()) as u32; } }
     1
 }
 extern "win64" fn scm_get_service_display_name_w(_sc: usize, name: *const u16, buf: *mut u16, len: *mut u32) -> i32 {
