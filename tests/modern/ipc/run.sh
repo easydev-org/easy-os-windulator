@@ -48,7 +48,7 @@ echo "$rout"
 [ "$rrc" -eq 0 ] || { echo "rpc2 exit $rrc"; ok=0; }
 echo "$rout" | grep -qx 'server protseq=0 register=0' || { echo "RPC server register failed"; ok=0; }
 echo "$rout" | grep -qx 'client compose=0 binding=0 handle=1' || { echo "RPC binding failed"; ok=0; }
-echo "$rout" | grep -qx 'add=42 mul=42 swap=20/10 strlen=5 sum3=123' || { echo "RPC/NDR calls failed"; ok=0; }
+echo "$rout" | grep -qx 'add=42 mul=42 swap=20/10 strlen=5 sum3=123 sumarray=50' || { echo "RPC/NDR calls failed"; ok=0; }
 echo "$rout" | grep -qx 'listen_stopped=0' || { echo "RPC server stop failed"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_IPC_PASS"; else echo "P4_MODERN_IPC_FAIL"; exit 1; fi

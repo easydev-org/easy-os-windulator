@@ -47,7 +47,9 @@
  *   0: FC_RP FC_C_WSTRING  (wchar_t* string, conformance count on wire)
  *   3: FC_LONG (return/out basetype target)
  */
-static const unsigned char TYPES[] = { 0x11, 0x25, 0x00, 0x08, 0x00 };
+static const unsigned char TYPES[] = { 0x11, 0x25, 0x00, 0x08, 0x00,
+    /* 5: FC_CARRAY: fc=0x1b, align=2, elem_size=4, conformance FC_SHORT(0x06)+pad, elem FC_LONG */
+    0x1b, 0x02, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0x08 };
 
 /* Format layout (packed): NDR_PROC_HEADER 6 bytes (handle, Oi, proc u16,
  * stack u16) + NDR_PROC_PARTIAL_OIF_HEADER 6 bytes (const_c u16, const_s u16,
@@ -93,12 +95,23 @@ static const unsigned char FMT_SUM3[] = {
     /* NOTE: stack_size 0x20 = 8 (return slot) + 3 args (24): 4 params total */
 };
 
+/* proc 5: long SumArray([in, size_is(count)] long *arr, [in] long count)
+ *   type format at offset 6: FC_CARRAY 0x1b, align 0, elem size 4, 0, 0, 0, 0, FC_LONG
+ *   (the conformance descriptor bytes are skipped by our parser; count is the
+ *   next [in] long param). */
+static const unsigned char FMT_SUMARRAY[] = {
+    PROC_HDR(5, 0x18, 0x04, 3),
+    P_BASE(A_RET | A_OUT | A_BASE, 0x00, FC_LONG),
+    P_PTR(A_IN, 0x08, 5),                 /* arr: FC_CARRAY FC_LONG (type offset 5) */
+    P_BASE(A_IN | A_BASE, 0x10, FC_LONG), /* count */
+};
+
 static const unsigned char PROC_STRING[] = {
     0 /* FMT_ADD filled at runtime: concatenated below */
 };
 /* concatenated proc format string with offsets table */
 static unsigned char PROCS[512];
-static unsigned short OFFS[5];
+static unsigned short OFFS[6];
 static void build_procs(void) {
     int n = 0;
 #define APPEND(arr) do { OFFS[(&arr == &FMT_ADD)?0:0] = 0; } while (0)
@@ -108,6 +121,7 @@ static void build_procs(void) {
     OFFS[2] = OFFS[1] + sizeof FMT_MUL; memcpy(PROCS + OFFS[2], FMT_SWAP, sizeof FMT_SWAP);
     OFFS[3] = OFFS[2] + sizeof FMT_SWAP; memcpy(PROCS + OFFS[3], FMT_STRLEN, sizeof FMT_STRLEN);
     OFFS[4] = OFFS[3] + sizeof FMT_STRLEN; memcpy(PROCS + OFFS[4], FMT_SUM3, sizeof FMT_SUM3);
+    OFFS[5] = OFFS[4] + sizeof FMT_SUM3; memcpy(PROCS + OFFS[5], FMT_SUMARRAY, sizeof FMT_SUMARRAY);
 }
 
 /* ---- server routines -------------------------------------------------------- */
@@ -116,8 +130,9 @@ static long srv_mul(long a, long b) { return a * b; }
 static void srv_swap(long *a, long *b) { long t = *a; *a = *b; *b = t; }
 static long srv_strlen(wchar_t *s) { return (long)wcslen(s); }
 static long srv_sum3(long a, long b, long c) { return a + b + c; }
+static long srv_sumarray(long *arr, long count) { long s = 0; for (long i = 0; i < count; i++) s += arr[i]; return s; }
 
-static void *g_dispatch[] = { (void*)srv_add, (void*)srv_mul, (void*)srv_swap, (void*)srv_strlen, (void*)srv_sum3 };
+static void *g_dispatch[] = { (void*)srv_add, (void*)srv_mul, (void*)srv_swap, (void*)srv_strlen, (void*)srv_sum3, (void*)srv_sumarray };
 static MIDL_STUB_DESC g_desc;
 static MIDL_SERVER_INFO g_server_info;
 static RPC_SERVER_INTERFACE g_iface;
@@ -170,9 +185,11 @@ int main(void) {
     NdrClientCall2(&g_desc, FMT_SWAP, &a, &b);
     long sl = (long)NdrClientCall2(&g_desc, FMT_STRLEN, L"hello").Simple;
     long s3 = (long)NdrClientCall2(&g_desc, FMT_SUM3, 100, 20, 3).Simple;
-    printf("add=%ld mul=%ld swap=%ld/%ld strlen=%ld sum3=%ld\n", add, mul, a, b, sl, s3);
+    long arr[4] = { 5, 10, 15, 20 };
+    long sa = (long)NdrClientCall2(&g_desc, FMT_SUMARRAY, arr, 4).Simple;
+    printf("add=%ld mul=%ld swap=%ld/%ld strlen=%ld sum3=%ld sumarray=%ld\n", add, mul, a, b, sl, s3, sa);
     RpcMgmtStopServerListening(NULL);
     WaitForSingleObject(th, 2000); CloseHandle(th);
     printf("listen_stopped=%d\n", RpcMgmtIsServerListening(NULL));
-    return (add == 42 && mul == 42 && a == 20 && b == 10 && sl == 5 && s3 == 123) ? 0 : 1;
+    return (add == 42 && mul == 42 && a == 20 && b == 10 && sl == 5 && s3 == 123 && sa == 50) ? 0 : 1;
 }

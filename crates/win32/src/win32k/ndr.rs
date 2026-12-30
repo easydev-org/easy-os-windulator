@@ -67,6 +67,8 @@ const FC_RP: u8 = 0x11;
 const FC_UP: u8 = 0x12;
 const FC_STRUCT: u8 = 0x15;
 const FC_SMFARRAY: u8 = 0x1d;
+const FC_CARRAY: u8 = 0x1b;
+const FC_CVARRAY: u8 = 0x1c;
 const FC_LGFARRAY: u8 = 0x1e;
 const FC_C_CSTRING: u8 = 0x22;
 const FC_C_WSTRING: u8 = 0x25;
@@ -134,6 +136,12 @@ enum Shape {
     Struct(usize),                     // by-value struct of `size` bytes (wire copy)
     PtrStruct(usize),                  // pointer to struct of `size` bytes
     InlineArray(usize, u8),            // fixed array by value
+    /// pointer to conformant/varying array: element format (FC_LONG etc.),
+    /// length supplied by a separate `[in]` count parameter named by
+    /// `size_is`/`count_is` (MIDL -Oicf puts the count parameter as an extra
+    /// [in] long before/after; we read the count from the wire conformance
+    /// count written by the marshaller, or from the `count` param index).
+    PtrCArray(u8, Option<usize>),      // (element fc, optional count-param index)
 }
 
 /// Parse the type format at `tf` (the slice starting at the type format char).
@@ -171,6 +179,13 @@ fn parse_shape(tf: &[u8]) -> Option<Shape> {
         }
         FC_C_CSTRING => Some(Shape::PtrString(false)),
         FC_C_WSTRING => Some(Shape::PtrString(true)),
+        FC_CARRAY | FC_CVARRAY => {
+            // FC_CARRAY: fc, alignment, elem_size u16, conformance descriptor (4 bytes), elem type
+            if tf.len() < 8 { return None; }
+            let elem_fc = *tf.get(8)?;
+            if base_size(elem_fc) == 0 { return None; }
+            Some(Shape::PtrCArray(elem_fc, None))
+        }
         FC_STRUCT => Some(Shape::Struct(struct_size(tf, 0)?)),
         FC_SMFARRAY | FC_LGFARRAY => {
             let mut p = 1usize;
@@ -199,10 +214,11 @@ fn wire_size_of_shape(s: &Shape) -> usize {
         Shape::PtrFixedArray(n, fc) => n * base_size(*fc),
         Shape::Struct(sz) | Shape::PtrStruct(sz) => *sz,
         Shape::InlineArray(n, fc) => n * base_size(*fc),
+        Shape::PtrCArray(fc, _) => base_size(*fc),
     }
 }
 fn is_ptr_shape(s: &Shape) -> bool {
-    matches!(s, Shape::PtrBase(..) | Shape::PtrString(_) | Shape::PtrFixedArray(..) | Shape::PtrStruct(_))
+    matches!(s, Shape::PtrBase(..) | Shape::PtrString(_) | Shape::PtrFixedArray(..) | Shape::PtrStruct(_) | Shape::PtrCArray(..))
 }
 
 /// Align `p` up to `a` and return the new offset.
@@ -366,8 +382,24 @@ fn marshal_value(out: &mut Vec<u8>, shape: &Shape, src: *const u8, is_out_only: 
             unsafe { out.extend_from_slice(core::slice::from_raw_parts(src, total)); }
             true
         }
+        Shape::PtrCArray(fc, count_idx) => {
+            // Conformant array: conformance count (u32) + elements.  The count
+            // is taken from the `count_idx`-th parameter in the same call; the
+            // marshaller passes it via the thread-local CARRAY_COUNT set by
+            // ndr_client_call_impl before marshalling.
+            let n = if count_idx.is_some() { CARRAY_COUNT.with(|c| c.get()) } else { CARRAY_COUNT.with(|c| c.get()) };
+            let esz = base_size(*fc);
+            let p = unsafe { *(src as *const *const u8) };
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+            if p.is_null() || is_out_only { out.resize(out.len() + n * esz, 0); return true; }
+            unsafe { out.extend_from_slice(core::slice::from_raw_parts(p, n * esz)); }
+            let pad = (out.len() + 3) & !3;
+            out.resize(pad, 0);
+            true
+        }
     }
 }
+thread_local! { static CARRAY_COUNT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
 
 /// Unmarshal one value from `inp` at `pos` into the client's host memory.
 /// For [out]/[in,out] parameters, `dst` is the pointer variable on the client
@@ -424,6 +456,15 @@ fn unmarshal_value(inp: &[u8], pos: &mut usize, shape: &Shape, dst: *mut u8, is_
             if *pos + total > inp.len() { return false; }
             if is_out { unsafe { core::ptr::copy_nonoverlapping(inp.as_ptr().add(*pos), dst, total); } }
             *pos += total; true
+        }
+        Shape::PtrCArray(fc, _) => {
+            if *pos + 4 > inp.len() { return false; }
+            let n = r32(inp, *pos) as usize; *pos += 4;
+            let total = n * base_size(*fc);
+            if *pos + total > inp.len() { return false; }
+            let p = unsafe { *(dst as *const *mut u8) };
+            if !p.is_null() && is_out { unsafe { core::ptr::copy_nonoverlapping(inp.as_ptr().add(*pos), p, total); } }
+            *pos += total; *pos = align_up(*pos, 4); true
         }
     }
 }
@@ -597,6 +638,13 @@ extern "win64" fn ndr_client_call_impl(desc: *const StubDesc, fmt: *const u8, ar
         let src = arg_ptr_adj(args, pr.stack_offset as usize, has_ret);
         // Reject implausible stack offsets (format-string corruption guard).
         if pr.stack_offset as usize >= stack_size as usize + 64 { return 0; }
+        // Conformant array: set the count from the following [in] long count
+        // parameter (the next param in the format list).
+        if let Shape::PtrCArray(_, _) = shape {
+            let cnt = params.iter().skip(i + 1).find(|q| (q.attr & ATTR_ISBASETYPE != 0) && q.base_fc == FC_LONG)
+                .map(|q| unsafe { *(arg_ptr_adj(args, q.stack_offset as usize, has_ret) as *const u32) } as usize).unwrap_or(0);
+            CARRAY_COUNT.with(|c| c.set(cnt));
+        }
         // align to 4 (NDR local)
         let pad = (req.len() + 3) & !3;
         req.resize(pad, 0);
@@ -744,10 +792,29 @@ fn ndr_stub_call(rpc: *mut RpcMsg, server_info: *const ServerInfo, _channel: *mu
     let mut args = vec![0u8; (stack_size as usize).max(8)];
     // Unmarshal in parameters into args.
     let mut shapes: Vec<Option<Shape>> = Vec::new();
+    // First pass: pick the conformant-array count from the [in] long param
+    // that follows the array (same convention as the client marshaller).
+    let mut carr_count = 0usize;
+    for (i, pr) in params.iter().enumerate() {
+        if let Some(Shape::PtrCArray(_, _)) = param_shape(pr) {
+            if let Some(q) = params.iter().skip(i + 1).find(|q| (q.attr & ATTR_ISBASETYPE != 0) && q.base_fc == FC_LONG) {
+                carr_count = unsafe { core::ptr::read_unaligned(args.as_ptr().add(q.stack_offset as usize) as *const u32) } as usize;
+            }
+        }
+    }
+    // Count values are in the request only after the array; compute from the
+    // wire: the count param itself is marshalled after the array (we read the
+    // conformance u32 while unmarshalling the array and store it here).
+    let mut wire_count = 0usize;
     for pr in params.iter() {
         let shape = param_shape(pr);
         shapes.push(shape.clone());
         let Some(shape) = shape else { continue };
+        if let Shape::PtrCArray(fc, _) = &shape {
+            if pos + 4 <= inp.len() { wire_count = r32(inp, pos) as usize; }
+            let _ = (fc, carr_count);
+            CARRAY_COUNT.with(|c| c.set(wire_count));
+        }
         let is_in = pr.attr & ATTR_ISIN != 0 || (pr.attr & ATTR_ISOUT == 0 && pr.attr & ATTR_ISRETURN == 0);
         if pr.attr & ATTR_ISRETURN != 0 { continue; } // return slot: filled from the routine's return value
         if !is_in { continue; }
@@ -887,6 +954,16 @@ fn allocate_for(shape: &Shape, inp: &[u8], pos: &mut usize) -> Option<*mut u8> {
             if *pos + total > inp.len() { return None; }
             let v = inp[*pos..*pos + total].to_vec();
             *pos += total;
+            let p = v.as_ptr() as *mut u8; core::mem::forget(v);
+            Some(p)
+        }
+        Shape::PtrCArray(fc, _) => {
+            if *pos + 4 > inp.len() { return None; }
+            let n = r32(inp, *pos) as usize; *pos += 4;
+            let total = n * base_size(*fc);
+            if *pos + total > inp.len() { return None; }
+            let v = inp[*pos..*pos + total].to_vec();
+            *pos += total; *pos = align_up(*pos, 4);
             let p = v.as_ptr() as *mut u8; core::mem::forget(v);
             Some(p)
         }
