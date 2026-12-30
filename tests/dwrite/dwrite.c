@@ -118,6 +118,22 @@ static DWORD px_at(int x, int y, int w) {
     return ((DWORD)g_px[i+2] << 16) | ((DWORD)g_px[i+1] << 8) | g_px[i];
 }
 
+static int g_runs = 0, g_count = 0, g_ok = 0;
+static HRESULT WINAPI r_is_disabled(void *c, void *r, BOOL *d) { (void)c; (void)r; *d = TRUE; return 0; }
+static HRESULT WINAPI r_get_xform(void *c, void *r, void *m) { (void)c; (void)r; float *f = (float*)m; f[0]=1; f[1]=0; f[2]=0; f[3]=1; f[4]=0; f[5]=0; return 0; }
+static HRESULT WINAPI r_get_ppd(void *c, void *r, float *p) { (void)c; (void)r; *p = 1.0f; return 0; }
+static HRESULT WINAPI r_draw_glyph_run(void *c, void *rnd, float ox, float oy, UINT32 mode, const void *run, const void *desc, void *eff) {
+    (void)c; (void)rnd; (void)ox; (void)oy; (void)mode; (void)desc; (void)eff;
+    g_runs++;
+    const unsigned char *r = (const unsigned char*)run;
+    g_count += *(const UINT32*)(r + 12);
+    const UINT16 *gi = *(const UINT16**)(r + 16);
+    if (gi && gi[0] == 'H') g_ok = 1;
+    return 0;
+}
+static HRESULT WINAPI r_draw_underline(void *c, void *r, float bx, float by, const void *u, const void *e) { (void)c; (void)r;(void)bx;(void)by;(void)u;(void)e; return 0; }
+static HRESULT WINAPI r_draw_strike(void *c, void *r, float bx, float by, const void *u, const void *e) { (void)c; (void)r;(void)bx;(void)by;(void)u;(void)e; return 0; }
+static HRESULT WINAPI r_draw_inline(void *c, void *rnd, float bx, float by, void *o, BOOL s, BOOL r, void *e) { (void)c; (void)rnd;(void)bx;(void)by;(void)o;(void)s;(void)r;(void)e; return 0; }
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     HMODULE dw = LoadLibraryA("dwrite.dll");
@@ -248,6 +264,47 @@ int main(void) {
     for (int y = 0; y < 80; y++) for (int x = 0; x < 150; x++) if (px_at(x, y, 200) != 0xffffff) rows[y]++;
     int bands = 0; for (int y = 0; y < 80; y++) if (rows[y] > 0 && (y == 0 || rows[y-1] == 0)) bands++;
     printf("wrap bands=%d\n", bands);
+
+    /* P0-3: IDWriteTextLayout::Draw -> IDWriteTextRenderer::DrawGlyphRun, and
+       ID2D1RenderTarget::DrawGlyphRun drawing pixels. */
+    DLayout *lay2 = NULL;
+    ((HRESULT(*)(DFac*,const wchar_t*,UINT32,DFormat*,float,float,DLayout**))fac->vt->create_text_layout)(fac, L"Hi", 2, fmt, 200.0f, 40.0f, &lay2);
+    struct { void *qi,*ar,*rel,*is_disabled,*get_xform,*get_ppd,*draw_glyph_run,*draw_underline,*draw_strike,*draw_inline; } rvt;
+    memset(&rvt, 0, sizeof rvt);
+    rvt.is_disabled = (void*)r_is_disabled;
+    rvt.get_xform = (void*)r_get_xform;
+    rvt.get_ppd = (void*)r_get_ppd;
+    rvt.draw_glyph_run = (void*)r_draw_glyph_run;
+    rvt.draw_underline = (void*)r_draw_underline;
+    rvt.draw_strike = (void*)r_draw_strike;
+    rvt.draw_inline = (void*)r_draw_inline;
+    struct { void *vt; } rnd = { &rvt };
+    printf("layout2 ok=%d\n", lay2 != NULL);
+    if (lay2) {
+        HRESULT hd = ((HRESULT(*)(DLayout*,void*,void*,float,float))lay2->vt->draw)(lay2, NULL, &rnd, 0.0f, 0.0f);
+        printf("layout-draw hr=%08lx runs=%d glyphs=%d ok=%d\n", (unsigned long)hd, g_runs, g_count, g_ok);
+    }
+    /* Direct DrawGlyphRun on the D2D DC render target: 2 glyphs ("A","B") */
+    {
+        UINT16 gi[2] = { 'A', 'B' };
+        float adv[2] = { 16.0f, 16.0f };
+        unsigned char offs[16]; memset(offs, 0, sizeof offs);
+        unsigned char run[48]; memset(run, 0, sizeof run);
+        *(float*)(run + 8) = 24.0f;
+        *(UINT32*)(run + 12) = 2;
+        *(const UINT16**)(run + 16) = gi;
+        *(const float**)(run + 24) = adv;
+        *(const void**)(run + 32) = offs;
+        ((void(*)(D2Rt*))rt->vt->begin_draw)(rt);
+        ((void(*)(D2Rt*,void*))rt->vt->clear)(rt, &white);
+        UINT64 origin = ((UINT64)0x41000000u << 32) | 0x41000000u; /* (8.0, 8.0) */
+        ((void(*)(D2Rt*,UINT64,void*,void*,UINT32))rt->vt->draw_glyph_run)(rt, origin, run, bbrush, 0);
+        ((HRESULT(*)(D2Rt*,void*,void*))rt->vt->end_draw)(rt, NULL, NULL);
+        int gpx = 0;
+        grab(bm, 200, 80);
+        for (int y = 0; y < 40; y++) for (int x = 0; x < 80; x++) if (px_at(x, y, 200) != 0xffffff) gpx++;
+        printf("drawglyphrun px=%d\n", gpx);
+    }
 
     SelectObject(mem, old); DeleteObject(bm); DeleteDC(mem); ReleaseDC(NULL, screen);
     return 0;

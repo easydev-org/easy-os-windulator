@@ -577,7 +577,74 @@ extern "win64" fn vt_text_layout() -> *const usize {
 }
 extern "win64" fn lay_get_flag(_this: *mut DwObj) -> i32 { 0 }
 extern "win64" fn lay_get_none(_this: *mut DwObj, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
-extern "win64" fn lay_draw(_this: *mut DwObj, _ctx: *mut c_void, _renderer: *mut c_void, _ox: f32, _oy: f32) -> i32 { e_notimpl() }
+/// IDWriteTextLayout::Draw(ctx, renderer, originX, originY): lays out the
+/// text and calls renderer->DrawGlyphRun for each line (plus pixel-snapping
+/// helpers when the renderer provides them).  Glyph indices are the Unicode
+/// code points of each character (our software renderer consumes them that
+/// way); advances come from the TrueType metrics.
+extern "win64" fn lay_draw(this: *mut DwObj, ctx: *mut c_void, renderer: *mut c_void, ox: f32, oy: f32) -> i32 {
+    let Some(f) = obj_fmt(this) else { return e_invalidarg(); };
+    if renderer.is_null() { return e_invalidarg(); }
+    let px = px_size(f);
+    let r = layout_text(f, if f.max_width > 0.0 { f.max_width } else { 0.0 });
+    let vt = unsafe { *(renderer as *const *const usize) };
+    if vt.is_null() { return e_invalidarg(); }
+    // GetPixelsPerDip(ctx, renderer, float *ppd) at slot 5; GetCurrentTransform
+    // at slot 4 (D2D1_MATRIX_3X2_F*).  Both optional; failures are ignored.
+    let mut ppd: f32 = 1.0;
+    let get_ppd: extern "win64" fn(*mut c_void, *mut c_void, *mut f32) -> i32 = unsafe { core::mem::transmute(*(vt.add(5))) };
+    let _ = get_ppd(ctx, renderer, &mut ppd);
+    if ppd <= 0.0 { ppd = 1.0; }
+    let mut xf = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let get_xf: extern "win64" fn(*mut c_void, *mut c_void, *mut f32) -> i32 = unsafe { core::mem::transmute(*(vt.add(4))) };
+    let _ = get_xf(ctx, renderer, xf.as_mut_ptr());
+    let draw_glyph_run: extern "win64" fn(*mut c_void, *mut c_void, f32, f32, u32, *const u8, *const u8, *mut c_void) -> i32 =
+        unsafe { core::mem::transmute(*(vt.add(6))) };
+    let mut line_y = oy;
+    let lh = r.line_height;
+    for line in &r.lines {
+        let lw_px = crate::font::measure(line, px).0;
+        let xoff = match f.text_align {
+            1 => if f.max_width > 0.0 { (f.max_width - lw_px as f32).max(0.0) } else { 0.0 },
+            2 => if f.max_width > 0.0 { ((f.max_width - lw_px as f32) / 2.0).max(0.0) } else { 0.0 },
+            _ => 0.0,
+        };
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+        let mut indices: Vec<u16> = Vec::with_capacity(n);
+        let mut advances: Vec<f32> = Vec::with_capacity(n);
+        for &c in &chars {
+            indices.push(c as u32 as u16);
+            advances.push(crate::font::advance(c as u32, px) as f32);
+        }
+        let mut offsets = vec![0u8; n * 8]; // DWRITE_GLYPH_OFFSET { advanceOffset, ascenderOffset }
+        // DWRITE_GLYPH_RUN (48 bytes): fontFace@0, fontEmSize@8, glyphCount@12,
+        // glyphIndices@16, glyphAdvances@24, glyphOffsets@32, isSideways@40,
+        // bidiLevel@44.
+        let mut run = [0u8; 48];
+        unsafe {
+            *(run.as_mut_ptr().add(8) as *mut f32) = px as f32;
+            *(run.as_mut_ptr().add(12) as *mut u32) = n as u32;
+            *(run.as_mut_ptr().add(16) as *mut *const u16) = indices.as_ptr();
+            *(run.as_mut_ptr().add(24) as *mut *const f32) = advances.as_ptr();
+            *(run.as_mut_ptr().add(32) as *mut *const u8) = offsets.as_ptr();
+            *(run.as_mut_ptr().add(40) as *mut i32) = 0;
+            *(run.as_mut_ptr().add(44) as *mut u32) = 0;
+        }
+        // DWRITE_GLYPH_RUN_DESCRIPTION (40 bytes): localeName@0, string@8,
+        // stringLength@16, clusterMap@24, textPosition@32.
+        let wtext: Vec<u16> = line.encode_utf16().collect();
+        let mut desc = [0u8; 40];
+        unsafe {
+            *(desc.as_mut_ptr().add(8) as *mut *const u16) = wtext.as_ptr();
+            *(desc.as_mut_ptr().add(16) as *mut u32) = wtext.len() as u32;
+        }
+        let hr = draw_glyph_run(ctx, renderer, ox + xoff, line_y, 0, run.as_ptr(), desc.as_ptr(), core::ptr::null_mut());
+        if hr < 0 { return hr; }
+        line_y += lh;
+    }
+    0
+}
 extern "win64" fn lay_hit_test_point(_this: *mut DwObj, _x: f32, _y: f32, _trailing: *mut i32, _hit: *mut u8) -> i32 { 0 }
 extern "win64" fn lay_hit_test_text_range(_this: *mut DwObj, _pos: u32, _len: u32, _ox: f32, _oy: f32, _out: *mut u8, _count: u32, _actual: *mut u32) -> i32 { if !_actual.is_null() { unsafe { *_actual = 0; } } 0 }
 

@@ -528,6 +528,43 @@ extern "win64" fn rt_draw_text_layout(this: *mut D2dObj, origin: u64, layout: *m
 /// DrawText(rt, string, len, textFormat, layoutRect, brush, options, measuring).
 /// We ignore the DWrite text format object and draw with a 16px (or format
 /// height, if it is one of ours) face using the brush colour.
+/// DrawGlyphRun(rt, baselineOrigin D2D1_POINT_2F packed in one register,
+/// DWRITE_GLYPH_RUN*, brush, measuringMode).  Glyph indices carry Unicode
+/// code points from our IDWriteTextLayout::Draw, so each is rasterized with
+/// the TrueType engine at `fontEmSize` DIPs (96 DPI => pixels).
+extern "win64" fn rt_draw_glyph_run(this: *mut D2dObj, origin: u64, run: *const u8, brush: *mut D2dObj, _measuring: u32) {
+    if run.is_null() { return; }
+    let Some(col) = brush_color(brush) else { return };
+    let ox = f32::from_bits(origin as u32); let oy = f32::from_bits((origin >> 32) as u32);
+    let em = f32_at(run, 8).max(1.0);
+    let px_size = em.round().max(1.0) as i32;
+    let count = u32_at(run, 12) as usize;
+    let indices = unsafe { *(run.add(16) as *const *const u16) };
+    let advances = unsafe { *(run.add(24) as *const *const f32) };
+    let tgt = rt_target(this);
+    let (rgb, a) = col.rgb();
+    let (bx, by) = target_apply(&tgt, ox, oy);
+    with_target_dc(&tgt, |dc| {
+        let mut x = bx as f32;
+        for i in 0..count {
+            let code = if indices.is_null() { 32u32 } else { (unsafe { *indices.add(i) }) as u32 };
+            let ch = char::from_u32(code).unwrap_or(' ');
+            if ch != ' ' && ch != '\t' {
+                let s = ch.to_string();
+                let mut ops: Vec<(i32, i32, u32)> = Vec::new();
+                let _ = crate::font::draw_cov(&s, x.round() as i32, by, px_size, None, |gx, gy, cov| ops.push((gx, gy, cov)), &mut |_a, _b, _c, _d, _e| {});
+                for (gx, gy, cov) in ops {
+                    if gx < 0 || gy < 0 || gx >= dc.w || gy >= dc.h { continue; }
+                    let idx = (gy * dc.w + gx) as usize;
+                    dc.px[idx] = blend(dc.px[idx], rgb, cov * a / 255);
+                }
+            }
+            let adv = if advances.is_null() { crate::font::advance(code, px_size) as f32 } else { unsafe { *advances.add(i) } };
+            x += adv;
+        }
+    });
+}
+
 extern "win64" fn rt_draw_text(this: *mut D2dObj, string: *const u16, len: u32, _fmt: *mut D2dObj, rc: *const u8, brush: *mut D2dObj, _options: u32, _measuring: u32) {
     if string.is_null() { return; }
     let Some(col) = brush_color(brush) else { return };
@@ -903,6 +940,7 @@ extern "win64" fn vt_render_target(kind: u32) -> *const usize {
         b[26] = rt_draw_bitmap as usize;
         b[27] = rt_draw_text as usize;
         b[28] = rt_draw_text_layout as usize;
+        b[29] = rt_draw_glyph_run as usize;
         b[30] = rt_set_transform as usize;
         b[31] = rt_get_transform as usize;
         b[32] = rt_set_antialias_mode as usize;

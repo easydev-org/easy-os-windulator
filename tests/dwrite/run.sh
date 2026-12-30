@@ -47,6 +47,9 @@ a=${1:-0}; b=${2:-0}
 if [ "$a" -gt "$b" ]; then d=$(( (a - b) * 100 / a )); else d=$(( (b - a) * 100 / b )); fi
 [ "$d" -lt 30 ] || ok=0
 echo "$out" | grep -qE '^wrap bands=[2-9][0-9]*$' || ok=0
+echo "$out" | grep -qx 'layout2 ok=1' || ok=0
+echo "$out" | grep -qx 'layout-draw hr=00000000 runs=1 glyphs=2 ok=1' || ok=0
+echo "$out" | grep -qE '^drawglyphrun px=[1-9][0-9]*$' || ok=0
 echo "$out" | grep -q 'AUTO-STUB' && ok=0
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P2B_DWRITE_PASS"; else echo "P2B_DWRITE_FAIL"; exit 1; fi
