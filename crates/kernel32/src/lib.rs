@@ -602,6 +602,7 @@ fn module_path_for(h: HMODULE) -> String {
     } else {
         windulator_win32::dllmgr::find_module_by_base(h as u64).map(|m| m.path).unwrap_or_else(|| "app.exe".into())
     };
+    if let Some(w) = windows_presented_path(&p) { return w; }
     let mut s = p.replace('/', "\\");
     if s.starts_with('\\') {
         // POSIX-rooted host paths are presented as an absolute C: drive path.
@@ -1837,6 +1838,20 @@ extern "win64" fn k32_is_processor_feature_present(feature: DWORD) -> BOOL {
 // files
 /// Normalize a Windows path (backslashes -> slashes, drive letter stripped and
 /// rooted at the host root) for host file operations.
+/// Present a host path under `<WINDULATOR_ROOT>/C:/...` as a clean Windows
+/// path `C:\\...` (used by GetFullPathNameW so MSBuild sees rooted paths).
+fn windows_presented_path(host: &str) -> Option<String> {
+    let root = std::env::var("WINDULATOR_ROOT").ok()?;
+    let root = root.trim_end_matches('/');
+    let rest = host.strip_prefix(root)?.trim_start_matches('/');
+    let b = rest.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+        let drive = (b[0] as char).to_ascii_uppercase();
+        let tail = rest[2..].replace('/', "\\");
+        return Some(format!("{drive}:{tail}"));
+    }
+    None
+}
 fn kpath(p: &str) -> String {
     // P6.1: Windows accepts trailing "\.", "/." and repeated separators in
     // paths (tools such as CMake build them from GetCurrentDirectoryW); Linux
@@ -1844,6 +1859,17 @@ fn kpath(p: &str) -> String {
     let mut p: String = p.to_string();
     while p.ends_with("\\.") || p.ends_with("/.") { p.truncate(p.len() - 2); }
     if p.is_empty() { p = ".".into(); }
+    let s = p.replace('\\', "/");
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
+            let drive = (b[0] as char).to_ascii_uppercase();
+            let rest = s[2..].trim_start_matches('/');
+            let alt = format!("{}/{drive}:{}{}", root.trim_end_matches('/'), if rest.is_empty() { "" } else { "/" }, rest);
+            let probe = match alt.rfind('/') { Some(i) if alt[i + 1..].contains(['*', '?']) => &alt[..i], _ => alt.as_str() };
+            if std::path::Path::new(probe).exists() { return alt; }
+        }
+    }
     windulator_msvcrt::win_path(&p)
 }
 unsafe fn sa_inherit(sa: *const c_void) -> bool {
@@ -2018,7 +2044,33 @@ extern "win64" fn k32_find_close(h: HANDLE) -> BOOL {
 }
 extern "win64" fn k32_get_full_path_name_w(path: LPCWSTR, size: DWORD, buf: LPWSTR, file_part: *mut *mut u16) -> DWORD {
     let p = unsafe { wstr_to_string(path) };
-    let abs = windulator_sys::fs::canonicalize(&p).map(|c| c.to_string_lossy().into_owned()).unwrap_or(p);
+    // P6.1: GetFullPathNameW must return a *rooted* path (MSBuild asserts
+    // Path.IsPathRooted on it).  Resolve relative paths against the current
+    // directory; if it exists on disk, use the canonical host path; otherwise
+    // present the synthetic-root form (C:\...) like GetModuleFileNameW.
+    let mut rel = p.replace('\\', "/");
+    // drive-qualified input: present the clean Windows form when it exists
+    // under $WINDULATOR_ROOT/C:/...
+    if let Some(w) = windows_presented_path(&rel) { return full_path_out(&w, buf, size, file_part); }
+    let cur = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
+    let joined = if rel.starts_with('/') { rel.clone() } else if rel.len() >= 2 && rel.as_bytes()[1] == b':' { rel.clone() } else { format!("{}/{}", cur.trim_end_matches('/'), rel) };
+    let abs = match windulator_sys::fs::canonicalize(&joined) {
+        Ok(c) => c.to_string_lossy().into_owned(),
+        Err(_) => {
+            // Not existing: still return a rooted path in the synthetic-root
+            // presentation (strip duplicates, keep trailing name).
+            match windows_presented_path(&joined) { Some(w) => w, None => joined.clone() }
+        }
+    };
+    full_path_out(&abs, buf, size, file_part)
+}
+fn full_path_out(abs: &str, buf: LPWSTR, size: DWORD, file_part: *mut *mut u16) -> DWORD {
+    // Windows path separators: GetFullPathNameW returns backslashes on real
+    // Windows; host code (dotnet host's get_filename) splits on '\\' only.
+    let norm = if abs.len() >= 2 && abs.as_bytes()[1] == b':' && abs.as_bytes()[0].is_ascii_alphabetic() {
+        abs.replace('/', "\\")
+    } else { abs.to_string() };
+    let abs: &str = &norm;
     let w: Vec<u16> = abs.encode_utf16().collect();
     if buf.is_null() || size == 0 { return w.len() as DWORD; }
     let n = w.len().min(size as usize - 1);
@@ -2807,7 +2859,8 @@ extern "win64" fn k32_create_toolhelp32_snapshot(_flags: DWORD, _pid: DWORD) -> 
 extern "win64" fn k32_module32_first(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_module32_next(_h: HANDLE, _entry: *mut u8) -> BOOL { FALSE }
 extern "win64" fn k32_get_current_directory_a(size: DWORD, buf: LPSTR) -> DWORD {
-    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
+    let cwd0 = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
+    let cwd = windows_presented_path(&cwd0).unwrap_or(cwd0);
     let b = cwd.as_bytes();
     if buf.is_null() || size as usize <= b.len() { return (b.len() + 1) as DWORD; }
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, b.len()); *buf.add(b.len()) = 0; }
@@ -2815,7 +2868,8 @@ extern "win64" fn k32_get_current_directory_a(size: DWORD, buf: LPSTR) -> DWORD 
 }
 extern "win64" fn k32_get_current_directory_w(size: DWORD, buf: LPWSTR) -> DWORD {
     // GetCurrentDirectoryW(DWORD nBufferLength, LPWSTR lpBuffer)
-    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
+    let cwd0 = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
+    let cwd = windows_presented_path(&cwd0).unwrap_or(cwd0);
     let w: Vec<u16> = cwd.encode_utf16().collect();
     if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; }
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }

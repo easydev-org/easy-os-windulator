@@ -319,12 +319,20 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
         // ("\\tmp\\x.dll") and host ("/tmp/x.dll") forms all locate the same file.
         let mut w = name.to_string();
         let bytes = w.as_bytes();
+        let mut root_alt: Option<String> = None;
         if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
+                let drive = (bytes[0] as char).to_ascii_uppercase();
+                let rest = w[2..].replace('\\', "/");
+                let rest = rest.trim_start_matches('/');
+                root_alt = Some(format!("{}/{drive}:/{}", root.trim_end_matches('/'), rest));
+            }
             w = w[2..].to_string();
         }
         let direct = w.replace('\\', "/");
         let cand = if direct.starts_with('/') { direct.clone() } else { format!("/{direct}") };
-        if std::path::Path::new(&direct).is_file() { direct }
+        if let Some(alt) = root_alt { if std::path::Path::new(&alt).is_file() { alt } else if std::path::Path::new(&direct).is_file() { direct } else if std::path::Path::new(&cand).is_file() { cand } else { locate_dll(&lower)? } }
+        else if std::path::Path::new(&direct).is_file() { direct }
         else if std::path::Path::new(&cand).is_file() { cand }
         else { locate_dll(&lower)? }
     };
