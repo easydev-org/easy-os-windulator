@@ -3160,7 +3160,7 @@ extern "win64" fn adv_revert_to_self() -> BOOL { TRUE }
 extern "win64" fn adv_set_kernel_object_security(_h: HANDLE, _si: u32, _sd: *const u8) -> BOOL { TRUE }
 extern "win64" fn com_clsid_from_progid(progid: LPCWSTR, out: *mut c_void) -> i32 {
     let name = if progid.is_null() { String::new() } else { unsafe { wstr(progid) } };
-    if name.is_empty() || out.is_null() { return -2147221164; }
+    if name.is_empty() || out.is_null() { return -2147221005; /* CO_E_CLASSSTRING 0x800401f3 */ }
     let Some(pg) = storage::clsid_from_progid(&name) else {
         // Registry lookup: HKCR\<ProgID>\CLSID (default value) and variants.
         let mut reg = reg_query_string("HKCR", &format!("{name}\\CLSID"), "");
@@ -3168,7 +3168,7 @@ extern "win64" fn com_clsid_from_progid(progid: LPCWSTR, out: *mut c_void) -> i3
         if reg.is_empty() { reg = reg_query_string("HKCU", &format!("Software\\Classes\\{name}\\CLSID"), ""); }
         if reg.is_empty() { reg = reg_query_string("HKLM", &format!("Software\\Classes\\{name}\\CLSID"), ""); }
         if let Some(g) = com::Guid::parse(&reg) { unsafe { core::ptr::copy_nonoverlapping(g.to_bytes().as_ptr(), out as *mut u8, 16); return 0; } }
-        return -2147221164;
+        return -2147221005; /* CO_E_CLASSSTRING 0x800401f3 */
     };
     let g = com::Guid { d1: pg.d1, d2: pg.d2, d3: pg.d3, d4: pg.d4 };
     unsafe { core::ptr::copy_nonoverlapping(g.to_bytes().as_ptr(), out as *mut u8, 16); }
@@ -3221,7 +3221,7 @@ extern "win64" fn com_progid_from_clsid(clsid: *const c_void, out: *mut u16) -> 
         g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
     let mut pid = reg_query_string("HKCR", &format!("CLSID\\{s}\\ProgID"), "");
     if pid.is_empty() { pid = reg_query_string("HKCR", &format!("CLSID\\{s}"), "ProgID"); }
-    if pid.is_empty() { return -2147221164; }
+    // Real Windows: a CLSID without a ProgID mapping yields S_OK + empty string.
     let w: Vec<u16> = pid.encode_utf16().chain(Some(0)).collect();
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()); }
     0

@@ -931,11 +931,16 @@ pub(crate) extern "win64" fn ro_initialize(init_type: u32) -> i32 {
 pub(crate) extern "win64" fn ro_uninitialize() { RO_INIT.store(RO_NONE, std::sync::atomic::Ordering::SeqCst); }
 pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: *const u8, out: *mut *mut c_void) -> i32 {
     if out.is_null() { return 0x8007_0057u32 as i32; }
-    unsafe { *out = core::ptr::null_mut(); }
-    if RO_INIT.load(std::sync::atomic::Ordering::SeqCst) == RO_NONE { return 0x8004_01f0u32 as i32; /* CO_E_NOTINITIALIZED */ }
+    // Real Windows requires *ppv to be NULL on entry: a non-NULL value yields
+    // E_INVALIDARG (0x80070057) and *ppv is left untouched.  With *ppv == NULL
+    // the call checks the apartment first (CO_E_NOTINITIALIZED 0x800401f0) and
+    // then the runtime class (REGDB_E_CLASSNOTREG 0x80040154).
+    if !unsafe { *out }.is_null() { return 0x8007_0057u32 as i32; }
+    if RO_INIT.load(std::sync::atomic::Ordering::SeqCst) == RO_NONE { return 0x8004_01f0u32 as i32; }
     if class.is_null() { return 0x8007_0057u32 as i32; /* E_INVALIDARG */ }
     let name = hs_read(class as *mut Hs);
     let Some((kind, vtbl)) = class_factory(&name) else { return REGDB_E_CLASSNOTREG; };
+
     // Verify the requested interface matches the factory before creating it.
     let ok = match kind {
         K_URI_FACTORY => guid_eq(iid, &IID_IURI_FACTORY),

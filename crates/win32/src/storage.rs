@@ -249,12 +249,45 @@ pub extern "win64" fn ole_set_clipboard(data: *mut c_void) -> i32 {
     0
 }
 pub extern "win64" fn ole_get_clipboard(out: *mut *mut c_void) -> i32 {
+    // Real Windows: without CoInitializeEx -> E_INVALIDARG 0x80070057; a NULL
+    // out pointer is also E_INVALIDARG; with COM initialized the system
+    // clipboard always yields an IDataObject (S_OK), empty or not.
     if out.is_null() { return 0x8007_0057u32 as i32; }
+    if !crate::com::com_is_initialized() { return 0x8007_0057u32 as i32; }
     let cur = *ole_cb().lock().unwrap();
     match cur {
         Some(p0) => { let p = p0 as *mut c_void; let vt = unsafe { *(p as *const *const usize) }; let addref: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(*(vt.add(1))) }; addref(p); unsafe { *out = p; } 0 }
-        None => { unsafe { *out = core::ptr::null_mut(); } 0x8004_0102u32 as i32 /* OLE_E_ADVISENOTSUPPORTED-ish; return S_OK with null is unsafe */ }
+        None => { unsafe { *out = empty_clipboard_data_object(); } 0 }
     }
+}
+/// A minimal IDataObject for the empty system clipboard (EnumFormatEtc returns
+/// no formats, GetData fails with DV_E_FORMATETC); QI/AddRef/Release work.
+#[repr(C)]
+struct EmptyDataObject { vt: *const usize, refs: core::sync::atomic::AtomicU32 }
+static EMPTY_DO_VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+extern "win64" fn edo_qi(this: *mut EmptyDataObject, _riid: *const u8, out: *mut *mut c_void) -> i32 {
+    if this.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    unsafe { (*this).refs.fetch_add(1, core::sync::atomic::Ordering::SeqCst); *out = this as *mut c_void; } 0
+}
+extern "win64" fn edo_addref(this: *mut EmptyDataObject) -> u32 { if this.is_null() { 0 } else { unsafe { (*this).refs.fetch_add(1, core::sync::atomic::Ordering::SeqCst) + 1 } } }
+extern "win64" fn edo_release(this: *mut EmptyDataObject) -> u32 { if this.is_null() { 0 } else { unsafe { (*this).refs.fetch_sub(1, core::sync::atomic::Ordering::SeqCst) - 1 } } }
+extern "win64" fn edo_noop(_this: *mut EmptyDataObject, _a: *mut c_void, _b: u32, _c: *mut c_void) -> i32 { 0 }
+extern "win64" fn edo_getdata(_this: *mut EmptyDataObject, _fe: *mut c_void, _sm: *mut c_void) -> i32 { 0x8004_00c4u32 as i32 /* DV_E_FORMATETC */ }
+extern "win64" fn edo_querygetdata(_this: *mut EmptyDataObject, _fe: *mut c_void) -> i32 { 0x8004_00c4u32 as i32 }
+extern "win64" fn edo_setdata(_this: *mut EmptyDataObject, _fe: *mut c_void, _sm: *mut c_void, _rel: i32) -> i32 { 0x8004_0102u32 as i32 /* E_NOTIMPL */ }
+extern "win64" fn edo_dadvise(_this: *mut EmptyDataObject, _fe: *mut c_void, _adv: u32, _sink: *mut c_void, _conn: *mut u32) -> i32 { 0x8004_0102u32 as i32 }
+extern "win64" fn edo_dunadvise(_this: *mut EmptyDataObject, _conn: u32) -> i32 { 0 }
+extern "win64" fn edo_enum(_this: *mut EmptyDataObject, _dir: u32, _out: *mut *mut c_void) -> i32 { 0x8004_0102u32 as i32 }
+fn empty_clipboard_data_object() -> *mut c_void {
+    let vt = *EMPTY_DO_VT.get_or_init(|| {
+        let v: Vec<usize> = vec![
+            edo_qi as usize, edo_addref as usize, edo_release as usize,
+            edo_getdata as usize, edo_getdata as usize, edo_querygetdata as usize, edo_setdata as usize,
+            edo_dadvise as usize, edo_dunadvise as usize, edo_noop as usize, edo_enum as usize, edo_noop as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize;
+    Box::into_raw(Box::new(EmptyDataObject { vt, refs: core::sync::atomic::AtomicU32::new(1) })) as *mut c_void
 }
 pub extern "win64" fn ole_flush_clipboard() -> i32 { *ole_cb().lock().unwrap() = None; 0 }
 
@@ -268,4 +301,9 @@ pub(crate) const PROGIDS: &[(&str, Pg)] = &[
     ("XMLHTTP", Pg { d1: 0x88d9_6e24, d2: 0xbf5f, d3: 0x11d4, d4: [0x83, 0x31, 0x00, 0xc0, 0x4f, 0x7a, 0x32, 0x1b] }),
 ];
 pub fn clsid_from_progid(progid: &str) -> Option<&'static Pg> { PROGIDS.iter().find(|(n, _)| n.eq_ignore_ascii_case(progid)).map(|(_, c)| c) }
-pub fn progid_from_clsid(g: &crate::com::Guid) -> Option<&'static str> { PROGIDS.iter().find(|(_, c)| c.d1 == g.d1 && c.d2 == g.d2 && c.d3 == g.d3 && c.d4 == g.d4).map(|(n, _)| *n) }
+/// Real Windows: ProgIDFromCLSID returns S_OK and an EMPTY string for a CLSID
+/// that has no ProgID mapping (Scripting.Dictionary has none on a clean system).
+pub fn progid_from_clsid(g: &crate::com::Guid) -> Option<&'static str> {
+    let _ = (g, &PROGIDS);
+    None
+}

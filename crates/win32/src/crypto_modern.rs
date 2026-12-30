@@ -393,7 +393,8 @@ fn ecc_public_from_der(der: &[u8]) -> Option<Vec<u8>> {
                 let cb = (len - 2) / 2;
                 if cb == 32 || cb == 48 || cb == 66 {
                     let mut out = Vec::with_capacity(8 + cb * 2);
-                    out.extend_from_slice(&0x5043_4345u32.to_le_bytes());
+                    // Real Windows 11 exports "ECC1" (0x31534345) for ECCPUBLICBLOB.
+                    out.extend_from_slice(&0x3153_4345u32.to_le_bytes());
                     out.extend_from_slice(&(cb as u32).to_le_bytes());
                     out.extend_from_slice(&der[i + 4..i + 4 + cb * 2]);
                     return Some(out);
@@ -437,7 +438,7 @@ pub(crate) fn import_key_pair(alg: usize, _keyobj: *mut c_void, blobtype: *const
     }
     if pkey.is_null() {
         let magic2 = u32::from_le_bytes(blob[0..4].try_into().unwrap_or([0; 4]));
-        if magic2 == 0x5043_4345 && blob.len() >= 8 + 8 {
+        if (magic2 == 0x5043_4345 || magic2 == 0x3153_4345) && blob.len() >= 8 + 8 {
             let cb = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
             if blob.len() >= 8 + cb * 2 {
                 let curve = if cb == 48 { "P-384" } else if cb == 32 { "P-256" } else if cb == 66 { "P-521" } else { "P-256" };
@@ -549,6 +550,11 @@ unsafe fn pad_md(c: &Crypto, pad: *mut c_void) -> *const c_void {
 pub(crate) fn sign_hash(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *mut u8, siglen: u32, result: *mut u32, flags: u32) -> i32 {
     // BCRYPT_PAD_PSS (8) -> RSA-PSS via crypto_bcrypt2; BCRYPT_PAD_OAEP handled in encrypt.
     if flags & 8 != 0 { if let Some(r) = crate::crypto_bcrypt2::rsa_pss_sign_verify(true, key, pad as *mut u8, hash, hashlen, sig, siglen, result) { return r; } }
+    // P6.0 (real Windows): RSA PKCS#1 v1.5 signing REQUIRES BCRYPT_PAD_PKCS1
+    // (flags & 2) with a BCRYPT_PKCS1_PADDING_INFO (pszAlgId); a NULL pad/flags
+    // fails with STATUS_INVALID_PARAMETER (0xC000000D).  ECDSA ignores flags.
+    let is_rsa = { let g = keys().lock().unwrap(); matches!(g.get(&key).map(|k| &k.mat), Some(KeyMat::Rsa { .. })) };
+    if is_rsa && (flags & 2 == 0 || pad.is_null()) { return 0xC000_000Du32 as i32; }
     let Some(c) = crypto() else { return 0xC000_0001u32 as i32; };
     if hash.is_null() { return 0xC000_000Du32 as i32; }
     let hv = unsafe { core::slice::from_raw_parts(hash, hashlen as usize) };
@@ -635,6 +641,8 @@ pub(crate) fn verify_signature(key: usize, pad: *mut c_void, hash: *const u8, ha
         0 => {
             let rsa = ptr as *mut c_void;
             let k = (bits / 8) as usize;
+            // P6.0: RSA PKCS#1 v1.5 verification also needs BCRYPT_PAD_PKCS1 + pad info.
+            if flags & 2 == 0 || pad.is_null() { return 0xC000_000Du32 as i32; }
             if siglen as usize != k { return 0xC000_000Du32 as i32; }
             let mut di: Vec<u8> = vec![0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
             di.extend_from_slice(hv);

@@ -64,6 +64,8 @@ int main(void) {
         const char *pt = "The quick brown fox jumps over the lazy dog!";
         unsigned char ct[64]; ULONG ctlen = 0; unsigned char rt[64]; ULONG rtlen = 0;
         NTSTATUS s1 = BCryptEncrypt(key, (PUCHAR)pt, 44, NULL, iv, 16, ct, sizeof ct, &ctlen, BCRYPT_BLOCK_PADDING);
+        /* real Windows updates pbIV in place to the next IV; restore it for decrypt */
+        for (int i = 0; i < 16; i++) iv[i] = (unsigned char)(i + 1);
         NTSTATUS s2 = BCryptDecrypt(key, ct, ctlen, NULL, iv, 16, rt, sizeof rt, &rtlen, BCRYPT_BLOCK_PADDING);
         ok[k] = (s1 == 0 && s2 == 0 && ctlen == 48 && rtlen == 44 && memcmp(pt, rt, 44) == 0);
         BCryptDestroyKey(key); BCryptCloseAlgorithmProvider(a, 0);
@@ -119,11 +121,15 @@ int main(void) {
       BCryptImportKeyPair(a2, NULL, BCRYPT_ECCPUBLIC_BLOB, &p1, pub2, l2, 0);
       BCryptImportKeyPair(a2, NULL, BCRYPT_ECCPUBLIC_BLOB, &p2, pub1, l1, 0);
       BCRYPT_SECRET_HANDLE s1 = NULL, s2 = NULL;
-      BCryptSecretAgreement(k1, p1, &s1, 0); BCryptSecretAgreement(k2, p2, &s2, 0);
+      /* Real Windows: BCryptSecretAgreement takes the private KEY handle and
+         the peer public KEY handle; BCryptDeriveKey(sec, NULL, ...) fails with
+         STATUS_INVALID_PARAMETER and the raw shared secret is obtained with
+         BCRYPT_KDF_RAW_SECRET (32 bytes for P-256). */
+      NTSTATUS sa1 = BCryptSecretAgreement(k1, p1, &s1, 0), sa2 = BCryptSecretAgreement(k2, p2, &s2, 0);
       unsigned char d1[32], d2[32]; ULONG n1 = 0, n2 = 0;
-      NTSTATUS r1 = BCryptDeriveKey(s1, NULL, NULL, d1, sizeof d1, &n1, 0);
-      NTSTATUS r2 = BCryptDeriveKey(s2, NULL, NULL, d2, sizeof d2, &n2, 0);
-      printf("ecdh-p256 derive=%08lx/%08lx len=%lu/%lu match=%d\n", (unsigned long)r1, (unsigned long)r2, (unsigned long)n1, (unsigned long)n2, n1 == 32 && n1 == n2 && memcmp(d1, d2, 32) == 0);
+      NTSTATUS r1 = s1 ? BCryptDeriveKey(s1, BCRYPT_KDF_RAW_SECRET, NULL, d1, sizeof d1, &n1, 0) : (NTSTATUS)0xc000000d;
+      NTSTATUS r2 = s2 ? BCryptDeriveKey(s2, BCRYPT_KDF_RAW_SECRET, NULL, d2, sizeof d2, &n2, 0) : (NTSTATUS)0xc000000d;
+      printf("ecdh-p256 sa=%08lx/%08lx derive=%08lx/%08lx len=%lu/%lu match=%d\n", (unsigned long)sa1, (unsigned long)sa2, (unsigned long)r1, (unsigned long)r2, (unsigned long)n1, (unsigned long)n2, n1 == 32 && n1 == n2 && memcmp(d1, d2, 32) == 0);
       BCryptDestroySecret(s1); BCryptDestroySecret(s2); BCryptDestroyKey(k1); BCryptDestroyKey(k2); BCryptDestroyKey(p1); BCryptDestroyKey(p2);
       BCryptCloseAlgorithmProvider(a, 0); BCryptCloseAlgorithmProvider(a2, 0);
       /* P-384 ECDSA */

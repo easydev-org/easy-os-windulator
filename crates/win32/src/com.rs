@@ -124,6 +124,9 @@ pub extern "win64" fn co_initialize_ex(_reserved: *mut c_void, coinit: u32) -> i
 }
 pub extern "win64" fn co_initialize(_reserved: *mut c_void) -> i32 { co_initialize_ex(_reserved, 2) }
 pub extern "win64" fn co_uninitialize() { APT.fetch_sub(1, Ordering::SeqCst); }
+/// True when COM has been initialized on this process (OleGetClipboard and
+/// friends fail with E_INVALIDARG on real Windows without CoInitializeEx).
+pub(crate) fn com_is_initialized() -> bool { APT.load(Ordering::SeqCst) > 0 }
 pub extern "win64" fn co_register_class_object(clsid: *const Guid, factory: *mut c_void, ctx: u32, flags: u32, cookie: *mut u32) -> i32 {
     if clsid.is_null() || factory.is_null() { return 0x8000_4003u32 as i32; }
     let g = unsafe { *clsid };

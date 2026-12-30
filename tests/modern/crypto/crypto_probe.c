@@ -41,12 +41,16 @@ int main(void) {
     BCryptCloseAlgorithmProvider(halg2, 0);
     printf("sha256=%02x%02x%02x%02x..\n", hash[0], hash[1], hash[2], hash[3]);
     unsigned char sig[512]; DWORD siglen = 0;
-    st = BCryptSignHash(key, NULL, hash, 32, sig, sizeof sig, &siglen, 0);
+    /* Real Windows RSA PKCS#1 v1.5 requires BCRYPT_PAD_PKCS1 + a
+       BCRYPT_PKCS1_PADDING_INFO (pszAlgId = BCRYPT_SHA256_ALGORITHM); NULL
+       pad/flags -> STATUS_INVALID_PARAMETER. */
+    BCRYPT_PKCS1_PADDING_INFO pkcs1; pkcs1.pszAlgId = BCRYPT_SHA256_ALGORITHM;
+    st = BCryptSignHash(key, &pkcs1, hash, 32, sig, sizeof sig, &siglen, BCRYPT_PAD_PKCS1);
     printf("rsa sign=%08lx siglen=%lu\n", (unsigned long)st, (unsigned long)siglen);
-    st = BCryptVerifySignature(pub, NULL, hash, 32, sig, siglen, 0);
+    st = BCryptVerifySignature(pub, &pkcs1, hash, 32, sig, siglen, BCRYPT_PAD_PKCS1);
     printf("rsa verify ok=%d\n", st == 0);
     unsigned char bad[32]; memcpy(bad, hash, 32); bad[0] ^= 1;
-    st = BCryptVerifySignature(pub, NULL, bad, 32, sig, siglen, 0);
+    st = BCryptVerifySignature(pub, &pkcs1, bad, 32, sig, siglen, BCRYPT_PAD_PKCS1);
     printf("rsa tampered rejected=%d\n", st != 0);
     BCryptDestroyKey(key); BCryptDestroyKey(pub); BCryptCloseAlgorithmProvider(alg, 0);
 

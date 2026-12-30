@@ -86,7 +86,7 @@ else
   echo "SKIP certs (openssl not present)"
 fi
 rm -rf "$WROOT"
-echo "$out2" | grep -qx 'ecdh-p256 derive=00000000/00000000 len=32/32 match=1' || { echo "ECDH P-256 failed"; ok=0; }
+echo "$out2" | grep -qx 'ecdh-p256 sa=00000000/00000000 derive=00000000/00000000 len=32/32 match=1' || { echo "ECDH P-256 failed"; ok=0; }
 echo "$out2" | grep -qE '^ecdsa-p384 sign=00000000 verify=00000000 tampered_rejected=1 siglen=96$' || { echo "ECDSA P-384 failed"; ok=0; }
 # P5.8: real-Windows BCrypt layout checks (ECDSA raw r||s 64 bytes, ECCPUBLICBLOB
 # "ECCP" magic/cbKey, incremental SHA-256, PBKDF2 HMAC-flag vector).

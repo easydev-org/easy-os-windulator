@@ -30,6 +30,10 @@ int main(void) {
     HRESULT h2 = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CoUninitialize(); CoUninitialize();
     printf("coinit first=%08lx second=%08lx\n", (unsigned long)h1, (unsigned long)h2);
+    /* Real Windows: CoRegisterClassObject / CoGetClassObject / OleGetClipboard
+       need a COM apartment on the thread (else CO_E_NOTINITIALIZED 0x800401f0 /
+       E_INVALIDARG).  Initialize an MTA for the remaining tests. */
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
     static const GUID CLSID_Demo = {0x11112222,0x3333,0x4444,{0x55,0x55,0x66,0x66,0x77,0x77,0x88,0x88}};
     DWORD cookie = 0;
     HRESULT hr = CoRegisterClassObject(&CLSID_Demo, (IUnknown*)&g_cf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie);
@@ -59,15 +63,19 @@ int main(void) {
     IStream *cl = NULL; HRESULT hc = st->lpVtbl->Clone(st, &cl);
     printf("stream create=%08lx write=%lu read=%lu size=%llu clone=%08lx clone_ok=%d data=%s\n", (unsigned long)hs, (unsigned long)wr, (unsigned long)rd, (unsigned long long)stg.cbSize.QuadPart, (unsigned long)hc, cl != NULL, rb);
     IStorage *root = NULL, *root2 = NULL;
-    HRESULT hst1 = StgCreateDocfile(L"C:\\home\\easy-os-windulator\\tmp\\p3stg\\doc.stg", STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &root);
+    wchar_t stgpath[MAX_PATH]; GetTempPathW(MAX_PATH, stgpath); wcscat(stgpath, L"p3stg_doc.stg");
+    HRESULT hst1 = StgCreateDocfile(stgpath, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &root);
     IStream *ss = NULL;
-    HRESULT hs2 = root ? root->lpVtbl->CreateStream(root, L"Hello", STGM_CREATE | STGM_READWRITE, 0, 0, &ss) : E_FAIL;
+    /* real Windows: a substream inside a transacted STGM_CREATE|STGM_READWRITE
+       docfile needs STGM_SHARE_EXCLUSIVE (else STG_E_INVALIDFLAG 0x800300ff) */
+    HRESULT hs2 = root ? root->lpVtbl->CreateStream(root, L"Hello", STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &ss) : E_FAIL;
     if (ss) { ULONG w2 = 0; ss->lpVtbl->Write(ss, "stored!", 7, &w2); }
     HRESULT hcm = root ? root->lpVtbl->Commit(root, 0) : E_FAIL;
     printf("storage create=%08lx stream=%08lx commit=%08lx\n", (unsigned long)hst1, (unsigned long)hs2, (unsigned long)hcm);
-    HRESULT hso = StgOpenStorage(L"C:\\home\\easy-os-windulator\\tmp\\p3stg\\doc.stg", NULL, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, NULL, 0, &root2);
+    if (root) root->lpVtbl->Release(root);
+    HRESULT hso = StgOpenStorage(stgpath, NULL, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, NULL, 0, &root2);
     IStream *os = NULL;
-    HRESULT hos = root2 ? root2->lpVtbl->OpenStream(root2, L"Hello", NULL, STGM_READ, 0, &os) : E_FAIL;
+    HRESULT hos = root2 ? root2->lpVtbl->OpenStream(root2, L"Hello", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &os) : E_FAIL;
     char sb[32]; memset(sb, 0, sizeof sb); ULONG r2 = 0;
     if (os) os->lpVtbl->Read(os, sb, 7, &r2);
     printf("storage reopen=%08lx open=%08lx read=%lu data=%s\n", (unsigned long)hso, (unsigned long)hos, (unsigned long)r2, sb);
