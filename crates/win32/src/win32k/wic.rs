@@ -39,6 +39,10 @@ const K_CONVERTER: u32 = 7;
 const K_SCALER: u32 = 8;
 const K_ENCODER: u32 = 9;
 const K_FRAME_ENCODE: u32 = 10;
+const K_CLIPPER: u32 = 11;
+const K_FLIPROTATOR: u32 = 12;
+const K_COLOR_CONTEXT: u32 = 13;
+const K_METADATA_READER: u32 = 14;
 
 // GUIDs (Pascal layout compared as 4+4+8 raw bytes from the caller's pointer).
 const IID_IWIC_IMAGING_FACTORY: [u8; 16] = [0xa9,0xc8,0x5e,0xec, 0x95,0xc3, 0x14,0x43, 0x9c,0x77,0x54,0xd7,0xa9,0x35,0xff,0x70];
@@ -52,6 +56,14 @@ const IID_IWIC_BITMAP_SCALER: [u8; 16] = [0x02,0x03,0x00,0x00, 0xf2,0xa8, 0x77,0
 const IID_IWIC_BITMAP_ENCODER: [u8; 16] = [0x03,0x01,0x00,0x00, 0xf2,0xa8, 0x77,0x48, 0xba,0x0a,0xfd,0x2b,0x66,0x45,0xfb,0x94];
 const IID_IWIC_FRAME_ENCODE: [u8; 16] = [0x05,0x01,0x00,0x00, 0xf2,0xa8, 0x77,0x48, 0xba,0x0a,0xfd,0x2b,0x66,0x45,0xfb,0x94];
 const IID_IUNKNOWN: [u8; 16] = [0,0,0,0, 0,0, 0,0, 0xc0,0,0,0,0,0,0,0x46];
+// IID_IWICBitmapClipper {e4fbcf03-223d-4e81-9333-d635556dd1b5}
+const IID_IWIC_BITMAP_CLIPPER: [u8; 16] = [0x03,0xcf,0xfb,0xe4, 0x3d,0x22, 0x81,0x4e, 0x93,0x33,0xd6,0x35,0x55,0x6d,0xd1,0xb5];
+// IID_IWICBitmapFlipRotator {5009834f-2d6a-41ce-9e1b-17c5aff7a782}
+const IID_IWIC_BITMAP_FLIP_ROTATOR: [u8; 16] = [0x4f,0x83,0x09,0x50, 0x6a,0x2d, 0xce,0x41, 0x9e,0x1b,0x17,0xc5,0xaf,0xf7,0xa7,0x82];
+// IID_IWICColorContext {3c613a02-34b2-44ea-9a7c-45aea9c6fd6d}
+const IID_IWIC_COLOR_CONTEXT: [u8; 16] = [0x02,0x3a,0x61,0x3c, 0xb2,0x34, 0xea,0x44, 0x9a,0x7c,0x45,0xae,0xa9,0xc6,0xfd,0x6d];
+// IID_IWICMetadataQueryReader {30989668-e1c9-4597-b395-458eedb808df}
+const IID_IWIC_METADATA_QUERY_READER: [u8; 16] = [0x68,0x96,0x98,0x30, 0xc9,0xe1, 0x97,0x45, 0xb3,0x95,0x45,0x8e,0xed,0xb8,0x08,0xdf];
 
 const GUID_PIX_24BPP_BGR: [u8; 16] = [0x24,0xc3,0xdd,0x6f, 0x03,0x4e, 0xfe,0x4b, 0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x0c];
 const GUID_PIX_32BPP_BGRA: [u8; 16] = [0x24,0xc3,0xdd,0x6f, 0x03,0x4e, 0xfe,0x4b, 0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x0f];
@@ -62,7 +74,7 @@ const GUID_PIX_8BPP: [u8; 16] = [0x24,0xc3,0xdd,0x6f, 0x03,0x4e, 0xfe,0x4b, 0xb1
 const GUID_PIX_24BPP_RGB: [u8; 16] = [0x24,0xc3,0xdd,0x6f, 0x03,0x4e, 0xfe,0x4b, 0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x0d];
 const GUID_PIX_16BPP_GRAY: [u8; 16] = [0x24,0xc3,0xdd,0x6f, 0x03,0x4e, 0xfe,0x4b, 0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x11];
 
-const GUID_CF_PNG: [u8; 16] = [0xf4,0xfa,0x7c,0x1b, 0x3f,0x71, 0x3c,0x47, 0xbb,0xcd,0x61,0x37,0x42,0x5f,0xae,0xaf];
+const GUID_CF_PNG: [u8; 16] = [0xf4,0x7a,0x7c,0x1b, 0x71,0x3f, 0x3c,0x47, 0xbb,0xcd,0x61,0x37,0x42,0x5f,0xae,0xaf];
 const GUID_CF_JPEG: [u8; 16] = [0xaa,0xa5,0xe4,0x19, 0x62,0x56, 0xc5,0x4f, 0xa0,0xc0,0x17,0x58,0x02,0x8e,0x10,0x57];
 const GUID_CF_BMP: [u8; 16] = [0x7e,0xd8,0xf1,0x0a, 0xfe,0xfc, 0x88,0x41, 0xbd,0xeb,0xa7,0x90,0x64,0x71,0xcb,0xe3];
 const GUID_CF_GIF: [u8; 16] = [0x01,0x56,0x8a,0x1f, 0x4d,0x7d, 0xbd,0x4c, 0x9c,0x82,0x1b,0xc8,0xd4,0xee,0xb9,0xa5];
@@ -85,6 +97,9 @@ pub(crate) struct ImageData {
     pub bgra: Vec<u8>,
     pub dpi_x: f32,
     pub dpi_y: f32,
+    /// Raw container bytes + format for metadata queries (PNG/JPEG dimensions etc.)
+    pub raw: Vec<u8>,
+    pub container: [u8; 16],
 }
 
 impl ImageData {
@@ -119,7 +134,7 @@ impl ImageData {
     /// Bytes starting at (x,y) of size (cw,ch), in `out_fmt`.
     fn copy_pixels(&self, x: u32, y: u32, cw: u32, ch: u32, out_fmt: &[u8; 16], stride: u32, buf: &mut [u8]) -> i32 {
         if x + cw > self.w || y + ch > self.h { return 0x8007_0057u32 as i32; }
-        let sub = ImageData { w: cw, h: ch, fmt: self.fmt, dpi_x: self.dpi_x, dpi_y: self.dpi_y,
+        let sub = ImageData { w: cw, h: ch, fmt: self.fmt, dpi_x: self.dpi_x, dpi_y: self.dpi_y, raw: Vec::new(), container: self.container,
             bgra: { let mut v = Vec::with_capacity((cw * ch * 4) as usize);
                 for row in 0..ch as usize { let s = ((y as usize + row) * self.w as usize + x as usize) * 4; v.extend_from_slice(&self.bgra[s..s + (cw as usize) * 4]); }
                 v } };
@@ -143,6 +158,10 @@ struct Scaler { src: *mut WicObj, img: Option<ImageData>, w: u32, h: u32 }
 struct Encoder { container: [u8; 16], stream: *mut WicObj }
 struct FrameEncode { enc: *mut WicObj, w: u32, h: u32, fmt: [u8; 16], pixels: Option<Vec<u8>>, committed: bool }
 struct Lock { w: u32, h: u32, stride: u32, fmt: [u8; 16], data: Vec<u8> }
+struct Clipper { src: *mut WicObj, img: Option<ImageData> }
+struct FlipRotator { src: *mut WicObj, img: Option<ImageData> }
+struct ColorContext { bytes: Vec<u8>, kind: u32 }
+struct MetadataReader { img: ImageData }
 
 // ---- common IUnknown ---------------------------------------------------------
 extern "win64" fn wic_qi(this: *mut WicObj, riid: *const u8, out: *mut *mut c_void) -> i32 {
@@ -159,6 +178,10 @@ extern "win64" fn wic_qi(this: *mut WicObj, riid: *const u8, out: *mut *mut c_vo
             K_SCALER => guid_is(riid, &IID_IWIC_BITMAP_SCALER),
             K_ENCODER => guid_is(riid, &IID_IWIC_BITMAP_ENCODER),
             K_FRAME_ENCODE => guid_is(riid, &IID_IWIC_FRAME_ENCODE),
+            K_CLIPPER => guid_is(riid, &IID_IWIC_BITMAP_CLIPPER),
+            K_FLIPROTATOR => guid_is(riid, &IID_IWIC_BITMAP_FLIP_ROTATOR),
+            K_COLOR_CONTEXT => guid_is(riid, &IID_IWIC_COLOR_CONTEXT),
+            K_METADATA_READER => guid_is(riid, &IID_IWIC_METADATA_QUERY_READER),
             _ => false,
         }
     };
@@ -182,6 +205,10 @@ extern "win64" fn wic_release(this: *mut WicObj) -> u32 {
                     K_SCALER => drop(Box::from_raw(o.data as *mut Scaler)),
                     K_ENCODER => drop(Box::from_raw(o.data as *mut Encoder)),
                     K_FRAME_ENCODE => drop(Box::from_raw(o.data as *mut FrameEncode)),
+                    K_CLIPPER => drop(Box::from_raw(o.data as *mut Clipper)),
+                    K_FLIPROTATOR => drop(Box::from_raw(o.data as *mut FlipRotator)),
+                    K_COLOR_CONTEXT => drop(Box::from_raw(o.data as *mut ColorContext)),
+                    K_METADATA_READER => drop(Box::from_raw(o.data as *mut MetadataReader)),
                     _ => {}
                 }
             }
@@ -210,7 +237,7 @@ extern "win64" fn fac_create_decoder_from_stream(this: *mut WicObj, stream: *mut
         else if data.len() >= 2 && &data[0..2] == b"BM" { GUID_CF_BMP }
         else if data.len() >= 4 && &data[0..4] == b"GIF8" { GUID_CF_GIF } else { [0u8; 16] };
     let dec = Box::into_raw(Box::new(Decoder {
-        img: Some(ImageData { w: img.w, h: img.h, fmt: GUID_PIX_32BPP_BGRA, bgra: img.bgra, dpi_x: 96.0, dpi_y: 96.0 }),
+        img: Some(ImageData { w: img.w, h: img.h, fmt: GUID_PIX_32BPP_BGRA, bgra: img.bgra, dpi_x: 96.0, dpi_y: 96.0, raw: data.clone(), container }),
         container, stream, snapshot: Vec::new(),
     }));
     unsafe { (*dec).snapshot = data; }
@@ -243,11 +270,29 @@ extern "win64" fn fac_create_bitmap_scaler(this: *mut WicObj, out: *mut *mut Wic
     unsafe { *out = WicObj::new(vt_scaler(), K_SCALER, s as *mut c_void); }
     0
 }
+extern "win64" fn fac_create_bitmap_clipper(_f: *mut WicObj, out: *mut *mut WicObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let c = Box::into_raw(Box::new(Clipper { src: core::ptr::null_mut(), img: None }));
+    unsafe { *out = WicObj::new(vt_clipper(), K_CLIPPER, c as *mut c_void); }
+    0
+}
+extern "win64" fn fac_create_bitmap_flip_rotator(_f: *mut WicObj, out: *mut *mut WicObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let c = Box::into_raw(Box::new(FlipRotator { src: core::ptr::null_mut(), img: None }));
+    unsafe { *out = WicObj::new(vt_flip_rotator(), K_FLIPROTATOR, c as *mut c_void); }
+    0
+}
+extern "win64" fn fac_create_color_context(_f: *mut WicObj, out: *mut *mut WicObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let c = Box::into_raw(Box::new(ColorContext { bytes: Vec::new(), kind: 0 }));
+    unsafe { *out = WicObj::new(vt_color_context(), K_COLOR_CONTEXT, c as *mut c_void); }
+    0
+}
 extern "win64" fn fac_create_bitmap(this: *mut WicObj, w: u32, h: u32, fmt: *const u8, mode: u32, out: *mut *mut WicObj) -> i32 {
     if out.is_null() || fmt.is_null() { return 0x8007_0057u32 as i32; }
     let _ = (mode,);
     let mut f = [0u8; 16]; f.copy_from_slice(unsafe { core::slice::from_raw_parts(fmt, 16) });
-    let img = ImageData { w, h, fmt: f, bgra: vec![0u8; (w * h * 4) as usize], dpi_x: 96.0, dpi_y: 96.0 };
+    let img = ImageData { w, h, fmt: f, bgra: vec![0u8; (w * h * 4) as usize], dpi_x: 96.0, dpi_y: 96.0, raw: Vec::new(), container: [0u8; 16] };
     unsafe { *out = WicObj::new(vt_bitmap(), K_BITMAP, Box::into_raw(Box::new(img)) as *mut c_void); }
     0
 }
@@ -259,7 +304,7 @@ extern "win64" fn fac_create_bitmap_from_memory(this: *mut WicObj, w: u32, h: u3
         if s + w as usize * 4 > size as usize { break; }
         bgra[y * w as usize * 4..(y + 1) * w as usize * 4].copy_from_slice(&unsafe { core::slice::from_raw_parts(buf.add(s), w as usize * 4) });
     }
-    let img = ImageData { w, h, fmt: GUID_PIX_32BPP_BGRA, bgra, dpi_x: 96.0, dpi_y: 96.0 };
+    let img = ImageData { w, h, fmt: GUID_PIX_32BPP_BGRA, bgra, dpi_x: 96.0, dpi_y: 96.0, raw: Vec::new(), container: [0u8; 16] };
     unsafe { *out = WicObj::new(vt_bitmap(), K_BITMAP, Box::into_raw(Box::new(img)) as *mut c_void); }
     0
 }
@@ -298,11 +343,11 @@ extern "win64" fn vt_factory() -> *const usize {
         v.push(fac_noop2 as usize);
         v.push(fac_create_format_converter as usize);
         v.push(fac_create_bitmap_scaler as usize);
-        v.push(fac_noop2 as usize);
-        v.push(fac_noop2 as usize);
+        v.push(fac_create_bitmap_clipper as usize);
+        v.push(fac_create_bitmap_flip_rotator as usize);
         v.push(fac_create_stream as usize);
         // 15 CreateColorContext, 16 CreateColorTransformer, 17 CreateBitmap
-        v.push(fac_noop2 as usize);
+        v.push(fac_create_color_context as usize);
         v.push(fac_noop2 as usize);
         v.push(fac_create_bitmap as usize);
         // 18 CreateBitmapFromSource, 19 FromSourceRect, 20 FromMemory, 21 FromHBITMAP, 22 FromHICON
@@ -414,6 +459,9 @@ fn source_image(o: *mut WicObj) -> Option<ImageData> {
             K_DECODER => { let d = &*((*o).data as *const Decoder); d.img.clone() }
             K_CONVERTER => { let c = &*((*o).data as *const Converter); c.img.clone() }
             K_SCALER => { let s = &*((*o).data as *const Scaler); s.img.clone() }
+            K_CLIPPER => { let c = &*((*o).data as *const Clipper); c.img.clone() }
+            K_FLIPROTATOR => { let c = &*((*o).data as *const FlipRotator); c.img.clone() }
+            K_METADATA_READER => { let m = &*((*o).data as *const MetadataReader); Some(m.img.clone()) }
             _ => None,
         }
     }
@@ -449,7 +497,7 @@ extern "win64" fn vt_decoder() -> *const usize {
         let v: Vec<usize> = vec![
             wic_qi as usize, wic_addref as usize, wic_release as usize,
             dec_query_capability as usize, dec_initialize as usize, dec_get_container_format as usize,
-            dec_noop_out as usize, dec_noop_out as usize, dec_noop_out as usize,
+            dec_noop_out as usize, dec_noop_out as usize, make_metadata_reader as usize,
             dec_noop_out3 as usize, dec_noop_out3 as usize, dec_noop_out2 as usize,
             dec_get_frame_count as usize, dec_get_frame as usize,
         ];
@@ -500,7 +548,7 @@ extern "win64" fn vt_frame_decode() -> *const usize {
             wic_qi as usize, wic_addref as usize, wic_release as usize,
             src_get_size as usize, src_get_pixel_format as usize, src_get_resolution as usize,
             src_copy_palette as usize, src_copy_pixels as usize,
-            src_noop_out as usize, src_noop3 as usize, src_noop_out as usize,
+            make_metadata_reader as usize, src_noop3 as usize, src_noop_out as usize,
         ];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
@@ -623,7 +671,7 @@ extern "win64" fn scaler_initialize(this: *mut WicObj, src: *mut WicObj, w: u32,
     }
     let s = unsafe { &mut *((*this).data as *mut Scaler) };
     s.src = src; unsafe { (*src).refs.fetch_add(1, Ordering::SeqCst); }
-    s.img = Some(ImageData { w, h, fmt: GUID_PIX_32BPP_BGRA, bgra: out, dpi_x: img.dpi_x, dpi_y: img.dpi_y });
+    s.img = Some(ImageData { w, h, fmt: GUID_PIX_32BPP_BGRA, bgra: out, dpi_x: img.dpi_x, dpi_y: img.dpi_y, raw: img.raw.clone(), container: img.container });
     s.w = w; s.h = h;
     0
 }
@@ -674,6 +722,194 @@ extern "win64" fn enc_noop_out(_this: *mut WicObj, out: *mut *mut c_void) -> i32
 extern "win64" fn enc_noop3(_this: *mut WicObj, _a: *mut c_void, _b: *mut c_void, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0x8000_4005u32 as i32 }
 extern "win64" fn enc_set_noop(_this: *mut WicObj, _a: *mut c_void, _b: u32) -> i32 { 0x8000_4005u32 as i32 }
 extern "win64" fn enc_set_thumb(_this: *mut WicObj, _a: *mut c_void) -> i32 { 0x8000_4005u32 as i32 }
+// ---- IWICBitmapClipper (9 slots) ----------------------------------------------------
+extern "win64" fn clipper_initialize(this: *mut WicObj, src: *mut WicObj, rc: *const i32) -> i32 {
+    if src.is_null() { return 0x8007_0057u32 as i32; }
+    let Some(img) = source_image(src) else { return 0x8000_4005u32 as i32; };
+    let (x, y, x2, y2) = if rc.is_null() { (0, 0, img.w as i32, img.h as i32) } else {
+        let r = unsafe { core::slice::from_raw_parts(rc, 4) }; (r[0].max(0), r[1].max(0), r[2].max(0), r[3].max(0))
+    };
+    let (x, y) = (x.min(img.w as i32) as u32, y.min(img.h as i32) as u32);
+    let (cw, ch) = ((x2.max(0) as u32).min(img.w).saturating_sub(x), (y2.max(0) as u32).min(img.h).saturating_sub(y));
+    if cw == 0 || ch == 0 { return 0x8007_0057u32 as i32; }
+    let mut bgra = Vec::with_capacity((cw * ch * 4) as usize);
+    for row in 0..ch as usize { let s = ((y as usize + row) * img.w as usize + x as usize) * 4; bgra.extend_from_slice(&img.bgra[s..s + cw as usize * 4]); }
+    let c = unsafe { &mut *((*this).data as *mut Clipper) };
+    c.src = src; unsafe { (*src).refs.fetch_add(1, Ordering::SeqCst); }
+    c.img = Some(ImageData { w: cw, h: ch, fmt: img.fmt, bgra, dpi_x: img.dpi_x, dpi_y: img.dpi_y, raw: Vec::new(), container: img.container });
+    0
+}
+extern "win64" fn vt_clipper() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IWICBitmapClipper: 3-7 IWICBitmapSource, 8 Initialize
+        let v: Vec<usize> = vec![
+            wic_qi as usize, wic_addref as usize, wic_release as usize,
+            src_get_size as usize, src_get_pixel_format as usize, src_get_resolution as usize,
+            src_copy_palette as usize, src_copy_pixels as usize, clipper_initialize as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
+// ---- IWICBitmapFlipRotator (9 slots) ---------------------------------------------------
+/// WICBitmapTransformOptions bits: ROTATE90=1, ROTATE180=2, ROTATE270=3,
+/// FLIPHORIZONTAL=4, FLIPVERTICAL=8.
+extern "win64" fn fliprot_initialize(this: *mut WicObj, src: *mut WicObj, options: u32) -> i32 {
+    if src.is_null() { return 0x8007_0057u32 as i32; }
+    let Some(img) = source_image(src) else { return 0x8000_4005u32 as i32; };
+    let rot = options & 3;
+    let fh = options & 4 != 0; let fv = options & 8 != 0;
+    let (sw, sh) = (img.w as usize, img.h as usize);
+    let (dw, dh) = if rot == 1 || rot == 3 { (sh, sw) } else { (sw, sh) };
+    let mut bgra = vec![0u8; dw * dh * 4];
+    for y in 0..sh { for x in 0..sw {
+        let (mut dx, mut dy) = match rot { 1 => (sh - 1 - y, x), 2 => (sw - 1 - x, sh - 1 - y), 3 => (y, sw - 1 - x), _ => (x, y) };
+        if fh { dx = dw - 1 - dx; }
+        if fv { dy = dh - 1 - dy; }
+        let s = (y * sw + x) * 4; let d = (dy * dw + dx) * 4;
+        bgra[d..d + 4].copy_from_slice(&img.bgra[s..s + 4]);
+    } }
+    let c = unsafe { &mut *((*this).data as *mut FlipRotator) };
+    c.src = src; unsafe { (*src).refs.fetch_add(1, Ordering::SeqCst); }
+    c.img = Some(ImageData { w: dw as u32, h: dh as u32, fmt: img.fmt, bgra, dpi_x: img.dpi_x, dpi_y: img.dpi_y, raw: Vec::new(), container: img.container });
+    0
+}
+extern "win64" fn vt_flip_rotator() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![
+            wic_qi as usize, wic_addref as usize, wic_release as usize,
+            src_get_size as usize, src_get_pixel_format as usize, src_get_resolution as usize,
+            src_copy_palette as usize, src_copy_pixels as usize, fliprot_initialize as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
+// ---- IWICColorContext (9 slots) ---------------------------------------------------------
+extern "win64" fn cc_initialize_from_memory(this: *mut WicObj, buf: *const u8, len: u32) -> i32 {
+    let c = unsafe { &mut *((*this).data as *mut ColorContext) };
+    c.bytes = if buf.is_null() || len == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(buf, len as usize).to_vec() } };
+    c.kind = 2 /* WICColorContextProfile */;
+    0
+}
+extern "win64" fn cc_initialize_from_filename(this: *mut WicObj, filename: *const u16) -> i32 {
+    let s = unsafe { wstr(filename) };
+    match windulator_sys::fs::read(&to_host(&s)) {
+        Ok(d) => { let c = unsafe { &mut *((*this).data as *mut ColorContext) }; c.bytes = d; c.kind = 2; 0 }
+        Err(_) => 0x8007_0057u32 as i32,
+    }
+}
+extern "win64" fn cc_initialize_from_exif(this: *mut WicObj, value: u32) -> i32 {
+    let c = unsafe { &mut *((*this).data as *mut ColorContext) };
+    c.kind = 1 /* WICColorContextExifColorSpace */;
+    c.bytes = value.to_le_bytes().to_vec();
+    0
+}
+extern "win64" fn cc_get_type(this: *mut WicObj, out: *mut u32) -> i32 {
+    let c = unsafe { &*((*this).data as *const ColorContext) };
+    if !out.is_null() { unsafe { *out = c.kind; } }
+    0
+}
+extern "win64" fn cc_get_profile_bytes(this: *mut WicObj, cap: u32, buf: *mut u8, actual: *mut u32) -> i32 {
+    let c = unsafe { &*((*this).data as *const ColorContext) };
+    if !actual.is_null() { unsafe { *actual = c.bytes.len() as u32; } }
+    if buf.is_null() || cap < c.bytes.len() as u32 { return 0x8007_0057u32 as i32; }
+    unsafe { core::ptr::copy_nonoverlapping(c.bytes.as_ptr(), buf, c.bytes.len()); }
+    0
+}
+extern "win64" fn cc_get_exif(this: *mut WicObj, out: *mut u32) -> i32 {
+    let c = unsafe { &*((*this).data as *const ColorContext) };
+    if !out.is_null() { unsafe { *out = if c.bytes.len() >= 4 { u32::from_le_bytes(c.bytes[0..4].try_into().unwrap()) } else { 0 }; } }
+    0
+}
+extern "win64" fn vt_color_context() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // 3 InitializeFromFilename, 4 FromMemory, 5 FromExifColorSpace,
+        // 6 GetType, 7 GetProfileBytes, 8 GetExifColorSpace
+        let v: Vec<usize> = vec![
+            wic_qi as usize, wic_addref as usize, wic_release as usize,
+            cc_initialize_from_filename as usize, cc_initialize_from_memory as usize, cc_initialize_from_exif as usize,
+            cc_get_type as usize, cc_get_profile_bytes as usize, cc_get_exif as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
+// ---- IWICMetadataQueryReader (7 slots) ----------------------------------------------------
+extern "win64" fn mr_get_container_format(this: *mut WicObj, out: *mut u8) -> i32 {
+    let m = unsafe { &*((*this).data as *const MetadataReader) };
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    unsafe { core::ptr::copy_nonoverlapping(m.img.container.as_ptr(), out, 16); }
+    0
+}
+extern "win64" fn mr_get_location(this: *mut WicObj, cap: u32, buf: *mut u16, actual: *mut u32) -> i32 {
+    let m = unsafe { &*((*this).data as *const MetadataReader) };
+    let loc: Vec<u16> = if m.img.container == GUID_CF_PNG { "/".encode_utf16().collect() } else if m.img.container == GUID_CF_JPEG { "/app0".encode_utf16().collect() } else { "/".encode_utf16().collect() };
+    if !actual.is_null() { unsafe { *actual = loc.len() as u32; } }
+    if buf.is_null() || cap == 0 { return 0; }
+    let n = loc.len().min(cap as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(loc.as_ptr(), buf, n); *buf.add(n) = 0; }
+    0
+}
+/// PROPVARIANT x64: vt@0, wReserved@2, ... union@8.  VARTYPE: VT_UI4=19,
+/// VT_LPWSTR=31, VT_BLOB=65.
+extern "win64" fn mr_get_metadata_by_name(this: *mut WicObj, name: *const u16, pvar: *mut u8) -> i32 {
+    if pvar.is_null() { return 0x8007_0057u32 as i32; }
+    let m = unsafe { &*((*this).data as *const MetadataReader) };
+    let key = unsafe { wstr(name) }.to_ascii_lowercase();
+    // Dimensions from the real container bytes.
+    let (w, h) = (m.img.w, m.img.h);
+    let (val_u32, val_str): (Option<u32>, Option<String>) = if m.img.container == GUID_CF_PNG {
+        match key.as_str() {
+            "/ihdr/width" | "system.image.horizontalSize" | "/width" => (Some(w), None),
+            "/ihdr/height" | "system.image.verticalSize" | "/height" => (Some(h), None),
+            "/ihdr/bitdepth" => (Some(8), None),
+            "/ihdr/colortype" => (Some(6), None),
+            _ => (None, None),
+        }
+    } else if m.img.container == GUID_CF_JPEG {
+        match key.as_str() {
+            "system.image.horizontalSize" | "/width" => (Some(w), None),
+            "system.image.verticalSize" | "/height" => (Some(h), None),
+            _ => (None, None),
+        }
+    } else { (None, None) };
+    unsafe {
+        for i in 0..32 { *pvar.add(i) = 0; }
+        if let Some(v) = val_u32 { *(pvar as *mut u16) = 19 /* VT_UI4 */; *(pvar.add(8) as *mut u32) = v; return 0; }
+        if let Some(s) = val_str {
+            *(pvar as *mut u16) = 31 /* VT_LPWSTR */;
+            let wt: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+            let p = windulator_sys::libc::malloc(wt.len() * 2) as *mut u16;
+            if !p.is_null() { core::ptr::copy_nonoverlapping(wt.as_ptr(), p, wt.len()); }
+            *(pvar.add(8) as *mut *mut u16) = p;
+            return 0;
+        }
+    }
+    // Unsupported property: WINCODEC_ERR_PROPERTYNOTFOUND
+    0x8898_2C40u32 as i32
+}
+extern "win64" fn mr_noop_out(_this: *mut WicObj, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0x8000_4005u32 as i32 }
+extern "win64" fn vt_metadata_reader() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // 3 GetContainerFormat, 4 GetLocation, 5 GetMetadataByName, 6 GetEnumerator
+        let v: Vec<usize> = vec![
+            wic_qi as usize, wic_addref as usize, wic_release as usize,
+            mr_get_container_format as usize, mr_get_location as usize, mr_get_metadata_by_name as usize, mr_noop_out as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn make_metadata_reader(src: *mut WicObj, out: *mut *mut WicObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let Some(img) = source_image(src) else { unsafe { *out = core::ptr::null_mut(); } return 0x8000_4005u32 as i32; };
+    unsafe { *out = WicObj::new(vt_metadata_reader(), K_METADATA_READER, Box::into_raw(Box::new(MetadataReader { img })) as *mut c_void); }
+    0
+}
 extern "win64" fn vt_encoder() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {

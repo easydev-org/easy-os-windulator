@@ -35,6 +35,14 @@ echo "$out" | grep -qx 'gdiplus load=0 size=8x8' || { echo "GDI+ load failed"; o
 echo "$out" | grep -qx 'gdiplus px before=00ff00 c1=00ff00 c2=ffffff' || { echo "GDI+ fill/read failed"; ok=0; }
 echo "$out" | grep -qE '^gdiplus text draw=0 dark=[1-9][0-9]* bg=ffffffff$' || { echo "GDI+ text failed"; ok=0; }
 echo "$out" | grep -qx 'gdiplus save=0' || { echo "GDI+ save failed"; ok=0; }
+# P3.1 depth: WIC metadata reader, clipper, flip rotator, color context.
+"$CC" -O1 "$HERE/imaging2_probe.c" -o "$OUT/imaging2_probe.exe" -lole32 -luser32 2>/dev/null
+out2="$(WINDULATOR_ROOT="$WROOT" timeout 20 "$RT" "$OUT/imaging2_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$out2"
+echo "$out2" | grep -qx 'wic meta hr=00000000 cf_ok=1 loc=/ width=8/00000000 height=8/00000000 bad=88982c40' || { echo "WIC metadata reader failed"; ok=0; }
+echo "$out2" | grep -qx 'wic clipper create=00000000 init=00000000 size=4x4 copy=00000000 TL=ffffff' || { echo "WIC clipper failed"; ok=0; }
+echo "$out2" | grep -qx 'wic fliprot create=00000000 init=00000000 copy=00000000 tr_red=1 tl_blue=1 br_green=1' || { echo "WIC flip rotator failed"; ok=0; }
+echo "$out2" | grep -qx 'wic colorctx create=00000000 mem=00000000 type=2 prof=32 match=1 exif=0 value=1' || { echo "WIC color context failed"; ok=0; }
 [ -s "$IMGDIR/gdiplus_out.png" ] || { echo "gdiplus_out.png missing"; ok=0; }
 [ -s "$IMGDIR/roundtrip.png" ] || { echo "roundtrip.png missing"; ok=0; }
 [ -s "$IMGDIR/rt.jpg" ] || { echo "rt.jpg missing"; ok=0; }
