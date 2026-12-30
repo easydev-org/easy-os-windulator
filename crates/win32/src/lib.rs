@@ -22,6 +22,7 @@ pub mod com;
 pub mod font;
 pub mod shell;
 pub mod shell_folder;
+pub mod shell_modern;
 pub mod msvcp;
 pub mod autostub;
 pub mod seh_bridge {

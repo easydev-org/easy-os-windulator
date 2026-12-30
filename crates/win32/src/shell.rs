@@ -855,7 +855,9 @@ pub fn shell32_table() -> HashMap<String, u64> {
         ("PathIsRelativeW", shlw_path_is_relative_w as usize),
         ("PathIsRelativeA", shlw_path_is_relative_a as usize),
     ];
-    entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
+    let mut m: HashMap<String, u64> = entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect();
+    for (n, f) in crate::shell_modern::shell32_modern_exports() { m.insert(n.to_string(), f as u64); }
+    m
 }
 pub extern "win64" fn shell_extract_icon_ex_w(_file: *const u16, _index: i32, large: *mut u64, small: *mut u64, _count: *mut u32) -> u32 {
     if !large.is_null() { unsafe { *large = 0x7001; } }

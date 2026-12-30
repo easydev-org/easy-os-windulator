@@ -200,12 +200,17 @@ pub extern "win64" fn co_create_instance(clsid: *const Guid, outer: *mut c_void,
         r.iter().rev().find(|r| r.clsid == g).map(|r| r.factory)
     };
     let Some(factory) = reg else {
-        // CLSID_ShellLink {00021401-0000-0000-c000-000000000046}: a registered
-        // in-proc class on Windows.  We expose a minimal object implementing
-        // IUnknown + IPersistFile + IShellLinkW so QueryInterface semantics
-        // (E_NOINTERFACE for unrelated IIDs) match the real system.
+        // CLSID_FileOpenDialog / CLSID_FileSaveDialog (modern COM file dialogs).
+        if let Some(obj) = crate::shell_modern::create_by_clsid(&g) {
+            let vt = unsafe { *(obj as *const *const usize) };
+            if vt.is_null() { return 0x8000_4005u32 as i32; }
+            let qi: extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*vt) };
+            return qi(obj, riid, ppv);
+        }
+        // CLSID_ShellLink {00021401-0000-0000-c000-000000000046}: real
+        // IShellLinkW + IPersistFile (.lnk read/write, MS-SHLLINK).
         if g.d1 == 0x0002_1401 && g.d2 == 0 && g.d3 == 0 && g.d4 == [0xc0, 0, 0, 0, 0, 0, 0, 0x46] {
-            return shelllink_create_instance(riid, ppv);
+            return crate::shell_modern::shelllink_real_create(riid as *const c_void, ppv);
         }
         // CLSID_WICImagingFactory {cacaf262-9370-4615-a13b-9f5539da4c0a}: the
         // WIC factory (windowscodecs.dll) — in-proc server on Windows.
@@ -328,12 +333,9 @@ pub extern "win64" fn ole_initialize(_reserved: *mut c_void) -> i32 {
     0 // S_OK
 }
 pub extern "win64" fn ole_uninitialize() { APT.fetch_sub(1, Ordering::SeqCst); }
-pub extern "win64" fn ole_register_drag_drop(_hwnd: *mut c_void, _drop: *mut c_void) -> i32 { 0 }
-pub extern "win64" fn ole_revoke_drag_drop(_hwnd: *mut c_void) -> i32 { 0 }
-pub extern "win64" fn ole_do_drag_drop(_data: *mut c_void, _drop: *mut c_void, _effects: u32, _out: *mut u32) -> i32 {
-    // DRAGDROP_S_CANCEL: no user interaction in the headless backend.
-    0x0004_0101
-}
+pub extern "win64" fn ole_register_drag_drop(hwnd: *mut c_void, drop: *mut c_void) -> i32 { crate::shell_modern::register_drop_target(hwnd as u64, drop as u64) }
+pub extern "win64" fn ole_revoke_drag_drop(hwnd: *mut c_void) -> i32 { crate::shell_modern::revoke_drop_target(hwnd as u64) }
+pub extern "win64" fn ole_do_drag_drop(data: *mut c_void, drop: *mut c_void, effects: u32, out: *mut u32) -> i32 { crate::shell_modern::do_drag_drop_pub(data, drop, effects, out) }
 /// ReleaseStgMedium(pmedium): free the union payload for HGLOBAL/TYMED_HGLOBAL.
 pub extern "win64" fn ole_release_stg_medium(medium: *mut u8) -> i32 {
     if medium.is_null() { return 0; }

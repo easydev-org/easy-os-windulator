@@ -170,6 +170,13 @@ struct Bitmap { w: i32, h: i32, px: Vec<u32>, dib: Option<usize>, top_down: bool
 
 static KERNEL: OnceLock<Mutex<K>> = OnceLock::new();
 fn k() -> &'static Mutex<K> { KERNEL.get_or_init(|| Mutex::new(K::new())) }
+/// Pull the next scripted input event (WINDULATOR_INPUT lines) for modal loops
+/// owned by other modules (COM file dialogs, TaskDialog, drag-drop).
+pub fn script_pull() -> Option<String> {
+    let mut g = k().lock().unwrap();
+    if g.quit || g.input_pos >= g.input_script.len() { return None; }
+    let e = g.input_script[g.input_pos].clone(); g.input_pos += 1; Some(e)
+}
 
 impl K {
     fn new() -> K {
