@@ -4,4 +4,8 @@
 *.dll
 core.*
 tests/*/out
+tests/toolchain/*/out
+tests/toolchain/*/out.txt
+tests/toolchain/*/out_w11.txt
+tests/toolchain/*/diff.txt
 __pycache__/
