@@ -1122,6 +1122,30 @@ extern "win64" fn u32_set_window_text_a(hwnd: HWND, text: *const u8) -> i32 {
     if let Some(w) = g.windows.get_mut(&(hwnd as u64)) { w.title = s; }
     1
 }
+extern "win64" fn u32_get_class_name_w(hwnd: HWND, buf: *mut u16, max: i32) -> i32 {
+    if buf.is_null() || max <= 0 { return 0; }
+    let cls = k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.class.clone()).unwrap_or_default();
+    let w: Vec<u16> = cls.encode_utf16().collect();
+    let n = w.len().min(max as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as i32
+}
+extern "win64" fn u32_get_class_name_a(hwnd: HWND, buf: *mut u8, max: i32) -> i32 {
+    if buf.is_null() || max <= 0 { return 0; }
+    let cls = k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.class.clone()).unwrap_or_default();
+    let b = cls.as_bytes();
+    let n = b.len().min(max as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as i32
+}
+extern "win64" fn u32_enum_child_windows(parent: HWND, cb: u64, lparam: i64) -> i32 {
+    if cb == 0 { return 0; }
+    let kids: Vec<u64> = k().lock().unwrap().windows.get(&(parent as u64)).map(|w| w.children.clone()).unwrap_or_default();
+    let f: extern "win64" fn(u64, i64) -> i32 = unsafe { core::mem::transmute(cb) };
+    for h in kids { if f(h, lparam) == 0 { break; } }
+    1
+}
+
 extern "win64" fn u32_get_window_text_w(hwnd: HWND, buf: *mut u16, max: i32) -> i32 {
     let g = k().lock().unwrap();
     let s = g.windows.get(&(hwnd as u64)).map(|w| w.title.clone()).unwrap_or_default();
@@ -2083,7 +2107,7 @@ extern "win64" fn u32_get_window_long_ptr_w(hwnd: HWND, index: i32) -> i64 {
     let Some(w) = g.windows.get(&(hwnd as u64)) else { return 0; };
     match index {
         -21 | -20 => w.userdata as i64,
-        -16 => w.proc as i64,
+        -16 => w.style as i64,
         -8 => w.id as i64,
         -12 => w.dlg_id as i64,
         _ if index >= 0 => {
@@ -2648,6 +2672,9 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("SetWindowTextW", u32_set_window_text_w as usize),
         ("SetWindowTextA", u32_set_window_text_a as usize),
         ("GetWindowTextW", u32_get_window_text_w as usize),
+        ("GetClassNameW", u32_get_class_name_w as usize),
+        ("GetClassNameA", u32_get_class_name_a as usize),
+        ("EnumChildWindows", u32_enum_child_windows as usize),
         ("SetWindowPos", u32_set_window_pos as usize),
         ("SetPropW", u32_set_prop_w as usize),
         ("GetPropW", u32_get_prop_w as usize),
@@ -2750,6 +2777,7 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("FillRect", gdi_fill_rect as usize),
         ("FrameRect", gdi_fill_rect as usize),
         ("GetDIBits", gdi_get_dib_bits as usize),
+        ("GetPixel", gdi_get_pixel as usize),
         ("SetDIBits", gdi_get_dib_bits as usize),
         ("GetWindowDC", u32_get_dc as usize),
         ("IsIconic", u32_is_iconic as usize),
@@ -2873,6 +2901,8 @@ pub fn gdi32_table() -> HashMap<String, u64> {
         ("GetDC", u32_get_dc as usize),
         ("ReleaseDC", u32_release_dc as usize),
         ("GetSysColor", gdi_get_sys_color as usize),
+        ("GetPixel", gdi_get_pixel as usize),
+        ("GdiFlush", gdi_flush as usize),
         ("GetDIBits", gdi_get_dib_bits as usize),
         ("SetDIBits", gdi_get_dib_bits as usize),
         // P1: GDI completeness

@@ -1,0 +1,9 @@
+parent ok=1 edit=1 button=1 combo=1 list=1
+child[0] cls=edit title=hello id=1 rel=10,10 visible=1
+child[1] cls=button title=OK id=2 rel=10,40 visible=1
+child[2] cls=combobox title=two id=3 rel=10,70 visible=1
+child[3] cls=syslistview32 title= id=4 rel=130,10 visible=1
+state edit=hello combo_sel=1 combo_count=3
+gdi red=ff0000
+gdi blue=0000ff
+gdi green=008000

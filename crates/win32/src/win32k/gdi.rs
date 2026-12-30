@@ -569,6 +569,17 @@ pub(crate) extern "win64" fn gdi_create_dib_section(_dc: HDC, bmih: *const c_voi
     if !bits.is_null() { unsafe { *bits = buf as *mut c_void; } }
     hb
 }
+/// GdiFlush(): everything is rendered synchronously in software; return TRUE.
+pub(crate) extern "win64" fn gdi_flush() -> i32 { 1 }
+/// GetPixel(hdc, x, y): colour of a pixel on the DC's software surface
+/// (CLR_INVALID = 0xFFFFFFFF when out of bounds).
+pub(crate) extern "win64" fn gdi_get_pixel(hdc: HDC, x: i32, y: i32) -> u32 {
+    let g = k().lock().unwrap();
+    let dcid = hdc as u64;
+    let Some(dc) = g.dcs.get(&dcid) else { return 0xFFFF_FFFF; };
+    if x < 0 || y < 0 || x >= dc.w || y >= dc.h { return 0xFFFF_FFFF; }
+    dc.px[(y * dc.w + x) as usize] & 0x00ff_ffff
+}
 /// GetDIBits(hdc, hbm, start, lines, bits, bmi, usage): copy bitmap pixels out.
 pub(crate) extern "win64" fn gdi_get_dib_bits(_dc: HDC, hbm: u64, start: u32, lines: u32, bits: *mut c_void, bmi: *mut u8, _usage: u32) -> i32 {
     let g = k().lock().unwrap();
