@@ -398,6 +398,38 @@ pub(crate) fn export_key(key: usize, _exportkey: *mut c_void, _blobtype: *const 
     unsafe { core::ptr::copy_nonoverlapping(blob.as_ptr(), output, blob.len()); }
     0
 }
+/// Parse a DER ECDSA-Sig-Value (SEQUENCE { INTEGER r, INTEGER s }).
+fn parse_der_ecdsa_sig(der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if der.len() < 8 || der[0] != 0x30 { return None; }
+    let mut p = 2usize;
+    if der[1] & 0x80 != 0 { p = 2 + (der[1] & 0x7f) as usize; }
+    if p + 2 > der.len() || der[p] != 0x02 { return None; }
+    let rl = der[p + 1] as usize; p += 2;
+    if p + rl > der.len() { return None; }
+    let mut r = der[p..p + rl].to_vec(); p += rl;
+    if p + 2 > der.len() || der[p] != 0x02 { return None; }
+    let sl = der[p + 1] as usize; p += 2;
+    if p + sl > der.len() { return None; }
+    let mut s = der[p..p + sl].to_vec();
+    while r.len() > 1 && r[0] == 0 { r.remove(0); }
+    while s.len() > 1 && s[0] == 0 { s.remove(0); }
+    Some((r, s))
+}
+/// Build a DER ECDSA-Sig-Value from raw big-endian r/s.
+fn make_der_ecdsa_sig(r: &[u8], s: &[u8]) -> Vec<u8> {
+    let enc_int = |v: &[u8]| -> Vec<u8> {
+        let mut b = v.to_vec();
+        while b.len() > 1 && b[0] == 0 { b.remove(0); }
+        if b[0] & 0x80 != 0 { b.insert(0, 0); }
+        let mut o = vec![0x02, b.len() as u8]; o.extend_from_slice(&b); o
+    };
+    let ri = enc_int(r); let si = enc_int(s);
+    let mut body = ri; body.extend_from_slice(&si);
+    let mut out = vec![0x30];
+    if body.len() < 128 { out.push(body.len() as u8); } else { out.push(0x81); out.push(body.len() as u8); }
+    out.extend_from_slice(&body);
+    out
+}
 /// BCryptSignHash(key, padinfo, hash, hashlen, sig, siglen, result, flags):
 /// RSA PKCS#1 v1.5 over the pre-hashed digest; ECDSA signs the digest via EVP.
 /// EVP_MD* from a BCRYPT_PKCS1_PADDING_INFO { pszAlgId } (default SHA256).
@@ -456,18 +488,30 @@ pub(crate) fn sign_hash(key: usize, pad: *mut c_void, hash: *const u8, hashlen: 
             }
             0
         }
-        1 => { // ECDSA over the pre-hashed digest: EVP_PKEY_sign(ctx, sig, &siglen, digest, dlen)
+        1 => { // ECDSA over the pre-hashed digest; Windows returns raw r||s
             let pkey = ptr as *mut c_void;
+            let bits = match keys().lock().unwrap().get(&key).map(|k| match &k.mat { KeyMat::Ec { bits, .. } => *bits, _ => 0 }) { Some(b) => b, None => 0 };
+            let cb = (bits / 8) as usize;
+            if cb == 0 || cb > 66 { return 0xC000_000Du32 as i32; }
             unsafe {
                 let ctx = (c.evp_pkey_ctx_new)(pkey, core::ptr::null_mut());
                 if ctx.is_null() { return 0xC000_0001u32 as i32; }
                 if (c.evp_pkey_sign_init)(ctx) != 1 { (c.evp_pkey_ctx_free)(ctx); return 0xC000_0001u32 as i32; }
-                let mut slen: usize = if sig.is_null() { 0 } else { siglen as usize };
-                let r = (c.evp_pkey_sign)(ctx, if sig.is_null() { core::ptr::null_mut() } else { sig }, &mut slen, hv.as_ptr(), hv.len());
+                let mut der = vec![0u8; 160];
+                let mut dlen: usize = der.len();
+                let r = (c.evp_pkey_sign)(ctx, der.as_mut_ptr(), &mut dlen, hv.as_ptr(), hv.len());
                 (c.evp_pkey_ctx_free)(ctx);
-                if !result.is_null() { unsafe { *result = slen as u32; } }
-                if sig.is_null() { return if r == 1 { 0 } else { 0xC000_0001u32 as i32 }; }
                 if r != 1 { return 0xC000_0001u32 as i32; }
+                der.truncate(dlen);
+                let Some((rr, ss)) = parse_der_ecdsa_sig(&der) else { return 0xC000_0001u32 as i32; };
+                if !result.is_null() { *result = (cb * 2) as u32; }
+                if sig.is_null() { return 0; }
+                if (siglen as usize) < cb * 2 { return 0xC000_0023u32 as i32; }
+                let pad = |v: &[u8]| -> Vec<u8> { let mut o = vec![0u8; cb]; if v.len() >= cb { o.copy_from_slice(&v[v.len() - cb..]); } else { o[cb - v.len()..].copy_from_slice(v); } o };
+                let mut out = vec![0u8; cb * 2];
+                out[..cb].copy_from_slice(&pad(&rr));
+                out[cb..].copy_from_slice(&pad(&ss));
+                core::ptr::copy_nonoverlapping(out.as_ptr(), sig, cb * 2);
             }
             0
         }
@@ -512,7 +556,17 @@ pub(crate) fn verify_signature(key: usize, pad: *mut c_void, hash: *const u8, ha
                 let ctx = (c.evp_pkey_ctx_new)(pkey, core::ptr::null_mut());
                 if ctx.is_null() { return 0xC000_000Du32 as i32; }
                 if (c.evp_pkey_verify_init)(ctx) != 1 { (c.evp_pkey_ctx_free)(ctx); return 0xC000_000Du32 as i32; }
-                let r = (c.evp_pkey_verify)(ctx, sig, siglen as usize, hv.as_ptr(), hv.len());
+                // Windows ECDSA signatures are raw r||s (2*cbKey); OpenSSL
+                // EVP_PKEY_verify expects DER.  Accept both.
+                let mut der_sig: Vec<u8> = Vec::new();
+                let sig_use: *const u8 = if siglen as usize == ((bits / 8) as usize) * 2 {
+                    let cb = (bits / 8) as usize;
+                    let sb = core::slice::from_raw_parts(sig, cb * 2);
+                    der_sig = make_der_ecdsa_sig(&sb[..cb], &sb[cb..cb * 2]);
+                    der_sig.as_ptr()
+                } else { sig };
+                let sig_use_len = if der_sig.is_empty() { siglen as usize } else { der_sig.len() };
+                let r = (c.evp_pkey_verify)(ctx, sig_use, sig_use_len, hv.as_ptr(), hv.len());
                 (c.evp_pkey_ctx_free)(ctx);
                 if r == 1 { 0 } else { 0xC000_000Du32 as i32 }
             }
