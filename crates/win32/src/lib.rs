@@ -1688,6 +1688,8 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("GetFileInformationByHandle", k32_get_file_information_by_handle as usize),
         ("GetDiskFreeSpaceW", k32_get_disk_free_space_w as usize),
         ("FileTimeToDosDateTime", k32_file_time_to_dos_date_time as usize),
+        ("DosDateTimeToFileTime", k32_dos_date_time_to_file_time as usize),
+        ("LocalFileTimeToFileTime", k32_local_file_time_to_file_time as usize),
         ("FileTimeToLocalFileTime", k32_file_time_to_local_file_time as usize),
         ("FormatMessageW", k32_format_message_w as usize),
         ("CreateHardLinkW", k32_create_hard_link_w as usize),
@@ -3344,6 +3346,31 @@ extern "win64" fn k32_file_time_to_dos_date_time(ft: *const u64, date: *mut u16,
     let dtime = (((rem / 3600) as u16) << 11) | ((((rem % 3600) / 60) as u16) << 5) | ((rem % 60) / 2) as u16;
     if !date.is_null() { unsafe { *date = ddate; } }
     if !time.is_null() { unsafe { *time = dtime; } }
+    TRUE
+}
+/// DosDateTimeToFileTime(date, time, *FILETIME): inverse of
+/// FileTimeToDosDateTime; writes 100ns ticks since 1601-01-01 UTC.
+extern "win64" fn k32_dos_date_time_to_file_time(date: u16, time: u16, out: *mut u64) -> BOOL {
+    if out.is_null() { return FALSE; }
+    let (y, m, d) = (1980 + ((date >> 9) & 0x7f) as i64, ((date >> 5) & 0xf) as i64, (date & 0x1f) as i64);
+    let (hh, mm, ss) = (((time >> 11) & 0x1f) as i64, ((time >> 5) & 0x3f) as i64, ((time & 0x1f) as i64) * 2);
+    // days from civil (Howard Hinnant algorithm)
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hh * 3600 + mm * 60 + ss;
+    let ft = (secs + 11644473600i64) * 10_000_000;
+    unsafe { *out = ft as u64; }
+    TRUE
+}
+/// LocalFileTimeToFileTime(local, *utc): our time zone is UTC, so the local
+/// FILETIME is already UTC (identity conversion, like Wine with TZ=UTC).
+extern "win64" fn k32_local_file_time_to_file_time(ft: *const u64, out: *mut u64) -> BOOL {
+    if ft.is_null() || out.is_null() { return FALSE; }
+    unsafe { *out = *ft; }
     TRUE
 }
 extern "win64" fn k32_file_time_to_local_file_time(ft: *const u64, out: *mut u64) -> BOOL {

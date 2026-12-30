@@ -15,7 +15,8 @@
     "NP4_EXE": "notepad4/Notepad4.exe",
     "PLINK_EXE": "putty/PLINK.EXE",
     "PSCP_EXE": "putty/PSCP.EXE",
-    "PSFTP_EXE": "putty/PSFTP.EXE"
+    "PSFTP_EXE": "putty/PSFTP.EXE",
+    "SZ7G_EXE": "x64ex/7zG.exe"
   },
   "l2_binaries": [
     "curl-8.24.0_5-win64-mingw/bin/curl.exe",
@@ -29,7 +30,8 @@
     "sqlite350/sqlite3.exe",
     "notepad4/Notepad4.exe",
     "putty/PLINK.EXE",
-    "putty/PSCP.EXE"
+    "putty/PSCP.EXE",
+    "x64ex/7zG.exe"
   ],
   "dotnet_binaries": [
     "dnapp/out/coreclr.dll",
@@ -53,6 +55,7 @@
     "dnapp/out/coreclr.dll": "f7e9ec0f5143e125b50b4d1f9b94be2314bcf35b85ff6d4faeffef3587c700ee",
     "dnapp/out/hostfxr.dll": "ebeab9f4bbd35a009d3850752cb1373d01b848cfcbde6ae91d6dc4f95020e8d0",
     "dnapp/out/hostpolicy.dll": "ba2db74a7c484f3a4e389f690d9f264c8746578845daa789e100b397b063b7f0",
-    "putty/PSFTP.EXE": "3930ec27082481ea955890202f19b4cb34310fa872888064cbed4a2dd16ffe6d"
+    "putty/PSFTP.EXE": "3930ec27082481ea955890202f19b4cb34310fa872888064cbed4a2dd16ffe6d",
+    "x64ex/7zG.exe": "07a6236cd92901b459cd015b05f1eeaf9d36e7b11482fcfd2e81cd9ba4767bff"
   }
 }
