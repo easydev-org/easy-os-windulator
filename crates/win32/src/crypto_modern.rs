@@ -20,10 +20,18 @@ struct Crypto {
     bn_bin2bn: unsafe extern "C" fn(*const u8, i32, *mut c_void) -> *mut c_void,
     bn_bn2bin: unsafe extern "C" fn(*const c_void, *mut u8) -> i32,
     bn_num_bits: unsafe extern "C" fn(*const c_void) -> i32,
+    bn_copy: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
+    bn_sub_word: unsafe extern "C" fn(*mut c_void, u64) -> i32,
+    bn_mul: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut c_void) -> i32,
+    bn_ctx_new: unsafe extern "C" fn() -> *mut c_void,
+    bn_ctx_free: unsafe extern "C" fn(*mut c_void),
     rsa_get0_n: unsafe extern "C" fn(*const c_void) -> *const c_void,
     rsa_get0_e: unsafe extern "C" fn(*const c_void) -> *const c_void,
     rsa_get0_d: unsafe extern "C" fn(*const c_void) -> *const c_void,
     rsa_set0_key: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> i32,
+    rsa_set0_factors: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    rsa_set0_crt_params: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> i32,
+    bn_mod_inverse: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut c_void) -> *mut c_void,
     evp_pkey_new: unsafe extern "C" fn() -> *mut c_void,
     evp_pkey_free: unsafe extern "C" fn(*mut c_void),
     evp_pkey_set1_rsa: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
@@ -106,10 +114,18 @@ fn crypto() -> Option<&'static Crypto> {
             bn_bin2bn: std::mem::transmute(g("BN_bin2bn")?),
             bn_bn2bin: std::mem::transmute(g("BN_bn2bin")?),
             bn_num_bits: std::mem::transmute(g("BN_num_bits")?),
+            bn_copy: std::mem::transmute(g("BN_copy")?),
+            bn_sub_word: std::mem::transmute(g("BN_sub_word")?),
+            bn_mul: std::mem::transmute(g("BN_mul")?),
+            bn_ctx_new: std::mem::transmute(g("BN_CTX_new")?),
+            bn_ctx_free: std::mem::transmute(g("BN_CTX_free")?),
             rsa_get0_n: std::mem::transmute(g("RSA_get0_n")?),
             rsa_get0_e: std::mem::transmute(g("RSA_get0_e")?),
             rsa_get0_d: std::mem::transmute(g("RSA_get0_d")?),
             rsa_set0_key: std::mem::transmute(g("RSA_set0_key")?),
+            rsa_set0_factors: std::mem::transmute(g("RSA_set0_factors")?),
+            rsa_set0_crt_params: std::mem::transmute(g("RSA_set0_crt_params")?),
+            bn_mod_inverse: std::mem::transmute(g("BN_mod_inverse")?),
             evp_pkey_new: std::mem::transmute(g("EVP_PKEY_new")?),
             evp_pkey_free: std::mem::transmute(g("EVP_PKEY_free")?),
             evp_pkey_set1_rsa: std::mem::transmute(g("EVP_PKEY_set1_RSA")?),
@@ -232,49 +248,83 @@ fn export_rsa_blob(c: &Crypto, rsa: *mut c_void, with_private: bool) -> Vec<u8> 
         let n = bn_bytes(c, (c.rsa_get0_n)(rsa)); let e = bn_bytes(c, (c.rsa_get0_e)(rsa));
         let bits = (n.len() * 8) as u32;
         let magic: u32 = if with_private { 0x32415352 } else { 0x31415352 };
-        let cb_prime = 4u32;
-        let header_len = 24u32;
+        // Real Windows BCRYPT_RSAKEY_BLOB layout (x64):
+        //   Magic@0, BitLength@4, cbPublicExp@8, cbModulus@12, cbPrime1@16,
+        //   cbPrime2@20, then PublicExponent (cbPublicExp bytes),
+        //   Modulus (cbModulus), for private: Prime1, Prime2, Exponent1,
+        //   Exponent2, Coefficient (each cbPrime1 / cbPrime2 bytes).
+        let m = n.len();
+        let cb_prime = m / 2; // prime p/q are half the modulus size
         let mut out = Vec::new();
         out.extend_from_slice(&magic.to_le_bytes());
         out.extend_from_slice(&bits.to_le_bytes());
         out.extend_from_slice(&(e.len() as u32).to_le_bytes());
         out.extend_from_slice(&(n.len() as u32).to_le_bytes());
-        out.extend_from_slice(&cb_prime.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // cbExponent? (padding for 32-byte header alignment)
+        out.extend_from_slice(&(if with_private { cb_prime as u32 } else { 0 }).to_le_bytes());
+        out.extend_from_slice(&(if with_private { cb_prime as u32 } else { 0 }).to_le_bytes());
         out.extend_from_slice(&e); out.extend_from_slice(&n);
         if with_private {
-            // d, p, q, dp, dq, dqinv — each cbPrime bytes (full modulus length here
-            // for de facto compatibility; OpenSSL BN outputs are trimmed so pad).
-            let m = n.len();
-            for bn in [(c.rsa_get0_d)(rsa), (c.rsa_get0_p)(rsa), (c.rsa_get0_q)(rsa), (c.rsa_get0_dmp1)(rsa), (c.rsa_get0_dmq1)(rsa), (c.rsa_get0_iqmp)(rsa)] {
-                let b = bn_bytes(c, bn); let mut padded = vec![0u8; m.saturating_sub(b.len())]; padded.extend_from_slice(&b); out.extend_from_slice(&padded);
+            // Real Windows BCRYPT_RSAPRIVATE_BLOB stores only P and Q after the
+            // modulus (2048-bit key: 24 + 3 + 256 + 128 + 128 = 539 bytes);
+            // DP/DQ/InverseQ are recomputed on import.
+            for (bn, sz) in [((c.rsa_get0_p)(rsa), cb_prime), ((c.rsa_get0_q)(rsa), cb_prime)] {
+                let b = bn_bytes(c, bn); let mut padded = vec![0u8; sz.saturating_sub(b.len())]; padded.extend_from_slice(&b); out.extend_from_slice(&padded);
             }
+            let _ = ((c.rsa_get0_d)(rsa), (c.rsa_get0_dmp1)(rsa), (c.rsa_get0_dmq1)(rsa), (c.rsa_get0_iqmp)(rsa));
         }
-        let _ = header_len;
         out
     }
 }
 
 fn evp_from_rsa_blob(c: &Crypto, blob: &[u8]) -> Option<*mut c_void> {
+    // BCRYPT_RSAKEY_BLOB: Magic@0, BitLength@4, cbPublicExp@8, cbModulus@12,
+    // cbPrime1@16, cbPrime2@20, then e, n, and for private keys p, q, dp, dq, iq.
     if blob.len() < 24 { return None; }
     let magic = u32::from_le_bytes(blob[0..4].try_into().ok()?);
     let cb_exp = u32::from_le_bytes(blob[8..12].try_into().ok()?) as usize;
     let cb_mod = u32::from_le_bytes(blob[12..16].try_into().ok()?) as usize;
-    let cb_prime = u32::from_le_bytes(blob[16..20].try_into().ok()?) as usize;
-    let _ = cb_prime;
+    let cb_p = u32::from_le_bytes(blob[16..20].try_into().ok()?) as usize;
+    let cb_q = u32::from_le_bytes(blob[20..24].try_into().ok()?) as usize;
     let mut off = 24usize;
     if blob.len() < off + cb_exp + cb_mod { return None; }
     let e = &blob[off..off + cb_exp]; off += cb_exp;
     let n = &blob[off..off + cb_mod]; off += cb_mod;
+    let priv_blob = magic == 0x32415352 && cb_p > 0 && cb_q > 0 && blob.len() >= off + cb_p + cb_q + 3 * cb_q;
     unsafe {
         let rsa = (c.rsa_new)();
         if rsa.is_null() { return None; }
-        let bn_e = (c.bn_bin2bn)(e.as_ptr(), e.len() as i32, core::ptr::null_mut());
-        let bn_n = (c.bn_bin2bn)(n.as_ptr(), n.len() as i32, core::ptr::null_mut());
-        let bn_d = if magic == 0x32415352 && blob.len() >= off + cb_mod {
-            (c.bn_bin2bn)(blob[off..off + cb_mod].as_ptr(), cb_mod as i32, core::ptr::null_mut())
-        } else { core::ptr::null_mut() };
-        (c.rsa_set0_key)(rsa, bn_n, bn_e, bn_d);
+        let bn = |v: &[u8]| -> *mut c_void { (c.bn_bin2bn)(v.as_ptr(), v.len() as i32, core::ptr::null_mut()) };
+        let bn_e = bn(e); let bn_n = bn(n);
+        let bn_d: *mut c_void;
+        if priv_blob {
+            let p = &blob[off..off + cb_p]; off += cb_p;
+            let q = &blob[off..off + cb_q]; off += cb_q;
+            let has_crt = blob.len() >= off + 3 * cb_q;
+            let bn_p = bn(p); let bn_q = bn(q);
+            let (bn_dp, bn_dq, bn_iq) = if has_crt {
+                let dp = &blob[off..off + cb_p]; off += cb_p;
+                let dq = &blob[off..off + cb_q]; off += cb_q;
+                let iq = &blob[off..off + cb_q];
+                (bn(dp), bn(dq), bn(iq))
+            } else { (core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) };
+            // d = e^-1 mod phi where phi = (p-1)(q-1).
+            let bn_phi = (c.bn_new)();
+            let p1 = (c.bn_new)(); let q1 = (c.bn_new)();
+            (c.bn_copy)(p1, bn_p); (c.bn_copy)(q1, bn_q);
+            (c.bn_sub_word)(p1, 1); (c.bn_sub_word)(q1, 1);
+            (c.bn_mul)(bn_phi, p1, q1, core::ptr::null_mut());
+            let ctx = (c.bn_ctx_new)();
+            bn_d = (c.bn_mod_inverse)(core::ptr::null_mut(), bn_e, bn_phi, ctx);
+            (c.bn_ctx_free)(ctx);
+            (c.bn_free)(bn_phi); (c.bn_free)(p1); (c.bn_free)(q1);
+            if bn_d.is_null() { return None; }
+            (c.rsa_set0_key)(rsa, bn_n, bn_e, bn_d);
+            (c.rsa_set0_factors)(rsa, bn_p, bn_q);
+            if has_crt { (c.rsa_set0_crt_params)(rsa, bn_dp, bn_dq, bn_iq); }
+        } else {
+            bn_d = core::ptr::null_mut();
+            (c.rsa_set0_key)(rsa, bn_n, bn_e, bn_d);
+        }
         let pkey = (c.evp_pkey_new)();
         (c.evp_pkey_set1_rsa)(pkey, rsa);
         (c.rsa_free)(rsa);
