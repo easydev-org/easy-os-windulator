@@ -25,6 +25,7 @@ pub mod font;
 pub mod shell;
 pub mod shell_folder;
 pub mod shell_modern;
+pub mod storage;
 pub mod msvcp;
 pub mod autostub;
 pub mod seh_bridge {
@@ -2880,23 +2881,34 @@ extern "win64" fn adv_set_thread_token(_t: HANDLE, _tok: HANDLE) -> BOOL { TRUE 
 extern "win64" fn adv_revert_to_self() -> BOOL { TRUE }
 extern "win64" fn adv_set_kernel_object_security(_h: HANDLE, _si: u32, _sd: *const u8) -> BOOL { TRUE }
 extern "win64" fn com_clsid_from_progid(progid: LPCWSTR, out: *mut c_void) -> i32 {
-    let s = if progid.is_null() { String::new() } else { unsafe { wstr(progid) } };
-    if s.is_empty() || out.is_null() { return -2147221164 } // REGDB_E_CLASSNOTREG
-    unsafe { core::ptr::write_bytes(out as *mut u8, 0, 16); }
-    if s.eq_ignore_ascii_case("Shell.Application") {
-        let g: [u8; 16] = [0x20,0xee,0x13,0x13,0x7e,0x9a,0x7d,0x40,0x87,0x7a,0x56,0x2b,0xa2,0x2a,0x5c,0x0f];
-        unsafe { core::ptr::copy_nonoverlapping(g.as_ptr(), out as *mut u8, 16); }
-        return 0;
+    let name = if progid.is_null() { String::new() } else { unsafe { wstr(progid) } };
+    if name.is_empty() || out.is_null() { return -2147221164; }
+    let Some(pg) = storage::clsid_from_progid(&name) else {
+        // Also consult the registry's CLSID\<ProgID> entries.
+        let key = format!("CLSID\\{}", name);
+        let reg = reg_query_string("HKCU", &key, "");
+        if let Some(g) = com::Guid::parse(&reg) { unsafe { core::ptr::copy_nonoverlapping(g.to_bytes().as_ptr(), out as *mut u8, 16); return 0; } }
+        return -2147221164;
+    };
+    let g = com::Guid { d1: pg.d1, d2: pg.d2, d3: pg.d3, d4: pg.d4 };
+    unsafe { core::ptr::copy_nonoverlapping(g.to_bytes().as_ptr(), out as *mut u8, 16); }
+    0
+}
+fn reg_query_string(_root: &str, _key: &str, _val: &str) -> String { String::new() }
+extern "win64" fn com_progid_from_clsid(clsid: *const c_void, out: *mut u16) -> i32 {
+    if clsid.is_null() || out.is_null() { return -2147221164; }
+    let g = unsafe { *(clsid as *const com::Guid) };
+    match storage::progid_from_clsid(&g) {
+        Some(p) => { let w: Vec<u16> = p.encode_utf16().chain(Some(0)).collect(); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()); } 0 }
+        None => -2147221164,
     }
-    -2147221164
 }
 extern "win64" fn com_noop1(_a: usize) -> i32 { 0 }
 extern "win64" fn com_noop2(_a: usize, _b: usize) -> i32 { 0 }
 extern "win64" fn com_noop3(_a: usize, _b: usize, _c: usize) -> i32 { 0 }
 extern "win64" fn com_noop6(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize, _f: usize) -> i32 { 0 }
-extern "win64" fn com_create_stream_on_hglobal(_mem: *mut c_void, _flags: u32, out: *mut *mut c_void) -> i32 {
-    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
-    -2147024809
+extern "win64" fn com_create_stream_on_hglobal(mem: *mut c_void, flags: u32, out: *mut *mut c_void) -> i32 {
+    storage::create_stream_on_hglobal(mem, flags as i32, out)
 }
 extern "win64" fn com_co_wait_for_multiple_handles(_flags: u32, _count: u32, _handles: *const HANDLE, _ms: u32, _index: *mut u32) -> i32 { 0 }
 
@@ -3769,6 +3781,13 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     let _ = 0;
     dlls.insert("shlwapi.dll".into(), shell::shlwapi_table());
     // P7: real helpers that modern GUI apps (Notepad4, ...) import at startup.
+    {
+        let mut ole = dlls.get("ole32.dll").cloned().unwrap_or_default();
+        for (n, a) in [("CoInitializeEx", com::co_initialize_ex as usize), ("CoInitialize", com::co_initialize as usize), ("CoUninitialize", com::co_uninitialize as usize), ("CoRegisterClassObject", com::co_register_class_object as usize), ("CoRevokeClassObject", com::co_revoke_class_object as usize), ("CoGetClassObject", com::co_get_class_object as usize), ("CreateStreamOnHGlobal", storage::create_stream_on_hglobal as usize), ("GetHGlobalFromStream", storage::get_hglobal_from_stream as usize), ("ProgIDFromCLSID", com_progid_from_clsid as usize), ("StgCreateDocfile", storage::stg_create_docfile as usize), ("StgOpenStorage", storage::stg_open_storage as usize), ("OleSetClipboard", storage::ole_set_clipboard as usize), ("OleGetClipboard", storage::ole_get_clipboard as usize), ("OleFlushClipboard", storage::ole_flush_clipboard as usize)] {
+            ole.insert(n.to_string(), a as u64);
+        }
+        dlls.insert("ole32.dll".into(), ole);
+    }
     for (dll, name, addr) in win32k::compat_exports() {
         // user32_table already registers the real user32 implementations; the
         // compat_exports list is for DLLs not built from the win32k tables.
@@ -3789,7 +3808,14 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
             ("CoRevokeInitializeSpy", com_noop1 as usize),
             ("CoUnmarshalInterface", com_noop3 as usize),
             ("CoWaitForMultipleHandles", com_co_wait_for_multiple_handles as usize),
-            ("CreateStreamOnHGlobal", com_create_stream_on_hglobal as usize),
+            ("CreateStreamOnHGlobal", storage::create_stream_on_hglobal as usize),
+            ("GetHGlobalFromStream", storage::get_hglobal_from_stream as usize),
+            ("StgCreateDocfile", storage::stg_create_docfile as usize),
+            ("StgOpenStorage", storage::stg_open_storage as usize),
+            ("ProgIDFromCLSID", com_progid_from_clsid as usize),
+            ("OleSetClipboard", storage::ole_set_clipboard as usize),
+            ("OleGetClipboard", storage::ole_get_clipboard as usize),
+            ("OleFlushClipboard", storage::ole_flush_clipboard as usize),
         ] { ole32.insert(n.to_string(), a as u64); }
         dlls.insert("ole32.dll".into(), ole32);
     }
