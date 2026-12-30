@@ -1031,7 +1031,7 @@ pub unsafe extern "win64" fn crt_rtl_get_version(info: *mut u8) -> u32 {
     *(info as *mut u32) = 276;
     *(info.add(4) as *mut u32) = 10;      // major
     *(info.add(8) as *mut u32) = 0;       // minor
-    *(info.add(12) as *mut u32) = 19045;  // build
+    *(info.add(12) as *mut u32) = 26200;  // build (Windows 11 25H2, matches the oracle VM)
     *(info.add(16) as *mut u32) = 2;      // platform
     STATUS_SUCCESS
 }

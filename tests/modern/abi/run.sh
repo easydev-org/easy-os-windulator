@@ -24,7 +24,7 @@ ok=1
 echo "$out" | grep -qx 'apiset synch=1 winrt_string=1 file=1 shcore=1' || ok=0
 echo "$out" | grep -qx 'hstring create=00000000 raw=1 len=34' || ok=0
 echo "$out" | grep -qx 'hstring ref=00000000 raw=1' || ok=0
-echo "$out" | grep -qx 'winrt activate hr=80040154 null=1' || ok=0
+echo "$out" | grep -qx 'winrt activate hr=800401f0 null=1 init_hr=80070057' || ok=0
 echo "$out" | grep -qx 'qsort_s=1234 bsearch_s=4' || ok=0
 echo "$out" | grep -qx 'aligned=1' || ok=0
 echo "$out" | grep -qx 'uef prev_null=0 prev2_ok=1' || ok=0

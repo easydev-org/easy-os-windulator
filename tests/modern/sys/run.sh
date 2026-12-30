@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # P3.12 packaging/WinRT-stub/system gate: WinRT HSTRING + RoGetActivationFactory
 # clean REGDB_E_CLASSNOTREG; package identity APIs APPMODEL_ERROR_NO_PACKAGE;
-# WinVerifyTrust TRUST_E_NOSIGNATURE; GetVersionExW 10.0.19045; GetSystemInfo /
+# WinVerifyTrust TRUST_E_NOSIGNATURE (PE) / TRUST_E_SUBJECT_FORM_UNKNOWN (non-PE);
+# GetVersionExW 6.2.9200 (unmanifested); GetSystemInfo /
 # GlobalMemoryStatusEx / GetComputerNameExW / IsWow64Process2 (native 0x8664);
 # AddDllDirectory; CreateProcessW runs a child (exit7.exe) -> exit code 7.
 set -eu
@@ -24,10 +25,10 @@ echo "$out"
 rm -rf "$WROOT"
 ok=1
 [ "$rc" -eq 0 ] || { echo "exit $rc"; ok=0; }
-echo "$out" | grep -qx 'winrt hstring=00000000 raw=1:1 activate=80040154 null=1' || { echo "WinRT stub failed"; ok=0; }
-echo "$out" | grep -qx 'package full=15700 family=15700 aumid=15700' || { echo "package identity failed"; ok=0; }
-echo "$out" | grep -qx 'wintrust=800b0100' || { echo "WinVerifyTrust failed"; ok=0; }
-echo "$out" | grep -qx 'version=10.0.19045 ok=1' || { echo "GetVersionExW failed"; ok=0; }
+echo "$out" | grep -qx 'winrt hstring=00000000 raw=1:1 activate=80040154 null=1 noinit=800401f0 roinit=00000000' || { echo "WinRT stub failed"; ok=0; }
+echo "$out" | grep -qx 'package full=15700 family=15700 aumid=15703' || { echo "package identity failed"; ok=0; }
+echo "$out" | grep -qx 'wintrust=800b0100 notpe=800b0003' || { echo "WinVerifyTrust failed"; ok=0; }
+echo "$out" | grep -qx 'version=6.2.9200 ok=1' || { echo "GetVersionExW failed"; ok=0; }
 echo "$out" | grep -qE '^sysinfo arch=9 procs=[1-9][0-9]* mem=[1-9][0-9]*MB computername_ok=1 wow64=1 native=34404$' || { echo "system info failed"; ok=0; }
 echo "$out" | grep -qx 'dll_directory_ok=1' || { echo "AddDllDirectory failed"; ok=0; }
 echo "$out" | grep -qx 'child created=1 exit=7' || { echo "CreateProcessW child exit failed"; ok=0; }

@@ -28,9 +28,15 @@ int main(int argc, char **argv) {
     const wchar_t *raw = (hs && pRaw) ? pRaw(hs, NULL) : NULL;
     static const IID IID_Comp = {0x2a76a3a8,0x1a0d,0x4f9b,{0x9b,0x2e,0x1c,0x1a,0x2b,0x3c,0x4d,0x5e}};
     void *fac = (void*)0x1234;
+    /* real Windows: RoGetActivationFactory before RoInitialize -> CO_E_NOTINITIALIZED 0x800401f0 */
+    HRESULT ha0 = (hs && pGAF) ? pGAF(hs, &IID_Comp, &fac) : E_FAIL;
+    typedef HRESULT (WINAPI *PRoInitialize)(int);
+    PRoInitialize pRoInit = cb ? (PRoInitialize)GetProcAddress(cb, "RoInitialize") : NULL;
+    HRESULT hri = pRoInit ? pRoInit(1) : E_FAIL;
+    fac = (void*)0x1234;
     HRESULT ha = (hs && pGAF) ? pGAF(hs, &IID_Comp, &fac) : E_FAIL;
-    printf("winrt hstring=%08lx raw=1:%d activate=%08lx null=%d\n", (unsigned long)hc,
-           raw && wcscmp(raw, L"Windows.UI.Composition.Compositor") == 0, (unsigned long)ha, fac == NULL);
+    printf("winrt hstring=%08lx raw=1:%d activate=%08lx null=%d noinit=%08lx roinit=%08lx\n", (unsigned long)hc,
+           raw && wcscmp(raw, L"Windows.UI.Composition.Compositor") == 0, (unsigned long)ha, fac == NULL, (unsigned long)ha0, (unsigned long)hri);
     if (hs && pDel) pDel(hs);
     UINT32 plen = 0;
     LONG pr = GetCurrentPackageFullName(&plen, NULL);
@@ -49,7 +55,23 @@ int main(int argc, char **argv) {
     LONG vt = WinVerifyTrust(NULL, &action, &wd);
     wd.dwStateAction = WTD_STATEACTION_CLOSE; WinVerifyTrust(NULL, &action, &wd);
     DeleteFileW(tmp);
-    printf("wintrust=%08lx\n", (unsigned long)vt);
+    wchar_t tmp2[MAX_PATH]; GetTempPathW(MAX_PATH, tmp2); wcscat(tmp2, L"p3notpe.txt");
+    HANDLE f2 = CreateFileW(tmp2, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w2 = 0; WriteFile(f2, "plain text", 10, &w2, NULL); CloseHandle(f2);
+    WINTRUST_FILE_INFO fi2; memset(&fi2, 0, sizeof fi2); fi2.cbStruct = sizeof fi2; fi2.pcwszFilePath = tmp2;
+    WINTRUST_DATA wd2; memset(&wd2, 0, sizeof wd2); wd2.cbStruct = sizeof wd2; wd2.dwUIChoice = WTD_UI_NONE;
+    wd2.fdwRevocationChecks = WTD_REVOKE_NONE; wd2.dwUnionChoice = WTD_CHOICE_FILE; wd2.pFile = &fi2; wd2.dwStateAction = WTD_STATEACTION_VERIFY;
+    LONG vt2 = WinVerifyTrust(NULL, &action, &wd2);
+    wd2.dwStateAction = WTD_STATEACTION_CLOSE; WinVerifyTrust(NULL, &action, &wd2);
+    DeleteFileW(tmp2);
+    /* own image: PE without an embedded signature -> TRUST_E_NOSIGNATURE 800b0100 */
+    /* own image (argv[0]): PE without an embedded signature -> 800b0100 */
+    wchar_t self[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, argv[0], -1, self, MAX_PATH);
+    WINTRUST_FILE_INFO fis; memset(&fis, 0, sizeof fis); fis.cbStruct = sizeof fis; fis.pcwszFilePath = self;
+    WINTRUST_DATA wds; memset(&wds, 0, sizeof wds); wds.cbStruct = sizeof wds; wds.dwUIChoice = WTD_UI_NONE;
+    wds.fdwRevocationChecks = WTD_REVOKE_NONE; wds.dwUnionChoice = WTD_CHOICE_FILE; wds.pFile = &fis; wds.dwStateAction = WTD_STATEACTION_VERIFY;
+    LONG vts = WinVerifyTrust(NULL, &action, &wds);
+    wds.dwStateAction = WTD_STATEACTION_CLOSE; WinVerifyTrust(NULL, &action, &wds);
+    printf("wintrust=%08lx notpe=%08lx\n", (unsigned long)vts, (unsigned long)vt2);
     OSVERSIONINFOW vi; memset(&vi, 0, sizeof vi); vi.dwOSVersionInfoSize = sizeof vi;
     BOOL gv = GetVersionExW(&vi);
     printf("version=%lu.%lu.%lu ok=%d\n", (unsigned long)vi.dwMajorVersion, (unsigned long)vi.dwMinorVersion, (unsigned long)vi.dwBuildNumber, gv);

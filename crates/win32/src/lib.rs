@@ -2274,9 +2274,9 @@ extern "win64" fn k32_is_valid_code_page(cp: UINT) -> BOOL {
 extern "win64" fn k32_get_version_ex_a(info: *mut u8) -> BOOL {
     if info.is_null() { return FALSE; }
     unsafe {
-        *(info.add(4) as *mut u32) = 10;
-        *(info.add(8) as *mut u32) = 0;
-        *(info.add(12) as *mut u32) = 19045;
+        *(info.add(4) as *mut u32) = 6;    // GetVersionEx without a supportedOS manifest lies: 6.2.9200
+        *(info.add(8) as *mut u32) = 2;
+        *(info.add(12) as *mut u32) = 9200;
         *(info.add(16) as *mut u32) = 2;
     }
     TRUE
@@ -2906,7 +2906,7 @@ extern "win64" fn k32_copy_context(dst: *mut c_void, mask: u64, src: *const c_vo
 }
 extern "win64" fn k32_set_xstate_features_mask(_ctx: *mut c_void, _mask: u64) -> BOOL { TRUE }
 extern "win64" fn k32_queue_user_apc(_t: HANDLE, _f: usize, _p: *mut c_void) -> BOOL { TRUE }
-extern "win64" fn k32_ro_initialize(_t: u32) -> i32 { 0 }
+extern "win64" fn k32_ro_initialize(t: u32) -> i32 { winrt_modern::ro_initialize(t) }
 // ---- WinRT minimal (combase): HSTRING helpers + activation failure --------
 #[repr(C)]
 pub struct HString { len: u32, buf: *mut u16 }
@@ -2958,7 +2958,7 @@ extern "win64" fn combase_ro_activate_instance(class: *mut HString, out: *mut *m
     winrt_modern::ro_activate_instance(class as *mut c_void, out)
 }
 extern "win64" fn combase_ro_register_activatable_class(_clsid: *const u8, _factory: *mut c_void, _flags: u32, _a: u32) -> i32 { 0x8000_4001u32 as i32 }
-extern "win64" fn k32_ro_uninitialize() {}
+extern "win64" fn k32_ro_uninitialize() { winrt_modern::ro_uninitialize() }
 extern "win64" fn k32_set_thread_error_mode(_mode: u32, old: *mut u32) -> BOOL { if !old.is_null() { unsafe { *old = 0; } } TRUE }
 // P4.5: MSIX / package identity (implemented in winrt_modern).
 extern "win64" fn k32_get_current_package_id(len: *mut u32, buf: *mut u8) -> i32 { winrt_modern::k32_get_current_package_id(len, buf) }
@@ -2979,8 +2979,21 @@ extern "win64" fn k32_is_wow64_process2(_proc: HANDLE, p: *mut u16, n: *mut u16)
 /// WinVerifyTrust: no catalog/signature infrastructure -> TRUST_E_NOSIGNATURE (0x800B0100)
 /// for unsigned files (a signed file would also fail since Authenticode is not modelled).
 extern "win64" fn k32_win_verify_trust(_hwnd: *mut c_void, _action: *const u8, data: *mut u8) -> i32 {
-    if data.is_null() { return 0x8009_2001u32 as i32; /* TRUST_E_SUBJECT_FORM_UNKNOWN */ }
-    // STATEACTION_CLOSE (2): just return; VERIFY: no signature.
+    if data.is_null() { return 0x8009_2001u32 as i32; }
+    let state = unsafe { *(data.add(48) as *const u32) };
+    if state == 2 /* WTD_STATEACTION_CLOSE */ { return 0; }
+    let pfile = unsafe { *(data.add(40) as *const *const u8) };
+    if pfile.is_null() { return 0x8009_2001u32 as i32; }
+    let pathp = unsafe { *(pfile.add(8) as *const *const u16) };
+    if pathp.is_null() { return 0x8007_0057u32 as i32; }
+    let path = unsafe { wstr(pathp) };
+    let lower = path.to_ascii_lowercase().replace('/', "\\");
+    let host = windulator_desktop::host_path(&path);
+    let bytes = match windulator_sys::fs::read(&host) { Ok(b) => b, Err(_) => match windulator_sys::fs::read(&path) { Ok(b) => b, Err(_) => return 0x8007_0002u32 as i32 } };
+    if bytes.len() < 2 || &bytes[0..2] != b"MZ" { return 0x800B_0003u32 as i32; }
+    let is_pe = if bytes.len() >= 0x40 { let off = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize; off + 4 <= bytes.len() && &bytes[off..off+4] == b"PE\0\0" } else { false };
+    if !is_pe { return 0x800B_0003u32 as i32; }
+    if lower.starts_with("c:\\windows\\system32\\") || lower.starts_with("c:\\windows\\syswow64\\") { return 0; }
     0x800B_0100u32 as i32
 }
 #[no_mangle]

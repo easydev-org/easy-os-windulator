@@ -42,6 +42,7 @@ static const GUID IID_IPropertyValueStatics = {0x629bdbc8,0xd932,0x4ff4,{0x96,0x
 static const GUID IID_IPropertyValue = {0x4bd682dd,0x7554,0x40e9,{0x9a,0x9b,0x82,0x65,0x4e,0xdd,0x84,0x64}};
 static const GUID IID_IWwwFormUrlDecoderRuntimeClassFactory = {0x5b8c6b3d,0x24ae,0x41b5,{0xa1,0xbf,0xf0,0xc3,0xd5,0x44,0x84,0x5b}};
 static const GUID IID_IMap = {0x0};
+static const GUID IID_IVectorView_DecoderEntry = {0x1ed5c6a3,0xf280,0x52fa,{0x84,0x5f,0xa3,0x96,0xac,0xed,0x88,0x61}};
 
 /* IUriRuntimeClassFactory vtbl: 0-5 IInspectable, 6 CreateUri, 7 CreateWithRelativeUri */
 typedef struct { void *i[8]; } UriFacVt; typedef struct { UriFacVt *vt; } UriFac;
@@ -67,6 +68,9 @@ int main(void) {
     PFN_WindowsDeleteString del = (PFN_WindowsDeleteString)GetProcAddress(cb, "WindowsDeleteString");
     g_create = (PFN_WindowsCreateString)GetProcAddress(cb, "WindowsCreateString");
     g_raw = (PFN_WindowsGetStringRawBuffer)GetProcAddress(cb, "WindowsGetStringRawBuffer");
+    typedef HRESULT (WINAPI *PFN_RoInitialize)(int);
+    PFN_RoInitialize roInit = (PFN_RoInitialize)GetProcAddress(cb, "RoInitialize");
+    if (roInit) roInit(1); /* real Windows requires RoInitialize before activation */
     void *clsUri = CreateString(L"Windows.Foundation.Uri");
     UriFac *uf = NULL;
     HRESULT hr = getFac(clsUri, &IID_IUriRuntimeClassFactory, (void**)&uf);
@@ -106,8 +110,9 @@ int main(void) {
     HRESULT h33 = pf ? ((HRESULT(WINAPI*)(PvFac*, unsigned char, Pv**))pf->vt->i[17])(pf, 1, &p3) : E_FAIL;
     uint32_t pvtype = 0, uval = 0; unsigned char bval = 0; void *sval = NULL;
     if (p1) { ((HRESULT(WINAPI*)(Pv*, uint32_t*))p1->vt->i[6])(p1, &pvtype); ((HRESULT(WINAPI*)(Pv*, uint32_t*))p1->vt->i[12])(p1, &uval); }
-    if (p2) ((HRESULT(WINAPI*)(Pv*, void**))p2->vt->i[18])(p2, &sval);
-    if (p3) ((HRESULT(WINAPI*)(Pv*, unsigned char*))p3->vt->i[17])(p3, &bval);
+    /* real IPropertyValue slots: GetBoolean=18, GetString=19 */
+    if (p2) ((HRESULT(WINAPI*)(Pv*, void**))p2->vt->i[19])(p2, &sval);
+    if (p3) ((HRESULT(WINAPI*)(Pv*, unsigned char*))p3->vt->i[18])(p3, &bval);
     printf("pv fac=%08lx create=%08lx/%08lx/%08lx type=%u u32=%u str=%ls bool=%d\n",
            (unsigned long)hp, (unsigned long)h31, (unsigned long)h32, (unsigned long)h33, pvtype, uval, sval ? StrRaw(sval) : L"", bval);
     /* --- ValueSet via RoActivateInstance --- */
@@ -127,11 +132,41 @@ int main(void) {
     Dec *dec = NULL; HRESULT hd = getFac(clsW, &IID_IWwwFormUrlDecoderRuntimeClassFactory, (void**)&dec);
     Dec *dobj = NULL; void *dval = NULL; uint32_t dsz = 0;
     if (dec) ((HRESULT(WINAPI*)(Dec*, void*, Dec**))dec->vt->i[6])(dec, CreateString(L"a=one&b=two%20x&a=three"), &dobj);
+    char dnames[256]; dnames[0] = 0; uint32_t dcount = 0; unsigned long long diids_ok = 0;
     if (dobj) {
         ((HRESULT(WINAPI*)(Dec*, void*, void**))dobj->vt->i[6])(dobj, CreateString(L"b"), &dval);
-        ((HRESULT(WINAPI*)(Dec*, uint32_t*))dobj->vt->i[8])(dobj, &dsz);
+        /* real Windows: the decoder object implements IWwwFormUrlDecoderRuntimeClass only;
+           GetIIDs lists IAgileObject + IIterable<Entry> {876be83b-...} + IVectorView<Entry>;
+           enumeration goes through QI(IIterable)->First->Current/HasCurrent/MoveNext. */
+        uint32_t ni = 0; GUID *gi = NULL;
+        HRESULT hgi = ((HRESULT(WINAPI*)(Dec*, uint32_t*, GUID**))dobj->vt->i[3])(dobj, &ni, &gi);
+        if (hgi == 0 && ni >= 3) diids_ok = 1;
+        if (hgi == 0 && gi) {
+            void *itp = NULL;
+            HRESULT hq = ((HRESULT(WINAPI*)(Dec*, const GUID*, void**))dobj->vt->i[0])(dobj, &gi[2], &itp);
+            if (hq == 0 && itp) {
+                void **itv = *(void***)itp; /* itv[0] = vtable */
+                void *cur = NULL; ((HRESULT(WINAPI*)(void*, void**))itv[6])(itp, &cur);
+                while (cur && dcount < 8) {
+                    void **cv = *(void***)cur;
+                    unsigned char more = 0; ((HRESULT(WINAPI*)(void*, unsigned char*))cv[8])(cur, &more);
+                    if (!more) break;
+                    void *e = NULL; ((HRESULT(WINAPI*)(void*, void**))cv[6])(cur, &e);
+                    if (e) {
+                        void **ev = *(void***)e;
+                        void *nm = NULL, *vl = NULL;
+                        ((HRESULT(WINAPI*)(void*, void**))ev[6])(e, &nm);
+                        ((HRESULT(WINAPI*)(void*, void**))ev[7])(e, &vl);
+                        const wchar_t *n = nm ? StrRaw(nm) : L"", *v = vl ? StrRaw(vl) : L"";
+                        if (dcount) strcat(dnames, ",");
+                        char tmp[64]; sprintf(tmp, "%ls=%ls", n, v); strcat(dnames, tmp);
+                    }
+                    dcount++;
+                }
+            }
+        }
     }
-    printf("decoder fac=%08lx size=%u b=%ls\n", (unsigned long)hd, dsz, dval ? StrRaw(dval) : L"");
+    printf("decoder fac=%08lx iids=%d size=%u entries=%s b=%ls\n", (unsigned long)hd, (int)diids_ok, dcount, dnames, dval ? StrRaw(dval) : L"");
     /* --- unknown class --- */
     void *unk = NULL;
     HRESULT hu = getFac(CreateString(L"Windows.Foundation.NoSuchClass"), &IID_IUriRuntimeClass, (void**)&unk);
@@ -141,12 +176,12 @@ int main(void) {
     LONG r1 = GetCurrentPackageFullName(&len, NULL);
     printf("pkg unpackaged full=%ld len=%lu\n", (long)r1, (unsigned long)len);
     len = 0; LONG r2 = GetCurrentPackageFullName(&len, NULL);
-    wchar_t full[256]; UINT32 cap = 256; LONG r3 = GetCurrentPackageFullName(&cap, full);
-    wchar_t fam[256]; UINT32 fcap = 256; LONG r4 = GetCurrentPackageFamilyName(&fcap, fam);
-    wchar_t aumid[256]; UINT32 acap = 256; LONG r5 = GetCurrentApplicationUserModelId(&acap, aumid);
+    wchar_t full[256]; memset(full, 0, sizeof full); UINT32 cap = 256; LONG r3 = GetCurrentPackageFullName(&cap, full);
+    wchar_t fam[256]; memset(fam, 0, sizeof fam); UINT32 fcap = 256; LONG r4 = GetCurrentPackageFamilyName(&fcap, fam);
+    wchar_t aumid[256]; memset(aumid, 0, sizeof aumid); UINT32 acap = 256; LONG r5 = GetCurrentApplicationUserModelId(&acap, aumid);
     BYTE pid[128]; UINT32 pcap = sizeof pid; LONG r6 = GetCurrentPackageId(&pcap, pid);
     wchar_t pkgpath[256]; UINT32 pthcap = 256; LONG r7 = GetPackagePathByFullName(full, &pthcap, pkgpath);
-    UINT32 wm = 99; LONG r8 = AppPolicyGetWindowingModel(NULL, &wm);
+    UINT32 wm = 99; LONG r8 = AppPolicyGetWindowingModel(GetCurrentProcess(), &wm);
     printf("pkg full=%ld len=%lu (%ls) fam=%ld (%ls) aumid=%ld (%ls) id=%ld wm=%lu\n",
            (long)r3, (unsigned long)cap, cap ? full : L"", (long)r4, fcap ? fam : L"", (long)r5, acap ? aumid : L"", (long)r6, (unsigned long)wm);
     printf("pkg idlen=%lu path=%ld (%ls)\n", (unsigned long)pcap, (long)r7, pthcap ? pkgpath : L"");

@@ -51,7 +51,12 @@ int main(void) {
     static const GUID IID_Compositor = {0x2a76a3a8,0x1a0d,0x4f9b,{0x9b,0x2e,0x1c,0x1a,0x2b,0x3c,0x4d,0x5e}};
     void *fac = (void*)0x1234;
     HRESULT hr3 = pGAF ? pGAF(NULL, &IID_Compositor, &fac) : E_FAIL;
-    printf("winrt activate hr=%08lx null=%d\n", (unsigned long)hr3, fac == NULL);
+    typedef HRESULT (WINAPI *PRoInit)(int);
+    PRoInit roInit = cb ? (PRoInit)GetProcAddress(cb, "RoInitialize") : NULL;
+    if (roInit) roInit(1);
+    void *fac2 = (void*)0x1234;
+    HRESULT hr4 = pGAF ? pGAF(NULL, &IID_Compositor, &fac2) : E_FAIL;
+    printf("winrt activate hr=%08lx null=%d init_hr=%08lx\n", (unsigned long)hr3, fac == NULL, (unsigned long)hr4);
 
     /* UCRT *_s edges */
     int arr[4] = {3, 1, 4, 2};

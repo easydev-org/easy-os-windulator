@@ -161,7 +161,7 @@ echo "$out" | grep -q '^alloc st=0 mem=1 size=8192$' || ok=0
 echo "$out" | grep -q '^free st=0$' || ok=0
 echo "$out" | grep -q '^debug st=0 port=0$' || ok=0
 echo "$out" | grep -q '^time=1 delay=1$' || ok=0
-echo "$out" | grep -q '^ver st=0 10.0.19045$' || ok=0
+echo "$out" | grep -q '^ver st=0 10.0.26200$' || ok=0
 echo "$out" | grep -q '^a2u st=0 len=20 text=hello ansi$' || ok=0
 echo "$out" | grep -q '^mem=abc$' || ok=0
 rm -rf "$work"

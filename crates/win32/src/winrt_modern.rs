@@ -56,18 +56,33 @@ const IID_ISTORAGE_ITEM: [u8; 16] = [0x96,0xa9,0x07,0x42, 0x2f,0xca, 0xf7,0x42, 
 // IStorageFile {fa3f6186-4214-428c-a64c-14c9ac7315ea}
 const IID_ISTORAGE_FILE: [u8; 16] = [0x86,0x61,0x3f,0xfa, 0x14,0x42, 0x8c,0x42, 0xa6,0x4c,0x14,0xc9,0xac,0x73,0x15,0xea];
 // IStorageFolder {72d1cb78-b3ef-4f75-a80b-204a90b8e3a8}
-const IID_ISTORAGE_FOLDER: [u8; 16] = [0x78,0xcb,0xd1,0x72, 0xef,0xb3, 0x75,0x4f, 0xa8,0x0b,0x20,0x4a,0x90,0xb8,0xe3,0xa8];
+const IID_ISTORAGE_FOLDER: [u8; 16] = [0x78,0xcb,0xd1,0x72, 0xef,0xb3, 0x75,0x4f, 0xa8,0x0b,0x6f,0xd9,0xda,0xe2,0x94,0x4b];
 // IAsyncInfo {00000036-0000-0000-c000-000000000046}
 const IID_IASYNC_INFO: [u8; 16] = [0x36,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46];
 // IAsyncOperation<HSTRING> {3a692c60-d63a-5a3b-b9a5-2c7e2e0e1a36} (probe uses generic)
 // IAsyncOperation<IStorageFile*> {a1b2c3d4-...} not fixed; accept any iid on async objects
 // IPackageId {905a0fe1-bc53-11df-8c49-001e4fc686da}
-const IID_IPACKAGE_ID: [u8; 16] = [0xe1,0x0f,0x5a,0x90, 0x53,0xbc, 0xdf,0x11, 0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda];
+const IID_IPACKAGE_ID: [u8; 16] = [0x5e,0x66,0xdb,0x1a, 0xc7,0x37, 0x90,0x47, 0x99,0x80,0xdd,0x7a,0xe7,0x4e,0x8b,0xb2];
+const IID_IPACKAGE: [u8; 16] = [0x2f,0x79,0xc7,0x16, 0x75,0xbd, 0x3c,0x41, 0xbf,0x23,0xb1,0xfe,0x7b,0x95,0xd8,0x25];
 // IPackage {44a29f23-...} (modern) — accept any iid for Package
 // IStorageFileStatics {5e61a74e-...}: GetFileFromPathAsync(HSTRING, IAsyncOperation<StorageFile*>**)
 // IStorageFolderStatics {08a79909-...}: GetFolderFromPathAsync(HSTRING, IAsyncOperation<StorageFolder*>**)
-const IID_ISTORAGE_FILE_STATICS: [u8; 16] = [0x4e,0xa7,0x61,0x5e, 0x8a,0x9f, 0x4a,0x4b, 0xb3,0x7a,0x30,0x42,0x17,0x34,0x8f,0x9e];
-const IID_ISTORAGE_FOLDER_STATICS: [u8; 16] = [0x09,0x99,0xa7,0x08, 0x1a,0x7b, 0x4a,0x4c, 0xa6,0x5e,0x2f,0x1e,0x0a,0x8b,0x3c,0x4d];
+const IID_ISTORAGE_FILE_STATICS: [u8; 16] = [0x10,0xc7,0x84,0x59, 0xf2,0xda, 0xc8,0x43, 0x8b,0xb4,0xa4,0xd3,0xea,0xcf,0xd0,0x3f];
+const IID_ISTORAGE_FOLDER_STATICS: [u8; 16] = [0xff,0x27,0xf3,0x08, 0xd5,0x85, 0xb9,0x48, 0xae,0xe9,0x28,0x51,0x1e,0x33,0x9f,0x9f];
+const IID_IFILEIO_STATICS: [u8; 16] = [0xeb,0x11,0x74,0x88, 0x54,0x7f, 0x32,0x47, 0xa5,0xf0,0x5e,0x43,0xe3,0xb8,0xc2,0xf5];
+const IID_IAPPLICATION_STATICS: [u8; 16] = [0xdf,0x4b,0x53,0x4e, 0x60,0x29, 0x78,0x48, 0x97,0xa4,0x96,0x24,0xde,0xb7,0x2f,0x2d];
+// P5.9: WwwFormUrlDecoder interfaces (real Windows: the object implements only
+// IWwwFormUrlDecoderRuntimeClass = GetFirstValueByName@6; Size/GetAt come from
+// QI(IVectorView<WwwFormUrlDecoderEntry>) / QI(IIterable<...>)).
+const IID_IAGILEOBJECT: [u8; 16] = [0x38,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46];
+const IID_IWWWFORMURLDECODER: [u8; 16] = [0x51,0x04,0x5a,0xd4, 0x25,0xf2, 0x42,0x45, 0x92,0x96,0x0e,0x1d,0xf5,0xd2,0x54,0xdf];
+const IID_IVECTORVIEW_DECODER_ENTRY: [u8; 16] = [0xa3,0xc6,0xd5,0x1e, 0x80,0xf2, 0xfa,0x52, 0x84,0x5f,0xa3,0x96,0xac,0xed,0x88,0x61];
+const IID_IITERABLE_DECODER_ENTRY: [u8; 16] = [0x54,0x6c,0xee,0x07, 0x2e,0xab, 0x90,0x51, 0x9c,0xa7,0x14,0x17,0xf2,0x3c,0x2e,0x78];
+// Real Windows 11 GetIIDs() on WwwFormUrlDecoder returns (after the class IID
+// and IAgileObject): IIterable<WwwFormUrlDecoderEntry> {876be83b-...} and
+// IVectorView<WwwFormUrlDecoderEntry> {b1f00d3b-...}.
+const IID_DECODER_ITERABLE_WIN: [u8; 16] = [0x3b,0xe8,0x6b,0x87, 0x18,0x72, 0xfb,0x5b, 0xa1,0x69,0x83,0x15,0x2e,0xf7,0xe1,0x46];
+const IID_DECODER_VECTORVIEW_WIN: [u8; 16] = [0x3b,0x0d,0xf0,0xb1, 0x06,0x1f, 0x17,0x51, 0x93,0xea,0x2a,0x0d,0x79,0x11,0x67,0x01];
 // IStringable {96369f54-8eb6-48f0-abce-c1b211e627c3}
 const IID_ISTRINGABLE: [u8; 16] = [0x54,0x9f,0x36,0x96, 0xb6,0x8e, 0xf0,0x48, 0xab,0xce,0xc1,0xb2,0x11,0xe6,0x27,0xc3];
 
@@ -82,6 +97,8 @@ const K_MAP: u32 = 5;
 const K_DECODER_FACTORY: u32 = 6;
 const K_DECODER: u32 = 7;
 const K_ENTRY: u32 = 8;
+const K_DECODER_VIEW: u32 = 17;
+const K_DECODER_ITER: u32 = 18;
 const K_STORAGE_FILE: u32 = 9;
 const K_STORAGE_FOLDER: u32 = 10;
 const K_ASYNC: u32 = 11;
@@ -137,12 +154,16 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_PV => guid_eq(riid, &IID_IPROPERTY_VALUE),
         K_MAP => guid_eq(riid, &IID_IPROPERTY_SET) || guid_eq(riid, &IID_IVALUE_SET),
         K_DECODER_FACTORY => true,
-        K_DECODER => true,
+        K_DECODER => guid_eq(riid, &IID_IWWWFORMURLDECODER),
+        K_DECODER_VIEW => guid_eq(riid, &IID_IVECTORVIEW_DECODER_ENTRY) || guid_eq(riid, &IID_IITERABLE_DECODER_ENTRY)
+            || guid_eq(riid, &IID_DECODER_ITERABLE_WIN) || guid_eq(riid, &IID_DECODER_VECTORVIEW_WIN),
+        K_DECODER_ITER => true,
         K_ENTRY => true,
         K_STORAGE_FILE => guid_eq(riid, &IID_ISTORAGE_FILE) || guid_eq(riid, &IID_ISTORAGE_ITEM) || guid_eq(riid, &IID_ISTRINGABLE),
         K_STORAGE_FOLDER => guid_eq(riid, &IID_ISTORAGE_FOLDER) || guid_eq(riid, &IID_ISTORAGE_ITEM) || guid_eq(riid, &IID_ISTRINGABLE),
         K_ASYNC => true,
-        K_PACKAGE | K_PACKAGE_ID => true,
+        K_PACKAGE => guid_eq(riid, &IID_IPACKAGE),
+        K_PACKAGE_ID => guid_eq(riid, &IID_IPACKAGE_ID),
         K_STORAGE_STATICS | K_FILEIO_STATICS | K_APP_STATICS => true,
         _ => false,
     };
@@ -162,6 +183,8 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_PV => drop(Box::from_raw(o.ptr as *mut PvData)),
                     K_MAP => drop(Box::from_raw(o.ptr as *mut MapData)),
                     K_DECODER => drop(Box::from_raw(o.ptr as *mut DecoderData)),
+                    K_DECODER_VIEW => {}
+                    K_DECODER_ITER => {}
                     K_ENTRY => drop(Box::from_raw(o.ptr as *mut (String, String))),
                     K_STORAGE_FILE | K_STORAGE_FOLDER => drop(Box::from_raw(o.ptr as *mut StorageItemData)),
                     K_ASYNC => drop(Box::from_raw(o.ptr as *mut AsyncData)),
@@ -175,7 +198,16 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
 }
 // IInspectable slots 3 GetIids, 4 GetRuntimeClassName, 5 GetTrustLevel
 extern "win64" fn rt_get_iids(this: *mut RtObj, count: *mut u32, iids: *mut *mut u8) -> i32 {
-    let _ = this;
+    let kind = if this.is_null() { 0 } else { unsafe { (*this).kind } };
+    if kind == K_DECODER {
+        // Matches the real Windows 11 GetIIDs() result for WwwFormUrlDecoder.
+        let list: [[u8; 16]; 4] = [IID_IWWWFORMURLDECODER, IID_IAGILEOBJECT, IID_DECODER_ITERABLE_WIN, IID_DECODER_VECTORVIEW_WIN];
+        let mut v: Vec<[u8; 16]> = list.to_vec();
+        let p = v.as_mut_ptr() as *mut u8; core::mem::forget(v);
+        if !count.is_null() { unsafe { *count = 4; } }
+        if !iids.is_null() { unsafe { *iids = p; } }
+        return 0;
+    }
     if !count.is_null() { unsafe { *count = 0; } } if !iids.is_null() { unsafe { *iids = core::ptr::null_mut(); } } 0
 }
 extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
@@ -184,7 +216,8 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_PV => "Windows.Foundation.PropertyValue", K_PV_STATICS => "Windows.Foundation.PropertyValue",
         K_MAP => "Windows.Foundation.Collections.ValueSet",
         K_DECODER => "Windows.Foundation.WwwFormUrlDecoder", K_DECODER_FACTORY => "Windows.Foundation.WwwFormUrlDecoder",
-        K_ENTRY => "Windows.Foundation.WwwFormUrlDecoderEntry",
+        K_ENTRY => "Windows.Foundation.WwwFormUrlDecoderEntry", K_DECODER_VIEW => "Windows.Foundation.Collections.IVectorView`1<WwwFormUrlDecoderEntry>",
+        K_DECODER_ITER => "Windows.Foundation.Collections.IIterator`1<WwwFormUrlDecoderEntry>",
         K_STORAGE_FILE => "Windows.Storage.StorageFile", K_STORAGE_FOLDER => "Windows.Storage.StorageFolder",
         K_ASYNC => "Windows.Foundation.IAsyncOperation`1", K_PACKAGE => "Windows.ApplicationModel.Package",
         K_PACKAGE_ID => "Windows.ApplicationModel.PackageId", _ => "",
@@ -255,13 +288,49 @@ fn uri_extension(p: &ParsedUri) -> String {
     let last = p.path.rsplit('/').next().unwrap_or("");
     match last.rfind('.') { Some(i) if i + 1 < last.len() => last[i..].to_string(), _ => String::new() }
 }
+/// RFC 3986 §5.2.4 remove_dot_segments for an absolute path.
+fn remove_dot_segments(path: &str) -> String {
+    let mut input: Vec<&str> = path.split('/').collect();
+    let mut out: Vec<&str> = Vec::new();
+    let abs = path.starts_with('/');
+    if abs { input.remove(0); }
+    let trailing = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..") || path == "." || path == "..";
+    for seg in input {
+        match seg {
+            "" | "." => {}
+            ".." => { out.pop(); }
+            other => out.push(other),
+        }
+    }
+    let mut r = String::new();
+    if abs { r.push('/'); }
+    r.push_str(&out.join("/"));
+    if trailing && !r.ends_with('/') { r.push('/'); }
+    r
+}
+/// WinRT Uri.CombineUri(base, relative): RFC 3986 reference resolution (real
+/// Windows: ../z.txt against https://example.com/dir/page.html -> https://example.com/z.txt;
+/// sub/../z.txt -> /dir/z.txt; ?q=1 keeps the base path and replaces the query).
 fn uri_combine_str(base: &ParsedUri, rel: &str) -> String {
     if rel.contains("://") { return rel.to_string(); }
     let mut out = base.clone();
-    if rel.starts_with('/') { out.path = rel.to_string(); out.query.clear(); out.fragment.clear(); }
-    else { let dir = base.path.rsplit_once('/').map(|(d, _)| d).unwrap_or(""); out.path = format!("{dir}/{rel}"); }
-    if let Some(i) = out.path.find('?') { out.query = out.path[i + 1..].to_string(); out.path.truncate(i); }
-    if let Some(i) = out.path.find('#') { out.fragment = out.path[i + 1..].to_string(); out.path.truncate(i); }
+    let mut r = rel.to_string();
+    // split fragment / query from the relative reference
+    let mut rel_frag = String::new();
+    if let Some(i) = r.find('#') { rel_frag = r[i + 1..].to_string(); r.truncate(i); }
+    let mut rel_query: Option<String> = None;
+    if let Some(i) = r.find('?') { rel_query = Some(r[i + 1..].to_string()); r.truncate(i); }
+    if r.is_empty() {
+        // same-document reference: keep path, replace query if present, set fragment
+        if let Some(q) = rel_query { out.query = q; }
+        out.fragment = rel_frag;
+        return uri_absolute(&out);
+    }
+    let merged = if r.starts_with('/') { r.clone() }
+        else { let dir = base.path.rsplit_once('/').map(|(d, _)| d).unwrap_or(""); format!("{dir}/{r}") };
+    out.path = remove_dot_segments(&merged);
+    out.query = rel_query.unwrap_or_default();
+    out.fragment = rel_frag;
     uri_absolute(&out)
 }
 fn make_uri(s: &str) -> *mut RtObj {
@@ -296,11 +365,19 @@ extern "win64" fn uri_get_absolute(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
 extern "win64" fn uri_get_display(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &uri_absolute(&uri_of(this))); } 0 }
 extern "win64" fn uri_get_domain(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &uri_domain(&uri_of(this))); } 0 }
 extern "win64" fn uri_get_extension(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &uri_extension(&uri_of(this))); } 0 }
-extern "win64" fn uri_get_fragment(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &uri_of(this).fragment); } 0 }
+extern "win64" fn uri_get_fragment(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
+    // Real WinRT: Fragment includes the leading '#' (e.g. "#frag"), or "" when absent.
+    let f = uri_of(this).fragment; let v = if f.is_empty() { String::new() } else { format!("#{f}") };
+    unsafe { hs_out(out, &v); } 0
+}
 extern "win64" fn uri_get_host(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &uri_of(this).host); } 0 }
 extern "win64" fn uri_get_password(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &uri_of(this).pass); } 0 }
 extern "win64" fn uri_get_path(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &uri_of(this).path); } 0 }
-extern "win64" fn uri_get_query(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &uri_of(this).query); } 0 }
+extern "win64" fn uri_get_query(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
+    // Real WinRT: Query includes the leading '?' (e.g. "?x=1&y=2"), or "" when absent.
+    let q = uri_of(this).query; let v = if q.is_empty() { String::new() } else { format!("?{q}") };
+    unsafe { hs_out(out, &v); } 0
+}
 extern "win64" fn uri_get_query_parsed(this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
     let p = uri_of(this);
     if out.is_null() { return 0x8007_0057u32 as i32; }
@@ -344,12 +421,15 @@ extern "win64" fn vt_uri() -> *const usize {
 
 // ---- PropertyValue -------------------------------------------------------------------
 fn pv_new(vt: u32, u64v: u64, s: String) -> *mut RtObj { rt_new(vt_pv(), K_PV, Box::into_raw(Box::new(PvData { vt, u64v, s })) as *mut u8) }
-extern "win64" fn pv_create_string(_t: *mut RtObj, h: *mut Hs, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(31 /* VT_LPWSTR */, 0, hs_read(h)); } 0 }
-extern "win64" fn pv_create_u32(_t: *mut RtObj, v: u32, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(19, v as u64, String::new()); } 0 }
-extern "win64" fn pv_create_i32(_t: *mut RtObj, v: i32, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(3, v as u64, String::new()); } 0 }
-extern "win64" fn pv_create_bool(_t: *mut RtObj, v: u8, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(11, v as u64, String::new()); } 0 }
+// Windows.Foundation.PropertyType enum: Empty 0, UInt8 1, Int16 2, UInt16 3,
+// Int32 4, UInt32 5, Int64 6, UInt64 7, Single 8, Double 9, Char16 10,
+// Boolean 11, String 12, Inspectable 13, ...
+extern "win64" fn pv_create_string(_t: *mut RtObj, h: *mut Hs, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(12 /* String */, 0, hs_read(h)); } 0 }
+extern "win64" fn pv_create_u32(_t: *mut RtObj, v: u32, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(5 /* UInt32 */, v as u64, String::new()); } 0 }
+extern "win64" fn pv_create_i32(_t: *mut RtObj, v: i32, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(4 /* Int32 */, v as u64, String::new()); } 0 }
+extern "win64" fn pv_create_bool(_t: *mut RtObj, v: u8, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(11 /* Boolean */, v as u64, String::new()); } 0 }
 extern "win64" fn pv_create_empty(_t: *mut RtObj, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(0, 0, String::new()); } 0 }
-extern "win64" fn pv_create_f64(_t: *mut RtObj, v: f64, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(5, v.to_bits(), String::new()); } 0 }
+extern "win64" fn pv_create_f64(_t: *mut RtObj, v: f64, out: *mut *mut RtObj) -> i32 { if out.is_null() { return 0x8007_0057u32 as i32; } unsafe { *out = pv_new(9 /* Double */, v.to_bits(), String::new()); } 0 }
 extern "win64" fn pv_noop_factory(_t: *mut RtObj, _v: u64, _out: *mut *mut RtObj) -> i32 { 0x8000_4005u32 as i32 }
 extern "win64" fn vt_pv_statics() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -374,7 +454,7 @@ extern "win64" fn pv_get_i32(this: *mut RtObj, out: *mut i32) -> i32 { if !out.i
 extern "win64" fn pv_get_bool(this: *mut RtObj, out: *mut u8) -> i32 { if !out.is_null() { unsafe { *out = pv_of(this).u64v as u8; } } 0 }
 extern "win64" fn pv_get_f64(this: *mut RtObj, out: *mut f64) -> i32 { if !out.is_null() { unsafe { *out = f64::from_bits(pv_of(this).u64v); } } 0 }
 extern "win64" fn pv_get_string(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &pv_of(this).s); } 0 }
-extern "win64" fn pv_is_numeric(this: *mut RtObj) -> u8 { matches!(pv_of(this).vt, 2..=11) as u8 }
+extern "win64" fn pv_is_numeric(this: *mut RtObj) -> u8 { matches!(pv_of(this).vt, 1..=10) as u8 }
 extern "win64" fn pv_noop_out(_this: *mut RtObj, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0x8000_4005u32 as i32 }
 extern "win64" fn vt_pv() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -388,8 +468,8 @@ extern "win64" fn vt_pv() -> *const usize {
         v[6] = pv_get_type as usize; v[7] = pv_is_numeric as usize;
         v[8] = pv_get_u32 as usize; v[9] = pv_get_i32 as usize; v[10] = pv_get_u32 as usize;
         v[11] = pv_get_i32 as usize; v[12] = pv_get_u32 as usize;
-        v[14] = pv_get_f64 as usize; v[15] = pv_get_f64 as usize;
-        v[17] = pv_get_bool as usize; v[18] = pv_get_string as usize;
+        v[15] = pv_get_f64 as usize; v[16] = pv_get_f64 as usize;
+        v[18] = pv_get_bool as usize; v[19] = pv_get_string as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -444,7 +524,11 @@ fn make_map() -> *mut RtObj { rt_new(vt_map(), K_MAP, Box::into_raw(Box::new(Map
 extern "win64" fn dec_fac_create(_t: *mut RtObj, h: *mut Hs, out: *mut *mut RtObj) -> i32 {
     if out.is_null() { return 0x8007_0057u32 as i32; }
     let q = hs_read(h);
-    let pairs: Vec<(String, String)> = q.split('&').filter(|s| !s.is_empty()).map(|kv| { let (k, v) = kv.split_once('=').unwrap_or((kv, "")); (pct_decode(k), pct_decode(v)) }).collect();
+    // Real Windows WwwFormUrlDecoder: a repeated key keeps only the LAST value,
+    // and the enumeration order follows the last occurrences (a=one&b=..&a=three -> b, a).
+    let all: Vec<(String, String)> = q.split('&').filter(|s| !s.is_empty()).map(|kv| { let (k, v) = kv.split_once('=').unwrap_or((kv, "")); (pct_decode(k), pct_decode(v)) }).collect();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (k, v) in all { if let Some(pos) = pairs.iter().position(|(kk, _)| kk.eq_ignore_ascii_case(&k)) { pairs.remove(pos); } pairs.push((k, v)); }
     unsafe { *out = rt_new(vt_decoder(), K_DECODER, Box::into_raw(Box::new(DecoderData { pairs })) as *mut u8); } 0
 }
 extern "win64" fn vt_decoder_factory() -> *const usize {
@@ -463,15 +547,74 @@ extern "win64" fn dec_get_at(this: *mut RtObj, idx: u32, out: *mut *mut RtObj) -
     match d.pairs.get(idx as usize) { Some(p) => { unsafe { *out = rt_new(vt_entry(), K_ENTRY, Box::into_raw(Box::new(p.clone())) as *mut u8); } 0 } None => 0x8007_0057u32 as i32 }
 }
 extern "win64" fn dec_first(this: *mut RtObj, out: *mut *mut RtObj) -> i32 { dec_get_at(this, 0, out) }
+extern "win64" fn dec_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void) -> i32 {
+    if this.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    if guid_eq(riid, &IID_IVECTORVIEW_DECODER_ENTRY) || guid_eq(riid, &IID_IITERABLE_DECODER_ENTRY)
+        || guid_eq(riid, &IID_DECODER_ITERABLE_WIN) || guid_eq(riid, &IID_DECODER_VECTORVIEW_WIN) {
+        // View over the same DecoderData (K_DECODER_VIEW -> release must not free).
+        let view = rt_new(vt_decoder_view(), K_DECODER_VIEW, unsafe { (*this).ptr });
+        unsafe { *out = view as *mut c_void; }
+        return 0;
+    }
+    rt_qi(this, riid, out)
+}
 extern "win64" fn vt_decoder() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
-        // IWwwFormUrlDecoderRuntimeClass: GetFirstValueByName; IVectorView<Entry>:
-        // GetAt, Size, IndexOf, GetMany; IIterable<Entry>: First.
-        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
-            dec_get_first as usize, dec_get_at as usize, dec_get_size as usize, pv_noop_out as usize, pv_noop_out as usize, dec_first as usize];
+        // IWwwFormUrlDecoderRuntimeClass: only GetFirstValueByName at slot 6;
+        // Size/GetAt live on the QI'd IVectorView<WwwFormUrlDecoderEntry>.
+        let v: Vec<usize> = vec![dec_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            dec_get_first as usize];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
+}
+/// IVectorView<WwwFormUrlDecoderEntry> / IIterable<...>: shares the decoder's
+/// DecoderData (no refcount of its own; the decoder owns the allocation).
+/// Slots: 6 First, 7 GetAt, 8 Size, 9 IndexOf, 10 GetMany.
+extern "win64" fn vt_decoder_view() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            dec_first_iter as usize, dec_get_at as usize, dec_get_size as usize, pv_noop_out as usize, pv_noop_out as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+/// IIterator<WwwFormUrlDecoderEntry>: data = (DecoderData ptr, index).  The
+/// decoder object owns the data; the iterator only tracks the index.
+extern "win64" fn dec_iter_current(this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    let (dp, idx) = unsafe { *( (*this).ptr as *const (*mut DecoderData, usize) ) };
+    let d = unsafe { &*dp };
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    match d.pairs.get(idx) { Some(p) => { unsafe { *out = rt_new(vt_entry(), K_ENTRY, Box::into_raw(Box::new(p.clone())) as *mut u8); } 0 } None => 0x8007_0057u32 as i32 }
+}
+extern "win64" fn dec_iter_has_current(this: *mut RtObj, out: *mut u8) -> i32 {
+    let (dp, idx) = unsafe { *( (*this).ptr as *const (*mut DecoderData, usize) ) };
+    let d = unsafe { &*dp };
+    if !out.is_null() { unsafe { *out = (idx < d.pairs.len()) as u8; } } 0
+}
+extern "win64" fn dec_iter_move_next(this: *mut RtObj, out: *mut u8) -> i32 {
+    let p = unsafe { (*this).ptr as *mut (*mut DecoderData, usize) };
+    let (dp, idx) = unsafe { *p };
+    let d = unsafe { &*dp };
+    if idx == usize::MAX { unsafe { (*p).1 = 0; if !out.is_null() { *out = (0 < d.pairs.len()) as u8; } } return 0; }
+    let n = idx + 1;
+    unsafe { (*p).1 = n; }
+    if !out.is_null() { unsafe { *out = (n < d.pairs.len()) as u8; } } 0
+}
+extern "win64" fn vt_decoder_iter() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            dec_iter_current as usize, dec_iter_has_current as usize, dec_iter_move_next as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn dec_first_iter(this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if this.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    let dp = unsafe { (*this).ptr as *mut DecoderData };
+    // IIterator starts before the first element: MoveNext advances to 0 and reports whether a current item exists.
+    let it = rt_new(vt_decoder_iter(), K_DECODER_ITER, Box::into_raw(Box::new((dp, usize::MAX))) as *mut u8);
+    unsafe { *out = it; } 0
 }
 extern "win64" fn entry_get_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 { let d = unsafe { &*((*this).ptr as *const (String, String)) }; unsafe { hs_out(out, &d.0); } 0 }
 extern "win64" fn entry_get_value(this: *mut RtObj, out: *mut *mut Hs) -> i32 { let d = unsafe { &*((*this).ptr as *const (String, String)) }; unsafe { hs_out(out, &d.1); } 0 }
@@ -770,9 +913,27 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         _ => None,
     }
 }
+// P5.9: RoInitialize/RoUninitialize state (real Windows: RoGetActivationFactory
+// before RoInitialize fails with CO_E_NOTINITIALIZED 0x800401f0; a second
+// RoInitialize with the same type returns S_FALSE (1); a different type
+// returns RPC_E_CHANGED_MODE 0x80010106).
+static RO_INIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const RO_NONE: u32 = 0;
+const RO_MTA: u32 = 1; // RO_INIT_MULTITHREADED
+const RO_STA: u32 = 2; // RO_INIT_SINGLETHREADED
+pub(crate) extern "win64" fn ro_initialize(init_type: u32) -> i32 {
+    let want = match init_type { 0 => RO_MTA, 1 => RO_STA, _ => return 0x8007_0057u32 as i32 };
+    let prev = RO_INIT.swap(want, std::sync::atomic::Ordering::SeqCst);
+    if prev == want { return 1; } // S_FALSE: already initialized with the same type
+    if prev != RO_NONE { RO_INIT.store(prev, std::sync::atomic::Ordering::SeqCst); return 0x8001_0106u32 as i32; }
+    0
+}
+pub(crate) extern "win64" fn ro_uninitialize() { RO_INIT.store(RO_NONE, std::sync::atomic::Ordering::SeqCst); }
 pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: *const u8, out: *mut *mut c_void) -> i32 {
     if out.is_null() { return 0x8007_0057u32 as i32; }
     unsafe { *out = core::ptr::null_mut(); }
+    if RO_INIT.load(std::sync::atomic::Ordering::SeqCst) == RO_NONE { return 0x8004_01f0u32 as i32; /* CO_E_NOTINITIALIZED */ }
+    if class.is_null() { return 0x8007_0057u32 as i32; /* E_INVALIDARG */ }
     let name = hs_read(class as *mut Hs);
     let Some((kind, vtbl)) = class_factory(&name) else { return REGDB_E_CLASSNOTREG; };
     // Verify the requested interface matches the factory before creating it.
@@ -781,7 +942,9 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
         K_PV_STATICS => guid_eq(iid, &IID_IPROPERTY_VALUE_STATICS),
         K_MAP => true, // IMap / IPropertySet / IValueSet — accept the collection iids
         K_DECODER_FACTORY => true,
-        K_STORAGE_STATICS | K_FILEIO_STATICS | K_APP_STATICS => true,
+        K_STORAGE_STATICS => guid_eq(iid, &IID_ISTORAGE_FILE_STATICS) || guid_eq(iid, &IID_ISTORAGE_FOLDER_STATICS),
+        K_FILEIO_STATICS => guid_eq(iid, &IID_IFILEIO_STATICS),
+        K_APP_STATICS => guid_eq(iid, &IID_IAPPLICATION_STATICS),
         _ => false,
     };
     if !ok { return E_NOINTERFACE; }
@@ -795,6 +958,8 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
 }
 pub(crate) extern "win64" fn ro_activate_instance(class: *mut c_void, out: *mut *mut c_void) -> i32 {
     if out.is_null() { return 0x8007_0057u32 as i32; }
+    if RO_INIT.load(std::sync::atomic::Ordering::SeqCst) == RO_NONE { unsafe { *out = core::ptr::null_mut(); } return 0x8004_01f0u32 as i32; }
+    if class.is_null() { unsafe { *out = core::ptr::null_mut(); } return 0x8007_0057u32 as i32; }
     let name = hs_read(class as *mut Hs);
     match name.as_str() {
         "Windows.Foundation.Collections.ValueSet" | "Windows.Foundation.Collections.PropertySet" => { unsafe { *out = make_map() as *mut c_void; } 0 }
@@ -806,6 +971,7 @@ pub(crate) extern "win64" fn ro_activate_instance(class: *mut c_void, out: *mut 
 // ---- MSIX / package identity ---------------------------------------------------------
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+const APPMODEL_ERROR_NO_APPLICATION: i32 = 15703;
 
 fn pkg_family() -> Option<String> { std::env::var("WINDULATOR_PACKAGE_FAMILY").ok().filter(|s| !s.is_empty()) }
 fn pkg_full() -> Option<String> { std::env::var("WINDULATOR_PACKAGE_FULL_NAME").ok().filter(|s| !s.is_empty()).or_else(|| pkg_family().map(|f| format!("{f}_1.0.0.0_x64__8wekyb3d8bbwe"))) }
@@ -815,7 +981,9 @@ fn pkg_path() -> Option<String> { std::env::var("WINDULATOR_PACKAGE_PATH").ok().
 /// Shared Win32 length-negotiation for Get*Package*Name (wide strings):
 /// len is in characters.  Returns (error, required_chars_including_nul).
 fn copy_wide_name(value: Option<&str>, len: *mut u32, buf: *mut u16) -> i32 {
-    let Some(v) = value else { if !len.is_null() { unsafe { *len = 0; } } return APPMODEL_ERROR_NO_PACKAGE; };
+    // Real Windows leaves the caller's capacity untouched when returning
+    // APPMODEL_ERROR_NO_PACKAGE (the probe's cap stays 256, not 0).
+    let Some(v) = value else { return APPMODEL_ERROR_NO_PACKAGE; };
     let w: Vec<u16> = v.encode_utf16().chain(Some(0)).collect();
     let need = w.len() as u32;
     if len.is_null() { return 87; }
@@ -842,12 +1010,16 @@ pub(crate) extern "win64" fn k32_get_package_full_name(proc: *mut c_void, len: *
     copy_wide_name(pkg_full().as_deref(), len, buf)
 }
 pub(crate) extern "win64" fn k32_get_current_app_user_model_id(len: *mut u32, buf: *mut u16) -> i32 {
-    copy_wide_name(pkg_aumid().as_deref(), len, buf)
+    // Real Windows: unpackaged -> APPMODEL_ERROR_NO_APPLICATION (15703), not NO_PACKAGE.
+    match pkg_aumid() {
+        Some(v) => copy_wide_name(Some(v.as_str()), len, buf),
+        None => APPMODEL_ERROR_NO_APPLICATION
+    }
 }
 pub(crate) extern "win64" fn k32_get_current_package_id(len: *mut u32, buf: *mut u8) -> i32 {
     // PACKAGE_ID (x64): Name@0, Publisher@8, Version@16 (8), Architecture@24,
     // ResourceId@32, PublisherId@40 — 7 pointers/qwords (56 bytes).
-    let Some(full) = pkg_full() else { if !len.is_null() { unsafe { *len = 0; } } return APPMODEL_ERROR_NO_PACKAGE; };
+    let Some(full) = pkg_full() else { return APPMODEL_ERROR_NO_PACKAGE; }; // len untouched (real Windows)
     let fam = pkg_family().unwrap_or_default();
     let parts: Vec<&str> = full.split('_').collect();
     let name = parts.first().copied().unwrap_or("");
@@ -878,14 +1050,20 @@ pub(crate) extern "win64" fn k32_get_current_package_id(len: *mut u32, buf: *mut
 pub(crate) extern "win64" fn k32_get_package_path_by_full_name(full: *const u16, len: *mut u32, buf: *mut u16) -> i32 {
     if full.is_null() { return 87; }
     let f: String = unsafe { let mut n = 0usize; while *full.add(n) != 0 { n += 1; } String::from_utf16_lossy(core::slice::from_raw_parts(full, n)) };
+    // Real Windows: an empty/unknown full name returns ERROR_MORE_DATA (234) with len untouched.
+    if f.is_empty() { return 234; }
     let cur = pkg_full().unwrap_or_default();
     let path = if !cur.is_empty() && cur.eq_ignore_ascii_case(&f) { pkg_path() } else { None };
     copy_wide_name(path.as_deref(), len, buf)
 }
 /// AppPolicyGetWindowingModel(processToken, *policy): Win32 app = 0 (AppModel_Win32).
-pub(crate) extern "win64" fn k32_app_policy_get_windowing_model(_tok: *mut c_void, out: *mut u32) -> i32 {
+pub(crate) extern "win64" fn k32_app_policy_get_windowing_model(tok: *mut c_void, out: *mut u32) -> i32 {
     if out.is_null() { return 87; }
-    unsafe { *out = if pkg_family().is_some() { 1 /* AppModel_Core */ } else { 0 /* AppModel_Win32 */ }; }
+    // Real Windows: a NULL token is invalid (ERROR_INVALID_PARAMETER 87); with
+    // the current process token an unpackaged app reports AppModel_Win32 (0)
+    // and a packaged app AppModel_Core (1).
+    if tok.is_null() { return 87; }
+    unsafe { *out = if pkg_family().is_some() { 1 } else { 0 }; }
     0
 }
 pub(crate) extern "win64" fn k32_app_policy_get_lifecycle(_tok: *mut c_void, out: *mut u32) -> i32 {

@@ -2309,7 +2309,7 @@ extern "win64" fn k32_format_message_a(_flags: DWORD, _src: LPVOID, _id: DWORD, 
     unsafe { core::ptr::copy_nonoverlapping(msg.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as DWORD
 }
-extern "win64" fn k32_get_version() -> DWORD { 0x000A0000 } // 10.0
+extern "win64" fn k32_get_version() -> DWORD { 0x23F0_0206 } // 6.2 build 9200 (unmanifested)
 extern "win64" fn k32_verify_version_info_w(_info: *mut c_void, _type: DWORD, _cond: u64) -> BOOL { TRUE }
 extern "win64" fn k32_ver_set_condition_mask(_mask: u64, _type: u32, _cond: u8) -> u64 { 0 }
 static CONSOLE_CTRL_HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3188,10 +3188,10 @@ extern "win64" fn k32_get_temp_path_w(size: DWORD, buf: LPWSTR) -> DWORD {
 extern "win64" fn k32_get_version_ex_w(info: *mut u8) -> BOOL {
     if info.is_null() { return FALSE; }
     unsafe {
-        *(info.add(4) as *mut u32) = 10; // major
-        *(info.add(8) as *mut u32) = 0;  // minor
-        *(info.add(12) as *mut u32) = 19045;
-        *(info.add(16) as *mut u32) = 2; // platform
+        *(info.add(4) as *mut u32) = 6;    // GetVersionEx without a supportedOS manifest lies: 6.2.9200
+        *(info.add(8) as *mut u32) = 2;
+        *(info.add(12) as *mut u32) = 9200;
+        *(info.add(16) as *mut u32) = 2;
     }
     TRUE
 }

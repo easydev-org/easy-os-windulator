@@ -28,15 +28,15 @@ set -e
 echo "$out"
 [ "$rc" -eq 0 ] || { echo "exit $rc"; ok=0; }
 echo "$out" | grep -qx 'uri fac=00000000 create=00000000 abs=https://user:pw@www.contoso.com:8443/a/b/file.txt?x=1&y=2#frag' || { echo "Uri activation failed"; ok=0; }
-echo "$out" | grep -qx 'uri parts scheme=https host=www.contoso.com port=8443 path=/a/b/file.txt query=x=1&y=2 frag=frag ext=.txt user=user dom=contoso.com susp=0' || { echo "Uri properties failed"; ok=0; }
-echo "$out" | grep -qx 'uri rel=00000000 eq=0 combined=https://example.com/dir/sub/../z.txt' || { echo "Uri relative/Equals/CombineUri failed"; ok=0; }
-echo "$out" | grep -qx 'pv fac=00000000 create=00000000/00000000/00000000 type=19 u32=12345 str=hello bool=1' || { echo "PropertyValue failed"; ok=0; }
+echo "$out" | grep -qx 'uri parts scheme=https host=www.contoso.com port=8443 path=/a/b/file.txt query=?x=1&y=2 frag=#frag ext=.txt user=user dom=contoso.com susp=0' || { echo "Uri properties failed"; ok=0; }
+echo "$out" | grep -qx 'uri rel=00000000 eq=0 combined=https://example.com/dir/z.txt' || { echo "Uri relative/Equals/CombineUri failed"; ok=0; }
+echo "$out" | grep -qx 'pv fac=00000000 create=00000000/00000000/00000000 type=5 u32=12345 str=hello bool=1' || { echo "PropertyValue failed"; ok=0; }
 echo "$out" | grep -qx 'valueset create=00000000 size=1 has=1 lookup=12345' || { echo "ValueSet IMap failed"; ok=0; }
-echo "$out" | grep -qx 'decoder fac=00000000 size=3 b=two x' || { echo "WwwFormUrlDecoder failed"; ok=0; }
+echo "$out" | grep -qx 'decoder fac=00000000 iids=1 size=2 entries=b=two x,a=three b=two x' || { echo "WwwFormUrlDecoder failed"; ok=0; }
 echo "$out" | grep -qx 'unknown hr=80040154 ptr=0' || { echo "unknown class should be REGDB_E_CLASSNOTREG"; ok=0; }
 echo "$out" | grep -qx 'pkg unpackaged full=15700 len=0' || { echo "unpackaged identity failed"; ok=0; }
-echo "$out" | grep -qx 'pkg full=15700 len=0 () fam=15700 () aumid=15700 () id=15700 wm=0' || { echo "unpackaged API failed"; ok=0; }
-echo "$out" | grep -qx 'pkg idlen=0 path=15700 ()' || { echo "unpackaged path failed"; ok=0; }
+echo "$out" | grep -qx 'pkg full=15700 len=256 () fam=15700 () aumid=15703 () id=15700 wm=0' || { echo "unpackaged API failed"; ok=0; }
+echo "$out" | grep -qx 'pkg idlen=128 path=234 ()' || { echo "unpackaged path failed"; ok=0; }
 # packaged process identity
 set +e
 out2="$(WINDULATOR_PACKAGE_FAMILY=Windulator.Demo_8wekyb3d8bbwe \
