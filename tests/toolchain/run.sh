@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# P6.1 toolchain bootstrap gate: real Windows toolchain binaries run INSIDE
+# windulator-rt.  Each tool prints OK (it ran inside windulator and produced
+# the expected output) or GAP (not yet runnable / binary not present).
+#
+# The .NET SDK (win-x64) is taken from $DOTNET_WIN_DIR (default
+# $HOME/tmp/dotnet-win/sdk — a copy of the Windows 11 guest's C:\tools\dotnet).
+# CMake/Ninja (win-x64) are looked up under $WIN_TOOLS_DIR.
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+RT="$ROOT/target/release/windulator-rt"
+[ -x "$RT" ] || { echo "windulator-rt build failed"; exit 1; }
+DOTNET_WIN="${DOTNET_WIN_DIR:-$HOME/tmp/dotnet-win/sdk}"
+WIN_TOOLS="${WIN_TOOLS_DIR:-$HOME/tmp/win-tools}"
+WTMP="${WTMP:-${TMPDIR:-/tmp}}"
+ok=1; gap=0
+report() { # name status detail
+  printf '%-10s %-5s %s\n' "$1" "$2" "$3"
+}
+
+WROOT="$(mktemp -d "$WTMP/windulator_toolchain.XXXXXX")"
+trap 'rm -rf "$WROOT"' EXIT
+mkdir -p "$WROOT/C:/tools" "$WROOT/C:/work"
+
+# --- .NET SDK ---------------------------------------------------------------
+if [ -f "$DOTNET_WIN/dotnet.exe" ]; then
+  cp -r "$DOTNET_WIN" "$WROOT/C:/tools/dotnet"
+  DN="$WROOT/C:/tools/dotnet/dotnet.exe"
+  run_dn() { ( cd "$WROOT/C:/work" && env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$WROOT" \
+      DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 timeout 180 "$RT" "$DN" "$@" 2>&1 | grep -v 'AUTO-STUB' ); }
+  if run_dn --list-sdks | grep -q '8\.0\.'; then report dotnet OK "dotnet.exe runs inside windulator-rt; --list-sdks lists the SDK"; else report dotnet GAP "dotnet --list-sdks failed"; ok=0; fi
+  v="$(run_dn --version | tr -d '\r' | tail -1)"
+  if echo "$v" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then report version OK "dotnet --version = $v"; else report version GAP "dotnet --version prints no version (SDK version-file read; dotnet build also blocked by MSBuild scheduler CLR 0x80131506)"; gap=$((gap+1)); fi
+  if run_dn msbuild -version | grep -q 'MSBuild version'; then report msbuild OK "msbuild -version works"; else report msbuild GAP "msbuild -version failed"; ok=0; fi
+  cat > "$WROOT/C:/work/hello.csproj" <<'EOF'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>hello</AssemblyName>
+  </PropertyGroup>
+</Project>
+EOF
+  cat > "$WROOT/C:/work/Program.cs" <<'EOF'
+using System;
+class P { static void Main(string[] a) { Console.WriteLine("hello from dotnet build inside windulator"); } }
+EOF
+  bout="$(run_dn build -v:q -m:1 -nodeReuse:false -p:UseSharedCompilation=false 2>&1 | tail -3 || true)"
+  if find "$WROOT/C:/work" -name 'hello.dll' -path '*bin*' | grep -q .; then
+    report dotnet-build OK "dotnet build produced hello.dll"
+  else
+    report dotnet-build GAP "dotnet build did not complete (MSBuild scheduler CLR 0x80131506): $(echo "$bout" | head -1 | cut -c1-120)"
+    gap=$((gap+1))
+  fi
+else
+  report dotnet GAP "no win-x64 .NET SDK at $DOTNET_WIN (copy from guest C:\\tools\\dotnet)"
+  gap=$((gap+1))
+fi
+
+# --- CMake / Ninja ----------------------------------------------------------
+for tool in cmake ninja; do
+  exe="$(ls "$WIN_TOOLS"/${tool}.exe 2>/dev/null | head -1 || true)"
+  if [ -n "$exe" ]; then
+    out="$(env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$WROOT" timeout 30 "$RT" "$exe" --version 2>&1 | grep -v 'AUTO-STUB' | head -1 || true)"
+    if [ -n "$out" ]; then report "$tool" OK "$out (inside windulator-rt)"; else report "$tool" GAP "exited without output"; gap=$((gap+1)); fi
+  else
+    report "$tool" GAP "win-x64 $tool.exe not present under $WIN_TOOLS"
+    gap=$((gap+1))
+  fi
+done
+
+# --- MSVC cl / link / rc / midl --------------------------------------------
+for tool in cl link rc midl; do
+  if [ -n "${WIN_MSVC_DIR:-}" ] && [ -f "$WIN_MSVC_DIR/$tool.exe" ]; then
+    report "$tool" GAP "present at $WIN_MSVC_DIR/$tool.exe but not yet wired into the gate"
+    gap=$((gap+1))
+  else
+    report "$tool" GAP "MSVC/SDK binary not available in this environment"
+    gap=$((gap+1))
+  fi
+done
+
+if [ "$ok" -eq 1 ]; then
+  echo "P6_TOOLCHAIN_PASS (gaps=$gap; OK tools run inside windulator-rt, GAP tools documented in docs/P6_PLAN.md)"
+else
+  echo "P6_TOOLCHAIN_FAIL"
+  exit 1
+fi

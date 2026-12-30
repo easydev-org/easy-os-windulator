@@ -2026,6 +2026,8 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("IsValidCodePage", k32_is_valid_code_page as usize),
         ("GetVersionExA", k32_get_version_ex_a as usize),
         ("GetDynamicTimeZoneInformation", k32_get_dynamic_time_zone_information as usize),
+        ("VerLanguageNameW", k32_ver_language_name_w as usize),
+        ("VerLanguageNameA", k32_ver_language_name_w as usize),
         ("GetLogicalDrives", k32_get_logical_drives as usize),
         ("GetNumberOfConsoleInputEvents", k32_get_number_of_console_input_events as usize),
         ("PeekConsoleInputW", k32_peek_console_input_w as usize),
