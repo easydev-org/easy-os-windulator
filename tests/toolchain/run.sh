@@ -83,6 +83,20 @@ for tool in cl link rc midl; do
   fi
 done
 
+# --- cross-toolchain: windulator-built PE runs identically on real Win11 ----
+if [ -x "$HERE/cross/run.sh" ]; then
+  if out="$(timeout 180 "$HERE/cross/run.sh" 2>&1)"; then
+    last="$(echo "$out" | tail -1)"
+    case "$last" in
+      TOOLCHAIN_CROSS_PASS*) report cross OK "$last (MSVC-ABI hello.exe: windulator-rt == real Win11)" ;;
+      *) report cross GAP "$last"; gap=$((gap+1)) ;;
+    esac
+  else
+    report cross GAP "cross-toolchain gate failed"
+    ok=0
+  fi
+fi
+
 if [ "$ok" -eq 1 ]; then
   echo "P6_TOOLCHAIN_PASS (gaps=$gap; OK tools run inside windulator-rt, GAP tools documented in docs/P6_PLAN.md)"
 else

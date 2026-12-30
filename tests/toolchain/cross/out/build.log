@@ -1,0 +1,10 @@
+/home/easy-os-windulator/repo/tests/toolchain/cross/hello.c(14,15): warning: 'GetVersion' is deprecated [-Wdeprecated-declarations]
+   14 |     DWORD v = GetVersion();
+      |               ^
+/home/easy-os-windulator/xwin-sdk/sdk/include/um/sysinfoapi.h(153,1): note: 'GetVersion' has been explicitly marked deprecated here
+  153 | NOT_BUILD_WINDOWS_DEPRECATE
+      | ^
+/home/easy-os-windulator/xwin-sdk/sdk/include/um/sysinfoapi.h(37,49): note: expanded from macro 'NOT_BUILD_WINDOWS_DEPRECATE'
+   37 | # define NOT_BUILD_WINDOWS_DEPRECATE __declspec(deprecated)
+      |                                                 ^
+1 warning generated.
