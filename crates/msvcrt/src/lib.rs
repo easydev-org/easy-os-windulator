@@ -2003,7 +2003,11 @@ pub extern "win64" fn crt_chdir(path: *const u8) -> i32 {
 #[no_mangle]
 pub extern "win64" fn crt_wchdir(path: *const u16) -> i32 {
     let s = wstr_to_string(path);
-    let mut b = s.into_bytes(); b.push(0);
+    // P6.1: ucrt's _wchdir validates the path through its own wide helpers and
+    // reports EINVAL when windulator's mixed "/home/..."-with-"\" form is
+    // passed through _wfullpath; normalize separators before the generic path.
+    let normalized = s.replace('\\', "/");
+    let mut b = normalized.into_bytes(); b.push(0);
     crt_chdir(b.as_ptr())
 }
 
@@ -2622,10 +2626,20 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 #[no_mangle] pub extern "win64" fn crt_wfullpath(buf: *mut u16, path: *const u16, max: usize) -> *mut u16 {
     let s = wstr_to_string(path);
     let p = win_path(&s);
+    // P6.1: ucrt's _wfullpath(NULL, path, 0) allocates the result (the CRT uses
+    // it internally for chdir; with a NULL buffer the previous code wrote to
+    // NULL and returned NULL -> EINVAL).
     let abs = match windulator_sys::fs::canonicalize(&p) {
         Ok(c) => c.to_string_lossy().into_owned(),
         Err(_) => if p.starts_with('/') { p } else { format!("{}/{}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| ".".into()), p) },
     };
+    if buf.is_null() {
+        let w: Vec<u16> = abs.encode_utf16().chain(Some(0)).collect();
+        let mem = crt_malloc(w.len() * 2) as *mut u16;
+        if mem.is_null() { return core::ptr::null_mut(); }
+        unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), mem, w.len()); }
+        return mem;
+    }
     unsafe { wcopy_out(&abs, buf, max); }
     buf
 }

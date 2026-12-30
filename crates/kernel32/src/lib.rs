@@ -3395,10 +3395,27 @@ extern "win64" fn k32_write_console_a(_h: HANDLE, buf: *const u8, len: DWORD, wr
     if !written.is_null() { unsafe { *written = len; } }
     TRUE
 }
+/// P6.1: Windows reserves "=X:" environment variables for the per-drive
+/// current directory.  ucrt's _wchdir sets "=C:" via SetEnvironmentVariableW
+/// after a successful SetCurrentDirectoryW and treats a failure as EINVAL;
+/// Rust's std::env rejects names containing '=', so keep those in a side map.
+static DRIVE_CWD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+fn drive_cwd() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    DRIVE_CWD.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
 extern "win64" fn k32_set_environment_variable_w(n: LPCWSTR, v: LPCWSTR) -> BOOL {
     if n.is_null() { set_last_error(87); return FALSE; }
     let name = unsafe { wstr_to_string(n) };
-    if name.is_empty() || name.contains('=') { set_last_error(87); return FALSE; }
+    if name.is_empty() || name.contains('=') {
+        // Allow the reserved "=<drive>:" per-drive current directory variables.
+        if name.len() == 3 && name.starts_with('=') && name.as_bytes()[2] == b':' {
+            if v.is_null() { drive_cwd().lock().unwrap().remove(&name); return TRUE; }
+            let val = unsafe { wstr_to_string(v) };
+            drive_cwd().lock().unwrap().insert(name, val);
+            return TRUE;
+        }
+        set_last_error(87); return FALSE;
+    }
     if v.is_null() {
         std::env::remove_var(&name);
         return TRUE;
@@ -3841,6 +3858,15 @@ extern "win64" fn k32_create_remote_thread(_p: HANDLE, _sa: *mut c_void, _stack:
 extern "win64" fn k32_device_io_control(_h: HANDLE, _code: DWORD, _in: *mut c_void, _inlen: DWORD, _out: *mut c_void, _outlen: DWORD, _ret: *mut DWORD, _ov: *mut c_void) -> BOOL { FALSE }
 extern "win64" fn k32_get_environ_w(name: LPCWSTR, buf: LPWSTR, size: DWORD) -> DWORD {
     let n = unsafe { wstr_to_string(name) };
+    if n.starts_with('=') {
+        if let Some(v) = drive_cwd().lock().unwrap().get(&n).cloned() {
+            let w: Vec<u16> = v.encode_utf16().collect();
+            if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; }
+            unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+            return w.len() as DWORD;
+        }
+        set_last_error(203); return 0;
+    }
     match std::env::var(&n) {
         Ok(v) => { let w: Vec<u16> = v.encode_utf16().collect(); if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; } unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; } w.len() as DWORD }
         Err(_) => { set_last_error(203); 0 }
