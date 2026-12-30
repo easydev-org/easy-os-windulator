@@ -678,21 +678,22 @@ fn file_version_size(path: &str) -> u32 {
     }
 }
 pub extern "win64" fn version_get_size_w(file: *const u16, handle: *mut u32) -> u32 {
-    if handle.is_null() { return 0; }
+    // Real Windows allows lpdwHandle == NULL (GetFileVersionInfoSizeW(path, NULL)).
+    if file.is_null() { return 0; }
     let p = unsafe { wstr(file) };
     let host = windulator_desktop::host_path(&p);
     let path = if std::path::Path::new(&host).is_file() { host } else { win_to_host(&p) };
     let sz = file_version_size(&path);
-    unsafe { *handle = 0; }
+    if !handle.is_null() { unsafe { *handle = 0; } }
     sz
 }
 pub extern "win64" fn version_get_size_a(file: *const u8, handle: *mut u32) -> u32 {
-    if handle.is_null() { return 0; }
+    if file.is_null() { return 0; }
     let p = unsafe { cstr(file) };
     let host = windulator_desktop::host_path(&p);
     let path = if std::path::Path::new(&host).is_file() { host } else { win_to_host(&p) };
     let sz = file_version_size(&path);
-    unsafe { *handle = 0; }
+    if !handle.is_null() { unsafe { *handle = 0; } }
     sz
 }
 pub extern "win64" fn version_get_info_w(file: *const u16, _handle: u32, size: u32, data: *mut c_void) -> i32 {

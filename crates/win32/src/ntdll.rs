@@ -122,7 +122,6 @@ pub unsafe extern "win64" fn crt_nt_create_file(
     if file_handle.is_null() || object_attributes.is_null() { return STATUS_INVALID_PARAMETER; }
     let oa = &*object_attributes;
     let name = read_unicode(oa.object_name);
-    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() { eprintln!("[nt] create oa.len={} name_ptr={:?} name={:?} len={}", oa.length, oa.object_name, name, name.len()); }
     let path = win_to_host(&name);
     let mut flags = 0i32;
     let read_access = desired_access & 0x8000_0000 != 0 || desired_access & 0x1 != 0;
@@ -195,6 +194,7 @@ pub unsafe extern "win64" fn crt_nt_query_directory_file(
         let n = crate::handle_path_bridge(handle, buf.as_mut_ptr(), buf.len() as u32);
         if n > 0 { host = String::from_utf8_lossy(&buf[..n as usize]).into_owned(); }
     }
+    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() { eprintln!("[nt] qdir h={:x} host={:?} class={} len={} single={} restart={}", h, host, class, length, return_single, restart_scan); }
     if host.is_empty() { return STATUS_INVALID_HANDLE; }
     let host = host.trim_end_matches('/').to_string();
     // Per-handle enumeration state (index + entries snapshot).

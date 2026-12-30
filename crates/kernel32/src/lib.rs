@@ -1874,7 +1874,9 @@ extern "win64" fn k32_create_file_w(path: LPCWSTR, access: DWORD, share: DWORD, 
     h
 }
 fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
+    let p0 = p;
     let p = windulator_msvcrt::win_path(p);
+    if std::env::var_os("WINDULATOR_TRACE_FILE").is_some() { eprintln!("[file] open {:?} -> {:?}", p0, p); }
     // DELETE (0x00010000) and FILE_READ_ATTRIBUTES need at least a readable handle.
     let want_read = access & 0x80000000 != 0 || access & 0x1 != 0 || access & 0x8 != 0 || access == 0
         || access & 0x0001_0000 != 0 || access & 0x80 != 0;

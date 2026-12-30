@@ -214,10 +214,31 @@ mod tests {
 
 /// Root under which the synthetic Windows filesystem lives.  `$WINDULATOR_ROOT`
 /// overrides; default is `~/.windulator`.
+///
+/// P6.1: GetCurrentDirectoryW returns the host cwd, and Windows code (the
+/// .NET host resolves `C:\tools\dotnet` relative to it) concatenates that
+/// with a drive-qualified path.  A drive-qualified path must therefore also
+/// resolve under `win_root()` even when the string has a prefix before `C:`.
 pub fn win_root() -> PathBuf {
     if let Ok(r) = std::env::var("WINDULATOR_ROOT") { return PathBuf::from(r); }
     let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
     home.join(".windulator")
+}
+
+/// If `s` contains a drive-qualified Windows path anywhere (`.../C:/...` or
+/// `C:\...`), return the substring starting at the drive letter.
+pub fn find_drive_path(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        if b[i].is_ascii_alphabetic() && b[i + 1] == b':' && (b[i + 2] == b'/' || b[i + 2] == b'\\') {
+            // A drive path must start at the beginning or after a separator/quote/whitespace.
+            let ok = i == 0 || matches!(b[i - 1], b'/' | b'\\' | b'"' | b'\'' | b' ' | b'\t');
+            if ok { return Some(&s[i..]); }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Translate a Windows path (`C:\Windows\System32\x.exe`, `C:/Users/u/...`)
@@ -225,6 +246,9 @@ pub fn win_root() -> PathBuf {
 /// unchanged apart from backslash normalization.
 pub fn host_path(p: &str) -> String {
     let s = p.replace('\\', "/");
+    // P6.1: a drive-qualified path embedded after a host cwd prefix
+    // ("/tmp/w/C:/tools/dotnet") resolves to <win_root>/C:/tools/dotnet.
+    let s = match find_drive_path(&s) { Some(d) => d.to_string(), None => s };
     let b = s.as_bytes();
     if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
         let drive = (b[0] as char).to_ascii_uppercase();

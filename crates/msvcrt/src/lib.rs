@@ -720,11 +720,20 @@ pub fn win_path(p: &str) -> String {
     }
     let mut s = p.replace('\\', "/");
     if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
-        let rest = &s[2..];
-        let _ = rest;
+        let drive = s.as_bytes()[0].to_ascii_uppercase() as char;
         s = s[2..].to_string();
         if s.is_empty() { s = "/".into(); }
         if !s.starts_with('/') { s.insert(0, '/'); }
+        // P6.1: tools installed under $WINDULATOR_ROOT/C:/<path> (e.g. the
+        // .NET SDK at C:\tools\dotnet) are addressed with drive-qualified
+        // paths; if the host-root path does not exist, fall back to the
+        // windulator root's drive directory.
+        if !std::path::Path::new(&s).exists() {
+            if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
+                let alt = format!("{}/{drive}:{s}", root.trim_end_matches('/'));
+                if std::path::Path::new(&alt).exists() { return alt; }
+            }
+        }
     }
     s
 }
