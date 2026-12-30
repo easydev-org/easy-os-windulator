@@ -202,8 +202,9 @@ unsafe fn heap_redzone_write(p: *mut u8, sz: usize) {
 unsafe fn heap_redzone_check(p: *mut u8, sz: usize, where_: &str) -> bool {
     if !heap_redzone() { return true; }
     if core::ptr::read_unaligned(p.sub(8) as *const u64) != HEAP_HDR_MAGIC { return true; }
-    let a = core::ptr::read_unaligned(p.add(HEAP_HEADER + sz) as *const u64);
-    let b = core::ptr::read_unaligned(p.add(HEAP_HEADER + sz + 8) as *const u64);
+    // p is the user pointer (raw + HEAP_HEADER): the redzone follows the sz bytes.
+    let a = core::ptr::read_unaligned(p.add(sz) as *const u64);
+    let b = core::ptr::read_unaligned(p.add(sz + 8) as *const u64);
     if a != HEAP_RZ_MAGIC || b != HEAP_RZ_MAGIC {
         if std::env::var("WINDULATOR_HEAP_REDZONE").map(|v| v == "abort").unwrap_or(false) {
             let msg = format!("[heap-rdz] OVERFLOW at {} mem={:p} size={} rz={:#x}/{:?}\n", where_, p.add(HEAP_HEADER), sz, a, b);
@@ -284,8 +285,8 @@ extern "win64" fn k32_heap_free(_heap: HANDLE, _flags: DWORD, mem: LPVOID) -> BO
         let mem = mem as *mut u8;
         let sz = core::ptr::read_unaligned(mem.sub(HEAP_HEADER) as *const usize);
         if !heap_redzone_check(mem, sz, "free") { windulator_sys::process::abort(); }
-        free(mem.sub(HEAP_HEADER));
     }
+    unsafe { free((mem as *mut u8).sub(HEAP_HEADER)); }
     TRUE
 }
 extern "win64" fn k32_heap_realloc(_heap: HANDLE, flags: DWORD, mem: LPVOID, bytes: SIZE_T) -> LPVOID {
