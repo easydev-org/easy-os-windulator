@@ -667,24 +667,210 @@ extern "win64" fn k32_get_console_mode(h: HANDLE, mode: *mut DWORD) -> BOOL {
     unsafe { *mode = 0x3; }
     TRUE
 }
-extern "win64" fn k32_set_console_mode(_h: HANDLE, _mode: DWORD) -> BOOL { TRUE }
+// ---- P3.11 console state: mode, screen buffer (120x30), cursor, VT --------
+#[derive(Clone, Copy)]
+struct ConsoleCell { ch: u16, attr: u16 }
+struct ConsoleState { mode: u32, cursor_x: i32, cursor_y: i32, attr: u16, cells: Vec<ConsoleCell> }
+static CONSOLE: std::sync::OnceLock<std::sync::Mutex<ConsoleState>> = std::sync::OnceLock::new();
+fn console_state() -> &'static std::sync::Mutex<ConsoleState> {
+    CONSOLE.get_or_init(|| std::sync::Mutex::new(ConsoleState {
+        mode: 0x3 | 0x4, cursor_x: 0, cursor_y: 0, attr: 0x7,
+        cells: vec![ConsoleCell { ch: ' ' as u16, attr: 0x7 }; 120 * 30],
+    }))
+}
+const VT_PROCESSING: u32 = 0x0004;
+fn console_put_char(st: &mut ConsoleState, ch: u16) {
+    if ch == 13 { st.cursor_x = 0; return; }
+    if ch == 10 { st.cursor_y = (st.cursor_y + 1).min(29); return; }
+    if ch == 8 { if st.cursor_x > 0 { st.cursor_x -= 1; } return; }
+    if st.cursor_x >= 120 { st.cursor_x = 0; st.cursor_y = (st.cursor_y + 1).min(29); }
+    let i = (st.cursor_y * 120 + st.cursor_x) as usize;
+    st.cells[i] = ConsoleCell { ch, attr: st.attr };
+    st.cursor_x += 1;
+}
+/// Minimal VT parser: SGR colors (30-37/40-47/90-97/100-107/0/1/7/39/49),
+/// cursor movement (CUP/HVP), erase display/line, CR/LF.  Returns true when
+/// the sequence was consumed.
+fn console_vt(st: &mut ConsoleState, text: &str) -> bool {
+    if !text.starts_with('\x1b') { return false; }
+    let bytes: Vec<char> = text.chars().collect();
+    if bytes.len() < 2 { return false; }
+    match bytes[1] {
+        '[' => {
+            let mut j = 2usize;
+            let mut params: Vec<u32> = Vec::new();
+            let mut cur = 0u32; let mut any = false;
+            while j < bytes.len() && !(bytes[j] >= '@' && bytes[j] <= '~') {
+                if bytes[j] == ';' { params.push(cur); cur = 0; any = true; }
+                else if let Some(d) = bytes[j].to_digit(10) { cur = cur * 10 + d; any = true; }
+                else if bytes[j] == '?' { /* private mode: ignore */ }
+                j += 1;
+            }
+            if any || params.is_empty() { params.push(cur); }
+            if j >= bytes.len() { return false; }
+            let cmd = bytes[j];
+            match cmd {
+                'm' => {
+                    for p in params {
+                        match p {
+                            0 => st.attr = 0x7,
+                            1 => st.attr |= 0x8,
+                            7 => { let fg = st.attr & 0xf; let bg = (st.attr >> 4) & 0xf; st.attr = (fg << 4) | bg; }
+                            30..=37 => { st.attr = (st.attr & 0xfff0) | (0x0 | (p as u16 - 30)); }
+                            90..=97 => { st.attr = (st.attr & 0xfff0) | (0x8 | (p as u16 - 90)); }
+                            40..=47 => { st.attr = (st.attr & 0xff0f) | (((p as u16 - 40) << 4)); }
+                            100..=107 => { st.attr = (st.attr & 0xff0f) | (((p as u16 - 100) << 4)); }
+                            39 => { st.attr = (st.attr & 0xfff0) | 0x7; }
+                            49 => { st.attr = (st.attr & 0xff0f); }
+                            _ => {}
+                        }
+                    }
+                }
+                'H' | 'f' => {
+                    let row = params.get(0).copied().unwrap_or(1).max(1) as i32 - 1;
+                    let col = params.get(1).copied().unwrap_or(1).max(1) as i32 - 1;
+                    st.cursor_y = row.min(29); st.cursor_x = col.min(119);
+                }
+                'A' => st.cursor_y = (st.cursor_y - params.get(0).copied().unwrap_or(1).max(1) as i32).max(0),
+                'B' => st.cursor_y = (st.cursor_y + params.get(0).copied().unwrap_or(1).max(1) as i32).min(29),
+                'C' => st.cursor_x = (st.cursor_x + params.get(0).copied().unwrap_or(1).max(1) as i32).min(119),
+                'D' => st.cursor_x = (st.cursor_x - params.get(0).copied().unwrap_or(1).max(1) as i32).max(0),
+                'J' => {
+                    let mode = params.get(0).copied().unwrap_or(0);
+                    if mode == 2 || mode == 3 {
+                        for c in st.cells.iter_mut() { *c = ConsoleCell { ch: ' ' as u16, attr: st.attr }; }
+                        st.cursor_x = 0; st.cursor_y = 0;
+                    } else {
+                        let start = (st.cursor_y * 120 + st.cursor_x) as usize;
+                        for c in st.cells.iter_mut().skip(start) { *c = ConsoleCell { ch: ' ' as u16, attr: st.attr }; }
+                    }
+                }
+                'K' => {
+                    let mode = params.get(0).copied().unwrap_or(0);
+                    let y = st.cursor_y as usize;
+                    match mode {
+                        0 => { for x in st.cursor_x as usize..120 { st.cells[y * 120 + x] = ConsoleCell { ch: ' ' as u16, attr: st.attr }; } }
+                        1 => { for x in 0..=(st.cursor_x as usize).min(119) { st.cells[y * 120 + x] = ConsoleCell { ch: ' ' as u16, attr: st.attr }; } }
+                        2 => { for x in 0..120 { st.cells[y * 120 + x] = ConsoleCell { ch: ' ' as u16, attr: st.attr }; } }
+                        _ => {}
+                    }
+                }
+                'h' | 'l' => {
+                    // DEC private modes like ?25h (cursor visibility) are accepted.
+                }
+                _ => {}
+            }
+            true
+        }
+        _ => false,
+    }
+}
+/// WriteConsoleW/WriteFile to a console handle: when the mode has
+/// ENABLE_VIRTUAL_TERMINAL_PROCESSING, parse VT sequences into the screen
+/// buffer; otherwise plain text goes into the buffer as well.
+extern "win64" fn k32_write_console_w(_h: HANDLE, buf: *const u16, len: DWORD, written: *mut DWORD, _reserved: *mut c_void) -> BOOL {
+    if buf.is_null() { return FALSE; }
+    let w = unsafe { core::slice::from_raw_parts(buf, len as usize) };
+    let s = String::from_utf16_lossy(w);
+    {
+        let mut st = console_state().lock().unwrap();
+        let mut rest = s.as_str();
+        while !rest.is_empty() {
+            if rest.starts_with('\x1b') && st.mode & VT_PROCESSING != 0 {
+                // Find the end of this escape sequence (letter @..~ after '[').
+                let chars: Vec<char> = rest.chars().collect();
+                let mut end = chars.len();
+                if chars.len() > 1 && chars[1] == '[' {
+                    for (i, &c) in chars.iter().enumerate().skip(2) {
+                        if c >= '@' && c <= '~' { end = i + 1; break; }
+                    }
+                }
+                let seq: String = chars[..end].iter().collect();
+                if console_vt(&mut st, &seq) {
+                    rest = &rest[seq.len()..];
+                    continue;
+                }
+            }
+            let ch = rest.chars().next().unwrap();
+            let n = ch.len_utf8();
+            let mut unit = [0u16; 2];
+            let enc = ch.encode_utf16(&mut unit);
+            if enc.len() == 1 { console_put_char(&mut st, enc[0]); }
+            rest = &rest[n..];
+        }
+    }
+    write_console_bytes(s.as_bytes());
+    if !written.is_null() { unsafe { *written = len; } }
+    TRUE
+}
+extern "win64" fn k32_set_console_mode(_h: HANDLE, mode: DWORD) -> BOOL { console_state().lock().unwrap().mode = mode; TRUE }
+extern "win64" fn k32_set_console_cursor_position(_h: HANDLE, coord: u32) -> BOOL {
+    let x = (coord & 0xffff) as i16 as i32; let y = ((coord >> 16) & 0xffff) as i16 as i32;
+    let mut st = console_state().lock().unwrap();
+    st.cursor_x = x.clamp(0, 119); st.cursor_y = y.clamp(0, 29);
+    TRUE
+}
+/// ReadConsoleOutputCharacterW(h, buf, len, COORD packed in one 32-bit arg, read*).
+extern "win64" fn k32_read_console_output_character_w(_h: HANDLE, buf: *mut u16, len: DWORD, coord: u32, read: *mut DWORD) -> BOOL {
+    if buf.is_null() { return FALSE; }
+    let (x, y) = ((coord & 0xffff) as i16 as i32, ((coord >> 16) & 0xffff) as i16 as i32);
+    let st = console_state().lock().unwrap();
+    let mut n = 0usize; let mut cx = x; let mut cy = y;
+    while n < len as usize {
+        if cx >= 120 { cx = 0; cy += 1; }
+        if cy >= 30 || cx < 0 || cy < 0 { break; }
+        unsafe { *buf.add(n) = st.cells[(cy * 120 + cx) as usize].ch; }
+        n += 1; cx += 1;
+    }
+    if !read.is_null() { unsafe { *read = n as DWORD; } }
+    TRUE
+}
+extern "win64" fn k32_read_console_output_attribute(_h: HANDLE, buf: *mut u16, len: DWORD, coord: u32, read: *mut DWORD) -> BOOL {
+    if buf.is_null() { return FALSE; }
+    let (x, y) = ((coord & 0xffff) as i16 as i32, ((coord >> 16) & 0xffff) as i16 as i32);
+    let st = console_state().lock().unwrap();
+    let mut n = 0usize; let mut cx = x; let mut cy = y;
+    while n < len as usize {
+        if cx >= 120 { cx = 0; cy += 1; }
+        if cy >= 30 || cx < 0 || cy < 0 { break; }
+        unsafe { *buf.add(n) = st.cells[(cy * 120 + cx) as usize].attr; }
+        n += 1; cx += 1;
+    }
+    if !read.is_null() { unsafe { *read = n as DWORD; } }
+    TRUE
+}
+extern "win64" fn k32_write_console_output_character_w(_h: HANDLE, buf: *const u16, len: DWORD, coord: u32, written: *mut DWORD) -> BOOL {
+    if buf.is_null() { return FALSE; }
+    let (x, y) = ((coord & 0xffff) as i16 as i32, ((coord >> 16) & 0xffff) as i16 as i32);
+    let mut st = console_state().lock().unwrap();
+    let mut n = 0usize; let mut cx = x; let mut cy = y;
+    while n < len as usize {
+        if cx >= 120 { cx = 0; cy += 1; }
+        if cy >= 30 || cx < 0 || cy < 0 { break; }
+        st.cells[(cy * 120 + cx) as usize] = ConsoleCell { ch: unsafe { *buf.add(n) }, attr: st.attr };
+        n += 1; cx += 1;
+    }
+    if !written.is_null() { unsafe { *written = n as DWORD; } }
+    TRUE
+}
+extern "win64" fn k32_get_console_title_w(_buf: *mut u16, _size: DWORD) -> DWORD { 0 }
+extern "win64" fn k32_attach_console(_pid: DWORD) -> BOOL { FALSE }
+extern "win64" fn k32_free_console() -> BOOL { TRUE }
+extern "win64" fn k32_alloc_console() -> BOOL { TRUE }
 extern "win64" fn k32_get_console_screen_buffer_info(_h: HANDLE, info: *mut u8) -> BOOL {
     if info.is_null() { return FALSE; }
+    let st = console_state().lock().unwrap();
     unsafe {
         // CONSOLE_SCREEN_BUFFER_INFO: COORD size(4), COORD cursor(4),
         // WORD attrs(2), SMALL_RECT window(8), COORD max(4) = 22 bytes.
         for i in 0..22 { *info.add(i) = 0; }
         *(info as *mut u16) = 120; *(info.add(2) as *mut u16) = 30;
-        *(info.add(8) as *mut u16) = 0x0007;
+        *(info.add(4) as *mut u16) = st.cursor_x as u16; *(info.add(6) as *mut u16) = st.cursor_y as u16;
+        *(info.add(8) as *mut u16) = st.attr;
+        *(info.add(10) as *mut u16) = 0; *(info.add(12) as *mut u16) = 0;
+        *(info.add(14) as *mut u16) = 119; *(info.add(16) as *mut u16) = 29;
+        *(info.add(18) as *mut u16) = 120; *(info.add(20) as *mut u16) = 30;
     }
-    TRUE
-}
-extern "win64" fn k32_write_console_w(_h: HANDLE, buf: *const u16, len: DWORD, written: *mut DWORD, _reserved: *mut c_void) -> BOOL {
-    if buf.is_null() { return FALSE; }
-    let w = unsafe { core::slice::from_raw_parts(buf, len as usize) };
-    let s = String::from_utf16_lossy(w);
-    write_console_bytes(s.as_bytes());
-    if !written.is_null() { unsafe { *written = len; } }
     TRUE
 }
 extern "win64" fn k32_read_console_w(_h: HANDLE, _buf: *mut u16, _len: DWORD, read: *mut DWORD, _input: *mut c_void) -> BOOL {
@@ -2215,6 +2401,130 @@ extern "win64" fn k32_copy_file_w(a: LPCWSTR, b: LPCWSTR, fail: BOOL) -> BOOL {
     let sa = unsafe { wstr_to_string(a) }; let sb = unsafe { wstr_to_string(b) };
     match windulator_sys::fs::copy(kpath(&sa), kpath(&sb)) { Ok(_) => TRUE, Err(_) => { if fail == 0 { set_last_error(2); } FALSE } }
 }
+// ---- P3.11 modern file-system API ------------------------------------------
+extern "win64" fn k32_move_file_ex_w(existing: LPCWSTR, newp: LPCWSTR, flags: DWORD) -> BOOL {
+    let a = kpath(&unsafe { wstr_to_string(existing) });
+    let b = kpath(&unsafe { wstr_to_string(newp) });
+    // MOVEFILE_REPLACE_EXISTING = 1: overwrite destination if present.
+    if flags & 1 != 0 { let _ = windulator_sys::fs::remove_file(&b); }
+    if windulator_sys::fs::rename(&a, &b).is_ok() { return TRUE; }
+    // Cross-device move: copy + remove.
+    if windulator_sys::fs::copy(&a, &b).is_ok() { let _ = windulator_sys::fs::remove_file(&a); return TRUE; }
+    set_last_error(2); FALSE
+}
+/// CopyFile2(src, dst, *COPYFILE2_EXTENDED_PARAMETERS) -> HRESULT.
+extern "win64" fn k32_copy_file2(src: LPCWSTR, dst: LPCWSTR, params: *mut u8) -> i32 {
+    let a = kpath(&unsafe { wstr_to_string(src) });
+    let b = kpath(&unsafe { wstr_to_string(dst) });
+    // Extended params: dwSize@0, dwCopyFlags@4, pfCancel@8, pProgressRoutine@16, pvCallbackContext@24.
+    let (mut cb, mut ctx) = (0u64, 0u64);
+    if !params.is_null() { cb = unsafe { *(params.add(16) as *const u64) }; ctx = unsafe { *(params.add(24) as *const u64) }; }
+    match windulator_sys::fs::copy(&a, &b) {
+        Ok(_) => {
+            if cb != 0 {
+                // COPYFILE2_PROGRESS_CONTINUE = 1
+                let f: extern "win64" fn(u32, u64, u64, u64, u64, u64, u64, *mut u8, *mut c_void) -> u32 = unsafe { core::mem::transmute(cb) };
+                let size = windulator_sys::fs::read(&b).map(|v| v.len() as u64).unwrap_or(0);
+                let mut info = [0u8; 48];
+                let _ = f(1, size, size, 0, size, 0, 0, info.as_mut_ptr(), ctx as *mut c_void);
+            }
+            0
+        }
+        Err(_) => { set_last_error(2); 0x8007_0002u32 as i32 }
+    }
+}
+extern "win64" fn k32_get_long_path_name_w(src: LPCWSTR, dst: LPWSTR, size: DWORD) -> DWORD {
+    let s = unsafe { wstr_to_string(src) };
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if dst.is_null() || size == 0 { return w.len() as DWORD; }
+    let n = w.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, n); *dst.add(n) = 0; }
+    n as DWORD
+}
+extern "win64" fn k32_get_short_path_name_w(src: LPCWSTR, dst: LPWSTR, size: DWORD) -> DWORD {
+    k32_get_long_path_name_w(src, dst, size)
+}
+/// GetTempFileNameW(path, prefix, unique, out): creates a unique zero-byte file.
+extern "win64" fn k32_get_temp_file_name_w(path: LPCWSTR, prefix: LPCWSTR, unique: UINT, out: LPWSTR) -> UINT {
+    if out.is_null() { set_last_error(87); return 0; }
+    let dir = if path.is_null() { "C:\\".to_string() } else { unsafe { wstr_to_string(path) } };
+    let pre = if prefix.is_null() { "tmp".to_string() } else { unsafe { wstr_to_string(prefix) } };
+    let mut p = dir.trim_end_matches('\\').to_string();
+    if !p.ends_with(':') && !p.ends_with('/') { p.push('\\'); }
+    let name = format!("{p}{pre}{unique:04x}.tmp");
+    let host = kpath(&name);
+    let _ = windulator_sys::fs::write(&host, b"");
+    let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()); }
+    unique
+}
+/// CreateFile2(name, access, share, disposition, *CREATEFILE2_EXTENDED_PARAMETERS).
+extern "win64" fn k32_create_file2(path: LPCWSTR, access: DWORD, share: DWORD, disp: DWORD, params: *mut u8) -> HANDLE {
+    let (mut flags, mut attrs) = (0u32, 0u32);
+    if !params.is_null() {
+        // dwSize@0, dwFileAttributes@4, dwFileFlags@8, dwSecurityQosFlags@12, lpSecurityAttributes@16, hTemplateFile@24
+        attrs = unsafe { *(params.add(4) as *const u32) };
+        flags = unsafe { *(params.add(8) as *const u32) };
+    }
+    let _ = attrs;
+    k32_create_file_w(path, access, share, core::ptr::null_mut(), disp, flags, core::ptr::null_mut())
+}
+/// GetFileInformationByHandleEx / SetFileInformationByHandle basic classes
+/// (FILE_BASIC_INFO=0, FILE_STANDARD_INFO=1, FILE_NAME_INFO=2).
+extern "win64" fn k32_get_file_information_by_handle_ex2(h: HANDLE, class: u32, buf: *mut u8, size: DWORD) -> BOOL {
+    if buf.is_null() { set_last_error(87); return FALSE; }
+    let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
+    match class {
+        0 => { // FILE_BASIC_INFO (40 bytes): creation/access/write/change FILETIMEs, attrs
+            let mut st = [0u8; 144];
+            if unsafe { windulator_sys::libc::fstat(fd, st.as_mut_ptr()) } != 0 { set_last_error(6); return FALSE; }
+            let mtime = i64::from_le_bytes(st[88..96].try_into().unwrap_or([0; 8]));
+            let ft = ((mtime as i128 + 11644473600i128) * 10_000_000) as u64;
+            unsafe { core::ptr::write_bytes(buf, 0, (size as usize).min(40));
+                *(buf as *mut u64) = ft; *(buf.add(8) as *mut u64) = ft; *(buf.add(16) as *mut u64) = ft; *(buf.add(24) as *mut u64) = ft;
+                *(buf.add(32) as *mut u32) = 0x80; }
+            TRUE
+        }
+        1 => { // FILE_STANDARD_INFO (24 bytes): allocSize, endOfFile, links, deletePending, directory
+            let mut st = [0u8; 144];
+            if unsafe { windulator_sys::libc::fstat(fd, st.as_mut_ptr()) } != 0 { set_last_error(6); return FALSE; }
+            let sz = i64::from_le_bytes(st[48..56].try_into().unwrap_or([0; 8])) as u64;
+            let mode = u32::from_le_bytes(st[24..28].try_into().unwrap_or([0; 4]));
+            unsafe { core::ptr::write_bytes(buf, 0, (size as usize).min(24));
+                *(buf as *mut u64) = sz; *(buf.add(8) as *mut u64) = sz; *(buf.add(16) as *mut u32) = 1;
+                *(buf.add(20) as *mut u8) = 0; *(buf.add(21) as *mut u8) = if mode & 0o040000 != 0 { 1 } else { 0 }; }
+            TRUE
+        }
+        2 => { // FILE_NAME_INFO: FileNameLength + UTF-16 name
+            let mut bufw = [0u16; 512];
+            let n = __windulator_file_final_path_w(h, bufw.as_mut_ptr(), 512);
+            let bytes = (n * 2) as usize;
+            if (size as usize) < 4 + bytes { set_last_error(122); return FALSE; }
+            unsafe { *(buf as *mut u32) = bytes as u32; core::ptr::copy_nonoverlapping(bufw.as_ptr() as *const u8, buf.add(4), bytes); }
+            TRUE
+        }
+        _ => { set_last_error(87); FALSE }
+    }
+}
+extern "win64" fn k32_set_file_information_by_handle2(h: HANDLE, class: u32, buf: *mut u8, size: DWORD) -> BOOL {
+    if buf.is_null() { set_last_error(87); return FALSE; }
+    let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
+    match class {
+        0 => { // FILE_BASIC_INFO: FileAttributes at +32
+            let attrs = unsafe { *(buf.add(32) as *const u32) };
+            let _ = (fd, attrs, size);
+            TRUE
+        }
+        4 => { // FileEndOfFileInfo: i64 new size
+            let newlen = unsafe { *(buf as *const i64) };
+            let r = unsafe { lseek(fd, 0, 1) };
+            let ok = r >= 0 && unsafe { ftruncate(fd, newlen) } == 0;
+            if !ok { set_last_error(6); }
+            if ok { TRUE } else { FALSE }
+        }
+        _ => { set_last_error(87); FALSE }
+    }
+}
 extern "win64" fn k32_create_symbolic_link_w(newp: LPCWSTR, oldp: LPCWSTR, flags: DWORD) -> BOOL {
     let n = kpath(&unsafe { wstr_to_string(newp) });
     let o = kpath(&unsafe { wstr_to_string(oldp) });
@@ -3387,6 +3697,14 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("GetSystemTimeAsFileTime", k32_get_system_time_as_file_time as usize),
         ("GetConsoleMode", k32_get_console_mode as usize),
         ("SetConsoleMode", k32_set_console_mode as usize),
+        ("SetConsoleCursorPosition", k32_set_console_cursor_position as usize),
+        ("ReadConsoleOutputCharacterW", k32_read_console_output_character_w as usize),
+        ("ReadConsoleOutputAttribute", k32_read_console_output_attribute as usize),
+        ("WriteConsoleOutputCharacterW", k32_write_console_output_character_w as usize),
+        ("GetConsoleTitleW", k32_get_console_title_w as usize),
+        ("AttachConsole", k32_attach_console as usize),
+        ("FreeConsole", k32_free_console as usize),
+        ("AllocConsole", k32_alloc_console as usize),
         ("GetConsoleScreenBufferInfo", k32_get_console_screen_buffer_info as usize),
         ("WriteConsoleW", k32_write_console_w as usize),
         ("ReadConsoleW", k32_read_console_w as usize),
@@ -3515,6 +3833,14 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("CreateThreadpoolWait", k32_create_threadpool_wait as usize),
         ("CopyFileW", k32_copy_file_w as usize),
         ("CreateSymbolicLinkW", k32_create_symbolic_link_w as usize),
+        ("MoveFileExW", k32_move_file_ex_w as usize),
+        ("CopyFile2", k32_copy_file2 as usize),
+        ("GetLongPathNameW", k32_get_long_path_name_w as usize),
+        ("GetShortPathNameW", k32_get_short_path_name_w as usize),
+        ("GetTempFileNameW", k32_get_temp_file_name_w as usize),
+        ("CreateFile2", k32_create_file2 as usize),
+        ("GetFileInformationByHandleEx", k32_get_file_information_by_handle_ex2 as usize),
+        ("SetFileInformationByHandle", k32_set_file_information_by_handle2 as usize),
         ("FreeLibraryAndExitThread", k32_free_library_and_exit_thread as usize),
         ("EnumSystemLocalesW", k32_enum_system_locales_w as usize),
         ("IsValidLocale", k32_is_valid_locale as usize),

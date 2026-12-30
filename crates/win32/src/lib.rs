@@ -1631,7 +1631,77 @@ extern "win64" fn k32_read_process_memory(_p: HANDLE, base: *const u8, buf: *mut
     unsafe { core::ptr::copy_nonoverlapping(base, buf, size); if !read.is_null() { *read = size; } }
     TRUE
 }
-extern "win64" fn k32_read_directory_changes_w(_h: HANDLE, _buf: *mut u8, _len: DWORD, _watch: BOOL, _filter: DWORD, _ret: *mut DWORD, _ov: *mut c_void, _routine: usize) -> BOOL { FALSE }
+/// ReadDirectoryChangesW: polling directory watcher.  A watch keeps the last
+/// directory listing; each call scans the directory, reports the first change
+/// (name added/removed/modified, or a size/mtime change) as a
+/// FILE_NOTIFY_INFORMATION record and updates the snapshot.  The handle is a
+/// directory handle opened with CreateFileW(FILE_LIST_DIRECTORY).
+static DIR_WATCH: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, Vec<(String, bool, u64)>>>> = std::sync::OnceLock::new();
+fn dir_watch() -> &'static std::sync::Mutex<HashMap<u64, Vec<(String, bool, u64)>>> {
+    DIR_WATCH.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn scan_dir_entries(dir: &str) -> Vec<(String, bool, u64)> {
+    let mut out: Vec<(String, bool, u64)> = Vec::new();
+    if let Ok(rd) = windulator_sys::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let m = e.metadata().ok();
+            out.push((name, m.as_ref().map(|m| m.is_dir()).unwrap_or(false), m.map(|m| m.len()).unwrap_or(0)));
+        }
+    }
+    out.sort();
+    out
+}
+extern "win64" fn k32_read_directory_changes_w(h: HANDLE, buf: *mut u8, len: DWORD, _watch: BOOL, _filter: DWORD, ret: *mut DWORD, _ov: *mut c_void, _routine: usize) -> BOOL {
+    extern "C" { fn __windulator_file_final_path_w(h: *mut c_void, buf: *mut u16, size: u32) -> u32; }
+    if buf.is_null() || len < 16 { crate::set_last_error_win(122); return FALSE; }
+    let mut pathw = [0u16; 512];
+    let n = unsafe { __windulator_file_final_path_w(h, pathw.as_mut_ptr(), 512) };
+    if n == 0 { crate::set_last_error_win(6); return FALSE; }
+    let win = String::from_utf16_lossy(&pathw[..n as usize]);
+    // Map C:\... back to the host path.
+    // Map C:\... back to the host path (same rule as the CRT win_path).
+    let mut host = win.replace('\\', "/");
+    if host.len() >= 2 && host.as_bytes()[1] == b':' { host = host[2..].to_string(); if !host.starts_with('/') { host.insert(0, '/'); } }
+    let now = scan_dir_entries(&host);
+    let mut w = dir_watch().lock().unwrap();
+    let key = h as u64;
+    let prev = match w.get(&key) {
+        Some(p) => p.clone(),
+        None => { w.insert(key, now.clone()); crate::set_last_error_win(997 /* ERROR_IO_PENDING */); return FALSE; }
+    };
+    // Find the first difference.
+    let mut change: Option<(u32, String)> = None;
+    for (name, isdir, size) in &now {
+        match prev.iter().find(|(n, _, _)| n == name) {
+            None => { change = Some((1 /* FILE_ACTION_ADDED */, name.clone())); break; }
+            Some((_, _, psize)) if psize != size => { change = Some((3 /* FILE_ACTION_MODIFIED */, name.clone())); break; }
+            _ => {}
+        }
+        let _ = isdir;
+    }
+    if change.is_none() {
+        for (name, _, _) in &prev {
+            if !now.iter().any(|(n, _, _)| n == name) { change = Some((2 /* FILE_ACTION_REMOVED */, name.clone())); break; }
+        }
+    }
+    w.insert(key, now);
+    drop(w);
+    let Some((action, name)) = change else { crate::set_last_error_win(997); return FALSE; };
+    // FILE_NOTIFY_INFORMATION: NextEntryOffset@0, Action@4, FileNameLength@8, FileName@12 (UTF-16).
+    let wname: Vec<u16> = name.encode_utf16().collect();
+    let need = 12 + wname.len() * 2;
+    if (len as usize) < need { crate::set_last_error_win(122); return FALSE; }
+    unsafe {
+        core::ptr::write_bytes(buf, 0, need);
+        *(buf as *mut u32) = 0;
+        *(buf.add(4) as *mut u32) = action;
+        *(buf.add(8) as *mut u32) = (wname.len() * 2) as u32;
+        core::ptr::copy_nonoverlapping(wname.as_ptr() as *const u8, buf.add(12), wname.len() * 2);
+    }
+    if !ret.is_null() { unsafe { *ret = need as DWORD; } }
+    TRUE
+}
 extern "win64" fn k32_set_console_active_screen_buffer(_h: HANDLE) -> BOOL { TRUE }
 extern "win64" fn k32_set_console_cp(_cp: UINT) -> BOOL { TRUE }
 extern "win64" fn k32_set_console_cursor_position(_h: HANDLE, _pos: *const c_void) -> BOOL { TRUE }
