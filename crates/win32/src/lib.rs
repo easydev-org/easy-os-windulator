@@ -18,6 +18,8 @@ pub mod rsrc;
 pub mod tls;
 pub mod ntdll;
 pub mod winhttp;
+pub mod crypto_modern;
+pub mod crypt32_modern;
 pub mod com;
 pub mod font;
 pub mod shell;
@@ -709,6 +711,7 @@ extern "win64" fn bcrypt_open_algorithm_provider(ph: *mut usize, alg: LPCWSTR, _
         // recognise SHA-256; all supported algorithms are SHA-256 today.
         let _ = name;
         let id = BCRYPT_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        bcrypt_algs().lock().unwrap().insert(id, name.encode_utf16().collect());
         *ph = id;
     }
     0
@@ -757,6 +760,19 @@ extern "win64" fn bcrypt_finish_hash(h: usize, out: *mut u8, len: u32, _flags: u
     } else { -1 }
 }
 extern "win64" fn bcrypt_destroy_hash(h: usize) -> i32 { bcrypt_hashes().lock().unwrap().remove(&h); 0 }
+/// Algorithm name for a BCryptOpenAlgorithmProvider handle (as a Rust string).
+pub(crate) fn bcrypt_alg_name(h: usize) -> String {
+    bcrypt_algs().lock().unwrap().get(&h).map(|v| String::from_utf16_lossy(v)).unwrap_or_default()
+}
+// P3.9 asymmetric key wrappers over crypto_modern (RSA/ECDSA via OpenSSL).
+extern "win64" fn bcrypt_generate_key_pair(alg: usize, phkey: *mut usize, length: u32, flags: u32) -> i32 { crypto_modern::generate_key_pair(alg, phkey, length, flags) }
+extern "win64" fn bcrypt_finalize_key_pair(key: usize, flags: u32) -> i32 { crypto_modern::finalize_key_pair(key, flags) }
+extern "win64" fn bcrypt_import_key_pair(alg: usize, keyobj: *mut c_void, blobtype: *const u16, phkey: *mut usize, input: *const u8, length: u32, flags: u32) -> i32 { crypto_modern::import_key_pair(alg, keyobj, blobtype, phkey, input, length, flags) }
+extern "win64" fn bcrypt_export_key(key: usize, ex: *mut c_void, bt: *const u16, out: *mut u8, outlen: u32, result: *mut u32, flags: u32) -> i32 { crypto_modern::export_key(key, ex, bt, out, outlen, result, flags) }
+extern "win64" fn bcrypt_sign_hash(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *mut u8, siglen: u32, result: *mut u32, flags: u32) -> i32 { crypto_modern::sign_hash(key, pad, hash, hashlen, sig, siglen, result, flags) }
+extern "win64" fn bcrypt_verify_signature(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *const u8, siglen: u32, flags: u32) -> i32 { crypto_modern::verify_signature(key, pad, hash, hashlen, sig, siglen, flags) }
+extern "win64" fn bcrypt_destroy_key2(h: usize) -> i32 { crypto_modern::destroy_key(h); bcrypt_keys().lock().unwrap().remove(&h); 0 }
+extern "win64" fn bcrypt_derive_key_pbkdf2(halg: usize, pw: *const u8, pwlen: u32, salt: *const u8, saltlen: u32, iters: u64, out: *mut u8, outlen: u32, flags: u32) -> i32 { crypto_modern::derive_key_pbkdf2(halg, pw, pwlen, salt, saltlen, iters, out, outlen, flags) }
 extern "win64" fn bcrypt_hash(_alg: usize, _secret: *mut u8, _secretlen: u32, data: *mut u8, datalen: u32, out: *mut u8, outlen: u32) -> i32 {
     if out.is_null() || outlen < 32 { return -1; }
     let input = if data.is_null() || datalen == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, datalen as usize).to_vec() } };
@@ -3632,11 +3648,18 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("BCryptHash", bcrypt_hash as usize),
         ("BCryptSetProperty", bcrypt_set_property as usize),
         ("BCryptGenerateSymmetricKey", bcrypt_generate_symmetric_key as usize),
-        ("BCryptDestroyKey", bcrypt_destroy_key as usize),
+        ("BCryptDestroyKey", bcrypt_destroy_key2 as usize),
+        ("BCryptGenerateKeyPair", bcrypt_generate_key_pair as usize),
+        ("BCryptFinalizeKeyPair", bcrypt_finalize_key_pair as usize),
+        ("BCryptImportKeyPair", bcrypt_import_key_pair as usize),
+        ("BCryptExportKey", bcrypt_export_key as usize),
+        ("BCryptSignHash", bcrypt_sign_hash as usize),
+        ("BCryptVerifySignature", bcrypt_verify_signature as usize),
+        ("BCryptDeriveKeyPBKDF2", bcrypt_derive_key_pbkdf2 as usize),
         ("BCryptEncrypt", bcrypt_encrypt as usize),
         ("BCryptDecrypt", bcrypt_decrypt as usize),
     ]));
-    dlls.insert("crypt32.dll".into(), table(vec![
+    let mut crypt32 = table(vec![
         ("CertOpenStore", crypt_open_store as usize), ("CertCloseStore", crypt_close_store as usize),
         ("CertEnumCertificatesInStore", crypt_enum_certs as usize), ("CertFreeCertificateContext", crypt_free_cert as usize),
         ("CertGetEnhancedKeyUsage", crypt_get_eku as usize), ("CertGetIntendedKeyUsage", crypt_get_intended_key_usage as usize),
@@ -3645,7 +3668,9 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("CryptBinaryToStringW", crypt_binary_to_string_a as usize),
         ("CryptStringToBinaryA", crypt_string_to_binary_a as usize),
         ("CryptStringToBinaryW", crypt_string_to_binary_a as usize),
-    ]));
+    ]);
+    for (k, v) in crypt32_modern::table() { crypt32.insert(k, v as u64); }
+    dlls.insert("crypt32.dll".into(), crypt32);
     dlls.insert("normaliz.dll".into(), table(vec![
         ("IdnToAscii", normaliz_idn_to_ascii as usize), ("IdnToUnicode", normaliz_idn_to_unicode as usize),
     ]));
