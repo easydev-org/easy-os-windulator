@@ -2443,10 +2443,15 @@ extern "win64" fn k32_copy_file2(src: LPCWSTR, dst: LPCWSTR, params: *mut u8) ->
         Err(_) => { set_last_error(2); 0x8007_0002u32 as i32 }
     }
 }
+/// GetLongPathNameW: fails (0) when the path does not exist; for an existing
+/// path Linux names are already long, so the input is returned unchanged.
 extern "win64" fn k32_get_long_path_name_w(src: LPCWSTR, dst: LPWSTR, size: DWORD) -> DWORD {
+    if src.is_null() { return 0; }
     let s = unsafe { wstr_to_string(src) };
+    let host = kpath(&s);
+    if windulator_sys::fs::metadata(&host).is_err() { return 0; }
     let w: Vec<u16> = s.encode_utf16().collect();
-    if dst.is_null() || size == 0 { return w.len() as DWORD; }
+    if dst.is_null() || size == 0 { return (w.len() + 1) as DWORD; }
     let n = w.len().min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, n); *dst.add(n) = 0; }
     n as DWORD

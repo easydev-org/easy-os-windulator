@@ -166,6 +166,24 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 
 执行顺序与门禁见 `docs/MODERN_PLAN.md` 末尾表格；全局验收：每个工作流新增 `tests/modern/*` 探针 + Win11 金标，ABI 五门禁与 autostub 基线保持全绿。
 
+### 6.6 P3.0–P3.12（2026-12-30）：modern 应用工作流全部完成（Linux 侧）
+
+`docs/MODERN_PLAN.md` 的 12 条工作流已全部实现并有门禁（easyos 除外，按要求未做）。新增 `tests/modern/{abi,fs,imaging,d2d11,theming,shell,dpi,input,async,net,crypto,com,sys}` 共 13 个门禁：
+
+- **P3.0 ABI/CRT**（9375780）：API-set 契约前缀（winrt/com/synch/file/registry/…）全部映射并镜像进 symbol_gate；combase `WindowsCreateString/CreateStringReference/DeleteString/GetStringRawBuffer/GetStringLength/DuplicateString/CompareStringOrdinal` + `RoGetActivationFactory/RoActivateInstance` 返回 `REGDB_E_CLASSNOTREG`；UCRT `qsort_s`/`bsearch_s`/`_wfdopen`/`__stdio_common_vfprintf_s`/`_aligned_malloc` 真实对齐；`SetUnhandledExceptionFilter` 存储过滤器 + `AddVectoredContinueHandler`。
+- **P3.11 文件系统/控制台**（3019f80）：`MoveFileExW`、`CopyFile2`（进度回调）、`GetTempFileNameW`、`GetLong/ShortPathNameW`、`CreateFile2`、`Get/SetFileInformationByHandle`（Basic/Standard/Name/EndOfFile）；`ReadDirectoryChangesW` 目录快照扫描（ADDED/REMOVED/MODIFIED）；控制台 120×30 单元缓冲 + VT 序列解析（SGR/CUP/J/K/?25h），`ReadConsoleOutputCharacterW/Attribute`、`WriteConsoleOutputCharacterW`、`GetConsoleScreenBufferInfo` 读真实状态。
+- **P3.1 WIC + GDI+**（da9b0d8）：`crates/sys/codec.rs` 纯 Rust PNG（zlib via dlopen libz）/JPEG（baseline 解码+Annex K 编码）/BMP/GIF LZW/ICO；`win32k/wic.rs` 按官方 vtable 实现 IWICImagingFactory/Stream/Decoder/FrameDecode/Bitmap/Lock/FormatConverter/BitmapScaler/Encoder/FrameEncode；`win32k/gdiplus.rs` GDI+ flat API（Startup/Bitmap*/Graphics*/Fill/Draw/Text/Save）画到 GDI DC。
+- **P3.2 D2D1.1 + DW1.x**（ab18c91）：Factory1::CreateDevice → Device::CreateDeviceContext → DeviceContext（CreateBitmap1/CreateBitmapFromWicBitmap/CreateEffect/SetTarget/DrawImage/DrawBitmap…）+ Bitmap1（Map/Unmap）+ I2D1Effect（ID2D1Properties + SetInput/GetOutput；GaussianBlur/Shadow/ColorMatrix/Opacity/Crop/Scale/Composite）；DWrite Factory2 `GetSystemFontFallback`→`MapCharacters`、TextLayout1 `SetCharacterSpacing`/`PairKerning`、下划线/删除线回调、`IDWriteFontFace`（GetGlyphCount/GetGlyphIndices/GetDesignGlyphMetrics/GetMetrics）。
+- **P3.3 主题/DWM/TaskDialog**（db17093）：dwmapi 属性（暗色/圆角/标题栏与边框色/背景/cloaked/extended frame）+ 合成器绘制；uxtheme 真实主题句柄、`DrawThemeBackground` 像素、`GetThemeColor/PartSize`、`BeginBufferedPaint`；`TaskDialogIndirect`（打包 TASKDIALOGCONFIG）模态窗口 + 按钮/复选框点击。
+- **P3.4 现代 Shell**（25fe4e3）：`IFileOpenDialog/IFileSaveDialog`（脚本点击选行 → IShellItem/IShellItemArray）、`IShellItem`/`SHCreateItemFromParsingName`、`Shell_NotifyIconW` 托盘表、OLE 拖放（`DoDragDrop` 调 IDropTarget + IDataObject CF_HDROP/CF_UNICODETEXT）、`IShellLinkW`+`IPersistFile` 双接口对象（MS-SHLLINK 写/读）。
+- **P3.5 DPI/多显示器**（2a7c1a9）：`WINDULATOR_DPI`、`WINDULATOR_MONITORS="x,y,w,h[,dpi];…"`；Set/GetProcessDpiAwareness(Context)、GetDpiForSystem/Window/Monitor、EnumDisplayMonitors/GetMonitorInfoW/MonitorFrom*、SPI_GETWORKAREA、AdjustWindowRectExForDpi；`SetWindowPos` 跨显示器发 `WM_DPICHANGED`。
+- **P3.6 输入/IME/热键**（909d59d）：TrackMouseEvent→WM_MOUSELEAVE/HOVER、WM_SETCURSOR+SetCursor、RegisterHotKey→WM_HOTKEY、SetForegroundWindow→WM_ACTIVATE/ACTIVATEAPP、脚本 `ime:<text>`→WM_IME_START/COMPOSITION/END + `ImmGetCompositionStringW`、Alt+F4→SC_CLOSE、Alt+Space→SC_KEYMENU、Alt+key→WM_SYSKEYDOWN、键盘布局/MapVirtualKeyW/VkKeyScanW；脚本 `key:0xNN` 十六进制。
+- **P3.7 线程池/IOCP**（69b351d）：threadpool.rs 真实工作线程（Work/Timer/Wait/Callback/QueueUserWorkItem/RegisterWaitForSingleObject/TimerQueue）；IOCP 关联文件句柄，overlapped ReadFile/WriteFile 完成投递 `(key, ov, bytes)`，GetQueuedCompletionStatus/GetOverlappedResult 正确。
+- **P3.8 网络/TLS**（4ff4921）：winhttp.rs 真实 HTTP/HTTPS（libssl.so.3 dlopen：TLS 1.2/1.3、SNI、`WINDULATOR_INSECURE_TLS=1`）、POST、chunked、重定向、CrackUrl/CreateUrl；WinINet 最小；Winsock WSASocketW/WSAConnect/WSASend/WSARecv/WSAPoll/GetAddrInfoW；DnsQuery_W。
+- **P3.9 加密/证书**（f67012b）：crypto_modern.rs BCrypt RSA-2048/ECDSA P-256 生成/导入/导出/签验、PBKDF2-HMAC-SHA256（libcrypto.so.3）；crypt32_modern.rs `CertCreateCertificateContext`（PEM/DER）、`CertGetNameStringW/A`、`CertOpenSystemStoreW`/`CertEnumCertificatesInStore`（`WINDULATOR_CERTS_DIR`）。
+- **P3.10 COM/存储**（c280b79）：CoInitializeEx 引用计数、类工厂注册/查询/创建/撤销、CLSIDFromProgID/ProgIDFromCLSID、IStream 内存流、IStorage 目录存储（CreateStream/OpenStream/Commit，写穿文件）、OleSetClipboard/OleGetClipboard。
+- **P3.12 打包/WinRT 桩/系统**（8270330）：包标识返回 `APPMODEL_ERROR_NO_PACKAGE`、`IsWow64Process2` 报原生 AMD64、`WinVerifyTrust` 未签名 `TRUST_E_NOSIGNATURE`、`GetVersionExW` 10.0.19045；CreateProcessW 子进程退出码正确。
+
 ## 7. 下一步清单（建议顺序）
 
 1. 解压 `/root/winvm/windows-11.raw.zst` → QEMU TCG 启动 Win11 → 接通 guest agent（virtio-serial / HTTP hostfwd）→ 采集真实 Windows oracle 金标，替换 `tests/oracle` 的 Wine 对照。

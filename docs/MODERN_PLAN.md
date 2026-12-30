@@ -1,5 +1,10 @@
 # Modern Win64 Application Compatibility Plan (P3.0–P3.12)
 
+> **Status (2026-12-30)**: all twelve workstreams P3.0–P3.12 are implemented on
+> the Linux backend, each with a gate under `tests/modern/` (see `Develop.md`
+> §6.6 for the per-stream summary).  easyos-specific display service work
+> (P3 / `Present` service) remains deferred as agreed.
+
 This plan lists every capability needed to run *modern* Windows 64-bit desktop
 and CLI applications on windulator (base-linux first; easyos deferred), beyond
 the P0–P2 work already landed.  "Modern" = Win10/11-era, MSVC/UCRT-built,

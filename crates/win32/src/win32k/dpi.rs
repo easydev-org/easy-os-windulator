@@ -182,9 +182,10 @@ extern "win64" fn u_get_system_metrics(index: i32) -> i32 {
     match index {
         80 /* SM_CMONITORS */ => layout().len() as i32,
         0 => SCREEN_W, 1 => SCREEN_H, // SM_CXSCREEN / SM_CYSCREEN (primary)
-        78 | 79 => layout().iter().map(|m| m.w).sum::<i32>() / layout().len().max(1) as i32, // SM_CXVIRTUALSCREEN etc. approximate
+        78 | 79 => layout().iter().map(|m| m.w).sum::<i32>() / layout().len().max(1) as i32,
+        11 | 12 => 32, // SM_CXICON / SM_CYICON
+        49 | 50 => 16, // SM_CXSMICON / SM_CYSMICON
         4 | 5 | 6 | 7 => 4, // resize border
-        32 => proc_dpi() as i32, // SM_CXICON-ish scaled? keep 96 for compat
         _ => 0,
     }
 }
