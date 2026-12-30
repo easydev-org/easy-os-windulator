@@ -52,6 +52,10 @@ struct Crypto {
     rsa_public_decrypt: unsafe extern "C" fn(i32, *const u8, *mut u8, *mut c_void, i32) -> i32,
     pkcs5_pbkdf2_hmac: unsafe extern "C" fn(*const u8, i32, *const u8, i32, i32, *const c_void, usize, *mut u8) -> i32,
     evp_pkey_q_keygen: Option<unsafe extern "C" fn(*mut c_void, *const i8, *const i8, ...) -> *mut c_void>,
+    evp_pkey_get_bits: unsafe extern "C" fn(*mut c_void) -> i32,
+    evp_pkey_derive_init: unsafe extern "C" fn(*mut c_void) -> i32,
+    evp_pkey_derive_set_peer: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+    evp_pkey_derive: unsafe extern "C" fn(*mut c_void, *mut u8, *mut usize) -> i32,
     pkey_get_rsa: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     rsa_get0_p: unsafe extern "C" fn(*const c_void) -> *const c_void,
     rsa_get0_q: unsafe extern "C" fn(*const c_void) -> *const c_void,
@@ -134,6 +138,10 @@ fn crypto() -> Option<&'static Crypto> {
             rsa_public_decrypt: std::mem::transmute(g("RSA_public_decrypt")?),
             pkcs5_pbkdf2_hmac: std::mem::transmute(g("PKCS5_PBKDF2_HMAC")?),
             evp_pkey_q_keygen: g("EVP_PKEY_Q_keygen").map(|p| std::mem::transmute(p)),
+            evp_pkey_get_bits: std::mem::transmute(g("EVP_PKEY_get_bits")?),
+            evp_pkey_derive_init: std::mem::transmute(g("EVP_PKEY_derive_init")?),
+            evp_pkey_derive_set_peer: std::mem::transmute(g("EVP_PKEY_derive_set_peer")?),
+            evp_pkey_derive: std::mem::transmute(g("EVP_PKEY_derive")?),
             pkey_get_rsa: std::mem::transmute(g("EVP_PKEY_get1_RSA")?),
             rsa_get0_p: std::mem::transmute(g("RSA_get0_p")?),
             rsa_get0_q: std::mem::transmute(g("RSA_get0_q")?),
@@ -281,8 +289,8 @@ pub(crate) fn generate_key_pair(alg: usize, out: *mut usize, bits: u32, _flags: 
     let id = next_key_id();
     if name.to_ascii_uppercase().starts_with("RSA") {
         keys().lock().unwrap().insert(id, BcKey { alg: name, mat: KeyMat::PendingRsa { bits: if bits == 0 { 2048 } else { bits } }, blob: Vec::new() });
-    } else if name.to_ascii_uppercase().starts_with("ECDSA") {
-        let curve = if name.to_ascii_uppercase().contains("P384") { "P-384" } else if name.to_ascii_uppercase().contains("P521") { "P-521" } else { "P-256" };
+    } else if name.to_ascii_uppercase().starts_with("ECDSA") || name.to_ascii_uppercase().starts_with("ECDH") {
+        let curve = if name.to_ascii_uppercase().contains("P384") { "P-384" } else if name.to_ascii_uppercase().contains("P521") { "P-521" } else if name.to_ascii_uppercase().contains("ECDH") { "P-256" } else { "P-256" };
         keys().lock().unwrap().insert(id, BcKey { alg: name, mat: KeyMat::PendingEc { curve, bits: if curve == "P-384" { 384 } else if curve == "P-521" { 521 } else { 256 } }, blob: Vec::new() });
     } else { return 0xC000_00A2u32 as i32 /* STATUS_NOT_SUPPORTED */; }
     unsafe { *out = id; }
@@ -307,7 +315,8 @@ pub(crate) fn finalize_key_pair(key: usize, _flags: u32) -> i32 {
         1 => unsafe {
             let Some(qk) = c.evp_pkey_q_keygen else { return 0xC000_0001u32 as i32; };
             // EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256") — varargs: two const char*.
-            let pkey = qk(core::ptr::null_mut(), core::ptr::null(), c"EC".as_ptr(), c"P-256".as_ptr());
+            let curve_c = std::ffi::CString::new(curve).unwrap_or_else(|_| std::ffi::CString::new("P-256").unwrap());
+            let pkey = qk(core::ptr::null_mut(), core::ptr::null(), c"EC".as_ptr(), curve_c.as_ptr());
             if pkey.is_null() { return 0xC000_0001u32 as i32; }
             // Export an OpenSSL DER public key as the "blob" (round-trips via import).
             let mut buf: *mut u8 = core::ptr::null_mut();
@@ -338,12 +347,42 @@ pub(crate) fn import_key_pair(alg: usize, _keyobj: *mut c_void, _blobtype: *cons
         unsafe { *out = id; }
         return 0;
     }
-    // Try EC DER public key.
+    // Try EC DER public key, or a BCRYPT_ECCPUBLIC_BLOB (magic "ECCP" = 0x50434345:
+    // X@8, Y@8+cbKey, cbKey u32 at offset 4; raw X||Y converted to a DER SPKI).
+    let mut pkey = core::ptr::null_mut();
+    let mut der_buf: Vec<u8> = Vec::new();
+    let mut in_ptr = input as *mut u8;
     unsafe {
-        let mut p = input as *mut u8;
-        let pkey = (c.d2i_pubkey)(core::ptr::null_mut(), &mut p, blob.len() as i64);
-        if pkey.is_null() { return 0xC000_000Du32 as i32; }
-        keys().lock().unwrap().insert(id, BcKey { alg: name, mat: KeyMat::Ec { pkey, bits: 256 }, blob: blob.to_vec() });
+        let d = (c.d2i_pubkey)(core::ptr::null_mut(), &mut in_ptr, blob.len() as i64);
+        if !d.is_null() { pkey = d; }
+    }
+    if pkey.is_null() {
+        let magic2 = u32::from_le_bytes(blob[0..4].try_into().unwrap_or([0; 4]));
+        if magic2 == 0x5043_4345 && blob.len() >= 8 + 8 {
+            let cb = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+            if blob.len() >= 8 + cb * 2 {
+                let curve = if cb == 48 { "P-384" } else if cb == 32 { "P-256" } else if cb == 66 { "P-521" } else { "P-256" };
+                // DER SubjectPublicKeyInfo: SEQUENCE { SEQUENCE { OID id-ecPublicKey, OID curve }, BIT STRING 04||X||Y }
+                let oid_ec = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+                let oid_curve: &[u8] = match curve { "P-384" => &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22], "P-521" => &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23], _ => &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] };
+                let mut alg = Vec::new(); alg.extend_from_slice(&oid_ec); alg.extend_from_slice(oid_curve);
+                let mut alg_seq = vec![0x30, alg.len() as u8]; alg_seq.extend_from_slice(&alg);
+                let mut bit = Vec::new(); bit.push(0x03); bit.push((cb * 2 + 2) as u8); bit.push(0x00); bit.push(0x04); bit.extend_from_slice(&blob[8..8 + cb * 2]);
+                let mut seq = Vec::new(); seq.extend_from_slice(&alg_seq); seq.extend_from_slice(&bit);
+                der_buf.push(0x30); der_buf.push(seq.len() as u8); der_buf.extend_from_slice(&seq);
+                unsafe {
+                    let mut pp = der_buf.as_ptr() as *mut u8;
+                    let d = (c.d2i_pubkey)(core::ptr::null_mut(), &mut pp, der_buf.len() as i64);
+                    if !d.is_null() { pkey = d; }
+                }
+            }
+        }
+    }
+    if pkey.is_null() { return 0xC000_000Du32 as i32; }
+    unsafe {
+        // Determine the curve size from the EVP_PKEY (EVP_PKEY_get_bits).
+        let bits = (c.evp_pkey_get_bits)(pkey) as u32;
+        keys().lock().unwrap().insert(id, BcKey { alg: name, mat: KeyMat::Ec { pkey, bits: if bits == 0 { 256 } else { bits } }, blob: blob.to_vec() });
         *out = id;
     }
     0
@@ -522,5 +561,58 @@ pub(crate) fn x509_info_pub(der: &[u8]) -> Option<(String, String, Vec<u8>)> {
         let pk = if len > 0 && !buf.is_null() { core::slice::from_raw_parts(buf, len as usize).to_vec() } else { Vec::new() };
         (c.x509_free)(x);
         Some((subject, issuer, pk))
+    }
+}
+
+// ---- P5.5: ECDH shared secret (BCryptDeriveKey / BCryptSecretAgreement) ---------------
+/// BCryptSecretAgreement(hPrivKey, hPubKey, *phSecret, flags): stores the pair
+/// (priv, pub) as a small secret handle.
+#[repr(C)]
+pub(crate) struct EcdhSecret { priv_key: usize, pub_key: usize }
+pub(crate) fn secret_agreement(priv_key: usize, pub_key: usize, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return 0xC000_000Du32 as i32; }
+    let (Some(c), true, true) = (crypto(), { let g = keys().lock().unwrap(); matches!(g.get(&priv_key).map(|k| &k.mat), Some(KeyMat::Ec { .. })) }, { let g = keys().lock().unwrap(); matches!(g.get(&pub_key).map(|k| &k.mat), Some(KeyMat::Ec { .. })) }) else { return 0xC000_000Du32 as i32; };
+    let _ = c;
+    let sec = Box::into_raw(Box::new(EcdhSecret { priv_key, pub_key }));
+    unsafe { *out = sec as *mut c_void; }
+    0
+}
+pub(crate) fn destroy_secret(sec: *mut c_void) { if !sec.is_null() { unsafe { drop(Box::from_raw(sec as *mut EcdhSecret)); } } }
+/// BCryptDeriveKey(hSecret, alg, params, out, outlen, result, flags): performs
+/// ECDH with EVP_PKEY_derive and returns the raw shared secret (or hashes it
+/// with SHA-256 when the algorithm name is BCRYPT_SHA256_ALGORITHM).
+pub(crate) fn derive_key_ecdh(sec: *mut c_void, alg: *const u16, out: *mut u8, outlen: u32, result: *mut u32, _flags: u32) -> i32 {
+    if sec.is_null() { return 0xC000_000Du32 as i32; }
+    let Some(c) = crypto() else { return 0xC000_0001u32 as i32; };
+    let (priv_key, pub_key) = { let s = unsafe { &*(sec as *const EcdhSecret) }; (s.priv_key, s.pub_key) };
+    let (pk, qk) = { let g = keys().lock().unwrap(); (g.get(&priv_key).map(|k| match &k.mat { KeyMat::Ec { pkey, .. } => *pkey, _ => core::ptr::null_mut() }).unwrap_or(core::ptr::null_mut()),
+                                                   g.get(&pub_key).map(|k| match &k.mat { KeyMat::Ec { pkey, .. } => *pkey, _ => core::ptr::null_mut() }).unwrap_or(core::ptr::null_mut())) };
+    if pk.is_null() || qk.is_null() { return 0xC000_000Du32 as i32; }
+    unsafe {
+        // EVP_PKEY_derive_set_peer needs an EVP_PKEY_CTX created from the private key.
+        let ctx = (c.evp_pkey_ctx_new)(pk, core::ptr::null_mut());
+        if ctx.is_null() { return 0xC000_0001u32 as i32; }
+        let mut ok = 0;
+        if (c.evp_pkey_derive_init)(ctx) == 1 && (c.evp_pkey_derive_set_peer)(ctx, qk) == 1 {
+            let mut slen: usize = 0;
+            if (c.evp_pkey_derive)(ctx, core::ptr::null_mut(), &mut slen) == 1 && slen > 0 {
+                let mut buf = vec![0u8; slen];
+                if (c.evp_pkey_derive)(ctx, buf.as_mut_ptr(), &mut slen) == 1 {
+                    // Optional SHA-256 of the shared secret when asked for a hash alg.
+                    let mut alg_name = String::new();
+                    if !alg.is_null() { let mut i = 0; while *alg.add(i) != 0 { alg_name.push(char::from_u32(*alg.add(i) as u32).unwrap_or('?')); i += 1; } }
+                    let mut final_buf = buf[..slen].to_vec();
+                    if alg_name.to_ascii_uppercase().contains("SHA256") {
+                        if let Some(h) = crate::crypto_bcrypt2::sha256_bytes(&final_buf) { final_buf = h; }
+                    }
+                    if !result.is_null() { *result = final_buf.len() as u32; }
+                    if out.is_null() { ok = 1; }
+                    else if outlen >= final_buf.len() as u32 { core::ptr::copy_nonoverlapping(final_buf.as_ptr(), out, final_buf.len()); ok = 1; }
+                    else { (c.evp_pkey_ctx_free)(ctx); return 0xC000_0023u32 as i32; }
+                }
+            }
+        }
+        (c.evp_pkey_ctx_free)(ctx);
+        if ok == 1 { 0 } else { 0xC000_0001u32 as i32 }
     }
 }

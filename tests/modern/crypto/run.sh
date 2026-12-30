@@ -86,4 +86,6 @@ else
   echo "SKIP certs (openssl not present)"
 fi
 rm -rf "$WROOT"
+echo "$out2" | grep -qx 'ecdh-p256 derive=00000000/00000000 len=32/32 match=1' || { echo "ECDH P-256 failed"; ok=0; }
+echo "$out2" | grep -qE '^ecdsa-p384 sign=00000000 verify=00000000 tampered_rejected=1 siglen=10[0-9]$' || { echo "ECDSA P-384 failed"; ok=0; }
 if [ "$ok" -eq 1 ]; then echo "P3_MODERN_CRYPTO_PASS"; else echo "P3_MODERN_CRYPTO_FAIL"; exit 1; fi

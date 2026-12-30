@@ -105,5 +105,37 @@ int main(void) {
       NTSTATUS e2 = BCryptDecrypt(key, enc, enclen, &oaep, NULL, 0, dec, sizeof dec, &declen, BCRYPT_PAD_OAEP);
       printf("rsa-oaep enc=%08lx dec=%08lx roundtrip=%d\n", (unsigned long)e1, (unsigned long)e2, (e1 == 0 && e2 == 0 && declen == 11 && memcmp(msg, dec, 11) == 0));
       BCryptDestroyKey(key); BCryptCloseAlgorithmProvider(a, 0); }
+    /* P5.5: ECDH P-256 + P-384 key exchange and ECDSA P-384 sign/verify. */
+    {
+      BCRYPT_ALG_HANDLE a = NULL; BCryptOpenAlgorithmProvider(&a, BCRYPT_ECDH_P256_ALGORITHM, NULL, 0);
+      BCRYPT_KEY_HANDLE k1 = NULL, k2 = NULL;
+      BCryptGenerateKeyPair(a, &k1, 256, 0); BCryptFinalizeKeyPair(k1, 0);
+      BCryptGenerateKeyPair(a, &k2, 256, 0); BCryptFinalizeKeyPair(k2, 0);
+      unsigned char pub1[256], pub2[256]; ULONG l1 = 0, l2 = 0;
+      BCryptExportKey(k1, NULL, BCRYPT_ECCPUBLIC_BLOB, pub1, sizeof pub1, &l1, 0);
+      BCryptExportKey(k2, NULL, BCRYPT_ECCPUBLIC_BLOB, pub2, sizeof pub2, &l2, 0);
+      BCRYPT_ALG_HANDLE a2 = NULL; BCryptOpenAlgorithmProvider(&a2, BCRYPT_ECDH_P256_ALGORITHM, NULL, 0);
+      BCRYPT_KEY_HANDLE p1 = NULL, p2 = NULL;
+      BCryptImportKeyPair(a2, NULL, BCRYPT_ECCPUBLIC_BLOB, &p1, pub2, l2, 0);
+      BCryptImportKeyPair(a2, NULL, BCRYPT_ECCPUBLIC_BLOB, &p2, pub1, l1, 0);
+      BCRYPT_SECRET_HANDLE s1 = NULL, s2 = NULL;
+      BCryptSecretAgreement(k1, p1, &s1, 0); BCryptSecretAgreement(k2, p2, &s2, 0);
+      unsigned char d1[32], d2[32]; ULONG n1 = 0, n2 = 0;
+      NTSTATUS r1 = BCryptDeriveKey(s1, NULL, NULL, d1, sizeof d1, &n1, 0);
+      NTSTATUS r2 = BCryptDeriveKey(s2, NULL, NULL, d2, sizeof d2, &n2, 0);
+      printf("ecdh-p256 derive=%08lx/%08lx len=%lu/%lu match=%d\n", (unsigned long)r1, (unsigned long)r2, (unsigned long)n1, (unsigned long)n2, n1 == 32 && n1 == n2 && memcmp(d1, d2, 32) == 0);
+      BCryptDestroySecret(s1); BCryptDestroySecret(s2); BCryptDestroyKey(k1); BCryptDestroyKey(k2); BCryptDestroyKey(p1); BCryptDestroyKey(p2);
+      BCryptCloseAlgorithmProvider(a, 0); BCryptCloseAlgorithmProvider(a2, 0);
+      /* P-384 ECDSA */
+      BCRYPT_ALG_HANDLE a3 = NULL; BCryptOpenAlgorithmProvider(&a3, BCRYPT_ECDSA_P384_ALGORITHM, NULL, 0);
+      BCRYPT_KEY_HANDLE k3 = NULL; BCryptGenerateKeyPair(a3, &k3, 384, 0); BCryptFinalizeKeyPair(k3, 0);
+      unsigned char h3[48]; digest(BCRYPT_SHA384_ALGORITHM, "p384 message", 12, h3, 48);
+      unsigned char sig3[128]; ULONG sl3 = 0;
+      NTSTATUS p1r = BCryptSignHash(k3, NULL, h3, 48, sig3, sizeof sig3, &sl3, 0);
+      NTSTATUS p2r = BCryptVerifySignature(k3, NULL, h3, 48, sig3, sl3, 0);
+      h3[0] ^= 1; NTSTATUS p3r = BCryptVerifySignature(k3, NULL, h3, 48, sig3, sl3, 0);
+      printf("ecdsa-p384 sign=%08lx verify=%08lx tampered_rejected=%d siglen=%lu\n", (unsigned long)p1r, (unsigned long)p2r, p3r != 0, (unsigned long)sl3);
+      BCryptDestroyKey(k3); BCryptCloseAlgorithmProvider(a3, 0);
+    }
     return 0;
 }

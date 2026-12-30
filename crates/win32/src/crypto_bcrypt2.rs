@@ -485,3 +485,19 @@ pub(crate) fn digest_once(l: &Lib, md: *const c_void, data: &[u8]) -> Option<Vec
         Some(out)
     }
 }
+
+/// P5.5 helper: SHA-256 of a byte slice using the loaded libcrypto.
+pub(crate) fn sha256_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let l = lib()?;
+    unsafe {
+        let ctx = (l.md_ctx_new)();
+        if ctx.is_null() { return None; }
+        let mut out = vec![0u8; 32];
+        let mut n: u32 = 0;
+        let ok = (l.digest_init_ex)(ctx, sha256_md(l), core::ptr::null_mut()) == 1
+            && (l.digest_update)(ctx, data.as_ptr() as *const c_void, data.len()) == 1
+            && (l.digest_final_ex)(ctx, out.as_mut_ptr(), &mut n) == 1;
+        (l.md_ctx_free)(ctx);
+        if ok { out.truncate(n as usize); Some(out) } else { None }
+    }
+}

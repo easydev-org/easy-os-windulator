@@ -840,6 +840,9 @@ extern "win64" fn bcrypt_export_key(key: usize, ex: *mut c_void, bt: *const u16,
 extern "win64" fn bcrypt_sign_hash(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *mut u8, siglen: u32, result: *mut u32, flags: u32) -> i32 { crypto_modern::sign_hash(key, pad, hash, hashlen, sig, siglen, result, flags) }
 extern "win64" fn bcrypt_verify_signature(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *const u8, siglen: u32, flags: u32) -> i32 { crypto_modern::verify_signature(key, pad, hash, hashlen, sig, siglen, flags) }
 extern "win64" fn bcrypt_destroy_key2(h: usize) -> i32 { crypto_modern::destroy_key(h); crypto_bcrypt2::destroy_sym_key(h); bcrypt_keys().lock().unwrap().remove(&h); 0 }
+extern "win64" fn bcrypt_secret_agreement(priv_key: usize, pub_key: usize, out: *mut *mut c_void, flags: u32) -> i32 { crypto_modern::secret_agreement(priv_key, pub_key, out) }
+extern "win64" fn bcrypt_derive_key_ecdh(sec: *mut c_void, alg: *const u16, params: *mut c_void, out: *mut u8, outlen: u32, result: *mut u32, flags: u32) -> i32 { crypto_modern::derive_key_ecdh(sec, alg, out, outlen, result, flags) }
+extern "win64" fn bcrypt_destroy_secret(sec: *mut c_void) -> i32 { crypto_modern::destroy_secret(sec); 0 }
 extern "win64" fn bcrypt_derive_key_pbkdf2(halg: usize, pw: *const u8, pwlen: u32, salt: *const u8, saltlen: u32, iters: u64, out: *mut u8, outlen: u32, flags: u32) -> i32 { crypto_modern::derive_key_pbkdf2(halg, pw, pwlen, salt, saltlen, iters, out, outlen, flags) }
 extern "win64" fn bcrypt_hash(alg: usize, secret: *mut u8, secretlen: u32, data: *mut u8, datalen: u32, out: *mut u8, outlen: u32) -> i32 {
     if let Some(r) = crypto_bcrypt2::hash_once(alg, secret, secretlen, data, datalen, out, outlen) { return r; }
@@ -4061,6 +4064,9 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("BCryptSignHash", bcrypt_sign_hash as usize),
         ("BCryptVerifySignature", bcrypt_verify_signature as usize),
         ("BCryptDeriveKeyPBKDF2", bcrypt_derive_key_pbkdf2 as usize),
+        ("BCryptSecretAgreement", bcrypt_secret_agreement as usize),
+        ("BCryptDeriveKey", bcrypt_derive_key_ecdh as usize),
+        ("BCryptDestroySecret", bcrypt_destroy_secret as usize),
         ("BCryptEncrypt", bcrypt_encrypt as usize),
         ("BCryptDecrypt", bcrypt_decrypt as usize),
     ]));
