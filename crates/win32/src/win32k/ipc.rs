@@ -93,6 +93,8 @@ extern "win64" fn ipc_wait_named_pipe_w(name: *const u16, timeout: u32) -> i32 {
     }
 }
 
+/// Host socket path for a pipe name (used by the RPC server listeners too).
+pub(crate) fn pipe_socket_path(bare: &str) -> String { pipe_path(bare) }
 /// Client side: connect to the named pipe `bare` (after \\.\pipe\); returns fd.
 pub(crate) fn pipe_connect(bare: &str) -> Option<i32> {
     // Retry briefly: the listener may be bound a moment after WaitNamedPipe.
@@ -197,8 +199,47 @@ extern "win64" fn rpc_ok4(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 { 0
 extern "win64" fn rpc_ok7(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize, _f: usize, _g: usize) -> i32 { 0 }
 extern "win64" fn rpc_ok8(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize, _f: usize, _g: usize, _h: usize) -> i32 { 0 }
 /// RpcBindingFromStringBindingW(string, RPC_BINDING_HANDLE*): null binding, S_OK.
-extern "win64" fn rpc_binding_from_string(_s: *const u16, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
+/// RpcBindingFromStringBindingW(string, RPC_BINDING_HANDLE*): create a real
+/// binding from "ncalrpc:[endpoint]" / "ncacn_np:[\\pipe\\x]" (P4.3b).
+extern "win64" fn rpc_binding_from_string(s: *const u16, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return 87; }
+    let txt = if s.is_null() { String::new() } else { super::win64_wstr(s) };
+    let Some(b) = super::ndr::parse_string_binding(&txt) else { unsafe { *out = core::ptr::null_mut(); } return 87; };
+    let h = super::ndr::binding_new(b);
+    unsafe { *out = h as *mut c_void; }
+    0
+}
+extern "win64" fn rpc_binding_from_string_a(s: *const u8, out: *mut *mut c_void) -> i32 {
+    let w: Vec<u16> = if s.is_null() { Vec::new() } else { win64_cstr(s).encode_utf16().chain(Some(0)).collect() };
+    rpc_binding_from_string(if s.is_null() { core::ptr::null() } else { w.as_ptr() }, out)
+}
 extern "win64" fn rpc_binding_free(p: *mut *mut c_void) -> i32 { if !p.is_null() { unsafe { *p = core::ptr::null_mut(); } } 0 }
+/// RpcStringBindingComposeW(obj_uuid, protseq, network_addr, endpoint, options, *out)
+/// builds "protseq:[endpoint]" (ncalrpc:[x] etc.) in an allocated string.
+extern "win64" fn rpc_string_binding_compose_w(_obj: *const u16, protseq: *const u16, _net: *const u16, endpoint: *const u16, _opts: *const u16, out: *mut *mut u16) -> i32 {
+    if out.is_null() { return 87; }
+    let ps = if protseq.is_null() { "ncalrpc".to_string() } else { super::win64_wstr(protseq) };
+    let ep = if endpoint.is_null() { String::new() } else { super::win64_wstr(endpoint) };
+    let s = if ep.is_empty() { format!("{ps}:") } else { format!("{ps}:[{ep}]") };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    let p = unsafe { windulator_sys::libc::malloc(w.len() * 2) } as *mut u16;
+    if p.is_null() { return 14; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); *out = p; }
+    0
+}
+extern "win64" fn rpc_string_binding_compose_a(obj: *const u8, protseq: *const u8, net: *const u8, endpoint: *const u8, opts: *const u8, out: *mut *mut u8) -> i32 {
+    let conv = |p: *const u8| -> Vec<u16> { if p.is_null() { Vec::new() } else { win64_cstr(p).encode_utf16().chain(Some(0)).collect() } };
+    let (po, pp, pn, pe, px) = (conv(obj), conv(protseq), conv(net), conv(endpoint), conv(opts));
+    let mut wo: *mut u16 = core::ptr::null_mut();
+    let r = rpc_string_binding_compose_w(if obj.is_null() { core::ptr::null() } else { po.as_ptr() }, if protseq.is_null() { core::ptr::null() } else { pp.as_ptr() }, if net.is_null() { core::ptr::null() } else { pn.as_ptr() }, if endpoint.is_null() { core::ptr::null() } else { pe.as_ptr() }, if opts.is_null() { core::ptr::null() } else { px.as_ptr() }, &mut wo);
+    if r == 0 && !wo.is_null() && !out.is_null() {
+        let ws = win64_wstr(wo);
+        let b = ws.into_bytes(); let mut v = b; v.push(0);
+        let p = unsafe { windulator_sys::libc::malloc(v.len()) };
+        unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len()); *out = p; windulator_sys::libc::free(wo as *mut u8); }
+    }
+    r
+}
 
 pub(crate) fn ipc_exports() -> Vec<(&'static str, usize)> {
     vec![
@@ -223,6 +264,9 @@ pub(crate) fn rpc_exports() -> Vec<(&'static str, usize)> {
         ("UuidIsNil", rpc_uuid_is_nil as usize),
         ("UuidHash", rpc_uuid_hash as usize),
         ("RpcBindingFromStringBindingW", rpc_binding_from_string as usize),
+        ("RpcBindingFromStringBindingA", rpc_binding_from_string_a as usize),
+        ("RpcStringBindingComposeW", rpc_string_binding_compose_w as usize),
+        ("RpcStringBindingComposeA", rpc_string_binding_compose_a as usize),
         ("RpcBindingFree", rpc_binding_free as usize),
         ("RpcBindingSetAuthInfoExW", rpc_ok7 as usize),
         ("RpcServerRegisterIf", rpc_ok3 as usize),

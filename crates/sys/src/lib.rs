@@ -850,6 +850,20 @@ pub fn unix_connect(path: &str) -> Option<i32> {
     UnixStream::connect(path).ok().map(|s| s.into_raw_fd())
 }
 pub fn unix_close(fd: i32) { unsafe { libc::close(fd); } }
+/// Accept with a timeout (milliseconds): polls the listener fd with `poll(2)`
+/// then accepts.  Returns the client fd or None.
+pub fn unix_accept_timeout(lfd: i32, timeout_ms: i32) -> Option<i32> {
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::io::FromRawFd;
+    #[repr(C)] struct PollFd { fd: i32, events: i16, revents: i16 }
+    let mut p = PollFd { fd: lfd, events: 1 /* POLLIN */, revents: 0 };
+    let r = unsafe { libc::poll(&mut p as *mut PollFd as *mut c_void, 1, timeout_ms) };
+    if r <= 0 { return None; }
+    let l = unsafe { UnixListener::from_raw_fd(lfd) };
+    let c = l.accept().ok().map(|(s, _)| { use std::os::unix::io::IntoRawFd; s.into_raw_fd() });
+    std::mem::forget(l);
+    c
+}
 /// Raw host fd of a TcpStream (for TLS libraries that take an fd).
 pub fn host_tcp_fd(t: &std::net::TcpStream) -> i32 {
     use std::os::unix::io::AsRawFd;
