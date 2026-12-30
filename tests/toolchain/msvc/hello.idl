@@ -1,0 +1,10 @@
+/* Minimal IDL understood by widl without importing the xwin SDK idl headers
+ * (those use MSVC-specific __inline syntax widl can't parse). */
+typedef long HRESULT;
+[uuid(12345678-1234-1234-1234-1234567890ab), version(1.0)]
+library TestLib {
+  [uuid(87654321-4321-4321-4321-ba0987654321)]
+  interface ITest {
+    HRESULT Ping([in] int x, [out, retval] int* y);
+  };
+};

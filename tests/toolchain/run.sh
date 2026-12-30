@@ -72,16 +72,21 @@ for tool in cmake ninja; do
   fi
 done
 
-# --- MSVC cl / link / rc / midl --------------------------------------------
-for tool in cl link rc midl; do
-  if [ -n "${WIN_MSVC_DIR:-}" ] && [ -f "$WIN_MSVC_DIR/$tool.exe" ]; then
-    report "$tool" GAP "present at $WIN_MSVC_DIR/$tool.exe but not yet wired into the gate"
-    gap=$((gap+1))
+# --- MSVC cl / link / rc / midl (clang-cl, lld-link, llvm-rc, widl) ---------
+if [ -x "$HERE/msvc/run.sh" ]; then
+  if out="$(timeout 180 "$HERE/msvc/run.sh" 2>&1)"; then
+    echo "$out" | grep -E '^(cl|link|rc|midl) ' | while read -r tool st rest; do
+      printf '%-10s %-5s %s\n' "$tool" "$st" "$rest"
+    done
+    mg="$(echo "$out" | tail -1 | sed -n 's/.*gaps=\([0-9]*\).*/\1/p')"
+    gap=$((gap + ${mg:-0}))
   else
-    report "$tool" GAP "MSVC/SDK binary not available in this environment"
-    gap=$((gap+1))
+    report cl GAP "msvc gate failed"; report link GAP ""; report rc GAP ""; report midl GAP ""
+    gap=$((gap+4))
   fi
-done
+else
+  for tool in cl link rc midl; do report "$tool" GAP "msvc gate script missing"; gap=$((gap+1)); done
+fi
 
 # --- Roslyn inside windulator ------------------------------------------------
 if [ -x "$HERE/roslyn/run.sh" ]; then

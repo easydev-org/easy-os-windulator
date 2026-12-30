@@ -1,2 +1,0 @@
-hello from Roslyn csc inside windulator
-args=none sum=5
