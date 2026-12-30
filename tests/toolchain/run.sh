@@ -62,7 +62,7 @@ fi
 
 # --- CMake / Ninja ----------------------------------------------------------
 for tool in cmake ninja; do
-  exe="$(ls "$WIN_TOOLS"/${tool}.exe 2>/dev/null | head -1 || true)"
+  exe="$(ls "$WIN_TOOLS"/${tool}.exe "$WIN_TOOLS"/${tool}/bin/${tool}.exe 2>/dev/null | head -1 || true)"
   if [ -n "$exe" ]; then
     out="$(env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$WROOT" timeout 30 "$RT" "$exe" --version 2>&1 | grep -v 'AUTO-STUB' | head -1 || true)"
     if [ -n "$out" ]; then report "$tool" OK "$out (inside windulator-rt)"; else report "$tool" GAP "exited without output"; gap=$((gap+1)); fi

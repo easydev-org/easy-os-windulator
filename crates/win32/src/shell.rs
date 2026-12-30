@@ -599,11 +599,26 @@ pub extern "win64" fn shell_command_line_to_argv_w(cmd: *const u16, argc: *mut i
         ptrs.push(p);
     }
     if !argc.is_null() { unsafe { *argc = ptrs.len() as i32; } }
-    let mut arr = ptrs;
-    arr.push(core::ptr::null_mut());
-    let p = arr.as_mut_ptr();
-    core::mem::forget(arr);
-    p
+    // CommandLineToArgvW returns memory that the caller releases with LocalFree:
+    // put the pointer array and the strings in a single LocalAlloc block
+    // (the 16-byte heap header precedes the returned pointer, so LocalFree of
+    // an interior/separate malloc pointer would corrupt the heap).
+    let total: usize = (ptrs.len() + 1) * 8 + out.iter().map(|a| (a.encode_utf16().count() + 1) * 2).sum::<usize>();
+    let base = unsafe { crate::local_alloc_bridge(total) } as *mut u8;
+    if base.is_null() { return core::ptr::null_mut(); }
+    unsafe {
+        let arr = base as *mut *mut u16;
+        let mut off = (ptrs.len() + 1) * 8;
+        for (i, a) in out.iter().enumerate() {
+            let w: Vec<u16> = a.encode_utf16().chain(Some(0)).collect();
+            let dst = base.add(off) as *mut u16;
+            core::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
+            *arr.add(i) = dst;
+            off += w.len() * 2;
+        }
+        *arr.add(out.len()) = core::ptr::null_mut();
+    }
+    base as *mut *mut u16
 }
 
 // ---- version.dll: read VS_VERSION_INFO resource from PE on disk ------------

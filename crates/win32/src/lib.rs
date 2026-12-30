@@ -2447,7 +2447,9 @@ extern "win64" fn adv_deregister_event_source(h: HANDLE) -> BOOL { let _ = h; TR
 extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32, _strings: u32, _slen: u32, _data: *const u8, _dlen: u32, _raw: *const u8) -> BOOL { TRUE }
 
 
-extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; }
+extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; }
+/// Rust wrapper around the kernel32 C bridge: allocate a LocalAlloc block.
+pub(crate) unsafe fn local_alloc_bridge(bytes: usize) -> *mut c_void { __windulator_local_alloc(bytes) }
 pub fn set_last_error_win(e: u32) { unsafe { __windulator_set_last_error(e); } }
 
 // ---- .NET CoreCLR kernel32 breadth ----------------------------------------

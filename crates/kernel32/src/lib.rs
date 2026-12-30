@@ -2656,7 +2656,17 @@ extern "win64" fn k32_enum_system_locales_w(proc: usize, flags: DWORD) -> BOOL {
 extern "win64" fn k32_global_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), if flags & 0x40 != 0 { 0x8 } else { 0 }, bytes) }
 extern "win64" fn k32_global_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), 0, mem); core::ptr::null_mut() }
 extern "win64" fn k32_local_alloc(flags: UINT, bytes: SIZE_T) -> LPVOID { k32_heap_alloc(core::ptr::null_mut(), if flags & 0x40 != 0 { 0x8 } else { 0 }, bytes) }
-extern "win64" fn k32_local_free(mem: LPVOID) -> LPVOID { k32_heap_free(core::ptr::null_mut(), 0, mem); core::ptr::null_mut() }
+extern "win64" fn k32_local_free(mem: LPVOID) -> LPVOID {
+    if !mem.is_null() && std::env::var_os("WINDULATOR_TRACE_LOCAL").is_some() {
+        unsafe {
+            let hdr = (mem as *const u8).sub(HEAP_HEADER) as *const usize;
+            let h = core::ptr::read_unaligned(hdr);
+            let h2 = core::ptr::read_unaligned(hdr.add(1));
+            eprintln!("[local] free {:p} hdr={:#x} hdr2={:#x}", mem, h, h2);
+        }
+    }
+    k32_heap_free(core::ptr::null_mut(), 0, mem); core::ptr::null_mut()
+}
 extern "win64" fn k32_global_realloc(mem: LPVOID, bytes: SIZE_T, _flags: UINT) -> LPVOID { k32_heap_realloc(core::ptr::null_mut(), 0, mem, bytes) }
 extern "win64" fn k32_output_debug_string_a(s: *const u8) {
     if s.is_null() { return; }
@@ -4893,6 +4903,12 @@ pub extern "C" fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u3
     let n = b.len().min(cap as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
     n as i32
+}
+/// C bridge: LocalAlloc-style allocation whose memory can be freed by LocalFree
+/// (CommandLineToArgvW returns such a block; CMake calls LocalFree on it).
+#[no_mangle]
+pub extern "C" fn __windulator_local_alloc(bytes: usize) -> *mut c_void {
+    k32_heap_alloc(core::ptr::null_mut(), 0, bytes)
 }
 /// ntdll bridge: read from a kernel32 handle (returns 1 ok / 0 error, sets last error).
 #[no_mangle]

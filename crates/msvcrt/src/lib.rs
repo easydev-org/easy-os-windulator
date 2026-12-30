@@ -711,6 +711,10 @@ pub fn win_path(p: &str) -> String {
             p = format!("//{}", unc);
         } else if rest.starts_with('\\') {
             p = rest.to_string();
+        } else if rest.len() >= 2 && rest.as_bytes()[1] == b':' && rest.as_bytes()[0].is_ascii_alphabetic() {
+            // \\?\C:\... — extended-length drive path: fall through to the
+            // drive-letter mapping below (CMake uses \\?\C:/... for module checks).
+            p = rest.to_string();
         } else {
             // \\?\tmp\... (POSIX-rooted): keep absolute.
             p = format!("/{}", rest);
@@ -719,6 +723,20 @@ pub fn win_path(p: &str) -> String {
         p = rest.to_string();
     }
     let mut s = p.replace('\\', "/");
+    // Collapse duplicate separators (except a leading "//" UNC prefix): CMake
+    // checks paths like "C:\\\\...\\Modules\\CMake.cmake"; the host path with
+    // "//" in the middle still exists on Linux, but intermediate resolution
+    // (path normalization, GetFullPathName, .. handling) is simpler without.
+    {
+        let mut out = String::with_capacity(s.len());
+        let mut prev_slash = false;
+        for (i, c) in s.chars().enumerate() {
+            if c == '/' && prev_slash && i > 1 { continue; }
+            out.push(c);
+            prev_slash = c == '/';
+        }
+        s = out;
+    }
     if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
         let drive = s.as_bytes()[0].to_ascii_uppercase() as char;
         s = s[2..].to_string();
