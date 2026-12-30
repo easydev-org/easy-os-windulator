@@ -33,6 +33,9 @@ unsafe fn cstr(p: *const u8) -> String {
 }
 
 extern "C" {
+    fn __windulator_cpp_spawn(start: usize, param: usize) -> u32;
+    fn __windulator_cpp_exit_thread(code: u32) -> !;
+    fn __windulator_cpp_thread_done(tid: u32) -> i32;
     fn __windulator_crt_stdout_write(p: *const u8, n: usize) -> usize;
     fn __windulator_crt_stderr_write(p: *const u8, n: usize) -> usize;
     fn __windulator_crt_abort_msg(p: *const u8) -> !;
@@ -1435,6 +1438,262 @@ static mut BADOFF: i64 = -1;
 
 // ---- export table ----------------------------------------------------------
 
+// ---- std::thread (C++ ABI) ------------------------------------------------------------
+// MSVC std::thread stores { _Thrd_t _Thr; _Thrd_id_t _Id } where _Thrd_t is
+// { void* _Hnd; unsigned int _Id } (x64).  We map the handle slot to a Win32
+// thread id; join() reads _Thrd_t._Hnd and calls _Thrd_join.
+#[repr(C)]
+struct CppThread { hnd: u64, id: u32, pad: u32 }
+#[repr(C)]
+struct ThrdStart { func: usize, arg: usize }
+extern "win64" fn cpp_thrd_tramp(p: *mut c_void) -> u32 {
+    let a = unsafe { Box::from_raw(p as *mut ThrdStart) };
+    let f: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(a.func) };
+    let rc = f(a.arg as *mut c_void);
+    rc
+}
+/// ?_Thrd_start@std@@YAHPEAU_Thrd_t@1@P6AHPEAX@Z1@Z (thrd*, start, arg)
+extern "win64" fn cpp_thrd_start(thrd: *mut u8, start: usize, arg: usize) -> i32 {
+    if thrd.is_null() || start == 0 { return 1; }
+    let b = Box::into_raw(Box::new(ThrdStart { func: start, arg }));
+    let tid = unsafe { __windulator_cpp_spawn(cpp_thrd_tramp as usize, b as usize) };
+    if tid == 0 { unsafe { drop(Box::from_raw(b)); } return 1; }
+    unsafe { *(thrd as *mut u64) = tid as u64; *(thrd.add(8) as *mut u32) = tid; }
+    0
+}
+/// ?_Thrd_join@std@@YAHU_Thrd_t@1@PEAH@Z (thrd, *code) — wait for the thread.
+extern "win64" fn cpp_thrd_join(thrd: u64, code: *mut i32) -> i32 {
+    let tid = (thrd & 0xffff_ffff) as u32;
+    if tid == 0 { if !code.is_null() { unsafe { *code = 0; } } return 0; }
+    // Wait until the thread's ctl is finished (poll the registry).
+    loop {
+        let done = unsafe { __windulator_cpp_thread_done(tid) != 0 };
+        if done { break; }
+        windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(1));
+    }
+    if !code.is_null() { unsafe { *code = 0; } }
+    0
+}
+extern "win64" fn cpp_thrd_id(thrd: u64) -> u32 { (thrd & 0xffff_ffff) as u32 }
+extern "win64" fn cpp_thrd_current_id() -> u32 { unsafe { gettid() as u32 } }
+extern "win64" fn cpp_thrd_detach(_thrd: u64) -> i32 { 0 }
+extern "win64" fn cpp_thrd_hardware_concurrency() -> u32 { 4 }
+extern "win64" fn cpp_thrd_sleep_for(ns: i64) { windulator_sys::thread::sleep(windulator_sys::time::Duration::from_nanos(ns.max(0) as u64)); }
+extern "win64" fn cpp_thrd_yield() -> i32 { windulator_sys::thread::yield_now(); 0 }
+/// ?_Cnd_register_at_thread_exit / unregister / do_broadcast: no-op for now.
+extern "win64" fn cpp_noop(_a: usize, _b: usize, _c: usize) -> i32 { 0 }
+extern "win64" fn cpp_noop2(_a: usize) -> i32 { 0 }
+extern "win64" fn cpp_noop0() -> i32 { 0 }
+// ---- locale facets: _New_Locimp / _Locimp_Addfac / _Incref / _Decref / codecvt ----
+/// _Locimp object layout (MSVC x64): vfptr@0, _Myrefs@8, _Facetvec@16,
+/// _Facetcount@24, _Catmask@32, _Xparent@36, _Name (_Yarn: char*@40, size_t@48).
+/// _New_Locimp(const _Locimp&): allocate a new _Locimp (heap) copying the facet
+/// vector, refcounts and name of the source.
+extern "win64" fn cpp_new_locimp_copy(src: *const u8) -> *mut u8 {
+    init_locale();
+    if src.is_null() { return locale_init(false); }
+    unsafe {
+        let n = calloc(1, 64) as *mut u8;
+        w64(n, 0, r64(src, 0));
+        w64(n, 8, 1); // _Myrefs = 1
+        let cnt = r64(src, 24) as usize;
+        let sv = r64(src, 16) as *const *mut u8;
+        let v = calloc(cnt.max(1), 8) as *mut *mut u8;
+        if !sv.is_null() { for i in 0..cnt { *v.add(i) = *sv.add(i); } }
+        w64(n, 16, v as usize as u64);
+        w64(n, 24, cnt as u64);
+        w32(n, 32, r32(src, 32));
+        *n.add(36) = *src.add(36);
+        w64(n, 40, r64(src, 40));
+        w64(n, 48, r64(src, 48));
+        n
+    }
+}
+/// _Locimp::_Locimp(bool transparent): new empty _Locimp.
+extern "win64" fn cpp_new_locimp(transparent: bool) -> *mut u8 {
+    init_locale();
+    unsafe {
+        let n = calloc(1, 64) as *mut u8;
+        w64(n, 0, r64(core::ptr::addr_of_mut!(LOCIMP_OBJ) as *const u8, 0));
+        w64(n, 8, 1);
+        let big = 4096usize;
+        let v = calloc(big, 8) as *mut *mut u8;
+        for i in 0..big { *v.add(i) = core::ptr::addr_of_mut!(FACET_OBJ) as *mut u8; }
+        w64(n, 16, v as usize as u64); w64(n, 24, big as u64);
+        *n.add(36) = transparent as u8;
+        n
+    }
+}
+/// _Locimp::_Locimp(const _Locimp&) (in-place copy ctor used by locale::_Init).
+extern "win64" fn cpp_locimp_ctor_copy(this: *mut u8, right: *const u8) {
+    if this.is_null() || right.is_null() { return; }
+    unsafe {
+        let n = cpp_new_locimp_copy(right);
+        core::ptr::copy_nonoverlapping(n, this, 64);
+        core::ptr::write_bytes(n, 0, 64);
+        let _ = windulator_sys::libc::free(n);
+    }
+}
+/// _Locimp_Addfac(_Locimp*, facet*, size_t id): put the facet in the vector at
+/// `id` (growing the vector when needed) and incref it.
+extern "win64" fn cpp_locimp_addfac(loc: *mut u8, facet: *mut u8, id: u64) {
+    if loc.is_null() || facet.is_null() { return; }
+    unsafe {
+        let cnt = r64(loc, 24) as usize;
+        let mut v = r64(loc, 16) as *mut *mut u8;
+        let need = id as usize + 1;
+        if need > cnt || v.is_null() {
+            let ncnt = need.max(cnt).max(64);
+            let nv = calloc(ncnt, 8) as *mut *mut u8;
+            for i in 0..ncnt { *nv.add(i) = core::ptr::addr_of_mut!(FACET_OBJ) as *mut u8; }
+            if !v.is_null() { for i in 0..cnt { *nv.add(i) = *v.add(i); } }
+            v = nv;
+            w64(loc, 16, v as usize as u64); w64(loc, 24, ncnt as u64);
+        }
+        *v.add(id as usize) = facet;
+        // facet::_Incref (vtable slot 1)
+        let vt = *(facet as *const *const usize);
+        if !vt.is_null() { let inc: extern "win64" fn(*mut u8) = core::mem::transmute(*vt.add(1)); inc(facet); }
+    }
+}
+extern "win64" fn cpp_facet_incref(this: *mut u8) {
+    if this.is_null() { return; }
+    unsafe { let r = r64(this, 8); w64(this, 8, r.wrapping_add(1)); }
+}
+extern "win64" fn cpp_facet_decref(this: *mut u8) -> *mut u8 {
+    if this.is_null() { return this; }
+    unsafe { let r = r64(this, 8); if r > 0 { w64(this, 8, r - 1); } }
+    this
+}
+/// codecvt<wchar_t, char, mbstate_t> vtable: 0 dtor, 1 _Incref, 2 _Decref,
+/// 3 do_out, 4 do_in, 5 do_unshift, 6 do_encoding, 7 do_always_noconv,
+/// 8 do_length, 9 do_max_length.
+static mut CODECVT_VT: [usize; 10] = [0; 10];
+static mut CODECVT_INIT: std::sync::Once = std::sync::Once::new();
+fn codecvt_vt() -> *const usize {
+    unsafe {
+        CODECVT_INIT.call_once(|| {
+            CODECVT_VT = [codecvt_dtor as usize, cpp_facet_incref as usize, cpp_facet_decref as usize,
+                codecvt_out as usize, codecvt_in as usize, codecvt_unshift as usize,
+                codecvt_encoding as usize, codecvt_always_noconv as usize, codecvt_length as usize, codecvt_max_length as usize];
+        });
+        core::ptr::addr_of!(CODECVT_VT) as *const usize
+    }
+}
+extern "win64" fn codecvt_dtor(_this: *mut u8, _flags: u32) {}
+extern "win64" fn codecvt_unshift(_this: *mut u8, _st: *mut u8, _f2: *mut u8, _l2: *mut u8, mid2: *mut *mut u8) -> i32 { if !mid2.is_null() { unsafe { *mid2 = _f2; } } 0 }
+extern "win64" fn codecvt_encoding(_this: *mut u8) -> i32 { 0 }
+extern "win64" fn codecvt_always_noconv(_this: *mut u8) -> i32 { 0 }
+extern "win64" fn codecvt_max_length(_this: *mut u8) -> i32 { 6 }
+/// do_out(state, f1, l1, mid1, f2, l2, mid2): UTF-16 (wchar_t) -> UTF-8.
+extern "win64" fn codecvt_out(_this: *mut u8, _st: *mut u8, f1: *const u16, l1: *const u16, mid1: *mut *const u16, f2: *mut u8, l2: *mut u8, mid2: *mut *mut u8) -> i32 {
+    unsafe {
+        let mut p = f1; let mut q = f2;
+        while p < l1 {
+            let c = *p as u32;
+            let cp = if (0xD800..0xDC00).contains(&c) && (p.add(1) as *const u16) < l1 {
+                let c2 = *p.add(1) as u32;
+                if (0xDC00..0xE000).contains(&c2) { p = p.add(1); 0x10000 + ((c - 0xD800) << 10) + (c2 - 0xDC00) } else { c }
+            } else { c };
+            let need = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 };
+            if (l2 as usize) - (q as usize) < need { if !mid1.is_null() { *mid1 = p; } if !mid2.is_null() { *mid2 = q; } return 1; /* partial */ }
+            if cp < 0x80 { *q = cp as u8; q = q.add(1); }
+            else if cp < 0x800 { *q = (0xC0 | (cp >> 6)) as u8; *q.add(1) = (0x80 | (cp & 0x3F)) as u8; q = q.add(2); }
+            else if cp < 0x10000 { *q = (0xE0 | (cp >> 12)) as u8; *q.add(1) = (0x80 | ((cp >> 6) & 0x3F)) as u8; *q.add(2) = (0x80 | (cp & 0x3F)) as u8; q = q.add(3); }
+            else { *q = (0xF0 | (cp >> 18)) as u8; *q.add(1) = (0x80 | ((cp >> 12) & 0x3F)) as u8; *q.add(2) = (0x80 | ((cp >> 6) & 0x3F)) as u8; *q.add(3) = (0x80 | (cp & 0x3F)) as u8; q = q.add(4); }
+            p = p.add(1);
+        }
+        if !mid1.is_null() { *mid1 = p; } if !mid2.is_null() { *mid2 = q; }
+        0
+    }
+}
+/// do_in(state, f1, l1, mid1, f2, l2, mid2): UTF-8 -> UTF-16 (wchar_t).
+extern "win64" fn codecvt_in(_this: *mut u8, _st: *mut u8, f1: *const u8, l1: *const u8, mid1: *mut *const u8, f2: *mut u16, l2: *mut u16, mid2: *mut *mut u16) -> i32 {
+    unsafe {
+        let mut p = f1; let mut q = f2;
+        while p < l1 {
+            let b0 = *p as u32;
+            let (cp, need) = if b0 < 0x80 { (b0, 1usize) } else if b0 & 0xE0 == 0xC0 { (b0 & 0x1F, 2) } else if b0 & 0xF0 == 0xE0 { (b0 & 0x0F, 3) } else if b0 & 0xF8 == 0xF0 { (b0 & 0x07, 4) } else { return 2 /* error */ };
+            if (l1 as usize) - (p as usize) < need { if !mid1.is_null() { *mid1 = p; } if !mid2.is_null() { *mid2 = q; } return 1; }
+            let mut cp = cp;
+            for i in 1..need { cp = (cp << 6) | ((*p.add(i) as u32) & 0x3F); }
+            if cp < 0x10000 {
+                if (l2 as usize) - (q as usize) < 2 { if !mid1.is_null() { *mid1 = p; } if !mid2.is_null() { *mid2 = q; } return 1; }
+                *q = cp as u16; q = q.add(1);
+            } else {
+                if (l2 as usize) - (q as usize) < 4 { if !mid1.is_null() { *mid1 = p; } if !mid2.is_null() { *mid2 = q; } return 1; }
+                let v = cp - 0x10000; *q = (0xD800 + (v >> 10)) as u16; *q.add(1) = (0xDC00 + (v & 0x3FF)) as u16; q = q.add(2);
+            }
+            p = p.add(need);
+        }
+        if !mid1.is_null() { *mid1 = p; } if !mid2.is_null() { *mid2 = q; }
+        0
+    }
+}
+extern "win64" fn codecvt_length(_this: *mut u8, _st: *mut u8, f1: *const u8, l1: *const u8, count: u64) -> i32 {
+    // Count bytes consumed for at most `count` output characters.
+    let mut p = f1; let mut n = 0u64;
+    unsafe {
+        while p < l1 && n < count {
+            let b0 = *p as u32;
+            let need = if b0 < 0x80 { 1 } else if b0 & 0xE0 == 0xC0 { 2 } else if b0 & 0xF0 == 0xE0 { 3 } else if b0 & 0xF8 == 0xF0 { 4 } else { break };
+            if (l1 as usize) - (p as usize) < need { break; }
+            p = p.add(need); n += 1;
+        }
+    }
+    (p as usize - f1 as usize) as i32
+}
+/// ?_Yarn<char>::operator=(const char*): _Yarn { char* _Myptr@0; char _Nul@8 }.
+extern "win64" fn cpp_yarn_assign(this: *mut u8, right: *const u8) -> *mut u8 {
+    if this.is_null() { return this; }
+    unsafe {
+        let old = r64(this, 0) as *mut u8;
+        if old as *const u8 != right {
+            if !old.is_null() { windulator_sys::libc::free(old); }
+            if right.is_null() { w64(this, 0, 0); }
+            else {
+                let mut n = 0usize; while *right.add(n) != 0 { n += 1; }
+                let p = windulator_sys::libc::malloc(n + 1);
+                if !p.is_null() { core::ptr::copy_nonoverlapping(right, p, n); *p.add(n) = 0; }
+                w64(this, 0, p as usize as u64);
+            }
+        }
+    }
+    this
+}
+/// ??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z (this, refs): set the vtable
+/// and base facet refcount.
+extern "win64" fn cpp_codecvt_ctor_wchar(this: *mut u8, refs: u64) {
+    if this.is_null() { return; }
+    unsafe { w64(this, 0, codecvt_vt() as usize as u64); w64(this, 8, refs); }
+}
+extern "win64" fn cpp_codecvt_dtor_wchar(this: *mut u8, _flags: u32) { let _ = this; }
+/// ?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z
+extern "win64" fn cpp_xregex_error(_e: u32) { unsafe { fatal("regex_error"); } }
+/// Concurrency::details::_Threadpool_chore { void* _M_work@0; callback@8; data@16 }.
+/// _Schedule_chore(chore*): run callback(data) on a new thread (this is how
+/// std::async(std::launch::async) and parallel algorithms dispatch work).
+#[repr(C)]
+struct Chore { work: usize, callback: usize, data: usize }
+extern "win64" fn cpp_chore_tramp(p: *mut c_void) -> u32 {
+    let a = unsafe { Box::from_raw(p as *mut ThrdStart) };
+    let f: extern "win64" fn(*mut c_void) = unsafe { core::mem::transmute(a.func) };
+    f(a.arg as *mut c_void);
+    0
+}
+extern "win64" fn cpp_schedule_chore(chore: *mut u8) -> i32 {
+    if chore.is_null() { return 1; }
+    let c = unsafe { &*(chore as *const Chore) };
+    if c.callback == 0 { return 1; }
+    let b = Box::into_raw(Box::new(ThrdStart { func: c.callback, arg: c.data }));
+    let tid = unsafe { __windulator_cpp_spawn(cpp_chore_tramp as usize, b as usize) };
+    if tid == 0 { unsafe { drop(Box::from_raw(b)); } return 1; }
+    0
+}
+extern "win64" fn cpp_release_chore(_chore: *mut u8) -> i32 { 0 }
+extern "win64" fn cpp_reschedule_chore(chore: *mut u8) -> i32 { cpp_schedule_chore(chore) }
+/// ?__ExceptionPtr* helpers are implemented in seh (exception_ptr_symbols).
+
 pub fn msvcp140_table() -> HashMap<String, u64> {
     init_streams();
     let mut t: HashMap<String, u64> = HashMap::new();
@@ -1705,6 +1964,44 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
         ("??Bid@locale@std@@QEAA_KXZ", locale_id_operator as usize),
         ("??0facet@locale@std@@IEAA@_K@Z", facet_ctor as usize),
         ("??1facet@locale@std@@MEAA@XZ", facet_dtor as usize),
+        // std::thread ABI
+        ("?_Thrd_start@std@@YAHPEAU_Thrd_t@1@P6AHPEAX@Z1@Z", cpp_thrd_start as usize),
+        ("?_Thrd_join@std@@YAHU_Thrd_t@1@PEAH@Z", cpp_thrd_join as usize),
+        ("?_Thrd_id@std@@YAHU_Thrd_t@1@@Z", cpp_thrd_id as usize),
+        ("?_Thrd_detach@std@@YAHU_Thrd_t@1@@Z", cpp_thrd_detach as usize),
+        ("?_Thrd_hardware_concurrency@std@@YAHXZ", cpp_thrd_hardware_concurrency as usize),
+        ("?_Thrd_sleep_for@std@@YAX_J@Z", cpp_thrd_sleep_for as usize),
+        ("?_Thrd_yield@std@@YAHXZ", cpp_thrd_yield as usize),
+        ("?_Cnd_register_at_thread_exit@std@@YAHPEAU_Cnd_t@1@PEAU_Mtx_t@1@PEAX@Z", cpp_noop as usize),
+        ("?_Cnd_unregister_at_thread_exit@std@@YAXPEAU_Mtx_t@1@@Z", cpp_noop2 as usize),
+        ("?_Cnd_do_broadcast_at_thread_exit@std@@YAXXZ", cpp_noop0 as usize),
+        ("?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", cpp_xregex_error as usize),
+        ("??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z", cpp_yarn_assign as usize),
+        ("??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z", cpp_codecvt_ctor_wchar as usize),
+        ("??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ", cpp_codecvt_dtor_wchar as usize),
+        ("?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z", cpp_new_locimp_copy as usize),
+        ("??0_Locimp@locale@std@@AEAA@_N@Z", cpp_new_locimp as usize),
+        ("??0_Locimp@locale@std@@AEAA@AEBV012@@Z", cpp_new_locimp as usize),
+        ("?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z", cpp_locimp_addfac as usize),
+        ("?_Incref@facet@locale@std@@UEAAXXZ", cpp_facet_incref as usize),
+        ("?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", cpp_facet_decref as usize),
+        // concurrency runtime (std::async) — no-op task plumbing
+        ("??0task_continuation_context@Concurrency@@AEAA@XZ", cpp_noop2 as usize),
+        ("?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z", cpp_noop2 as usize),
+        ("?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ", cpp_noop2 as usize),
+        ("?_LogTaskCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", cpp_noop2 as usize),
+        ("?_LogTaskExecutionCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", cpp_noop2 as usize),
+        ("?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", cpp_noop2 as usize),
+        ("?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", cpp_noop2 as usize),
+        ("?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z", cpp_schedule_chore as usize),
+        ("?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z", cpp_release_chore as usize),
+        ("?_Reschedule_chore@details@Concurrency@@YAHPEBU_Threadpool_chore@12@@Z", cpp_reschedule_chore as usize),
+        ("?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ", cpp_noop2 as usize),
+        ("?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ", cpp_noop2 as usize),
+        ("?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z", cpp_noop as usize),
+        ("?_ReportUnobservedException@details@Concurrency@@YAXXZ", cpp_noop0 as usize),
+        ("?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ", cpp_noop2 as usize),
+        ("?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ", cpp_thrd_current_id as usize),
     ];
     for (n, a) in funcs { t.insert(n.into(), a as u64); }
     // locale::id data symbols (each is an 8-byte object used as a facet index).

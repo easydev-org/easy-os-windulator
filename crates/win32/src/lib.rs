@@ -2886,8 +2886,11 @@ extern "win64" fn k32_get_system_time_precise_as_file_time(lp: *mut u64) {
     let ft = (d.as_secs() + 11644473600) * 10_000_000 + (d.subsec_nanos() as u64 / 100);
     if !lp.is_null() { unsafe { *lp = ft; } }
 }
-extern "win64" fn k32_get_temp_path2_w(buf: *mut u16, size: u32) -> u32 {
-    let s: Vec<u16> = "C:\\tmp\\".encode_utf16().collect();
+/// GetTempPath2W(nBufferLength, lpBuffer): like GetTempPathW, uses the host
+/// temp directory (mapped through the runtime) so std::filesystem works.
+extern "win64" fn k32_get_temp_path2_w(size: u32, buf: *mut u16) -> u32 {
+    let p = std::env::temp_dir().to_string_lossy().into_owned() + "/";
+    let s: Vec<u16> = p.encode_utf16().collect();
     if buf.is_null() || size == 0 { return s.len() as u32 + 1; }
     let n = s.len().min(size as usize - 1);
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); *buf.add(n) = 0; }

@@ -2735,6 +2735,9 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
         let ff: extern "win64" fn(*mut c_void) -> DWORD = unsafe { core::mem::transmute(f) };
         let rc = ff(p as *mut c_void);
         ctl_for_thread.exit_code.store(rc, Ordering::SeqCst);
+        // std::async waits on future state set inside the thread's task; the
+        // thread returning is the completion signal our poll-based join uses.
+        if std::env::var_os("WINDULATOR_TRACE_THREAD").is_some() { eprintln!("[thread] start={:#x} rc={} tid={}", start, rc, ctl_for_thread.tid.load(Ordering::SeqCst)); }
         // Remember a valid context and mark finished before the OS thread goes
         // away: CoreCLR can still try to suspend a just-exited thread handle.
         windulator_win32::threads::capture_current(&ctl_for_thread);
@@ -2856,6 +2859,29 @@ fn exit_current_os_thread(code: u32) -> ! {
     unsafe { syscall(60 /* SYS_exit */, code as usize, 0usize, 0usize, 0usize, 0usize, 0usize); }
     loop { windulator_sys::thread::yield_now(); }
 }
+/// C-ABI helper for msvcp/concrt (std::thread): spawn a Win64 thread and
+/// return its Win32 thread id (0 on failure).  The trampoline runs the Win64
+/// start routine on a real thread with its own TEB.
+#[no_mangle]
+pub extern "C" fn __windulator_cpp_spawn(start: usize, param: usize) -> u32 {
+    let mut tid: DWORD = 0;
+    let h = k32_create_thread(core::ptr::null_mut(), 0, start, param as *mut c_void, 0, &mut tid);
+    if h.is_null() { 0 } else { tid }
+}
+/// C-ABI helper: is the Win32 thread `tid` finished?  (std::thread::join polls.)
+#[no_mangle]
+pub extern "C" fn __windulator_cpp_thread_done(tid: u32) -> i32 {
+    let reg = thread_reg().lock().unwrap();
+    for (h, c) in reg.iter() {
+        if c.tid.load(Ordering::SeqCst) == tid || (*h as u32 & 0xffffff) == tid {
+            return c.finished.load(Ordering::SeqCst) as i32;
+        }
+    }
+    1
+}
+/// C-ABI helper: exit the current thread with `code` (std::thread::join).
+#[no_mangle]
+pub extern "C" fn __windulator_cpp_exit_thread(code: u32) -> ! { exit_current_os_thread(code) }
 extern "win64" fn k32_crt_thread_tramp(p: *mut c_void) -> DWORD {
     let a = unsafe { Box::from_raw(p as *mut CrtThreadArg) };
     let f: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(a.func) };
