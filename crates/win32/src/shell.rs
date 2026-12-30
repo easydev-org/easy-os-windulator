@@ -730,9 +730,10 @@ pub extern "win64" fn version_query_value_w(block: *const c_void, sub: *const u1
         // Fall back: parse the buffer directly as VS_VERSION_INFO.
         return query_raw(block as *const u8, &key, buf, len);
     };
-    let data = vi.data.clone();
-    drop(g);
-    query_raw(data.as_ptr(), &key, buf, len)
+    // P6.1: return pointers into the stored buffer (must outlive the call —
+    // the caller uses *buf after VerQueryValueW returns; a local clone would
+    // be a use-after-free that corrupts the host heap).
+    query_raw(vi.data.as_ptr(), &key, buf, len)
 }
 fn query_raw(raw: *const u8, key: &str, buf: *mut *mut c_void, len: *mut u32) -> i32 {
     unsafe {
@@ -814,9 +815,7 @@ pub extern "win64" fn version_query_value_a(block: *const c_void, sub: *const u8
     let key = unsafe { cstr(sub) };
     let g = versions().lock().unwrap();
     if let Some(vi) = g.get(&(block as usize)) {
-        let data = vi.data.clone();
-        drop(g);
-        return query_raw(data.as_ptr(), &key, buf, len);
+        return query_raw(vi.data.as_ptr(), &key, buf, len);
     }
     drop(g);
     query_raw(block as *const u8, &key, buf, len)
