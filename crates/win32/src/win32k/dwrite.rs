@@ -74,6 +74,12 @@ pub(crate) const K_DW_GDIIOP: u32 = 9;
 pub(crate) const K_DW_RENDERING: u32 = 10;
 pub(crate) const K_DW_GLYPHANALYSIS: u32 = 11;
 pub(crate) const K_DW_STRINGS: u32 = 12;
+pub(crate) const K_DW_FACEFACE: u32 = 13;
+pub(crate) const K_DW_FALLBACK: u32 = 14;
+/// IDWriteFontFace payload (family/weight; software metrics).
+pub(crate) struct DwFace { pub family: String, pub weight: u32 }
+/// IDWriteFontFallback payload.
+pub(crate) struct DwFallback { pub family: String }
 /// IDWriteLocalizedStrings payload: (locale, string) entries.
 pub(crate) struct DwStrings { pub items: Vec<(String, String)> }
 /// IDWriteFontFamily payload: family name.
@@ -105,13 +111,19 @@ pub(crate) struct DwTextFormat {
     pub max_height: f32,
     pub text: String,
     pub is_layout: bool,
+    /// Extra character spacing in DIPs (IDWriteTextLayout1::SetCharacterSpacing).
+    pub char_spacing: f32,
+    /// Pair kerning enabled (IDWriteTextLayout1::SetPairKerning).
+    pub pair_kerning: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
 }
 impl Default for DwTextFormat {
     fn default() -> Self {
         DwTextFormat { family: "DejaVu Sans".into(), size: 16.0, weight: 400, style: 0, stretch: 5,
             text_align: 0, para_align: 0, wrapping: 0, reading_dir: 0, flow_dir: 0, locale: "en-us".into(),
             tab_stop: 0.0, line_method: 0, line_spacing: 0.0, baseline: 0.0, leading_before: 0.0,
-            max_width: 0.0, max_height: 0.0, text: String::new(), is_layout: false }
+            max_width: 0.0, max_height: 0.0, text: String::new(), is_layout: false, char_spacing: 0.0, pair_kerning: false, underline: false, strikethrough: false }
     }
 }
 
@@ -179,6 +191,8 @@ extern "win64" fn common_release(this: *mut DwObj) -> u32 {
                 match o.kind {
                     K_DW_FORMAT | K_DW_LAYOUT => drop(Box::from_raw(o.payload as *mut DwTextFormat)),
                     K_DW_STRINGS => drop(Box::from_raw(o.payload as *mut DwStrings)),
+                    K_DW_FACEFACE => drop(Box::from_raw(o.payload as *mut DwFace)),
+                    K_DW_FALLBACK => drop(Box::from_raw(o.payload as *mut DwFallback)),
                     K_DW_FAMILY => drop(Box::from_raw(o.payload as *mut DwFamily)),
                     K_DW_FONT => drop(Box::from_raw(o.payload as *mut DwFont)),
                     K_DW_COLLECTION | K_DW_TYPOGRAPHY | K_DW_INLINE | K_DW_GDIIOP | K_DW_FACTORY | K_DW_RENDERING | K_DW_GLYPHANALYSIS => {
@@ -558,9 +572,9 @@ extern "win64" fn vt_factory() -> *const usize {
         v[4] = fac_stub24 as usize;
         v[5] = fac_stub24 as usize;
         v[6] = fac_stub24 as usize;
-        v[7] = fac_stub24 as usize;
+        v[7] = fac_create_font_face as usize;
         v[8] = fac_stub24 as usize;
-        v[9] = fac_stub24 as usize;
+        v[9] = fac_create_font_face_slot9 as usize;
         v[10] = fac_create_rendering_params as usize;
         v[11] = fac_create_monitor_rendering_params as usize;
         v[12] = fac_stub24 as usize;
@@ -575,6 +589,13 @@ extern "win64" fn vt_factory() -> *const usize {
         v[21] = fac_stub24 as usize;
         v[22] = fac_stub24 as usize;
         v[23] = fac_create_glyph_run_analysis as usize;
+        // IDWriteFactory1/2 extras: 24 GetEudcFontCollection,
+        // 25 GetSystemFontFallback (Factory2), 26 CreateFontFallbackBuilder,
+        // 27 TranslateColorGlyphRun.
+        v.push(fac_stub24 as usize); // 24 GetEudcFontCollection
+        v.push(fac_get_system_font_fallback as usize); // 25
+        v.push(fac_stub24 as usize); // 26 CreateFontFallbackBuilder
+        v.push(fac_stub24 as usize); // 27 TranslateColorGlyphRun
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -634,8 +655,8 @@ extern "win64" fn vt_text_layout() -> *const usize {
         v.push(lay_noop_i32 as usize);
         v.push(lay_noop_i32 as usize);
         v.push(lay_noop_f32 as usize);
-        v.push(lay_noop_i32 as usize);
-        v.push(lay_noop_i32 as usize);
+        v.push(lay_set_underline as usize);
+        v.push(lay_set_strikethrough as usize);
         v.push(lay_noop_ptr as usize);
         v.push(lay_noop_2ptr as usize);
         v.push(lay_noop_ptr as usize);
@@ -666,10 +687,40 @@ extern "win64" fn vt_text_layout() -> *const usize {
         v.push(lay_hit_test_point as usize);
         v.push(lay_hit_test_text_position as usize);
         v.push(lay_hit_test_text_range as usize);
+        // IDWriteTextLayout1 extras: 67 SetPairKerning, 68 GetPairKerning,
+        // 69 SetCharacterSpacing, 70 GetCharacterSpacing
+        v.push(lay_set_pair_kerning as usize);
+        v.push(lay_get_pair_kerning as usize);
+        v.push(lay_set_character_spacing as usize);
+        v.push(lay_get_character_spacing as usize);
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
+extern "win64" fn lay_set_pair_kerning(this: *mut DwObj, _start: u32, _len: u32, enabled: i32) -> i32 {
+    if let Some(f) = obj_fmt(this) { f.pair_kerning = enabled != 0; } 0
+}
+extern "win64" fn lay_get_pair_kerning(this: *mut DwObj, _pos: u32, out: *mut i32) -> i32 {
+    if !out.is_null() { unsafe { *out = obj_fmt(this).map(|f| f.pair_kerning as i32).unwrap_or(0); } } 0
+}
+/// SetCharacterSpacing(start, len, leadingSpacing, trailingSpacing, minimumAdvanceWidth):
+/// the extra per-character advance is (leading + trailing) in DIPs, applied to
+/// every glyph in DrawGlyphRun and to layout metrics.
+extern "win64" fn lay_set_character_spacing(this: *mut DwObj, _start: u32, _len: u32, lead: f32, trail: f32, _min_adv: f32) -> i32 {
+    if let Some(f) = obj_fmt(this) { f.char_spacing = lead + trail; } 0
+}
+extern "win64" fn lay_get_character_spacing(this: *mut DwObj, _pos: u32, lead: *mut f32, trail: *mut f32, _min_adv: *mut f32) -> i32 {
+    let cs = obj_fmt(this).map(|f| f.char_spacing).unwrap_or(0.0);
+    if !lead.is_null() { unsafe { *lead = cs / 2.0; } }
+    if !trail.is_null() { unsafe { *trail = cs / 2.0; } }
+    0
+}
 extern "win64" fn lay_get_flag(_this: *mut DwObj) -> i32 { 0 }
+extern "win64" fn lay_set_underline(this: *mut DwObj, _start: u32, _len: u32, enabled: i32) -> i32 {
+    if let Some(f) = obj_fmt(this) { f.underline = enabled != 0; } 0
+}
+extern "win64" fn lay_set_strikethrough(this: *mut DwObj, _start: u32, _len: u32, enabled: i32) -> i32 {
+    if let Some(f) = obj_fmt(this) { f.strikethrough = enabled != 0; } 0
+}
 extern "win64" fn lay_get_none(_this: *mut DwObj, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
 /// IDWriteTextLayout::Draw(ctx, renderer, originX, originY): lays out the
 /// text and calls renderer->DrawGlyphRun for each line (plus pixel-snapping
@@ -709,7 +760,7 @@ extern "win64" fn lay_draw(this: *mut DwObj, ctx: *mut c_void, renderer: *mut c_
         let mut advances: Vec<f32> = Vec::with_capacity(n);
         for &c in &chars {
             indices.push(c as u32 as u16);
-            advances.push(crate::font::advance(c as u32, px) as f32);
+            advances.push(crate::font::advance(c as u32, px) as f32 + f.char_spacing.max(-(crate::font::advance(c as u32, px) as f32 - 0.5)));
         }
         let mut offsets = vec![0u8; n * 8]; // DWRITE_GLYPH_OFFSET { advanceOffset, ascenderOffset }
         // DWRITE_GLYPH_RUN (48 bytes): fontFace@0, fontEmSize@8, glyphCount@12,
@@ -735,6 +786,24 @@ extern "win64" fn lay_draw(this: *mut DwObj, ctx: *mut c_void, renderer: *mut c_
         }
         let hr = draw_glyph_run(ctx, renderer, ox + xoff, line_y, 0, run.as_ptr(), desc.as_ptr(), core::ptr::null_mut());
         if hr < 0 { return hr; }
+        // Optional underline / strikethrough callbacks (IDWriteTextRenderer slots
+        // 7 and 8).  We call them with the run's width when the layout has the
+        // corresponding flag/range set (SetUnderline/SetStrikethrough are
+        // currently whole-layout flags in our format state).
+        let total_w: f32 = advances.iter().sum();
+        for (slot, flag) in [(7usize, f.underline), (8usize, f.strikethrough)] {
+            if flag {
+                let cb: extern "win64" fn(*mut c_void, *mut c_void, f32, f32, *const u8, *mut c_void) -> i32 = unsafe { core::mem::transmute(*(vt.add(slot))) };
+                let mut u = [0u8; 32]; // DWRITE_UNDERLINE/DWRITE_STRIKETHROUGH (32 bytes on x64)
+                unsafe {
+                    *(u.as_mut_ptr() as *mut f32) = total_w;
+                    *(u.as_mut_ptr().add(4) as *mut f32) = 1.0;
+                    *(u.as_mut_ptr().add(8) as *mut f32) = 2.0;
+                }
+                let r2 = cb(ctx, renderer, ox + xoff, line_y, u.as_ptr(), core::ptr::null_mut());
+                if r2 < 0 { return r2; }
+            }
+        }
         line_y += lh;
     }
     0
@@ -777,6 +846,137 @@ extern "win64" fn strings_get_locale_name(this: *mut DwObj, index: u32, buf: *mu
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
     0
 }
+// ---- IDWriteFontFace (software metrics over the TrueType engine) ----------------
+extern "win64" fn face_get_type(_this: *mut DwObj) -> u32 { 0 /* DWRITE_FONT_FACE_TYPE_TRUETYPE */ }
+extern "win64" fn face_get_files(this: *mut DwObj, out: *mut *mut DwObj, _n: u32) -> i32 {
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    let _ = this; 0
+}
+extern "win64" fn face_get_index(_this: *mut DwObj) -> u32 { 0 }
+extern "win64" fn face_get_simulations(_this: *mut DwObj) -> u32 { 0 }
+extern "win64" fn face_is_symbol(_this: *mut DwObj) -> i32 { 0 }
+extern "win64" fn face_get_metrics(_this: *mut DwObj, out: *mut u8) {
+    // DWRITE_FONT_METRICS (20 bytes): designUnitsPerEm@0, ascent@2, descent@4, lineGap@6,
+    // capHeight@8, xHeight@10, underlinePosition@12, underlineThickness@14,
+    // strikethroughPosition@16, strikethroughThickness@18.
+    if out.is_null() { return; }
+    unsafe { core::ptr::write_bytes(out, 0, 20);
+        *(out as *mut u16) = 2048; *(out.add(2) as *mut u16) = 1901; *(out.add(4) as *mut u16) = 483;
+        *(out.add(6) as *mut u16) = 0; *(out.add(8) as *mut u16) = 1493; *(out.add(10) as *mut u16) = 1118;
+        *(out.add(12) as *mut i16) = -175; *(out.add(14) as *mut u16) = 90;
+        *(out.add(16) as *mut i16) = 500; *(out.add(18) as *mut u16) = 100; }
+}
+extern "win64" fn face_get_glyph_count(_this: *mut DwObj) -> u16 { 4000 }
+/// GetDesignGlyphMetrics(glyphIndices, count, DWRITE_GLYPH_METRICS*, isSideways):
+/// DWRITE_GLYPH_METRICS is 14 x int32/u16 fields = 28 bytes:
+/// advanceWidth, leftSideBearing, rightSideBearing, topSideBearing,
+/// bottomSideBearing, verticalAdvance, verticalOriginY, etc (all UINT32/INT32).
+extern "win64" fn face_get_design_glyph_metrics(this: *mut DwObj, glyphs: *const u16, count: u32, out: *mut u8, _sideways: i32) -> i32 {
+    if glyphs.is_null() || out.is_null() { return e_invalidarg(); }
+    let em = 2048u32 as f32;
+    for i in 0..count as usize {
+        let gid = unsafe { *glyphs.add(i) } as u32;
+        let ch = char::from_u32(gid).unwrap_or(' ');
+        let adv = crate::font::advance(ch as u32, 100) as u32; // at 100px
+        let aw = (adv as f32 / 100.0 * em) as u32;
+        let p = unsafe { out.add(i * 28) };
+        unsafe {
+            let vals: [i32; 7] = [aw as i32, 0, 0, (1493.0f32 / 2048.0 * em) as i32, -(483.0f32 / 2048.0 * em) as i32, (1493.0f32 + 483.0) as i32, (1493.0f32 / 2048.0 * em) as i32];
+            for (k, v) in vals.iter().enumerate() { *(p.add(k * 4) as *mut i32) = *v; }
+        }
+    }
+    0
+}
+extern "win64" fn face_get_glyph_indices(this: *mut DwObj, codepoints: *const u32, count: u32, out: *mut u16) -> i32 {
+    if codepoints.is_null() || out.is_null() { return e_invalidarg(); }
+    for i in 0..count as usize {
+        let cp = unsafe { *codepoints.add(i) };
+        // Glyph id: our renderer consumes Unicode code points directly (the
+        // TrueType engine maps code point -> glyph internally); return the
+        // code point as the glyph index for consistency with DrawGlyphRun.
+        unsafe { *out.add(i) = if cp <= 0xffff { cp as u16 } else { 0 }; }
+    }
+    0
+}
+extern "win64" fn face_try_get_font_table(_this: *mut DwObj, _tag: u32, _data: *mut *const c_void, size: *mut u32, _ctx: *mut *mut c_void, exists: *mut i32) -> i32 {
+    if !size.is_null() { unsafe { *size = 0; } }
+    if !exists.is_null() { unsafe { *exists = 0; } }
+    0
+}
+extern "win64" fn face_release_font_table(_this: *mut DwObj, _ctx: *mut c_void) {}
+extern "win64" fn face_get_glyph_run_outline(_this: *mut DwObj, _em: f32, _g: *const u16, _adv: *const f32, _off: *const u8, _n: u32, _s: i32, _rtl: i32, _sink: *mut c_void) -> i32 { 0 }
+extern "win64" fn face_get_recommended_mode(_this: *mut DwObj, _em: f32, _ppd: f32, _mode: u32) -> i32 { 0 }
+extern "win64" fn vt_face() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDWriteFontFace: 0-2 IUnknown, 3 GetType, 4 GetFiles, 5 GetIndex,
+        // 6 GetSimulations, 7 IsSymbolFont, 8 GetMetrics, 9 GetGlyphCount,
+        // 10 GetDesignGlyphMetrics, 11 GetGlyphIndices, 12 TryGetFontTable,
+        // 13 ReleaseFontTable, 14 GetGlyphRunOutline, 15 GetRecommendedRenderingMode,
+        // 16 GetGdiCompatibleMetrics ...
+        let v: Vec<usize> = vec![
+            common_qi as usize, common_add_ref as usize, common_release as usize,
+            face_get_type as usize, face_get_files as usize, face_get_index as usize,
+            face_get_simulations as usize, face_is_symbol as usize, face_get_metrics as usize,
+            face_get_glyph_count as usize, face_get_design_glyph_metrics as usize,
+            face_get_glyph_indices as usize, face_try_get_font_table as usize,
+            face_release_font_table as usize, face_get_glyph_run_outline as usize,
+            face_get_recommended_mode as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn fac_create_font_face_slot9(this: *mut DwObj, _t: u32, _files: *mut c_void, _n: u32, _idx: u32, _sim: u32, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    unsafe { *out = new_obj(vt_face(), K_DW_FACEFACE, fac, Box::into_raw(Box::new(DwFace { family: FONT_FAMILIES[0].into(), weight: 400 })) as *mut u8); }
+    0
+}
+extern "win64" fn fac_create_font_face(_this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if _this.is_null() { core::ptr::null() } else { unsafe { (*_this).factory } };
+    unsafe { *out = new_obj(vt_face(), K_DW_FACEFACE, fac, Box::into_raw(Box::new(DwFace { family: FONT_FAMILIES[0].into(), weight: 400 })) as *mut u8); }
+    0
+}
+extern "win64" fn font_create_face_real(this: *mut DwObj, _t: u32, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let (fam, w) = if this.is_null() { (FONT_FAMILIES[0].to_string(), 400) } else {
+        let (k, p) = unsafe { ((*this).kind, (*this).payload) };
+        if k == K_DW_FONT && !p.is_null() { let f = unsafe { &*(p as *const DwFont) }; (f.family.clone(), f.weight) } else { (FONT_FAMILIES[0].to_string(), 400) }
+    };
+    unsafe { *out = new_obj(vt_face(), K_DW_FACEFACE, fac, Box::into_raw(Box::new(DwFace { family: fam, weight: w })) as *mut u8); }
+    0
+}
+// ---- IDWriteFontFallback (3 MapCharacters) ---------------------------------------
+/// MapCharacters(source, position, length, baseFamilyName, collection, weight,
+/// style, stretch, mappedLength*, mappedFont*, scale*): our software fallback
+/// keeps the base family (DejaVu covers Latin/Greek/Cyrillic; CJK maps to the
+/// Noto CJK fallback) and returns the consumed length.
+extern "win64" fn fallback_map_characters(_this: *mut DwObj, _src: *mut c_void, _pos: u32, length: u32, base_family: *const u16, _coll: *mut DwObj, _w: u32, _s: u32, _st: u32, mapped_length: *mut u32, mapped_font: *mut *mut DwObj, scale: *mut f32) -> i32 {
+    if !mapped_length.is_null() { unsafe { *mapped_length = length; } }
+    if !scale.is_null() { unsafe { *scale = 1.0; } }
+    if !mapped_font.is_null() {
+        let fam = if !base_family.is_null() { u16s(base_family, -1) } else if !_this.is_null() { fam_name_of(_this) } else { String::new() };
+        let fam = if fam.is_empty() { FONT_FAMILIES[0].to_string() } else { fam };
+        unsafe { *mapped_font = make_font(core::ptr::null(), &fam, _w.max(400)); }
+    }
+    0
+}
+extern "win64" fn vt_fallback() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![common_qi as usize, common_add_ref as usize, common_release as usize, fallback_map_characters as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn fac_get_system_font_fallback(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    unsafe { *out = new_obj(vt_fallback(), K_DW_FALLBACK, fac, Box::into_raw(Box::new(DwFallback { family: FONT_FAMILIES[0].into() })) as *mut u8); }
+    0
+}
+
 extern "win64" fn vt_collection() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -811,7 +1011,7 @@ extern "win64" fn vt_font() -> *const usize {
             font_get_family as usize, font_get_weight as usize, font_get_stretch as usize,
             font_get_style as usize, font_is_symbol_font as usize, font_get_face_names as usize,
             font_get_informational_strings as usize, font_get_simulations as usize,
-            font_get_metrics as usize, font_has_character as usize, font_create_face as usize,
+            font_get_metrics as usize, font_has_character as usize, font_create_face_real as usize,
         ];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
@@ -843,7 +1043,7 @@ extern "win64" fn font_get_simulations(_this: *mut DwObj, out: *mut u32) -> i32 
 extern "win64" fn font_get_weight(_this: *mut DwObj) -> u32 { 400 }
 extern "win64" fn font_get_style(_this: *mut DwObj) -> u32 { 0 }
 extern "win64" fn font_get_stretch(_this: *mut DwObj) -> u32 { 5 }
-extern "win64" fn font_create_face(_this: *mut DwObj, _t: u32, out: *mut *mut DwObj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
+
 extern "win64" fn font_has_character(_this: *mut DwObj, _ch: u32, exists: *mut i32) -> i32 { if !exists.is_null() { unsafe { *exists = 1; } } 0 }
 extern "win64" fn vt_typography() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();

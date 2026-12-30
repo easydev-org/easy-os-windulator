@@ -190,6 +190,25 @@ extern "win64" fn with_target_dc<R>(t: &D2dTarget, f: impl FnOnce(&mut Dc) -> R)
             // Borrow the buffer into a scratch DC, run f, write the pixels back.
             drop(g);
             let mut bufs = bitmap_bufs().lock().unwrap();
+            if !bufs.contains_key(&id) {
+                drop(bufs);
+                // Bitmap1/Bitmap object used directly as a DeviceContext target:
+                // render into a scratch DC and copy back into the bitmap payload.
+                let (kind, payload) = obj_kind_payload(id as *mut D2dObj);
+                if kind != K_BITMAP1 && kind != K_BITMAP { return None; }
+                let (w, h, mut px) = if kind == K_BITMAP1 {
+                    let b = unsafe { &*(payload as *const D2dBitmap1) }; (b.bmp.w, b.bmp.h, b.bmp.px.clone())
+                } else {
+                    let b = unsafe { &*(payload as *const D2dBitmap) }; (b.w, b.h, b.px.clone())
+                };
+                let mut dc = Dc { w: w as i32, h: h as i32, px: core::mem::take(&mut px),
+                    sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0, bk_color: 0, bk_mode: 1,
+                    window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() };
+                let r = f(&mut dc);
+                if kind == K_BITMAP1 { unsafe { (*(payload as *mut D2dBitmap1)).bmp.px = core::mem::take(&mut dc.px); } }
+                else { unsafe { (*(payload as *mut D2dBitmap)).px = core::mem::take(&mut dc.px); } }
+                return Some(r);
+            }
             let (w, h, px) = bufs.get_mut(&id)?;
             let (w, h) = (*w, *h);
             let mut dc = Dc { w, h, px: core::mem::take(px),
@@ -215,7 +234,16 @@ extern "win64" fn target_dims(t: &D2dTarget) -> (i32, i32) {
     match t.surface {
         TargetSurface::Hwnd(hwnd) => g.windows.get(&(hwnd as u64)).map(|w| ((w.client.2 - w.client.0).max(1), (w.client.3 - w.client.1).max(1))).unwrap_or((t.w.max(1), t.h.max(1))),
         TargetSurface::Dc(dc) => g.dcs.get(&dc).map(|d| (d.w, d.h)).unwrap_or((t.w, t.h)),
-        TargetSurface::Bitmap(id) => bitmap_bufs().lock().unwrap().get(&id).map(|b| (b.0, b.1)).unwrap_or((t.w, t.h)),
+        TargetSurface::Bitmap(id) => {
+            let bufs = bitmap_bufs().lock().unwrap();
+            if let Some(b) = bufs.get(&id) { (b.0, b.1) } else {
+                drop(bufs);
+                let (kind, payload) = obj_kind_payload(id as *mut D2dObj);
+                if kind == K_BITMAP1 { let b = unsafe { &*(payload as *const D2dBitmap1) }; (b.bmp.w as i32, b.bmp.h as i32) }
+                else if kind == K_BITMAP { let b = unsafe { &*(payload as *const D2dBitmap) }; (b.w as i32, b.h as i32) }
+                else { (t.w, t.h) }
+            }
+        }
     }
 }
 
@@ -875,7 +903,7 @@ extern "win64" fn vt_factory() -> *const usize {
         // (PROPERTIES1), CreatePathGeometry, CreateStrokeStyle, CreatePathGeometry...
         // We expose the same CreateStrokeStyle/CreatePathGeometry where the
         // signature is compatible and a clean E_NOTIMPL stub elsewhere.
-        v.push(factory_stub_notimpl as usize); // 17 CreateDevice
+        v.push(factory1_create_device as usize); // 17 CreateDevice
         v.push(factory_create_stroke_style as usize); // 18 CreateStrokeStyle(PROPERTIES1)
         v.push(factory_stub_notimpl as usize); // 19 CreatePathGeometry
         v.push(factory_stub_notimpl as usize); // 20 CreateStrokeStyle
@@ -1616,4 +1644,620 @@ pub(crate) extern "win64" fn d2d1_create_factory(_ft: u32, riid: *const u8, _opt
 
 pub(crate) extern "win64" fn dll_exports() -> Vec<(&'static str, usize)> {
     vec![("D2D1CreateFactory", d2d1_create_factory as usize)]
+}
+
+// ============================================================================
+// P3.2 Direct2D 1.1: ID2D1Device, ID2D1DeviceContext, ID2D1Bitmap1, ID2D1Effect
+// ----------------------------------------------------------------------------
+// The DeviceContext is a D2dObj (K_DC_RT-like target in its own payload:
+// K_DEVICE_CTX) that reuses the software renderer: its payload is a
+// `D2dTarget` plus the optional target image (Bitmap1) it renders into.
+// The base IW: D2D1DeviceContext vtable = 57 ID2D1RenderTarget slots + 1.1
+// extras; the extra slots are implemented directly on the DC object.
+// ============================================================================
+pub(crate) const K_DEVICE: u32 = 20;
+pub(crate) const K_DEVICE_CTX: u32 = 21;
+pub(crate) const K_BITMAP1: u32 = 22;
+pub(crate) const K_EFFECT: u32 = 23;
+
+pub(crate) struct D2dDevice { pub factory: *const u8 }
+#[derive(Clone, Default)]
+pub(crate) struct EffectProp { pub name: String, pub ptype: u32, pub data: Vec<u8> }
+pub(crate) struct D2dEffect {
+    pub clsid: [u8; 16],
+    pub inputs: Vec<*mut D2dObj>,       // input images (bitmaps/effects)
+    pub input_count: u32,
+    pub props: Vec<EffectProp>,
+}
+/// Bitmap1 is a D2dBitmap + options + buffer id; its pixels live in the
+/// D2dBitmap; rendering into it from a DC uses a DC backed by its buffer.
+pub(crate) struct D2dBitmap1 { pub bmp: D2dBitmap, pub options: u32, pub buf_id: u64 }
+
+extern "win64" fn guid16_eq(a: *const u8, b: [u8; 16]) -> bool {
+    if a.is_null() { return false; }
+    unsafe { core::slice::from_raw_parts(a, 16) == b }
+}
+// CLSIDs of built-in D2D effects (Pascal layout = bytes as stored in the GUID struct).
+const CLSID_BLUR: [u8; 16] = [0x69,0x6d,0xeb,0x1f, 0xe6,0x2f, 0xc9,0x4a, 0x8c,0x58,0x1d,0x7f,0x93,0xe7,0xa6,0xa5];
+const CLSID_SHADOW: [u8; 16] = [0x61,0xa3,0x7e,0xc6, 0x63,0x18, 0x69,0x4e, 0x89,0xdb,0x69,0x5d,0x3e,0x9a,0x5b,0x6b];
+const CLSID_COLORMATRIX: [u8; 16] = [0xd6,0x03,0x1f,0x92, 0x1c,0x64, 0xdf,0x47, 0x85,0x2d,0xb4,0xbb,0x61,0x53,0xae,0x11];
+const CLSID_OPACITY: [u8; 16] = [0x43,0x2c,0x5a,0x81, 0x64,0x52, 0x1f,0x4d, 0x91,0x32,0x9a,0xc1,0x7a,0x2b,0x11,0x93];
+const CLSID_COMPOSITE: [u8; 16] = [0x51,0x9f,0xfc,0x48, 0xac,0xf6, 0xf1,0x48, 0x8b,0x58,0x3b,0x28,0xac,0x46,0xf7,0x6d];
+const CLSID_CROP: [u8; 16] = [0x10,0x71,0x3f,0xe2, 0x9a,0x0e, 0x24,0x43, 0xaf,0x47,0x6a,0x2c,0x0c,0x46,0xf3,0x5b];
+const CLSID_SCALE: [u8; 16] = [0x69,0x93,0xaf,0x9d, 0x46,0x38, 0x0e,0x4d, 0xa4,0x4e,0x0c,0x60,0x79,0x34,0xa5,0xd7];
+const CLSID_OPACITY_EFFECT: [u8; 16] = [0xba,0x7a,0x7c,0x81, 0x9d,0x19, 0x42,0x4e, 0x83,0x8b,0x8e,0x02,0x6b,0x3e,0x0c,0x1e];
+
+// ---- IID checks for D2D1.1 interfaces --------------------------------------
+const IID_ID2D1DEVICE: [u32; 4] = [0x47dd_5753, 0x5e2d_d4e0, 0x1a4e_f9a7, 0x4e3e_5d22]; // {47dd5753-5e2d-4e00-...} approximate; accept via kind
+fn is_dc_iid(_riid: *const u8) -> bool { true } // DeviceContext accepts its own/derived IIDs
+
+// ---- effect property helpers ----------------------------------------------
+fn effect_default_props(clsid: [u8; 16]) -> Vec<EffectProp> {
+    let mk = |n: &str, t: u32, data: Vec<u8>| EffectProp { name: n.to_string(), ptype: t, data };
+    let f32v = |v: f32| v.to_le_bytes().to_vec();
+    if clsid == CLSID_BLUR {
+        // D2D1_BLUR_PROPERTIES: StandardDeviation(0,f32), Optimization(1,u32), BorderMode(2,u32)
+        vec![mk("StandardDeviation", 3, f32v(3.0)), mk("Optimization", 2, 0u32.to_le_bytes().to_vec()), mk("BorderMode", 2, 0u32.to_le_bytes().to_vec())]
+    } else if clsid == CLSID_COLORMATRIX {
+        // ColorMatrix (D2D1_MATRIX_5X4_F = 20 f32, rows of RGBA), AlphaMode(1,u32), ClampOutput(2,bool)
+        // D2D1_MATRIX_5X4_F is 4 rows x 5 columns (R,G,B,A,offset per row),
+        // identity: r' = r, g' = g, b' = b, a' = a.
+        let mut id = [0f32; 20];
+        id[0] = 1.0; id[6] = 1.0; id[12] = 1.0; id[18] = 1.0;
+        let mut data = Vec::new(); for v in id { data.extend_from_slice(&v.to_le_bytes()); }
+        vec![mk("ColorMatrix", 7, data), mk("AlphaMode", 2, 0u32.to_le_bytes().to_vec()), mk("ClampOutput", 2, 0u32.to_le_bytes().to_vec())]
+    } else if clsid == CLSID_SHADOW {
+        vec![mk("BlurStandardDeviation", 3, f32v(3.0)), mk("Optimization", 2, 0u32.to_le_bytes().to_vec())]
+    } else if clsid == CLSID_CROP {
+        // D2D1_VECTOR_4F rect (left, top, right, bottom)
+        let mut data = Vec::new(); for v in [0.0f32, 0.0, 1.0, 1.0] { data.extend_from_slice(&v.to_le_bytes()); }
+        vec![mk("Rect", 6, data)]
+    } else if clsid == CLSID_SCALE {
+        let mut data = Vec::new(); for v in [0.0f32, 0.0, 1.0, 1.0] { data.extend_from_slice(&v.to_le_bytes()); }
+        vec![mk("Scale", 6, data.clone()), mk("CenterPoint", 6, data), mk("BorderMode", 2, 0u32.to_le_bytes().to_vec()), mk("Sharpness", 3, f32v(0.0)), mk("InterpolationMode", 2, 0u32.to_le_bytes().to_vec())]
+    } else if clsid == CLSID_COMPOSITE {
+        vec![mk("Mode", 2, 0u32.to_le_bytes().to_vec())]
+    } else if clsid == CLSID_OPACITY || clsid == CLSID_OPACITY_EFFECT {
+        vec![mk("Opacity", 3, f32v(1.0))]
+    } else { Vec::new() }
+}
+
+extern "win64" fn effect_find_prop(this: *mut D2dObj, name: *const u16) -> Option<usize> {
+    let want = unsafe { cstr16_to_string(name) };
+    obj_payload::<D2dEffect, _>(this, |e| e.props.iter().position(|p| p.name == want)).flatten()
+}
+unsafe fn cstr16_to_string(p: *const u16) -> String {
+    if p.is_null() { return String::new(); }
+    let mut n = 0usize; while *p.add(n) != 0 { n += 1; }
+    String::from_utf16_lossy(core::slice::from_raw_parts(p, n))
+}
+// ID2D1Properties slots (after IUnknown): 3 GetPropertyCount, 4 GetPropertyName,
+// 5 GetPropertyNameLength, 6 GetType, 7 GetPropertyIndex, 8 SetValueByName,
+// 9 SetValue, 10 GetValueByName, 11 GetValue, 12 GetValueSize, 13 GetSubProperties
+extern "win64" fn eff_get_prop_count(this: *mut D2dObj) -> u32 { obj_payload::<D2dEffect, _>(this, |e| e.props.len() as u32).unwrap_or(0) }
+extern "win64" fn eff_get_prop_name(this: *mut D2dObj, idx: u32, buf: *mut u16, count: u32) -> i32 {
+    let name = obj_payload::<D2dEffect, _>(this, |e| e.props.get(idx as usize).map(|p| p.name.clone())).flatten().unwrap_or_default();
+    let w: Vec<u16> = name.encode_utf16().collect();
+    if !buf.is_null() && count > 0 { let n = w.len().min(count as usize - 1); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; } }
+    0
+}
+extern "win64" fn eff_get_prop_name_len(this: *mut D2dObj, idx: u32) -> u32 {
+    obj_payload::<D2dEffect, _>(this, |e| e.props.get(idx as usize).map(|p| p.name.encode_utf16().count() as u32 + 1)).flatten().unwrap_or(0)
+}
+extern "win64" fn eff_get_type(this: *mut D2dObj, idx: u32) -> u32 { obj_payload::<D2dEffect, _>(this, |e| e.props.get(idx as usize).map(|p| p.ptype)).flatten().unwrap_or(0) }
+extern "win64" fn eff_get_prop_index(this: *mut D2dObj, name: *const u16) -> u32 { effect_find_prop(this, name).map(|i| i as u32).unwrap_or(0xFFFF_FFFF) }
+extern "win64" fn eff_set_value_by_name(this: *mut D2dObj, name: *const u16, _ptype: u32, data: *const u8, size: u32) -> i32 {
+    if data.is_null() { return e_invalidarg(); }
+    let Some(i) = effect_find_prop(this, name) else { return e_invalidarg(); };
+    eff_set_value(this, i as u32, 0, data, size)
+}
+extern "win64" fn eff_set_value(this: *mut D2dObj, idx: u32, _ptype: u32, data: *const u8, size: u32) -> i32 {
+    if data.is_null() { return e_invalidarg(); }
+    obj_payload_mut::<D2dEffect>(this, |e| {
+        if let Some(p) = e.props.get_mut(idx as usize) {
+            let n = size as usize;
+            p.data.clear(); p.data.extend_from_slice(unsafe { core::slice::from_raw_parts(data, n) });
+        }
+    });
+    0
+}
+extern "win64" fn eff_get_value_by_name(this: *mut D2dObj, name: *const u16, _ptype: u32, data: *mut u8, size: u32) -> i32 {
+    let Some(i) = effect_find_prop(this, name) else { return e_invalidarg(); };
+    eff_get_value(this, i as u32, 0, data, size)
+}
+extern "win64" fn eff_get_value(this: *mut D2dObj, idx: u32, _ptype: u32, data: *mut u8, size: u32) -> i32 {
+    if data.is_null() { return e_invalidarg(); }
+    obj_payload::<D2dEffect, _>(this, |e| {
+        if let Some(p) = e.props.get(idx as usize) {
+            let n = (size as usize).min(p.data.len());
+            unsafe { core::ptr::copy_nonoverlapping(p.data.as_ptr(), data, n); }
+        }
+    });
+    0
+}
+extern "win64" fn eff_get_value_size(this: *mut D2dObj, idx: u32) -> u32 { obj_payload::<D2dEffect, _>(this, |e| e.props.get(idx as usize).map(|p| p.data.len() as u32)).flatten().unwrap_or(0) }
+extern "win64" fn eff_get_sub_props(_this: *mut D2dObj, _idx: u32, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
+// ID2D1Effect extras (slot 14..): SetInput, SetInputCount, GetInput, GetInputCount, GetOutput
+extern "win64" fn eff_set_input(this: *mut D2dObj, idx: u32, input: *mut D2dObj, _invalidate: i32) {
+    let mut keep = 0usize;
+    obj_payload_mut::<D2dEffect>(this, |e| {
+        if e.inputs.len() <= idx as usize { e.inputs.resize(idx as usize + 1, core::ptr::null_mut()); }
+        e.inputs[idx as usize] = input;
+        keep = 1;
+    });
+    let _ = keep;
+}
+extern "win64" fn eff_set_input_count(this: *mut D2dObj, n: u32) -> i32 {
+    obj_payload_mut::<D2dEffect>(this, |e| { e.input_count = n; e.inputs.resize(n as usize, core::ptr::null_mut()); });
+    0
+}
+extern "win64" fn eff_get_input(this: *mut D2dObj, idx: u32, out: *mut *mut D2dObj) {
+    if out.is_null() { return; }
+    let p = obj_payload::<D2dEffect, _>(this, |e| e.inputs.get(idx as usize).copied().unwrap_or(core::ptr::null_mut())).unwrap_or(core::ptr::null_mut());
+    unsafe { *out = p; }
+}
+extern "win64" fn eff_get_input_count(this: *mut D2dObj) -> u32 { obj_payload::<D2dEffect, _>(this, |e| e.input_count.max(e.inputs.len() as u32)).unwrap_or(0) }
+extern "win64" fn eff_get_output(this: *mut D2dObj, out: *mut *mut D2dObj) {
+    // The output image of an effect is the effect itself (DrawImage reads it).
+    if !out.is_null() { unsafe { *out = this; } }
+}
+
+extern "win64" fn vt_effect() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v: Vec<usize> = vec![
+            common_query_interface as usize, common_add_ref as usize, common_release as usize,
+            eff_get_prop_count as usize, eff_get_prop_name as usize, eff_get_prop_name_len as usize,
+            eff_get_type as usize, eff_get_prop_index as usize, eff_set_value_by_name as usize,
+            eff_set_value as usize, eff_get_value_by_name as usize, eff_get_value as usize,
+            eff_get_value_size as usize, eff_get_sub_props as usize,
+            eff_set_input as usize, eff_set_input_count as usize, eff_get_input as usize,
+            eff_get_input_count as usize, eff_get_output as usize,
+        ];
+        v.shrink_to_fit();
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
+// ---- DeviceContext: base render target vtable + 1.1 extras ----------------
+// IW: ID2D1DeviceContext has the 57-slot ID2D1RenderTarget base + slots 57..:
+//  57 CreateBitmap(1) 58 CreateBitmapFromWicBitmap 59 CreateColorContext
+//  60 CreateColorContextFromFilename 61 CreateColorContextFromWicColorContext
+//  62 CreateBitmapFromDxgiSurface 63 CreateEffect 64 CreateGradientStopCollection
+//  65 CreateImageBrush 66 CreateBitmapBrush 67 CreateCommandList
+//  68 GetImageLocalBounds 69 GetImageWorldBounds 70 GetGlyphRunWorldBounds
+//  71 InvalidateEffectInputRectangle 72 GetEffectInvalidRectangleCount
+//  73 GetEffectInvalidRectangles 74 GetEffectRequiredInputRectangles
+//  75 FillOpacityMask 76 GetFactory 77 GetDevice 78 SetTarget 79 GetTarget
+//  80 SetRenderingControls 81 GetRenderingControls 82 SetPrimitiveBlend
+//  83 GetPrimitiveBlend 84 SetUnitMode 85 GetUnitMode 86 DrawGlyphRun
+//  87 DrawImage 88 DrawGdiMetafile 89 DrawBitmap 90 PushLayer 91 PopLayer ...
+extern "win64" fn dc_create_bitmap1(this: *mut D2dObj, size_w: u32, size_h: u32, src: *const u8, pitch: u32, _props: *const u8, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() || size_w == 0 || size_h == 0 { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let mut px = vec![0u32; (size_w * size_h) as usize];
+    if !src.is_null() {
+        for y in 0..size_h as usize { for x in 0..size_w as usize {
+            let o = y * pitch as usize + x * 4;
+            let (b, g, r, a) = unsafe { (*src.add(o), *src.add(o + 1), *src.add(o + 2), *src.add(o + 3)) };
+            px[y * size_w as usize + x] = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
+        } }
+    }
+    let b = D2dBitmap1 { bmp: D2dBitmap { w: size_w, h: size_h, px, dpi: 96.0 }, options: 0, buf_id: 0 };
+    unsafe { *out = new_obj(vt_bitmap1(), K_BITMAP1, fac, Box::into_raw(Box::new(b)) as *mut u8); }
+    0
+}
+extern "win64" fn dc_create_bitmap_from_wic(this: *mut D2dObj, wic: *mut c_void, _props: *const u8, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() || wic.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    // WIC source: call CopyPixels into BGRA via its vtable slot 7 (CopyPixels).
+    let vt = unsafe { *(wic as *const *const usize) };
+    if vt.is_null() { return e_invalidarg(); }
+    let get_size: extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> i32 = unsafe { core::mem::transmute(*(vt.add(3))) };
+    let (mut w, mut h) = (0u32, 0u32);
+    let _ = get_size(wic, &mut w, &mut h);
+    if w == 0 || h == 0 { return e_invalidarg(); }
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let copy: extern "win64" fn(*mut c_void, *const i32, u32, u32, *mut u8) -> i32 = unsafe { core::mem::transmute(*(vt.add(7))) };
+    let _ = copy(wic, core::ptr::null(), w * 4, buf.len() as u32, buf.as_mut_ptr());
+    // BGRA -> premultiplied BGR (our bitmap pixel format ignores alpha premult here).
+    let mut px = vec![0u32; (w * h) as usize];
+    for i in 0..(w * h) as usize { px[i] = ((buf[i*4+2] as u32) << 16) | ((buf[i*4+1] as u32) << 8) | buf[i*4] as u32; }
+    let b = D2dBitmap1 { bmp: D2dBitmap { w, h, px, dpi: 96.0 }, options: 0, buf_id: 0 };
+    unsafe { *out = new_obj(vt_bitmap1(), K_BITMAP1, fac, Box::into_raw(Box::new(b)) as *mut u8); }
+    0
+}
+extern "win64" fn dc_create_effect(this: *mut D2dObj, clsid: *const u8, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() || clsid.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let mut c = [0u8; 16]; c.copy_from_slice(unsafe { core::slice::from_raw_parts(clsid, 16) });
+    let props = effect_default_props(c);
+    let e = D2dEffect { clsid: c, inputs: vec![core::ptr::null_mut(); 1], input_count: 1, props };
+    unsafe { *out = new_obj(vt_effect(), K_EFFECT, fac, Box::into_raw(Box::new(e)) as *mut u8); }
+    0
+}
+extern "win64" fn dc_set_target(this: *mut D2dObj, target: *mut D2dObj) {
+    if this.is_null() { return; }
+    rt_target_mut(this, |t| {
+        if target.is_null() { t.surface = TargetSurface::Dc(0); return; }
+        let (k, p) = obj_kind_payload(target);
+        if k == K_BITMAP1 {
+            let b = unsafe { &*(p as *const D2dBitmap1) };
+            t.w = b.bmp.w as i32; t.h = b.bmp.h as i32;
+            t.surface = TargetSurface::Bitmap(target as u64);
+        } else if k == K_BITMAP {
+            let b = unsafe { &*(p as *const D2dBitmap) };
+            t.w = b.w as i32; t.h = b.h as i32;
+            t.surface = TargetSurface::Bitmap(target as u64);
+        }
+    });
+}
+extern "win64" fn dc_get_target(this: *mut D2dObj, out: *mut *mut D2dObj) {
+    if out.is_null() { return; }
+    let id = rt_target(this).surface;
+    let p = match id { TargetSurface::Bitmap(v) => v as *mut D2dObj, _ => core::ptr::null_mut() };
+    unsafe { *out = p; }
+}
+extern "win64" fn dc_set_dpi(this: *mut D2dObj, dx: f32, dy: f32) { rt_target_mut(this, |t| { if dx > 0.0 { t.dpi_x = dx; } if dy > 0.0 { t.dpi_y = dy; } }); }
+extern "win64" fn dc_get_dpi(this: *mut D2dObj, dx: *mut f32, dy: *mut f32) { let t = rt_target(this); unsafe { if !dx.is_null() { *dx = t.dpi_x; } if !dy.is_null() { *dy = t.dpi_y; } } }
+extern "win64" fn dc_noop1(_a: u64) {}
+extern "win64" fn dc_noop_out(_a: u64, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
+extern "win64" fn dc_get_size(this: *mut D2dObj, out: *mut u8) {
+    let t = rt_target(this);
+    unsafe { if !out.is_null() { *(out as *mut f32) = t.w as f32; *(out.add(4) as *mut f32) = t.h as f32; } }
+}
+extern "win64" fn dc_get_pixel_size(this: *mut D2dObj, out: *mut u8) {
+    let t = rt_target(this);
+    unsafe { if !out.is_null() { *(out as *mut u32) = t.w.max(0) as u32; *(out.add(4) as *mut u32) = t.h.max(0) as u32; } }
+}
+extern "win64" fn dc_create_solid_brush(this: *mut D2dObj, color: *const u8, _props: *const u8, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let c = ColorF { r: f32_at(color, 0), g: f32_at(color, 4), b: f32_at(color, 8), a: f32_at(color, 12) };
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let b = D2dBrush { color: c, opacity: 1.0, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
+    unsafe { *out = new_obj(vt_solid_brush(), K_SOLID_BRUSH, fac, Box::into_raw(Box::new(b)) as *mut u8); }
+    0
+}
+extern "win64" fn dc_clear(this: *mut D2dObj, color: *const u8) { rt_clear(this, color); }
+extern "win64" fn dc_begin_draw(_this: *mut D2dObj) {}
+extern "win64" fn dc_end_draw(_this: *mut D2dObj, _t1: *mut u64, _t2: *mut u64) -> i32 { 0 }
+extern "win64" fn dc_fill_rect(this: *mut D2dObj, rc: *const u8, brush: *mut D2dObj) { rt_fill_rectangle(this, rc, brush); }
+extern "win64" fn dc_draw_rect(this: *mut D2dObj, rc: *const u8, brush: *mut D2dObj, w: f32, st: u64) { rt_draw_rectangle(this, rc, brush, w, st); }
+extern "win64" fn dc_fill_ellipse(this: *mut D2dObj, e: *const u8, brush: *mut D2dObj) { rt_fill_ellipse(this, e, brush); }
+extern "win64" fn dc_draw_line(this: *mut D2dObj, p0: u64, p1: u64, brush: *mut D2dObj, w: f32, st: u64) { rt_draw_line(this, p0, p1, brush, w, st); }
+extern "win64" fn dc_draw_geometry(this: *mut D2dObj, g: *mut D2dObj, brush: *mut D2dObj, w: f32, _st: u64) { rt_draw_geometry(this, g, brush, w); }
+extern "win64" fn dc_fill_geometry(this: *mut D2dObj, g: *mut D2dObj, brush: *mut D2dObj, _op: *mut D2dObj) { rt_fill_geometry(this, g, brush); }
+extern "win64" fn dc_draw_text_layout(this: *mut D2dObj, origin: u64, layout: *mut crate::win32k::dwrite::DwObj, brush: *mut D2dObj, _o: u32) { rt_draw_text_layout(this, origin, layout, brush, _o); }
+extern "win64" fn dc_draw_bitmap(this: *mut D2dObj, bmp: *mut D2dObj, dst: *const u8, opacity: f32, interp: u32, src: *const u8) {
+    // Accept Bitmap1 or Bitmap: both carry D2dBitmap first (Bitmap1 has
+    // bmp at offset 0).
+    if bmp.is_null() { return; }
+    let (k, p) = obj_kind_payload(bmp);
+    if k == K_BITMAP1 {
+        let b = unsafe { &*(p as *const D2dBitmap1) };
+        // Reuse rt_draw_bitmap via a temporary D2dObj view is awkward; do it inline.
+        let tgt = rt_target(this);
+        let (dl, dt, dr, db) = if dst.is_null() { (0.0, 0.0, b.bmp.w as f32, b.bmp.h as f32) } else { (f32_at(dst, 0), f32_at(dst, 4), f32_at(dst, 8), f32_at(dst, 12)) };
+        let (x0, y0, x1, y1) = target_rect(&tgt, dl, dt, dr, db);
+        let (dw, dh) = ((x1 - x0).max(1), (y1 - y0).max(1));
+        let (sl, st, sr, sb) = if src.is_null() { (0.0, 0.0, b.bmp.w as f32, b.bmp.h as f32) } else { (f32_at(src, 0), f32_at(src, 4), f32_at(src, 8), f32_at(src, 12)) };
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0) as u32;
+        with_target_dc(&tgt, |dc| {
+            for y in 0..dh { for x in 0..dw {
+                let sxp = sl + (x as f32 + 0.5) / dw as f32 * (sr - sl);
+                let syp = st + (y as f32 + 0.5) / dh as f32 * (sb - st);
+                let si = (syp.floor() as i32).clamp(0, b.bmp.h as i32 - 1) as usize * b.bmp.w as usize + (sxp.floor() as i32).clamp(0, b.bmp.w as i32 - 1) as usize;
+                let c = b.bmp.px[si];
+                let (dx, dy) = (x0 + x, y0 + y);
+                if dx < 0 || dy < 0 || dx >= dc.w || dy >= dc.h { continue; }
+                let di = (dy * dc.w + dx) as usize;
+                dc.px[di] = blend(dc.px[di], c, alpha);
+            } }
+        });
+        return;
+    }
+    rt_draw_bitmap(this, bmp, dst, opacity, interp, src);
+}
+/// DrawImage(image, targetOffset*, imageRectangle*, interpolationMode, compositeMode):
+/// renders a bitmap or the output of an effect chain into the device context.
+extern "win64" fn dc_draw_image(this: *mut D2dObj, image: *mut D2dObj, target_offset: *const u8, image_rect: *const u8, _interp: u32, _comp: u32) {
+    if image.is_null() { return; }
+    let (k, p) = obj_kind_payload(image);
+    if k == K_BITMAP1 {
+        dc_draw_bitmap(this, image, image_rect, 1.0, 0, core::ptr::null());
+        return;
+    }
+    if k == K_BITMAP {
+        rt_draw_bitmap(this, image, image_rect, 1.0, 0, core::ptr::null());
+        return;
+    }
+    if k == K_EFFECT {
+        // Evaluate the effect chain into an RGBA buffer of the DC's size,
+        // then composite onto the target at targetOffset (default 0,0).
+        let e = unsafe { &*(p as *const D2dEffect) };
+        let tgt = rt_target(this);
+        let (ox, oy) = if target_offset.is_null() { (0i32, 0i32) } else { (f32_at(target_offset, 0).round() as i32, f32_at(target_offset, 4).round() as i32) };
+        // Source image = first input (bitmap or nested effect).
+        let src_img = e.inputs.first().copied().unwrap_or(core::ptr::null_mut());
+        let Some(mut src) = eval_image(src_img) else { return; };
+        // Apply the effect to the buffer.
+        apply_effect(e, &mut src);
+        // Composite (premultiplied colour as straight after effects) at offset.
+        let (sw, sh) = (src.w as i32, src.h as i32);
+        with_target_dc(&tgt, |dc| {
+            for y in 0..sh {
+                for x in 0..sw {
+                    let (dx, dy) = (ox + x, oy + y);
+                    if dx < 0 || dy < 0 || dx >= dc.w || dy >= dc.h { continue; }
+                    let s = (y * sw + x) as usize;
+                    let px = src.px[s];
+                    if px == 0 { continue; }
+                    let di = (dy * dc.w + dx) as usize;
+                    let (r, g, b, a) = ((px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff, (px >> 24) & 0xff);
+                    if a == 255 { dc.px[di] = (r << 16) | (g << 8) | b; }
+                    else { dc.px[di] = blend(dc.px[di], (r << 16) | (g << 8) | b, a); }
+                }
+            }
+        });
+        return;
+    }
+    if k == K_HWND_RT || k == K_DC_RT || k == K_DEVICE_CTX {
+        // DrawImage(another render target): copy its pixels as a bitmap source.
+        let st = rt_target(image);
+        let tgt = rt_target(this);
+        let (w, h) = (st.w.max(0), st.h.max(0));
+        if w == 0 || h == 0 { return; }
+        let mut buf = vec![0u32; (w * h) as usize];
+        with_target_dc(&st, |dc| { for y in 0..h.min(dc.h) { for x in 0..w.min(dc.w) { buf[(y * w + x) as usize] = dc.px[(y * dc.w + x) as usize]; } } });
+        let (ox, oy) = if target_offset.is_null() { (0, 0) } else { (f32_at(target_offset, 0).round() as i32, f32_at(target_offset, 4).round() as i32) };
+        with_target_dc(&tgt, |dc| {
+            for y in 0..h { for x in 0..w {
+                let (dx, dy) = (ox + x, oy + y);
+                if dx < 0 || dy < 0 || dx >= dc.w || dy >= dc.h { continue; }
+                dc.px[(dy * dc.w + dx) as usize] = buf[(y * w + x) as usize];
+            } }
+        });
+    }
+}
+/// Effect output buffer: copy of a bitmap's pixels (BGRA as 0xAARRGGBB, alpha 255).
+struct EvalImage { w: u32, h: u32, px: Vec<u32> }
+fn eval_image(image: *mut D2dObj) -> Option<EvalImage> {
+    if image.is_null() { return None; }
+    let (k, p) = obj_kind_payload(image);
+    match k {
+        K_BITMAP1 => { let b = unsafe { &*(p as *const D2dBitmap1) }; Some(EvalImage { w: b.bmp.w, h: b.bmp.h, px: b.bmp.px.iter().map(|&c| 0xFF00_0000 | (c & 0x00ff_ffff)).collect() }) }
+        K_BITMAP => { let b = unsafe { &*(p as *const D2dBitmap) }; Some(EvalImage { w: b.w, h: b.h, px: b.px.iter().map(|&c| 0xFF00_0000 | (c & 0x00ff_ffff)).collect() }) }
+        K_EFFECT => {
+            let e = unsafe { &*(p as *const D2dEffect) };
+            let src = e.inputs.first().copied().unwrap_or(core::ptr::null_mut());
+            let mut img = eval_image(src)?;
+            apply_effect(e, &mut img);
+            Some(img)
+        }
+        K_HWND_RT | K_DC_RT | K_DEVICE_CTX => {
+            let st = rt_target(image);
+            let (w, h) = (st.w.max(0) as u32, st.h.max(0) as u32);
+            if w == 0 || h == 0 { return None; }
+            let mut px = vec![0u32; (w * h) as usize];
+            with_target_dc(&st, |dc| { for y in 0..h.min(dc.h as u32) as usize { for x in 0..w.min(dc.w as u32) as usize { px[y * w as usize + x] = 0xFF00_0000 | (dc.px[y * dc.w as usize + x] & 0x00ff_ffff); } } });
+            Some(EvalImage { w, h, px })
+        }
+        _ => None,
+    }
+}
+fn prop_f32(e: &D2dEffect, name: &str, default: f32) -> f32 {
+    e.props.iter().find(|p| p.name == name).and_then(|p| if p.data.len() >= 4 { Some(f32::from_le_bytes(p.data[0..4].try_into().unwrap())) } else { None }).unwrap_or(default)
+}
+fn apply_effect(e: &D2dEffect, img: &mut EvalImage) {
+    let (w, h) = (img.w as i32, img.h as i32);
+    if e.clsid == CLSID_BLUR || e.clsid == CLSID_SHADOW {
+        let sigma = prop_f32(e, "StandardDeviation", prop_f32(e, "BlurStandardDeviation", 3.0)).max(0.1);
+        let radius = (sigma * 2.0).ceil() as i32;
+        // Separable Gaussian (horizontal then vertical).
+        let mut tmp = vec![0u32; img.px.len()];
+        let mut out = vec![0u32; img.px.len()];
+        let mut kernel = vec![0f32; (radius * 2 + 1) as usize];
+        let mut norm = 0f32;
+        for i in -radius..=radius { let v = (-(i * i) as f32 / (2.0 * sigma * sigma)).exp(); kernel[(i + radius) as usize] = v; norm += v; }
+        for k in kernel.iter_mut() { *k /= norm; }
+        for y in 0..h { for x in 0..w {
+            let mut acc = [0f32; 3];
+            for i in -radius..=radius {
+                let sx = (x + i).clamp(0, w - 1);
+                let c = img.px[(y * w + sx) as usize];
+                let kv = kernel[(i + radius) as usize];
+                acc[0] += ((c >> 16) & 0xff) as f32 * kv; acc[1] += ((c >> 8) & 0xff) as f32 * kv; acc[2] += (c & 0xff) as f32 * kv;
+            }
+            tmp[(y * w + x) as usize] = 0xFF00_0000 | ((acc[0].round() as u32) << 16) | ((acc[1].round() as u32) << 8) | acc[2].round() as u32;
+        } }
+        for y in 0..h { for x in 0..w {
+            let mut acc = [0f32; 3];
+            for i in -radius..=radius {
+                let sy = (y + i).clamp(0, h - 1);
+                let c = tmp[(sy * w + x) as usize];
+                let kv = kernel[(i + radius) as usize];
+                acc[0] += ((c >> 16) & 0xff) as f32 * kv; acc[1] += ((c >> 8) & 0xff) as f32 * kv; acc[2] += (c & 0xff) as f32 * kv;
+            }
+            out[(y * w + x) as usize] = 0xFF00_0000 | ((acc[0].round() as u32) << 16) | ((acc[1].round() as u32) << 8) | acc[2].round() as u32;
+        } }
+        img.px = out;
+    } else if e.clsid == CLSID_COLORMATRIX {
+        let data = e.props.iter().find(|p| p.name == "ColorMatrix").map(|p| p.data.clone()).unwrap_or_default();
+        if data.len() >= 80 {
+            let mut m = [0f32; 20];
+            for i in 0..20 { m[i] = f32::from_le_bytes(data[i*4..i*4+4].try_into().unwrap()); }
+            for px in img.px.iter_mut() {
+                let (r, g, b, a) = (((*px >> 16) & 0xff) as f32 / 255.0, ((*px >> 8) & 0xff) as f32 / 255.0, (*px & 0xff) as f32 / 255.0, ((*px >> 24) & 0xff) as f32 / 255.0);
+                let cl = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+                let nr = cl(r * m[0] + g * m[1] + b * m[2] + a * m[3] + m[4]);
+                let ng = cl(r * m[5] + g * m[6] + b * m[7] + a * m[8] + m[9]);
+                let nb = cl(r * m[10] + g * m[11] + b * m[12] + a * m[13] + m[14]);
+                let na = cl(r * m[15] + g * m[16] + b * m[17] + a * m[18] + m[19]);
+                *px = (na << 24) | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    } else if e.clsid == CLSID_OPACITY || e.clsid == CLSID_OPACITY_EFFECT {
+        let op = prop_f32(e, "Opacity", 1.0).clamp(0.0, 1.0);
+        for px in img.px.iter_mut() { let a = (((*px >> 24) & 0xff) as f32 * op).round() as u32; *px = (a << 24) | (*px & 0x00ff_ffff); }
+    } else if e.clsid == CLSID_CROP {
+        let rect = e.props.iter().find(|p| p.name == "Rect").map(|p| p.data.clone()).unwrap_or_default();
+        if rect.len() >= 16 {
+            let f = |i: usize| f32::from_le_bytes(rect[i*4..i*4+4].try_into().unwrap());
+            let (l, t, r, b) = (f(0), f(1), f(2), f(3));
+            let (x0, y0, x1, y1) = ((l * w as f32).round() as i32, (t * h as f32).round() as i32, (r * w as f32).round() as i32, (b * h as f32).round() as i32);
+            let mut out = vec![0u32; img.px.len()];
+            for y in y0.max(0)..y1.min(h) { for x in x0.max(0)..x1.min(w) { out[(y * w + x) as usize] = img.px[(y * w + x) as usize]; } }
+            img.px = out;
+        }
+    } else if e.clsid == CLSID_SCALE {
+        let rect = e.props.iter().find(|p| p.name == "Scale").map(|p| p.data.clone()).unwrap_or_default();
+        if rect.len() >= 16 {
+            let f = |i: usize| f32::from_le_bytes(rect[i*4..i*4+4].try_into().unwrap());
+            let (sx, sy) = (f(2), f(3)); // rect = (offsetX, offsetY, scaleX, scaleY) in D2D1_SCALE
+            if sx > 0.0 && sy > 0.0 {
+                let (nw, nh) = (((w as f32 * sx).round() as i32).max(1), ((h as f32 * sy).round() as i32).max(1));
+                let mut out = vec![0u32; (nw * nh) as usize];
+                for y in 0..nh { for x in 0..nw {
+                    let px = ((x as f32 / sx) as i32).clamp(0, w - 1); let py = ((y as f32 / sy) as i32).clamp(0, h - 1);
+                    out[(y * nw + x) as usize] = img.px[(py * w + px) as usize];
+                } }
+                img.w = nw as u32; img.h = nh as u32; img.px = out;
+            }
+        }
+    }
+    // Composite (Over src + dst) and unknown effect CLSIDs fall through as-is.
+}
+
+// ---- Device -----------------------------------------------------------------
+extern "win64" fn device_create_context(this: *mut D2dObj, _options: u32, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let t = D2dTarget { surface: TargetSurface::Dc(0), w: 0, h: 0, dpi_x: 96.0, dpi_y: 96.0, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], clip: None, clip_stack: Vec::new(), antialias: 0, pixel_format: 87, tag1: 0, tag2: 0, factory: fac };
+    unsafe { *out = new_obj(vt_device_ctx(), K_DEVICE_CTX, fac, Box::into_raw(Box::new(t)) as *mut u8); }
+    0
+}
+extern "win64" fn device_noop_out(_t: *mut D2dObj, _a: *mut c_void, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
+extern "win64" fn device_noop_u64(_t: *mut D2dObj, _v: u64) {}
+extern "win64" fn device_get_u64(_t: *mut D2dObj) -> u64 { 0 }
+extern "win64" fn device_noop_u32(_t: *mut D2dObj, _v: u32) {}
+extern "win64" fn vt_device() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // ID2D1Device: IUnknown(3) + ID2D1Resource(1 GetFactory) + CreateDeviceContext,
+        // CreatePrintControl, SetMaximumTextureMemory, GetMaximumTextureMemory, ClearResources.
+        let v: Vec<usize> = vec![
+            common_query_interface as usize, common_add_ref as usize, common_release as usize,
+            dc_noop_out as usize, // GetFactory (simplified)
+            device_create_context as usize, device_noop_out as usize,
+            device_noop_u64 as usize, device_get_u64 as usize, device_noop_u32 as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn factory1_create_device(this: *mut D2dObj, _dxgi: *mut c_void, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let d = D2dDevice { factory: fac };
+    unsafe { *out = new_obj(vt_device(), K_DEVICE, fac, Box::into_raw(Box::new(d)) as *mut u8); }
+    0
+}
+
+// ---- Bitmap1 vtable: ID2D1Bitmap (IUnknown + ID2D1Resource + 9 bitmap slots)
+// then GetColorContext, GetOptions, GetSurface, Map, Unmap -------------------
+// ID2D1Bitmap: 0-2 IUnknown, 3 GetFactory, 4 GetSize, 5 GetPixelSize,
+// 6 GetPixelFormat, 7 GetDpi, 8 GetPixelBitCount, ...
+// We reuse the base K_BITMAP methods where possible via rt_create_bitmap's
+// vtable; the Bitmap1 vtable below keeps the same layout up to slot 14.
+extern "win64" fn b1_get_size(this: *mut D2dObj, out: *mut u8) {
+    let (w, h) = obj_payload::<D2dBitmap1, _>(this, |b| (b.bmp.w, b.bmp.h)).unwrap_or((0, 0));
+    unsafe { if !out.is_null() { *(out as *mut f32) = w as f32; *(out.add(4) as *mut f32) = h as f32; } }
+}
+extern "win64" fn b1_get_pixel_size(this: *mut D2dObj, out: *mut u8) {
+    let (w, h) = obj_payload::<D2dBitmap1, _>(this, |b| (b.bmp.w, b.bmp.h)).unwrap_or((0, 0));
+    unsafe { if !out.is_null() { *(out as *mut u32) = w; *(out.add(4) as *mut u32) = h; } }
+}
+extern "win64" fn b1_get_pixel_format(_this: *mut D2dObj, out: *mut u64) { if !out.is_null() { unsafe { *(out as *mut u64) = 87u64 | (1u64 << 32); } } }
+extern "win64" fn b1_get_dpi(this: *mut D2dObj, dx: *mut f32, dy: *mut f32) {
+    let d = obj_payload::<D2dBitmap1, _>(this, |b| b.bmp.dpi).unwrap_or(96.0);
+    unsafe { if !dx.is_null() { *dx = d; } if !dy.is_null() { *dy = d; } }
+}
+extern "win64" fn b1_get_options(this: *mut D2dObj) -> u32 { obj_payload::<D2dBitmap1, _>(this, |b| b.options).unwrap_or(0) }
+extern "win64" fn b1_get_color_context(_this: *mut D2dObj, out: *mut *mut c_void) { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } }
+extern "win64" fn b1_get_surface(_this: *mut D2dObj, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
+/// Map(options, D2D1_MAPPED_RECT*): bits@0 (u32*), pitch@8 (u32).
+extern "win64" fn b1_map(this: *mut D2dObj, _options: u32, mapped: *mut u8) -> i32 {
+    if mapped.is_null() || this.is_null() { return e_invalidarg(); }
+    let (kind, p) = obj_kind_payload(this);
+    if kind != K_BITMAP1 || p.is_null() { return e_invalidarg(); }
+    let b = unsafe { &mut *(p as *mut D2dBitmap1) };
+    unsafe { *(mapped as *mut *mut u32) = b.bmp.px.as_mut_ptr(); *(mapped.add(8) as *mut u32) = b.bmp.w * 4; }
+    0
+}
+extern "win64" fn b1_unmap(_this: *mut D2dObj) -> i32 { 0 }
+extern "win64" fn b1_noop1(_a: *mut D2dObj) {}
+extern "win64" fn b1_noop_copy(_a: *mut D2dObj, _b: *mut D2dObj, _c: *const u8) {}
+extern "win64" fn b1_copy_from_bitmap(this: *mut D2dObj, src: *mut D2dObj, dst_pt: *const u8, src_rect: *const u8) {
+    if this.is_null() || src.is_null() { return; }
+    let Some(simg) = eval_image(src) else { return; };
+    let (dx, dy) = if dst_pt.is_null() { (0, 0) } else { (f32_at(dst_pt, 0).round() as i32, f32_at(dst_pt, 4).round() as i32) };
+    let (sx, sy, sw, sh) = if src_rect.is_null() { (0, 0, simg.w as i32, simg.h as i32) } else { (f32_at(src_rect, 0).round() as i32, f32_at(src_rect, 4).round() as i32, (f32_at(src_rect, 8) - f32_at(src_rect, 0)).round() as i32, (f32_at(src_rect, 12) - f32_at(src_rect, 4)).round() as i32) };
+    obj_payload_mut::<D2dBitmap1>(this, |b| {
+        for y in 0..sh { for x in 0..sw {
+            let (tx, ty) = (dx + x, dy + y);
+            let (px, py) = (sx + x, sy + y);
+            if tx < 0 || ty < 0 || tx >= b.bmp.w as i32 || ty >= b.bmp.h as i32 || px < 0 || py < 0 || px >= simg.w as i32 || py >= simg.h as i32 { continue; }
+            b.bmp.px[(ty * b.bmp.w as i32 + tx) as usize] = simg.px[(py * simg.w as i32 + px) as usize] & 0x00ff_ffff;
+        } }
+    });
+}
+extern "win64" fn vt_bitmap1() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // ID2D1Bitmap1 = ID2D1Bitmap (IUnknown + ID2D1Resource + bitmap slots
+        // 4..13) + GetColorContext(14), GetOptions(15), GetSurface(16),
+        // Map(17), Unmap(18).
+        let v: Vec<usize> = vec![
+            common_query_interface as usize, common_add_ref as usize, common_release as usize,
+            dc_noop_out as usize, // 3 GetFactory
+            b1_get_size as usize, b1_get_pixel_size as usize, b1_get_pixel_format as usize, b1_get_dpi as usize,
+            b1_noop1 as usize, b1_noop_copy as usize, b1_copy_from_bitmap as usize, b1_noop_copy as usize,
+            b1_noop_copy as usize, b1_noop_copy as usize,
+            b1_get_color_context as usize, b1_get_options as usize, b1_get_surface as usize,
+            b1_map as usize, b1_unmap as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
+extern "win64" fn vt_device_ctx() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // ILayout: 57 base render-target slots + 1.1 extras at 57..
+        let mut b: Vec<usize> = vec![dc_noop1 as usize; 96];
+        b[0] = common_query_interface as usize; b[1] = common_add_ref as usize; b[2] = common_release as usize;
+        b[3] = dc_noop_out as usize; // GetFactory
+        b[8] = dc_create_solid_brush as usize;
+        b[15] = dc_draw_line as usize; b[16] = dc_draw_rect as usize; b[17] = dc_fill_rect as usize;
+        b[21] = dc_fill_ellipse as usize;
+        b[22] = dc_draw_geometry as usize; b[23] = dc_fill_geometry as usize;
+        b[26] = dc_draw_bitmap as usize;
+        b[28] = dc_draw_text_layout as usize;
+        b[47] = dc_clear as usize;
+        b[48] = dc_begin_draw as usize; b[49] = dc_end_draw as usize;
+        b[51] = dc_set_dpi as usize; b[52] = dc_get_dpi as usize;
+        b[53] = dc_get_size as usize; b[54] = dc_get_pixel_size as usize;
+        // 1.1 extras
+        b[57] = dc_create_bitmap1 as usize;
+        b[58] = dc_create_bitmap_from_wic as usize;
+        b[63] = dc_create_effect as usize;
+        b[75] = dc_fill_rect as usize; // FillOpacityMask analog placeholder
+        b[76] = dc_noop_out as usize; // GetFactory
+        b[78] = dc_set_target as usize; b[79] = dc_get_target as usize;
+        b[86] = rt_draw_glyph_run as usize; // DrawGlyphRun
+        b[87] = dc_draw_image as usize;     // DrawImage
+        b[89] = dc_draw_bitmap as usize;    // DrawBitmap
+        b[90] = b1_noop_copy as usize; b[91] = b1_noop1 as usize; // PushLayer/PopLayer
+        while b.len() < 96 { b.push(dc_noop1 as usize); }
+        Box::leak(b.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
 }
