@@ -56,7 +56,8 @@ int main(void) {
     if (roInit) roInit(1);
     void *fac2 = (void*)0x1234;
     HRESULT hr4 = pGAF ? pGAF(NULL, &IID_Compositor, &fac2) : E_FAIL;
-    printf("winrt activate hr=%08lx null=%d init_hr=%08lx\n", (unsigned long)hr3, fac == NULL, (unsigned long)hr4);
+    /* real Windows: pre-init returns 800401f0 and leaves *ppv untouched (fac stays 0x1234); after RoInitialize a non-NULL *ppv is cleared to NULL and E_INVALIDARG (80070057) is returned. */
+    printf("winrt activate hr=%08lx null=%d init_hr=%08lx cleared=%d\n", (unsigned long)hr3, fac == NULL, (unsigned long)hr4, fac2 == NULL);
 
     /* UCRT *_s edges */
     int arr[4] = {3, 1, 4, 2};

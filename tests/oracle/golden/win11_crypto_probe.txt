@@ -1,0 +1,12 @@
+rsa open=00000000 ok=1
+rsa genpair=00000000
+rsa finalize=00000000
+rsa export=00000000 len=539 bits=2048
+rsa import-pub=00000000 ok=1
+sha256=05c6e08f..
+rsa sign=00000000 siglen=256
+rsa verify ok=1
+rsa tampered rejected=1
+ecdsa sign ok=1 siglen=64
+ecdsa verify ok=1
+pbkdf2=120fb6cffcf8b32c43e7225256c4f837

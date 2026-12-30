@@ -1,0 +1,8 @@
+coinit first=00000000 second=80010106
+factory register=00000000 cookie=1 get=00000000 created=1 obj=1 creates=1
+factory after revoke=80040154
+progid to-clsid=00000000 missing=800401f3 back=00000000 name=
+stream create=00000000 write=11 read=11 size=11 clone=00000000 clone_ok=1 data=stream-data
+storage create=00000000 stream=00000000 commit=00000000
+storage reopen=00000000 open=00000000 read=7 data=stored!
+ole clipboard empty-get=00000000 obj=1

@@ -25,7 +25,7 @@ echo "$out"
 rm -rf "$WROOT"
 ok=1
 [ "$rc" -eq 0 ] || { echo "exit $rc"; ok=0; }
-echo "$out" | grep -qx 'winrt hstring=00000000 raw=1:1 activate=80040154 null=1 noinit=800401f0 roinit=00000000' || { echo "WinRT stub failed"; ok=0; }
+echo "$out" | grep -qx 'winrt hstring=00000000 raw=1:1 activate=80070057 null=1 noinit=800401f0 roinit=00000000' || { echo "WinRT stub failed"; ok=0; }
 echo "$out" | grep -qx 'package full=15700 family=15700 aumid=15703' || { echo "package identity failed"; ok=0; }
 echo "$out" | grep -qx 'wintrust=800b0100 notpe=800b0003' || { echo "WinVerifyTrust failed"; ok=0; }
 echo "$out" | grep -qx 'version=6.2.9200 ok=1' || { echo "GetVersionExW failed"; ok=0; }

@@ -1,0 +1,7 @@
+tex srv=00000000 point TL=255,0,0 TR=0,255,0 BL=0,0,255 BR=255,255,255
+tex linear mid=128,120,120
+depth pixel=0,0,255 (expect blue 0,0,255)
+blend pixel=128,128,0 (expect ~128,128,0)
+cull back pixel=0,0,255 (expect blue 0,0,255)
+cull front pixel=0,0,0 (expect 0,0,0)
+RESULT tex=1 linear=1 depth=1 blend=1 cull=1/1

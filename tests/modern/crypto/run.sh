@@ -94,7 +94,7 @@ echo "$out2" | grep -qE '^ecdsa-p384 sign=00000000 verify=00000000 tampered_reje
 out3="$(WINDULATOR_ROOT="$WROOT" timeout 20 "$RT" "$OUT/crypto3_probe.exe" 2>/dev/null | tr -d '\r')"
 echo "$out3"
 echo "$out3" | grep -qx 'ecdsa-p256 sign=00000000 siglen=64 verify=00000000 tampered=1' || { echo "ECDSA P-256 raw sig failed"; ok=0; }
-echo "$out3" | grep -qx 'eccpub export=00000000 len=72 magic=50434345 cb=32' || { echo "ECCPUBLICBLOB layout failed"; ok=0; }
+echo "$out3" | grep -qx 'eccpub export=00000000 len=72 magic=31534345 cb=32' || { echo "ECCPUBLICBLOB layout failed"; ok=0; }
 echo "$out3" | grep -qx 'eccpub import=00000000 verify_tampered=1 verify_orig=00000000' || { echo "ECCPUBLICBLOB import/verify failed"; ok=0; }
 echo "$out3" | grep -qx 'incr-sha256=ba7816bf8f01cfea' || { echo "incremental SHA-256 failed"; ok=0; }
 echo "$out3" | grep -qx 'pbkdf2=00000000 120fb6cf' || { echo "PBKDF2 HMAC-flag failed"; ok=0; }

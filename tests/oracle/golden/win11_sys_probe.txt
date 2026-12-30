@@ -1,0 +1,7 @@
+winrt hstring=00000000 raw=1:1 activate=80070057 null=1 noinit=800401f0 roinit=00000000
+package full=15700 family=15700 aumid=15703
+wintrust=800b0100 notpe=800b0003
+version=6.2.9200 ok=1
+sysinfo arch=9 procs=4 mem=8185MB computername_ok=1 wow64=1 native=34404
+dll_directory_ok=1
+child created=0 exit=0

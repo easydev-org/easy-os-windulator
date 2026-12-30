@@ -49,14 +49,38 @@ depth=1 blend=1 cull=1/1`).  What was wrong:
 | sampler filter enum | `D3D11_FILTER_MIN_MAG_MIP_POINT = 0`, `MIN_MAG_POINT_MIP_LINEAR = 1`, `MIN_MAG_MIP_LINEAR = 0x15` | windulator treated filter 1 as POINT and everything else as linear, so `POINT` sampled bilinearly (`240,8,8` instead of `255,0,0`) | windulator: filter 0 = POINT, anything else = linear |
 | probe sample points | the `(-1,-1),(1,-1),(-1,1)` triangle covers only the upper-left half of the 32x32 RT | probe sampled `(8,8)` (outside the triangle on real D3D11, hence 0,0,0) | probe samples `(8,24)` inside the triangle for depth/blend/cull reads |
 
+## Fixed in the P6.0 strictness / differential-oracle round (2026-12-30)
+
+`tests/oracle/diff_real.sh` runs the same probe exe on the live Windows 11 guest
+and on windulator-rt and diffs the normalized output (`ORACLE_DIFF_REAL_PASS`
+when all 7 comparable probes match: `sys_probe`, `winrt_probe`, `crypto_probe`,
+`crypto2_probe`, `crypto3_probe`, `com_probe`, `d3d11_probe2`; 9 probes are
+listed as explicit SKIP with the environment reason).  `tests/oracle/run_real.sh`
+now validates 12 golden files (the original 5 + the 7 P3–P5 probes, captured on
+the live guest into `tests/oracle/golden/win11_*_probe.txt`).
+
+| area | real Windows 11 | windulator (before) | fix |
+|---|---|---|---|
+| `BCRYPT_ECCPUBLIC_BLOB` magic | **`ECC1` = 0x31534345** (P-256 blob: 72 bytes, cbKey=32, X\|\|Y) | exported 0x50434345 ("ECCP") | export emits ECC1; import accepts both ECC1 and ECCP |
+| `BCryptSignHash` / `BCryptVerifySignature` RSA PKCS#1 v1.5 | requires `BCRYPT_PAD_PKCS1` (2) + a `BCRYPT_PKCS1_PADDING_INFO` (pszAlgId); NULL pad/flags -> STATUS_INVALID_PARAMETER 0xC000000D | accepted NULL pad/flags and signed SHA-256 | require flags & 2 and a non-NULL pad for RSA; probe passes `BCRYPT_PKCS1_PADDING_INFO{SHA256}` |
+| `BCryptSecretAgreement` / `BCryptDeriveKey` (ECDH) | `BCryptSecretAgreement(privKey, pubKey)`; `BCryptDeriveKey(sec, NULL, ...)` -> 0xC000000D; raw secret via `BCRYPT_KDF_RAW_SECRET` (32 bytes P-256) | probe passed the alg handle / NULL algorithm | probe uses the real API; windulator returns the same results |
+| AES-CBC probe IV reuse | `BCryptEncrypt` updates `pbIV` in place to the next IV; decrypt must restore the IV | probe reused the mutated IV (decrypt mismatch) | probe restores the IV (roundtrip 128/192/256 = 1 on both) |
+| `OleGetClipboard` | without `CoInitializeEx` -> E_INVALIDARG 0x80070057; with COM init -> S_OK and a non-NULL empty `IDataObject` | always OLE_E_* + NULL | windulator checks COM init and returns an empty `IDataObject` |
+| `ProgIDFromCLSID` / `CLSIDFromProgID` | CLSID without a ProgID mapping -> S_OK + empty string; unknown ProgID -> CO_E_CLASSSTRING 0x800401F3 | returned Scripting.Dictionary / REGDB_E_CLASSNOTREG 0x80040154 | windulator matches; probe updated |
+| `IStorage` substreams | `CreateStream`/`OpenStream` inside a transacted docfile need `STGM_SHARE_EXCLUSIVE` (else STG_E_INVALIDFLAG 0x800300FF); reopen after Release | probe used non-exclusive flags / kept root open | probe uses STGM_SHARE_EXCLUSIVE and Releases root before reopen |
+| `RoGetActivationFactory` | order: apartment check first (not initialized -> 0x800401F0, `*ppv` untouched); then `*ppv` must be NULL on entry (non-NULL is cleared to NULL and E_INVALIDARG 0x80070057 returned); then unknown class -> REGDB_E_CLASSNOTREG 0x80040154 | checked class first / returned 0x800401F0 for non-NULL `*ppv` | windulator follows the real order; `sys_probe`/`abi_probe` updated |
+| `CoInitializeEx` twice / `CoRegisterClassObject` without init | second call with a different mode -> RPC_E_CHANGED_MODE 0x80010106; register without COM init -> CO_E_NOTINITIALIZED 0x800401F0 | matched after P5.8d; probe now initializes an MTA before the factory tests | probe updated |
+
+**SKIP list in `diff_real.sh` (environment, not behaviour):** `sys3_probe`
+(agent runs as SYSTEM), `net*_probe` (need host-local test servers),
+`ipc_probe`/`rpc2_probe` (windulator-specific pipe dir), `fs_probe` (host path
+mapping), `async_probe` (IOCP timing), `abi_probe` (crashes on the real guest
+in its UCRT section — its WinRT part is covered by `sys_probe`).
+
 ## Observed divergences (probe / environment specific, not yet "fixed")
 
 | probe | real Windows | windulator | note |
 |---|---|---|---|
-| `crypto_probe` RSA private blob import as PUBLIC blob | `80090005` (NTE_BAD_DATA) | accepted (imported the private blob as public) | windulator's import does not validate that the blob magic matches the requested type. |
-| `crypto_probe` BCryptHash with `alg` = RSA handle | `c000000d` (STATUS_INVALID_PARAMETER) | computes SHA-256 | windulator's BCryptHash ignores the algorithm handle; real Windows rejects non-hash handles. |
-| `com_probe` CoInitializeEx twice | second call `80010106` (RPC_E_CHANGED_MODE) | `0` | real Windows rejects a mode change in the same thread; windulator returns S_OK. |
-| `com_probe` CoRegisterClassObject without CoInitialize | `800401f0` | succeeds | windulator does not require COM init. |
 | `sys_probe` WinRT activation on real Windows | unknown class -> `80070057` (E_INVALIDARG) from `RoGetActivationFactory` after `RoInitialize`; before init `800401f0` | unknown class -> `80040154` (REGDB_E_CLASSNOTREG) | real Windows resolves the class name only after activation checks and reports E_INVALIDARG for an unknown class (windulator keeps REGDB_E_CLASSNOTREG; probes assert only the pre-init 800401f0 and null-class 80070057 paths). |
 | `sys3_probe` token/user/SCM | runs elevated as SYSTEM in the agent session (`elev=1`, user `S-1-5-18`, 11 groups, session 0, SCM enum 27 services) | standard user `S-1-5-21-…-1001`, 2 groups, session 1, 7 services | the live agent runs as a SYSTEM service; windulator models a normal interactive user. Both are valid for their contexts; `sys3_probe` expectations were written for the windulator context. |
 
