@@ -2756,7 +2756,10 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
     let id_u: u64 = id_u;
     let ctl = new_ctl;
     let ctl_for_thread = ctl.clone();
-    let h = windulator_sys::thread::spawn(move || {
+    // P6.1: real Windows threads default to a 1 MiB stack, but the MSBuild
+    // scheduler recurses deeply (SchedulableRequest/Dictionary cctors); give
+    // Win64 threads 8 MiB like modern Windows x64 default thread stacks.
+    let h = match windulator_sys::thread::spawn_sized(8 * 1024 * 1024, move || {
         install_teb_thread();
         CURRENT_THREAD_HANDLE.with(|c| *c.borrow_mut() = id_u);
         ctl_for_thread.tid.store(unsafe { gettid() as u32 }, Ordering::SeqCst);
@@ -2775,7 +2778,7 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
         ctl_for_thread.finished.store(true, Ordering::SeqCst);
         finish_current_thread();
         let _ = (gettid, rc);
-    });
+    }) { Ok(h) => h, Err(_) => { set_last_error(8); return core::ptr::null_mut(); } };
     if !tid.is_null() { unsafe { *tid = (id as u32) & 0xffffff; } }
     std::mem::forget(h);
     id as u64 as HANDLE
@@ -3004,6 +3007,7 @@ fn find_first_entries(spec: &str) -> Option<Vec<(String, bool, u64)>> {
 }
 extern "win64" fn k32_find_first_file_w(spec: LPCWSTR, data: *mut u8) -> HANDLE {
     let s = unsafe { wstr_to_string(spec) };
+    if std::env::var_os("WINDULATOR_TRACE_FIND").is_some() { eprintln!("[find] first {:?}", s); }
     let Some(entries) = find_first_entries(&s) else {
         set_last_error(2);
         return INVALID_HANDLE_VALUE;

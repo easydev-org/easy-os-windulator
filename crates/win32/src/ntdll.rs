@@ -198,13 +198,17 @@ pub unsafe extern "win64" fn crt_nt_query_directory_file(
     if host.is_empty() { return STATUS_INVALID_HANDLE; }
     let host = host.trim_end_matches('/').to_string();
     // Per-handle enumeration state (index + entries snapshot).
-    static DIR_STATE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, (Vec<(String, bool, u64)>, usize)>>> = std::sync::OnceLock::new();
+    // Cache: handle -> (host dir, entries, index).  Handle ids are reused after
+    // close, so a changed host directory also starts a fresh enumeration (a
+    // freshly opened handle is always at the beginning on Windows).
+    static DIR_STATE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, (String, Vec<(String, bool, u64)>, usize)>>> = std::sync::OnceLock::new();
     let ds = DIR_STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     // Optional filter pattern (FileName) — .NET passes NULL (it filters itself)
     // or a pattern for FindFirstFile-style calls.
     let pattern: Option<String> = if file_name.is_null() { None } else { let s = read_unicode(file_name); if s.is_empty() { None } else { Some(s) } };
     let mut g = ds.lock().unwrap();
-    if restart_scan != 0 || !g.contains_key(&h) {
+    let same_dir = g.get(&h).map(|(hd, _, _)| hd == &host).unwrap_or(false);
+    if restart_scan != 0 || !same_dir {
         let mut entries: Vec<(String, bool, u64)> = Vec::new();
         if let Ok(rd) = windulator_sys::fs::read_dir(&host) {
             for e in rd.flatten() {
@@ -215,10 +219,10 @@ pub unsafe extern "win64" fn crt_nt_query_directory_file(
             }
         }
         entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-        g.insert(h, (entries, 0));
+        g.insert(h, (host.clone(), entries, 0));
     }
     let st = g.get_mut(&h).unwrap();
-    let (entries, idx) = (&st.0, &mut st.1);
+    let (_, entries, idx) = (&st.0, &st.1, &mut st.2);
     if *idx >= entries.len() {
         (*iosb).status = 0x8000_0006u32 as usize; // STATUS_NO_MORE_FILES
         (*iosb).information = 0;

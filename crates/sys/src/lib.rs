@@ -402,6 +402,11 @@ pub mod process {
 
 pub mod thread {
     pub use std::thread::{available_parallelism, current, sleep, spawn, yield_now, ThreadId};
+    /// P6.1: spawn a thread with an explicit stack size (Win64 threads default
+    /// to 8 MiB in windulator; MSBuild's scheduler needs the room).
+    pub fn spawn_sized(stack_size: usize, f: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new().stack_size(stack_size).spawn(f)
+    }
 }
 
 pub mod time {

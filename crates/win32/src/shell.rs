@@ -782,7 +782,10 @@ fn query_raw(raw: *const u8, key: &str, buf: *mut *mut c_void, len: *mut u32) ->
             *len = if root.vlen > 0 { root.vlen as u32 } else { 52 };
             return 1;
         }
-        let parts: Vec<&str> = key.trim_start_matches('\\').split('\\').collect();
+        // Real Windows tolerates repeated separators ("\\StringFileInfo\\000004B0\\X"
+        // is what .NET's FileVersionInfo passes): drop empty components.
+        let parts: Vec<&str> = key.split('\\').filter(|p| !p.is_empty()).collect();
+        if parts.len() < 2 { return 0; }
         let l1 = siblings(first_child(&root), total);
         let Some(top) = l1.iter().find(|b| b.key.eq_ignore_ascii_case(parts[0])) else { return 0; };
         let l2 = siblings(first_child(top), top.end);
