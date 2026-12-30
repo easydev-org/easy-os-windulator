@@ -23,12 +23,22 @@ int main(void) {
     st = BCryptExportKey(key, NULL, BCRYPT_RSAPRIVATE_BLOB, blob, bloblen, &got, 0);
     DWORD bits = *(DWORD*)(blob + 4);
     printf("rsa export=%08lx len=%lu bits=%lu\n", (unsigned long)st, (unsigned long)got, (unsigned long)bits);
+    /* export the public half and import it as BCRYPT_RSAPUBLIC_BLOB (real
+       Windows rejects importing a private blob as a public one with NTE_BAD_DATA) */
+    DWORD publen = 0;
+    BCryptExportKey(key, NULL, BCRYPT_RSAPUBLIC_BLOB, NULL, 0, &publen, 0);
+    unsigned char pubb[1024]; DWORD pubgot = 0;
+    st = BCryptExportKey(key, NULL, BCRYPT_RSAPUBLIC_BLOB, pubb, publen, &pubgot, 0);
     BCRYPT_KEY_HANDLE pub = NULL;
-    st = BCryptImportKeyPair(alg, NULL, BCRYPT_RSAPUBLIC_BLOB, &pub, blob, bloblen, 0);
+    st = BCryptImportKeyPair(alg, NULL, BCRYPT_RSAPUBLIC_BLOB, &pub, pubb, pubgot, 0);
     printf("rsa import-pub=%08lx ok=%d\n", (unsigned long)st, pub != NULL);
     unsigned char hash[32];
     const char *msg = "the quick brown fox jumps over the lazy dog";
-    BCryptHash(alg, NULL, 0, (PUCHAR)msg, (ULONG)strlen(msg), hash, 32);
+    /* BCryptHash needs a hash algorithm handle (RSA handle -> STATUS_INVALID_PARAMETER) */
+    BCRYPT_ALG_HANDLE halg2 = NULL;
+    BCryptOpenAlgorithmProvider(&halg2, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    BCryptHash(halg2, NULL, 0, (PUCHAR)msg, (ULONG)strlen(msg), hash, 32);
+    BCryptCloseAlgorithmProvider(halg2, 0);
     printf("sha256=%02x%02x%02x%02x..\n", hash[0], hash[1], hash[2], hash[3]);
     unsigned char sig[512]; DWORD siglen = 0;
     st = BCryptSignHash(key, NULL, hash, 32, sig, sizeof sig, &siglen, 0);

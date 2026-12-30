@@ -405,12 +405,17 @@ fn ecc_public_from_der(der: &[u8]) -> Option<Vec<u8>> {
 }
 /// BCryptImportKeyPair(alg, keyobj, blobtype, *key, input, len, flags):
 /// RSA uses BCRYPT_RSAPUBLIC_BLOB/PRIVATEBLOB; EC accepts DER SubjectPublicKeyInfo.
-pub(crate) fn import_key_pair(alg: usize, _keyobj: *mut c_void, _blobtype: *const u16, out: *mut usize, input: *const u8, len: u32, _flags: u32) -> i32 {
+pub(crate) fn import_key_pair(alg: usize, _keyobj: *mut c_void, blobtype: *const u16, out: *mut usize, input: *const u8, len: u32, _flags: u32) -> i32 {
     if out.is_null() || input.is_null() || len < 8 { return 0xC000_000Du32 as i32; }
     let Some(c) = crypto() else { return 0xC000_0001u32 as i32; };
     let blob = unsafe { core::slice::from_raw_parts(input, len as usize) };
     let name = crate::bcrypt_alg_name(alg);
     let magic = u32::from_le_bytes(blob[0..4].try_into().unwrap_or([0; 4]));
+    let bt = if blobtype.is_null() { String::new() } else { let mut i = 0; let mut v = String::new(); unsafe { while *blobtype.add(i) != 0 { v.push(char::from_u32(*blobtype.add(i) as u32).unwrap_or('?')); i += 1; } } v.to_ascii_uppercase() };
+    // P5.8: real Windows validates the blob type against the blob magic:
+    // a private blob (RSA2) imported as RSAPUBLICBLOB fails with NTE_BAD_DATA.
+    if bt.contains("RSAPUBLICBLOB") && magic == 0x32415352 { return 0x8009_0005u32 as i32; }
+    if bt.contains("RSAPRIVATEBLOB") && magic == 0x31415352 { return 0x8009_0005u32 as i32; }
     let id = next_key_id();
     if magic == 0x31415352 || magic == 0x32415352 {
         let Some(pkey) = evp_from_rsa_blob(c, blob) else { return 0xC000_000Du32 as i32; };
@@ -473,6 +478,22 @@ pub(crate) fn export_key(key: usize, _exportkey: *mut c_void, blobtype: *const u
         if is_ec {
             if let Some(ec) = ecc_public_from_der(&blob) { blob = ec; }
         }
+    }
+    // P5.8: RSA public blob export: real Windows returns BCRYPT_RSAPUBLIC_BLOB
+    // (magic RSA1, header 24 + e + n) for a key generated as private; the
+    // internal blob is the private one (RSA2), so rebuild the public form.
+    if bt.to_ascii_uppercase().contains("RSAPUBLICBLOB") && blob.len() >= 24 && u32::from_le_bytes(blob[0..4].try_into().unwrap()) == 0x32415352 {
+        let cb_exp = u32::from_le_bytes(blob[8..12].try_into().unwrap()) as usize;
+        let cb_mod = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
+        let mut pb = Vec::with_capacity(24 + cb_exp + cb_mod);
+        pb.extend_from_slice(&0x31415352u32.to_le_bytes());
+        pb.extend_from_slice(&blob[4..8]);
+        pb.extend_from_slice(&(cb_exp as u32).to_le_bytes());
+        pb.extend_from_slice(&(cb_mod as u32).to_le_bytes());
+        pb.extend_from_slice(&0u32.to_le_bytes());
+        pb.extend_from_slice(&0u32.to_le_bytes());
+        pb.extend_from_slice(&blob[24..24 + cb_exp + cb_mod]);
+        blob = pb;
     }
     if blob.is_empty() { return 0xC000_000Du32 as i32; }
     if !result.is_null() { unsafe { *result = blob.len() as u32; } }

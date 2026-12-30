@@ -24,7 +24,7 @@ set -e
 echo "$out"
 ok=1
 [ "$rc" -eq 0 ] || { echo "exit $rc"; ok=0; }
-echo "$out" | grep -qx 'coinit first=00000000 second=00000000' || { echo "CoInitializeEx failed"; ok=0; }
+echo "$out" | grep -qx 'coinit first=00000000 second=80010106' || { echo "CoInitializeEx failed"; ok=0; }
 echo "$out" | grep -qx 'factory register=00000000 cookie=1 get=00000000 created=1 obj=1 creates=1' || { echo "class factory failed"; ok=0; }
 echo "$out" | grep -qx 'factory after revoke=80040154' || { echo "CoRevokeClassObject failed"; ok=0; }
 echo "$out" | grep -qx 'progid to-clsid=00000000 missing=80040154 back=00000000 name=Scripting.Dictionary' || { echo "ProgID mapping failed"; ok=0; }

@@ -113,7 +113,12 @@ extern "win64" fn bi_release(this: *mut c_void) -> u32 {
 }
 
 pub extern "win64" fn co_initialize_ex(_reserved: *mut c_void, coinit: u32) -> i32 {
-    let _ = coinit;
+    // P5.8: real Windows rejects a second CoInitializeEx with a different
+    // apartment mode on the same thread with RPC_E_CHANGED_MODE (0x80010106).
+    static MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let m = coinit & 0xff;
+    let prev = MODE.swap(m, Ordering::SeqCst);
+    if prev != 0 && prev != m { MODE.store(prev, Ordering::SeqCst); return 0x8001_0106u32 as i32; }
     APT.fetch_add(1, Ordering::SeqCst);
     0 // S_OK
 }

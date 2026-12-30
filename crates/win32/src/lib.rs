@@ -848,6 +848,10 @@ extern "win64" fn bcrypt_destroy_secret(sec: *mut c_void) -> i32 { crypto_modern
 extern "win64" fn bcrypt_derive_key_pbkdf2(halg: usize, pw: *const u8, pwlen: u32, salt: *const u8, saltlen: u32, iters: u64, out: *mut u8, outlen: u32, flags: u32) -> i32 { crypto_modern::derive_key_pbkdf2(halg, pw, pwlen, salt, saltlen, iters, out, outlen, flags) }
 extern "win64" fn bcrypt_hash(alg: usize, secret: *mut u8, secretlen: u32, data: *mut u8, datalen: u32, out: *mut u8, outlen: u32) -> i32 {
     if let Some(r) = crypto_bcrypt2::hash_once(alg, secret, secretlen, data, datalen, out, outlen) { return r; }
+    // P5.8: real Windows BCryptHash only accepts hash algorithm handles; a
+    // non-hash handle (e.g. BCRYPT_RSA_ALGORITHM) fails with STATUS_INVALID_PARAMETER.
+    let nm = bcrypt_alg_name(alg).to_ascii_uppercase();
+    if !nm.is_empty() && !(nm.contains("SHA") || nm.contains("MD5")) { return 0xC000_000Du32 as i32; }
     if out.is_null() || outlen < 32 { return -1; }
     let input = if data.is_null() || datalen == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, datalen as usize).to_vec() } };
     let d = sha256(&input);
