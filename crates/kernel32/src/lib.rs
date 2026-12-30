@@ -941,6 +941,7 @@ pub(crate) extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     handle_meta().lock().unwrap().remove(&v);
     // File/pipe handles: close the underlying host fd.
     let fd = files_m().lock().unwrap().remove(&v);
+    windulator_win32::ntdll::reset_dir_state_handle(v as usize);
     if let Some(fd) = fd {
         
         unsafe { close(fd); }
@@ -1929,6 +1930,7 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
             files_m().lock().unwrap().insert(fd as u64 + 0x10000, fd);
             file_paths().lock().unwrap().insert(fd as u64 + 0x10000, p.clone());
             register_handle(fd as u64 + 0x10000, HandleKind::File, false);
+            windulator_win32::ntdll::reset_dir_state_handle((fd as u64 + 0x10000) as usize);
             (fd as u64 + 0x10000) as HANDLE
         }
         Err(e) => { set_last_error(if e == 17 { 183 } else if e == 2 { 2 } else { e as u32 }); INVALID_HANDLE_VALUE }

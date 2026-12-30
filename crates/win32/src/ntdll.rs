@@ -170,6 +170,7 @@ pub unsafe extern "win64" fn crt_nt_create_file(
     };
     let h = NTDLL_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     files().lock().unwrap().insert(h, fd);
+    dir_state_reset(h);
     *file_handle = h as *mut c_void;
     if !io_status_block.is_null() {
         let created = disp == 0 || disp == 2 || disp == 5;
@@ -209,16 +210,14 @@ pub unsafe extern "win64" fn crt_nt_query_directory_file(
     if host.is_empty() { return STATUS_INVALID_HANDLE; }
     let host = host.trim_end_matches('/').to_string();
     // Per-handle enumeration state (index + entries snapshot).
-    // Cache: handle -> (host dir, entries, index).  Handle ids are reused after
-    // close, so a changed host directory also starts a fresh enumeration (a
-    // freshly opened handle is always at the beginning on Windows).
-    static DIR_STATE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, (String, Vec<(String, bool, u64)>, usize)>>> = std::sync::OnceLock::new();
-    let ds = DIR_STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    // Cache: handle -> (host dir, entries, index).  Cleared on handle
+    // open/close (dir_state_reset) because handle ids are reused.
+    let ds = dir_state();
     // Optional filter pattern (FileName) — .NET passes NULL (it filters itself)
     // or a pattern for FindFirstFile-style calls.
     let pattern: Option<String> = if file_name.is_null() { None } else { let s = read_unicode(file_name); if s.is_empty() { None } else { Some(s) } };
     if std::env::var_os("WINDULATOR_TRACE_NT").is_some() && host.contains("ImportAfter") { eprintln!("[nt] qdir ImportAfter pattern={:?} class={}", pattern, class); }
-    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() && std::env::var("WINDULATOR_TRACE_NT").map(|v| v == "2").unwrap_or(false) { eprintln!("[nt] qdir2 h={:x} host={:?} class={} pattern={:?}", h, host, class, pattern); }
+    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() && std::env::var("WINDULATOR_TRACE_NT").map(|v| v == "2").unwrap_or(false) { eprintln!("[nt] qdir2 h={:x} host={:?} class={} pattern={:?} restart={} has={}", h, host, class, pattern, restart_scan, ds.lock().unwrap().contains_key(&h)); }
     let mut g = ds.lock().unwrap();
     let same_dir = g.get(&h).map(|(hd, _, _)| hd == &host).unwrap_or(false);
     if restart_scan != 0 || !same_dir {
@@ -288,6 +287,20 @@ pub unsafe extern "win64" fn crt_nt_query_directory_file(
     (*iosb).information = off;
     0
 }
+type DirStateMap = HashMap<usize, (String, Vec<(String, bool, u64)>, usize)>;
+fn dir_state() -> &'static std::sync::Mutex<DirStateMap> {
+    static DIR_STATE: std::sync::OnceLock<std::sync::Mutex<DirStateMap>> = std::sync::OnceLock::new();
+    DIR_STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+/// P6.1: a freshly opened handle is always at the start of the directory on
+/// Windows; clear any stale enumeration state for a reused handle id.
+fn dir_state_reset(h: usize) {
+    dir_state().lock().unwrap().remove(&h);
+}
+/// Public bridge for kernel32 handle open/close: a kernel32 handle id is
+/// reused whenever a new fd gets the same number, so NtQueryDirectoryFile
+/// enumeration state must be reset when the handle is opened or closed.
+pub fn reset_dir_state_handle(h: usize) { dir_state_reset(h); }
 fn mtime_ft(m: &windulator_sys::fs::Metadata) -> i64 {
     // windulator_sys::stat gives whole seconds; use that.
     let _ = m;
@@ -409,6 +422,7 @@ pub unsafe extern "win64" fn crt_nt_write_file(
 
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
+    dir_state_reset(handle as usize);
     if let Some(fd) = files().lock().unwrap().remove(&(handle as usize)) {
         sys::file_close(fd);
     }
