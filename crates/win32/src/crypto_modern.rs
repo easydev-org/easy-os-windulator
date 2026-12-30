@@ -379,6 +379,30 @@ pub(crate) fn finalize_key_pair(key: usize, _flags: u32) -> i32 {
         _ => 0xC000_000Du32 as i32,
     }
 }
+/// Convert a DER SubjectPublicKeyInfo EC key to the Windows BCRYPT_ECCPUBLIC_BLOB
+/// ("ECCP" magic, cbKey, X||Y).  The DER BIT STRING holds 0x04||X||Y.
+fn ecc_public_from_der(der: &[u8]) -> Option<Vec<u8>> {
+    if der.len() < 8 { return None; }
+    // Find the last BIT STRING (0x03) in the SPKI: its payload starts with 0x00 unused bits then 0x04 X Y.
+    let mut i = der.len();
+    while i > 2 {
+        i -= 1;
+        if der[i] == 0x03 {
+            let len = der[i + 1] as usize;
+            if i + 2 + len <= der.len() && len >= 2 && der[i + 2] == 0x00 && der[i + 3] == 0x04 && (len - 2) % 2 == 0 {
+                let cb = (len - 2) / 2;
+                if cb == 32 || cb == 48 || cb == 66 {
+                    let mut out = Vec::with_capacity(8 + cb * 2);
+                    out.extend_from_slice(&0x5043_4345u32.to_le_bytes());
+                    out.extend_from_slice(&(cb as u32).to_le_bytes());
+                    out.extend_from_slice(&der[i + 4..i + 4 + cb * 2]);
+                    return Some(out);
+                }
+            }
+        }
+    }
+    None
+}
 /// BCryptImportKeyPair(alg, keyobj, blobtype, *key, input, len, flags):
 /// RSA uses BCRYPT_RSAPUBLIC_BLOB/PRIVATEBLOB; EC accepts DER SubjectPublicKeyInfo.
 pub(crate) fn import_key_pair(alg: usize, _keyobj: *mut c_void, _blobtype: *const u16, out: *mut usize, input: *const u8, len: u32, _flags: u32) -> i32 {
@@ -438,8 +462,18 @@ pub(crate) fn import_key_pair(alg: usize, _keyobj: *mut c_void, _blobtype: *cons
     0
 }
 /// BCryptExportKey(key, exportkey, blobtype, output, outlen, result, flags).
-pub(crate) fn export_key(key: usize, _exportkey: *mut c_void, _blobtype: *const u16, output: *mut u8, outlen: u32, result: *mut u32, flags: u32) -> i32 {
-    let blob = { let g = keys().lock().unwrap(); match g.get(&key) { Some(k) => k.blob.clone(), None => return 0xC000_000Du32 as i32 } };
+pub(crate) fn export_key(key: usize, _exportkey: *mut c_void, blobtype: *const u16, output: *mut u8, outlen: u32, result: *mut u32, flags: u32) -> i32 {
+    let mut blob = { let g = keys().lock().unwrap(); match g.get(&key) { Some(k) => k.blob.clone(), None => return 0xC000_000Du32 as i32 } };
+    // P5.8: BCRYPT_ECCPUBLIC_BLOB ("ECCPUBLICBLOB") is the Windows "ECCP"
+    // layout: magic "ECCP" (0x50434345 LE) @0, cbKey u32 @4, X@8, Y@8+cbKey.
+    // Internally EC keys are stored as DER SubjectPublicKeyInfo; convert.
+    let bt = if blobtype.is_null() { String::new() } else { let mut i = 0; let mut v = String::new(); unsafe { while *blobtype.add(i) != 0 { v.push(char::from_u32(*blobtype.add(i) as u32).unwrap_or('?')); i += 1; } } v };
+    if bt.to_ascii_uppercase().contains("ECCPUBLICBLOB") {
+        let is_ec = { let g = keys().lock().unwrap(); matches!(g.get(&key).map(|k| &k.mat), Some(KeyMat::Ec { .. })) };
+        if is_ec {
+            if let Some(ec) = ecc_public_from_der(&blob) { blob = ec; }
+        }
+    }
     if blob.is_empty() { return 0xC000_000Du32 as i32; }
     if !result.is_null() { unsafe { *result = blob.len() as u32; } }
     if output.is_null() { return 0; }
@@ -635,9 +669,15 @@ pub(crate) fn destroy_key(h: usize) -> i32 {
     0
 }
 /// BCryptDeriveKeyPBKDF2(hAlg, pw, pwlen, salt, saltlen, iterations, out, outlen, flags).
-pub(crate) fn derive_key_pbkdf2(_halg: usize, pw: *const u8, pwlen: u32, salt: *const u8, saltlen: u32, iters: u64, out: *mut u8, outlen: u32, _flags: u32) -> i32 {
+pub(crate) fn derive_key_pbkdf2(halg: usize, pw: *const u8, pwlen: u32, salt: *const u8, saltlen: u32, iters: u64, out: *mut u8, outlen: u32, _flags: u32) -> i32 {
     let Some(c) = crypto() else { return 0xC000_0001u32 as i32; };
     if out.is_null() { return 0xC000_000Du32 as i32; }
+    // Real Windows BCryptDeriveKeyPBKDF2 requires a hash algorithm handle
+    // opened with BCRYPT_ALG_HANDLE_HMAC_FLAG (e.g. BCRYPT_SHA256_ALGORITHM +
+    // HMAC flag); a plain hash handle fails with STATUS_INVALID_HANDLE (0xC0000008).
+    // The handle must also be open (we keep an open set in lib.rs).
+    let ok_handle = crate::bcrypt_alg_is_hmac(halg);
+    if !ok_handle { return 0xC000_0008u32 as i32; }
     unsafe { (c.evp_sha256)() };
     let md = unsafe { (c.evp_sha256)() };
     let r = unsafe {

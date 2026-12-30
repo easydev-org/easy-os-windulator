@@ -56,7 +56,7 @@ int main(void) {
     /* --- PBKDF2-HMAC-SHA256: password "password", salt "salt", 1 iteration,
        first 16 bytes known vector: 120fb6cffcf8b32c43e7225256c4f837 --- */
     BCRYPT_ALG_HANDLE halg = NULL;
-    BCryptOpenAlgorithmProvider(&halg, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    BCryptOpenAlgorithmProvider(&halg, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG);
     unsigned char dk[16]; memset(dk, 0, sizeof dk);
     st = BCryptDeriveKeyPBKDF2(halg, (PUCHAR)"password", 8, (PUCHAR)"salt", 4, 1, dk, 16, 0);
     printf("pbkdf2=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",

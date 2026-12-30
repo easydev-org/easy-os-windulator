@@ -767,7 +767,9 @@ extern "win64" fn bcrypt_open_algorithm_provider(ph: *mut usize, alg: LPCWSTR, _
     }
     0
 }
-extern "win64" fn bcrypt_close_algorithm_provider(_h: usize, _flags: u32) -> i32 { 0 }
+extern "win64" fn bcrypt_close_algorithm_provider(h: usize, _flags: u32) -> i32 { bcrypt_algs().lock().unwrap().remove(&h); bcrypt_alg_flags().lock().unwrap().remove(&h); 0 }
+/// True when the algorithm handle was opened with BCRYPT_ALG_HANDLE_HMAC_FLAG (0x8).
+
 extern "win64" fn bcrypt_get_property(h: usize, prop: LPCWSTR, out: *mut u8, len: u32, outlen: *mut u32, _flags: u32) -> i32 {
     let pname = unsafe { wstr(prop) };
     let alg = bcrypt_alg_name(h).to_ascii_uppercase();

@@ -88,4 +88,14 @@ fi
 rm -rf "$WROOT"
 echo "$out2" | grep -qx 'ecdh-p256 derive=00000000/00000000 len=32/32 match=1' || { echo "ECDH P-256 failed"; ok=0; }
 echo "$out2" | grep -qE '^ecdsa-p384 sign=00000000 verify=00000000 tampered_rejected=1 siglen=96$' || { echo "ECDSA P-384 failed"; ok=0; }
+# P5.8: real-Windows BCrypt layout checks (ECDSA raw r||s 64 bytes, ECCPUBLICBLOB
+# "ECCP" magic/cbKey, incremental SHA-256, PBKDF2 HMAC-flag vector).
+"$CC" -O1 "$HERE/crypto3_probe.c" -o "$OUT/crypto3_probe.exe" -lbcrypt 2>/dev/null
+out3="$(WINDULATOR_ROOT="$WROOT" timeout 20 "$RT" "$OUT/crypto3_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$out3"
+echo "$out3" | grep -qx 'ecdsa-p256 sign=00000000 siglen=64 verify=00000000 tampered=1' || { echo "ECDSA P-256 raw sig failed"; ok=0; }
+echo "$out3" | grep -qx 'eccpub export=00000000 len=72 magic=50434345 cb=32' || { echo "ECCPUBLICBLOB layout failed"; ok=0; }
+echo "$out3" | grep -qx 'eccpub import=00000000 verify_tampered=1 verify_orig=00000000' || { echo "ECCPUBLICBLOB import/verify failed"; ok=0; }
+echo "$out3" | grep -qx 'incr-sha256=ba7816bf8f01cfea' || { echo "incremental SHA-256 failed"; ok=0; }
+echo "$out3" | grep -qx 'pbkdf2=00000000 120fb6cf' || { echo "PBKDF2 HMAC-flag failed"; ok=0; }
 if [ "$ok" -eq 1 ]; then echo "P3_MODERN_CRYPTO_PASS"; else echo "P3_MODERN_CRYPTO_FAIL"; exit 1; fi
