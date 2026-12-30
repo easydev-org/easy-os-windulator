@@ -2025,6 +2025,7 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("IsWow64Process", k32_is_wow64_process as usize),
         ("IsValidCodePage", k32_is_valid_code_page as usize),
         ("GetVersionExA", k32_get_version_ex_a as usize),
+        ("GetDynamicTimeZoneInformation", k32_get_dynamic_time_zone_information as usize),
         ("GetLogicalDrives", k32_get_logical_drives as usize),
         ("GetNumberOfConsoleInputEvents", k32_get_number_of_console_input_events as usize),
         ("PeekConsoleInputW", k32_peek_console_input_w as usize),
@@ -2042,6 +2043,16 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("GetVolumePathNamesForVolumeNameA", k32_get_volume_path_names_for_volume_name_a as usize),
         ("GetVolumePathNamesForVolumeNameW", k32_get_volume_path_names_for_volume_name_w as usize),
         ("Process32First", k32_process32_first as usize),
+        ("K32EnumProcesses", k32_enum_processes as usize),
+        ("K32EnumProcessModules", k32_enum_process_modules as usize),
+        ("K32EnumProcessModulesEx", k32_enum_process_modules_ex as usize),
+        ("K32GetModuleInformation", k32_get_module_information as usize),
+        ("K32GetModuleBaseNameW", k32_get_module_base_name_w as usize),
+        ("K32GetModuleBaseNameA", k32_get_module_base_name_w as usize),
+        ("K32GetModuleFileNameExW", k32_get_module_file_name_ex_w as usize),
+        ("K32GetModuleFileNameExA", k32_get_module_file_name_ex_w as usize),
+        ("K32GetProcessImageFileNameW", k32_get_process_image_file_name_w as usize),
+        ("K32GetProcessImageFileNameA", k32_get_process_image_file_name_w as usize),
         ("Process32Next", k32_process32_next as usize),
         ("Process32FirstW", k32_process32_first as usize),
         ("Process32NextW", k32_process32_next as usize),
@@ -2271,6 +2282,19 @@ extern "win64" fn k32_is_wow64_process(proc: HANDLE, out: *mut BOOL) -> BOOL {
 extern "win64" fn k32_is_valid_code_page(cp: UINT) -> BOOL {
     if cp == 65001 || cp == 0 || cp == 1252 || cp == 437 || cp == 850 || cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 1200 || cp == 1201 || cp == 20127 || cp == 28591 || cp == 28599 || cp == 54936 || cp == 20866 || cp == 21866 || cp == 28592 || cp == 28595 || cp == 28597 || cp == 28605 || cp == 10000 || cp == 10006 || cp == 10007 || cp == 10029 || cp == 10079 || cp == 10081 || cp == 10082 || cp == 1250 || cp == 1251 || cp == 1253 || cp == 1254 || cp == 1255 || cp == 1256 || cp == 1257 || cp == 1258 || cp == 874 { TRUE } else { FALSE }
 }
+/// GetDynamicTimeZoneInformation(pTimeZoneInformation): fills UTC (Bias 0) with
+/// the dynamic daylight fields zeroed.
+extern "win64" fn k32_get_dynamic_time_zone_information(info: *mut u8) -> u32 {
+    if !info.is_null() { unsafe { core::ptr::write_bytes(info, 0, 172); } }
+    0 // TIME_ZONE_ID_UNKNOWN
+}
+/// VerLanguageNameW(lang, buf, cch): "0x0409" style for the common English id.
+extern "win64" fn k32_ver_language_name_w(lang: u32, buf: *mut u16, cch: u32) -> u32 {
+    let name = if lang == 0x0409 { "English (United States)" } else { "English" };
+    let w: Vec<u16> = name.encode_utf16().collect();
+    if !buf.is_null() && cch > 0 { let n = w.len().min(cch as usize); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); if n == cch as usize { *buf.add(n - 1) = 0; } } }
+    w.len() as u32
+}
 extern "win64" fn k32_get_version_ex_a(info: *mut u8) -> BOOL {
     if info.is_null() { return FALSE; }
     unsafe {
@@ -2320,6 +2344,65 @@ extern "win64" fn k32_get_volume_path_names_for_volume_name_a(_name: LPCSTR, pat
     if !used.is_null() { unsafe { *used = 4; } }
     TRUE
 }
+/// K32EnumProcesses(lpidProcess, cb, lpcbNeeded): PSAPI process list (x64
+/// kernel32 forwards it to K32EnumProcesses).  Returns the current process.
+extern "win64" fn k32_enum_processes(pids: *mut u32, cb: u32, needed: *mut u32) -> BOOL {
+    let pid = windulator_sys::process::id();
+    let n = (cb / 4) as usize;
+    if !pids.is_null() && n >= 1 { unsafe { *pids = pid; } }
+    if !needed.is_null() { unsafe { *needed = 4; } }
+    TRUE
+}
+/// K32EnumProcessModules(hProcess, lphModule, cb, lpcbNeeded): the main module.
+extern "win64" fn k32_enum_process_modules(_proc: HANDLE, modules: *mut usize, cb: u32, needed: *mut u32) -> BOOL {
+    // .NET EnumProcessModulesUntilSuccess loops until needed fits in the buffer
+    // (it reallocates while needed > cb), so report one module of 8 bytes.
+    let base = 0x140000000usize;
+    let n = (cb / 8) as usize;
+    if !modules.is_null() && n >= 1 { unsafe { *modules = base; } }
+    if !needed.is_null() { unsafe { *needed = 8; } }
+    TRUE
+}
+/// K32GetModuleInformation(hProcess, hModule, lpmodinfo, cb): MODULEINFO
+/// { LPVOID lpBaseOfDll; DWORD SizeOfImage; LPVOID EntryPoint; } (x64: 8+4+pad+8 = 24).
+extern "win64" fn k32_get_module_information(_proc: HANDLE, _modu: usize, info: *mut u8, cb: u32) -> BOOL {
+    if info.is_null() || cb < 24 { return FALSE; }
+    unsafe {
+        core::ptr::write_bytes(info, 0, 24);
+        *(info as *mut usize) = 0x140000000usize;       // lpBaseOfDll
+        *(info.add(8) as *mut u32) = 0x1000_0000;       // SizeOfImage (16 MiB)
+        *(info.add(16) as *mut usize) = 0x140001000usize; // EntryPoint
+    }
+    TRUE
+}
+/// K32EnumProcessModulesEx(hProcess, lphModule, cb, lpcbNeeded, dwFilterFlag)
+extern "win64" fn k32_enum_process_modules_ex(proc: HANDLE, modules: *mut usize, cb: u32, needed: *mut u32, _filter: u32) -> BOOL {
+    k32_enum_process_modules(proc, modules, cb, needed)
+}
+/// K32GetModuleBaseNameW(hProcess, hModule, lpBaseName, nSize).
+extern "win64" fn k32_get_module_base_name_w(_proc: HANDLE, _modu: usize, buf: *mut u16, size: u32) -> u32 {
+    let name: Vec<u16> = "windulator-rt.exe".encode_utf16().chain(Some(0)).collect();
+    if buf.is_null() || size == 0 { return 0; }
+    let n = name.len().min(size as usize);
+    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), buf, n); if n == size as usize { *buf.add(n - 1) = 0; } }
+    (n - 1) as u32
+}
+/// K32GetModuleFileNameExW(hProcess, hModule, lpFilename, nSize).
+extern "win64" fn k32_get_module_file_name_ex_w(_proc: HANDLE, _modu: usize, buf: *mut u16, size: u32) -> u32 {
+    let name: Vec<u16> = "C:\\windulator-rt.exe".encode_utf16().chain(Some(0)).collect();
+    if buf.is_null() || size == 0 { return 0; }
+    let n = name.len().min(size as usize);
+    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), buf, n); if n == size as usize { *buf.add(n - 1) = 0; } }
+    (n - 1) as u32
+}
+/// K32GetProcessImageFileNameW(hProcess, lpImageFileName, nSize).
+extern "win64" fn k32_get_process_image_file_name_w(_proc: HANDLE, buf: *mut u16, size: u32) -> u32 {
+    let name: Vec<u16> = "\\Device\\HarddiskVolume1\\windulator-rt.exe".encode_utf16().chain(Some(0)).collect();
+    if buf.is_null() || size == 0 { return 0; }
+    let n = name.len().min(size as usize);
+    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), buf, n); if n == size as usize { *buf.add(n - 1) = 0; } }
+    (n - 1) as u32
+}
 extern "win64" fn k32_process32_first(_snap: HANDLE, entry: *mut u8) -> BOOL {
     // PROCESSENTRY32W x64: dwSize@0, cntUsage@4, th32ProcessID@8, th32DefaultHeapID@16,
     // th32ModuleID@24, cntThreads@28, th32ParentProcessID@32, pcPriClassBase@36,
@@ -2362,7 +2445,7 @@ extern "win64" fn adv_deregister_event_source(h: HANDLE) -> BOOL { let _ = h; TR
 extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32, _strings: u32, _slen: u32, _data: *const u8, _dlen: u32, _raw: *const u8) -> BOOL { TRUE }
 
 
-extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); }
+extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; }
 pub fn set_last_error_win(e: u32) { unsafe { __windulator_set_last_error(e); } }
 
 // ---- .NET CoreCLR kernel32 breadth ----------------------------------------
@@ -2978,6 +3061,10 @@ extern "win64" fn k32_is_wow64_process2(_proc: HANDLE, p: *mut u16, n: *mut u16)
 }
 /// WinVerifyTrust: no catalog/signature infrastructure -> TRUST_E_NOSIGNATURE (0x800B0100)
 /// for unsigned files (a signed file would also fail since Authenticode is not modelled).
+/// Rust wrapper around the kernel32 C bridge for ntdll's NtQueryDirectoryFile.
+pub(crate) unsafe fn handle_path_bridge(h: *mut c_void, buf: *mut u8, cap: u32) -> i32 {
+    __windulator_handle_path(h, buf, cap)
+}
 extern "win64" fn k32_win_verify_trust(_hwnd: *mut c_void, _action: *const u8, data: *mut u8) -> i32 {
     if data.is_null() { return 0x8009_2001u32 as i32; }
     let state = unsafe { *(data.add(48) as *const u32) };
@@ -4323,8 +4410,10 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         let mut nt = dlls.get("ntdll.dll").cloned().unwrap_or_default();
         for (n, a) in crate::ntdll::symbol_table() { nt.entry(n).or_insert(a); }
         let mut ntk = dlls.get("ntoskrnl.dll").cloned().unwrap_or_default();
-        for n in ["RtlGetVersion", "RtlNtStatusToDosError", "RtlInitUnicodeString", "RtlAnsiStringToUnicodeString", "RtlFreeUnicodeString", "RtlZeroMemory", "RtlCopyMemory", "RtlMoveMemory", "RtlEqualMemory", "RtlCompareMemory"] {
-            if let Some(a) = nt.get(n) { ntk.insert(n.to_string(), *a); }
+        // P6.1: copy the whole ntdll Nt*/Rtl*/Zw* surface (tools such as the
+        // .NET host import NtQuerySystemInformation & co. from ntoskrnl.dll).
+        for (n, a) in &nt {
+            if n.starts_with("Nt") || n.starts_with("Rtl") || n.starts_with("Zw") || n.starts_with("Ldr") { ntk.insert(n.clone(), *a); }
         }
         dlls.insert("ntoskrnl.dll".into(), ntk);
     }
@@ -4370,6 +4459,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
             ("GetFileVersionInfoSizeExW", k32_get_file_version_info_size_ex_w as usize),
             ("GetFileVersionInfoExA", k32_get_file_version_info_ex_w as usize),
             ("GetFileVersionInfoSizeExA", k32_get_file_version_info_size_ex_w as usize),
+            ("VerLanguageNameW", k32_ver_language_name_w as usize),
         ] { ver.insert(n.to_string(), a as u64); }
         dlls.insert("version.dll".into(), ver);
     }

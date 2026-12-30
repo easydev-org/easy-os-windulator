@@ -1558,6 +1558,14 @@ extern "win64" fn k32_create_mutex_w(attr: *mut c_void, initial: BOOL, name: LPC
     let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
     create_mutex_common(attr, initial, n)
 }
+extern "win64" fn k32_create_mutex_ex_w(attr: *mut c_void, name: LPCWSTR, _flags: u32, _access: u32) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
+    create_mutex_common(attr, 0, n)
+}
+extern "win64" fn k32_create_mutex_ex_a(attr: *mut c_void, name: LPCSTR, _flags: u32, _access: u32) -> HANDLE {
+    let n = if name.is_null() { None } else { Some(unsafe { cstr_to_string(name) }) };
+    create_mutex_common(attr, 0, n)
+}
 static MUTEX_M: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (u32, u32)>>> = std::sync::OnceLock::new();
 fn mutex_m() -> &'static std::sync::Mutex<HashMap<u64, (u32, u32)>> {
     MUTEX_M.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -3518,6 +3526,7 @@ fn procs() -> &'static std::sync::Mutex<ProcTable> {
     PROCS.get_or_init(|| std::sync::Mutex::new(ProcTable { by_handle: HashMap::new(), by_pid: HashMap::new(), next_handle: 0x50000 }))
 }
 fn proc_handle_pid(h: u64) -> Option<u32> {
+    if h == SELF_PROC_HANDLE { return Some(windulator_sys::process::id()); }
     procs().lock().ok()?.by_handle.get(&h).map(|p| p.pid)
 }
 fn proc_handle_for_pid(pid: u32) -> Option<u64> {
@@ -3751,7 +3760,9 @@ extern "win64" fn k32_create_process_w(app: LPCWSTR, cmd: LPWSTR, _pa: *mut c_vo
 extern "win64" fn k32_get_exit_code_process(h: HANDLE, code: *mut DWORD) -> BOOL {
     if code.is_null() { return FALSE; }
     let v = h as u64;
-    if v == 0xffff_ffff_ffff_ffff { unsafe { *code = 0; } return TRUE; } // STILL_ACTIVE
+    // The pseudo handle (GetCurrentProcess) and OpenProcess on the current pid
+    // both refer to the running process: STILL_ACTIVE (259), as on real Windows.
+    if v == 0xffff_ffff_ffff_ffff || v == SELF_PROC_HANDLE || proc_handle_pid(v) == Some(windulator_sys::process::id()) { unsafe { *code = 259; } return TRUE; }
     match proc_exit_code(v) {
         Some(c) => { unsafe { *code = c; } TRUE }
         None => { unsafe { *code = 259 /* STILL_ACTIVE */; } TRUE }
@@ -3759,11 +3770,17 @@ extern "win64" fn k32_get_exit_code_process(h: HANDLE, code: *mut DWORD) -> BOOL
 }
 extern "win64" fn k32_get_process_id(h: HANDLE) -> DWORD {
     let v = h as u64;
+    if v == 0xffff_ffff_ffff_ffff || v == SELF_PROC_HANDLE { return windulator_sys::process::id(); }
     if v == 0xffff_ffff_ffff_ffff { return windulator_sys::process::id(); }
     proc_handle_pid(v).unwrap_or(0)
 }
+/// Pseudo handle returned by OpenProcess for the current process.  Must NOT be
+/// -1 (the GetCurrentProcess pseudo handle): .NET's SafeProcessHandle treats
+/// -1 as invalid and re-enters ProcessManager.IsProcessRunning -> OpenProcess
+/// recursively (stack overflow / 0x80131506).
+pub(crate) const SELF_PROC_HANDLE: u64 = 0x10000;
 extern "win64" fn k32_open_process(_access: DWORD, _inherit: BOOL, pid: DWORD) -> HANDLE {
-    if pid == windulator_sys::process::id() { return 0xffff_ffff_ffff_ffffu64 as HANDLE; }
+    if pid == windulator_sys::process::id() { return SELF_PROC_HANDLE as HANDLE; }
     match proc_handle_for_pid(pid) { Some(h) => h as HANDLE, None => { set_last_error(87); core::ptr::null_mut() } }
 }
 extern "win64" fn k32_create_remote_thread(_p: HANDLE, _sa: *mut c_void, _stack: usize, _start: usize, _param: *mut c_void, _flags: DWORD, _tid: *mut DWORD) -> HANDLE { core::ptr::null_mut() }
@@ -3888,6 +3905,8 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("ResetEvent", k32_reset_event as usize),
         ("CreateMutexA", k32_create_mutex_a as usize),
         ("CreateMutexW", k32_create_mutex_w as usize),
+        ("CreateMutexExW", k32_create_mutex_ex_w as usize),
+        ("CreateMutexExA", k32_create_mutex_ex_a as usize),
         ("ReleaseMutex", k32_release_mutex as usize),
         ("WaitForSingleObject", k32_wait_for_single_object_tramp as usize),
         ("WaitForSingleObjectEx", k32_wait_for_single_object_ex_tramp as usize),
@@ -4829,6 +4848,19 @@ pub extern "C" fn __windulator_handle_fstat(h: *mut c_void, attrs: *mut u32, siz
     0
 }
 
+/// ntdll bridge: return the host path behind a kernel32 file handle (UTF-8,
+/// NUL-terminated) into `buf` (cap bytes); returns the byte length or -1.
+#[no_mangle]
+pub extern "C" fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32 {
+    let v = h as u64;
+    let p = file_paths().lock().unwrap().get(&v).cloned();
+    let Some(p) = p else { return -1; };
+    let b = p.as_bytes();
+    if buf.is_null() || cap == 0 { return b.len() as i32; }
+    let n = b.len().min(cap as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as i32
+}
 /// ntdll bridge: read from a kernel32 handle (returns 1 ok / 0 error, sets last error).
 #[no_mangle]
 pub extern "C" fn __windulator_nt_read(h: *mut c_void, buf: *mut c_void, n: u32, out: *mut u32, off: i64) -> i32 {

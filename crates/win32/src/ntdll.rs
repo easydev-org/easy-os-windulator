@@ -122,6 +122,7 @@ pub unsafe extern "win64" fn crt_nt_create_file(
     if file_handle.is_null() || object_attributes.is_null() { return STATUS_INVALID_PARAMETER; }
     let oa = &*object_attributes;
     let name = read_unicode(oa.object_name);
+    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() { eprintln!("[nt] create oa.len={} name_ptr={:?} name={:?} len={}", oa.length, oa.object_name, name, name.len()); }
     let path = win_to_host(&name);
     let mut flags = 0i32;
     let read_access = desired_access & 0x8000_0000 != 0 || desired_access & 0x1 != 0;
@@ -166,6 +167,128 @@ pub unsafe extern "win64" fn crt_nt_create_file(
         (*io_status_block).information = if created { 2 /* FILE_CREATED */ } else { 1 /* FILE_OPENED */ };
     }
     STATUS_SUCCESS
+}
+
+/// P6.1: NtQueryDirectoryFile for .NET's FileSystemEnumerator.  Supports
+/// FileDirectoryInformation(1), FileFullDirectoryInformation(2) and
+/// FileBothDirectoryInformation(3) on directory handles created via NtCreateFile.
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_query_directory_file(
+    handle: *mut c_void, _event: *mut c_void, _apc: *mut c_void, _apc_ctx: *mut c_void,
+    iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
+    return_single: u8, file_name: *mut UnicodeString, restart_scan: u8,
+) -> u32 {
+    if info.is_null() || iosb.is_null() { return STATUS_INVALID_PARAMETER; }
+    // Find the host directory path: ntdll handles live in files(); kernel32
+    // handles are queried through the C bridge.
+    let h = handle as usize;
+    let mut host = String::new();
+    {
+        let g = files().lock().unwrap();
+        if let Some(fd) = g.get(&h) {
+            // /proc/self/fd/<fd> symlink resolves to the host path
+            if let Some(p) = windulator_sys::fd_path(*fd) { host = p; }
+        }
+    }
+    if host.is_empty() {
+        let mut buf = [0u8; 4096];
+        let n = crate::handle_path_bridge(handle, buf.as_mut_ptr(), buf.len() as u32);
+        if n > 0 { host = String::from_utf8_lossy(&buf[..n as usize]).into_owned(); }
+    }
+    if host.is_empty() { return STATUS_INVALID_HANDLE; }
+    let host = host.trim_end_matches('/').to_string();
+    // Per-handle enumeration state (index + entries snapshot).
+    static DIR_STATE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, (Vec<(String, bool, u64)>, usize)>>> = std::sync::OnceLock::new();
+    let ds = DIR_STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    // Optional filter pattern (FileName) — .NET passes NULL (it filters itself)
+    // or a pattern for FindFirstFile-style calls.
+    let pattern: Option<String> = if file_name.is_null() { None } else { let s = read_unicode(file_name); if s.is_empty() { None } else { Some(s) } };
+    let mut g = ds.lock().unwrap();
+    if restart_scan != 0 || !g.contains_key(&h) {
+        let mut entries: Vec<(String, bool, u64)> = Vec::new();
+        if let Ok(rd) = windulator_sys::fs::read_dir(&host) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some(pat) = &pattern { if !simple_glob(pat, &name) { continue; } }
+                let m = e.metadata().ok();
+                entries.push((name, m.as_ref().map(|m| m.is_dir()).unwrap_or(false), m.map(|m| m.len()).unwrap_or(0)));
+            }
+        }
+        entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        g.insert(h, (entries, 0));
+    }
+    let st = g.get_mut(&h).unwrap();
+    let (entries, idx) = (&st.0, &mut st.1);
+    if *idx >= entries.len() {
+        (*iosb).status = 0x8000_0006u32 as usize; // STATUS_NO_MORE_FILES
+        (*iosb).information = 0;
+        return 0x8000_0006u32; // STATUS_NO_MORE_FILES
+    }
+    let hdr_for = |c: u32| -> usize { match c { 1 => 64, 2 => 68, _ => 94 } };
+    let mut off = 0usize;
+    let mut n = 0usize;
+    while *idx < entries.len() {
+        let (name, is_dir, size) = &entries[*idx];
+        let name_w: Vec<u16> = name.encode_utf16().collect();
+        let hdr = hdr_for(class);
+        let rec = (hdr + name_w.len() * 2 + 7) & !7;
+        if off + rec > length as usize { break; }
+        let p = (info as *mut u8).add(off);
+        std::ptr::write_bytes(p, 0, rec);
+        let m = windulator_sys::fs::metadata(format!("{host}/{}", name)).ok();
+        let ctime = m.as_ref().map(|m| mtime_ft(m)).unwrap_or(0);
+        let atime = m.as_ref().map(|m| mtime_ft(m)).unwrap_or(0);
+        let wtime = m.as_ref().map(|m| mtime_ft(m)).unwrap_or(0);
+        *(p as *mut u32) = 0;                                  // NextEntryOffset (fixed up below)
+        *(p.add(8) as *mut i64) = ctime;                       // CreationTime
+        *(p.add(16) as *mut i64) = atime;                      // LastAccessTime
+        *(p.add(24) as *mut i64) = wtime;                      // LastWriteTime
+        *(p.add(32) as *mut i64) = wtime;                      // ChangeTime
+        *(p.add(40) as *mut i64) = *size as i64;               // EndOfFile
+        *(p.add(48) as *mut i64) = (*size as i64 + 7) & !7;    // AllocationSize
+        *(p.add(56) as *mut u32) = if *is_dir { 0x10 } else { 0x80 }; // FileAttributes
+        *(p.add(60) as *mut u32) = (name_w.len() * 2) as u32;  // FileNameLength
+        if class >= 2 { *(p.add(64) as *mut u32) = 0; }        // EaSize
+        if class == 3 { *(p.add(68) as *mut u8) = 0; }         // ShortNameLength
+        std::ptr::copy_nonoverlapping(name_w.as_ptr(), p.add(hdr) as *mut u16, name_w.len());
+        *idx += 1;
+        n += 1;
+        off += rec;
+        if return_single != 0 { break; }
+    }
+    if n == 0 { (*iosb).status = 0x8000_0006u32 as usize; (*iosb).information = 0; return 0x8000_0006u32; }
+    // fix the NextEntryOffset chain
+    let mut o = 0usize;
+    for _ in 0..n {
+        let p = (info as *mut u8).add(o);
+        let name_len = *(p.add(60) as *const u32) as usize;
+        let rec = (hdr_for(class) + name_len + 7) & !7;
+        let next = if o + rec >= off { 0 } else { rec as u32 };
+        *(p as *mut u32) = next;
+        o += rec;
+    }
+    (*iosb).status = 0;
+    (*iosb).information = off;
+    0
+}
+fn mtime_ft(m: &windulator_sys::fs::Metadata) -> i64 {
+    // windulator_sys::stat gives whole seconds; use that.
+    let _ = m;
+    0
+}
+fn simple_glob(pat: &str, name: &str) -> bool {
+    let p: Vec<char> = pat.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) { pi += 1; ni += 1; }
+        else if pi < p.len() && p[pi] == '*' { star = pi; pi += 1; mark = ni; }
+        else if star != usize::MAX { pi = star + 1; mark += 1; ni = mark; }
+        else { return false; }
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1; }
+    pi == p.len()
 }
 
 #[no_mangle]
@@ -1106,6 +1229,56 @@ extern "win64" fn crt_nt_query_system_information(class: u32, info: *mut c_void,
             if !ret_len.is_null() { unsafe { *ret_len = 2; } }
             0
         }
+        5 => { // SystemProcessInformation: one SYSTEM_PROCESS_INFORMATION (256 bytes) +
+            // NumberOfThreads x SYSTEM_THREAD_INFORMATION (80 bytes) + the image name.
+            let pid = windulator_sys::process::id();
+            let name: Vec<u16> = "windulator-rt.exe".encode_utf16().collect();
+            let threads = 1usize;
+            let need = 256usize + threads * 80 + name.len() * 2;
+            let need = (need + 7) & !7;
+            if !ret_len.is_null() { unsafe { *ret_len = need as u32; } }
+            if info.is_null() || (length as usize) < need {
+                return 0xc000_0004; // STATUS_INFO_LENGTH_MISMATCH
+            }
+            unsafe {
+                let p = info as *mut u8;
+                core::ptr::write_bytes(p, 0, need);
+                *(p.add(0) as *mut u32) = 0; // NextEntryOffset: single entry
+                *(p.add(4) as *mut u32) = threads as u32; // NumberOfThreads
+                *(p.add(56) as *mut u16) = (name.len() * 2) as u16; // ImageName.Length
+                *(p.add(58) as *mut u16) = (name.len() * 2 + 2) as u16; // MaximumLength
+                *(p.add(64) as *mut *mut u16) = p.add(256 + threads * 80) as *mut u16; // Buffer
+                *(p.add(72) as *mut i32) = 8; // BasePriority
+                *(p.add(80) as *mut usize) = pid as usize; // UniqueProcessId
+                *(p.add(88) as *mut usize) = 0; // InheritedFromUniqueProcessId
+                *(p.add(96) as *mut u32) = 16; // HandleCount
+                *(p.add(100) as *mut u32) = 1; // SessionId
+                *(p.add(112) as *mut usize) = 0x2000_0000; // PeakVirtualSize
+                *(p.add(120) as *mut usize) = 0x1000_0000; // VirtualSize
+                *(p.add(136) as *mut usize) = 0x0040_0000; // PeakWorkingSetSize
+                *(p.add(144) as *mut usize) = 0x0020_0000; // WorkingSetSize
+                *(p.add(200) as *mut usize) = 0x0010_0000; // PrivatePageCount
+                // Thread 0: SYSTEM_THREAD_INFORMATION (80 bytes): Reserved1[3]@0..24,
+                // Reserved2@24, StartAddress@32, ClientId{UniqueProcess@40, UniqueThread@48},
+                // Priority@56, BasePriority@60, Reserved3@64, ThreadState@68, WaitReason@72.
+                let t = p.add(256);
+                *(t.add(32) as *mut usize) = 0x140001000usize; // StartAddress
+                *(t.add(40) as *mut usize) = pid as usize;      // ClientId.UniqueProcess
+                *(t.add(48) as *mut usize) = 1usize;            // ClientId.UniqueThread
+                *(t.add(56) as *mut i32) = 8;                   // Priority
+                *(t.add(60) as *mut i32) = 8;                   // BasePriority
+                *(t.add(68) as *mut u32) = 1;                   // ThreadState (Running)
+                *(t.add(72) as *mut u32) = 0;                   // WaitReason
+                core::ptr::copy_nonoverlapping(name.as_ptr(), p.add(256 + threads * 80) as *mut u16, name.len());
+            }
+            0
+        }
+        11 => { // SystemModuleInformation: empty module list (NumberOfModules = 0)
+            if !ret_len.is_null() { unsafe { *ret_len = 8; } }
+            if info.is_null() || length < 8 { return 0xc000_0004; }
+            unsafe { *(info as *mut u32) = 0; *(info as *mut u32).add(1) = 0; }
+            0
+        }
         _ => 0xc000_0003, // STATUS_NOT_IMPLEMENTED
     }
 }
@@ -1129,6 +1302,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtQueryInformationThread", crt_nt_query_information_thread as usize),
         ("NtQuerySystemTime", crt_nt_query_system_time as usize),
         ("NtQuerySystemInformation", crt_nt_query_system_information as usize),
+        ("NtQueryDirectoryFile", crt_nt_query_directory_file as usize),
         ("NtQueryPerformanceCounter", crt_nt_query_performance_counter as usize),
         ("NtDelayExecution", crt_nt_delay_execution as usize),
         ("NtYieldExecution", crt_nt_yield_execution as usize),
