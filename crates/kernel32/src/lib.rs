@@ -133,16 +133,22 @@ extern "win64" fn k32_get_current_thread_id() -> DWORD {
     unsafe { gettid() as u32 }
 }
 
-extern "win64" fn k32_get_tick_count() -> DWORD {
-    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
-    (SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u32).unwrap_or(0))
-}
+extern "win64" fn k32_get_tick_count() -> DWORD { monotonic_ms() as DWORD }
 
+/// P6.1: QueryPerformanceCounter must be monotonic and strictly increasing
+/// (tools such as CMake busy-wait on it:  while (QPC() - start < delay) ;).
+/// SystemTime has only microsecond resolution and can repeat, which turns such
+/// waits into infinite loops — use a process-relative monotonic Instant in
+/// microseconds (QPF = 1 MHz) plus a 1-second base so values are never 0.
+pub(crate) fn monotonic_us() -> i64 {
+    static BASE: std::sync::OnceLock<windulator_sys::time::Instant> = std::sync::OnceLock::new();
+    let b = BASE.get_or_init(windulator_sys::time::Instant::now);
+    b.elapsed().as_micros() as i64 + 1_000_000
+}
+pub(crate) fn monotonic_ms() -> u64 { (monotonic_us() / 1000) as u64 }
 extern "win64" fn k32_query_performance_counter(lp: *mut i64) -> BOOL {
-    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
     if lp.is_null() { set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    let us = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
-    unsafe { *lp = us; }
+    unsafe { *lp = monotonic_us(); }
     TRUE
 }
 
@@ -626,18 +632,10 @@ extern "win64" fn k32_query_performance_frequency(lp: *mut i64) -> BOOL {
     unsafe { *lp = 1_000_000; }
     TRUE
 }
-extern "win64" fn k32_get_tick_count64() -> u64 {
-    use windulator_sys::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
+extern "win64" fn k32_get_tick_count64() -> u64 { monotonic_ms() }
 extern "win64" fn k32_query_unbiased_interrupt_time(out: *mut u64) -> BOOL {
-    // 100ns units since boot.  SystemTime-based monotonic value is sufficient
-    // for CoreCLR's TimerQueue tick source.
-    let now = windulator_sys::time::SystemTime::now()
-        .duration_since(windulator_sys::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64 / 100)
-        .unwrap_or(0);
-    if !out.is_null() { unsafe { *out = now; } }
+    // 100ns units, monotonic (CoreCLR TimerQueue tick source / CMake waits).
+    if !out.is_null() { unsafe { *out = (monotonic_us() as u64).saturating_mul(10); } }
     TRUE
 }
 extern "win64" fn k32_get_system_times(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> BOOL {
