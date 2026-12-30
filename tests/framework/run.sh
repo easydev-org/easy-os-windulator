@@ -26,7 +26,7 @@ echo "$out" | grep -q '^bcrypt.aes_enc=1 n=32$' || ok=0
 echo "$out" | grep -q '^bcrypt.aes_dec=1 match=1$' || ok=0
 echo "$out" | grep -q '^crypt32.b64=3q2+7w==$' || ok=0
 echo "$out" | grep -q '^crypt32.unb64=1 len=4 match=1$' || ok=0
-echo "$out" | grep -q '^advapi.reg_dword=305419896 type=1$' || ok=0
+echo "$out" | grep -q '^advapi.reg_dword=305419896 type=4$' || ok=0
 echo "$out" | grep -q '^advapi.username_ok=1$' || ok=0
 echo "$out" | grep -q '^advapi.random=1 nz=1$' || ok=0
 echo "$out" | grep -q '^shlwapi.combine=C:\\Users\\user\\Documents\\a.txt$' || ok=0
