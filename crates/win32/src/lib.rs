@@ -4059,6 +4059,16 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         for (n, a) in win32k::rpc_exports() { r.insert(n.to_string(), a as u64); }
         dlls.insert("rpcrt4.dll".into(), r);
     }
+    // ntoskrnl.dll aliases for the ntdll kernel-export helpers some tools import.
+    {
+        let mut nt = dlls.get("ntdll.dll").cloned().unwrap_or_default();
+        for (n, a) in crate::ntdll::symbol_table() { nt.entry(n).or_insert(a); }
+        let mut ntk = dlls.get("ntoskrnl.dll").cloned().unwrap_or_default();
+        for n in ["RtlGetVersion", "RtlNtStatusToDosError", "RtlInitUnicodeString", "RtlAnsiStringToUnicodeString", "RtlFreeUnicodeString", "RtlZeroMemory", "RtlCopyMemory", "RtlMoveMemory", "RtlEqualMemory", "RtlCompareMemory"] {
+            if let Some(a) = nt.get(n) { ntk.insert(n.to_string(), *a); }
+        }
+        dlls.insert("ntoskrnl.dll".into(), ntk);
+    }
     // P4.1: real software D3D11/DXGI implementations take precedence over any
     // compat stub entries above.
     {

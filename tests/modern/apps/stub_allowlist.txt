@@ -1,0 +1,13 @@
+# Auto-stub allowlist for the real-app gate (tests/modern/apps).
+# Format: <app> : <dll!symbol>,<dll!symbol>   (empty = zero auto-stub hits required)
+# Every entry needs a comment explaining why the stub is acceptable.
+jq:
+sqlite3:
+busybox:
+ripgrep:
+curl:
+trurl:
+plink:
+psftp:
+7z:
+sqlite3_analyzer:

@@ -112,7 +112,36 @@ windulator_wsprintf_w:
     ret
 "#);
 
+core::arch::global_asm!(r#"
+.globl windulator_wsprintf_a
+.type windulator_wsprintf_a,@function
+windulator_wsprintf_a:
+    sub rsp, 56
+    mov [rsp+32], r8
+    mov [rsp+40], r9
+    lea r9, [rsp+96]
+    lea r8, [rsp+32]
+    call windulator_wsprintf_a_impl
+    add rsp, 56
+    ret
+"#);
+extern "C" { fn windulator_wsprintf_a(buf: *mut u8, fmt: *const u8) -> i32; }
+
 extern "C" { fn windulator_wsprintf_w(buf: *mut u16, fmt: *const u16) -> i32; }
+
+/// wsprintfA: same formatter as wsprintfW, ANSI buffer/format.
+#[no_mangle]
+pub extern "win64" fn windulator_wsprintf_a_impl(buf: *mut u8, fmt: *const u8, gp: *const u64, stack: *const u64) -> i32 {
+    if buf.is_null() || fmt.is_null() { return 0; }
+    let mut va = VaList { gp: [0, 0, unsafe { *gp }, unsafe { *gp.add(1) }], idx: 2, overflow: stack };
+    let mut f = String::new();
+    unsafe { let mut i = 0usize; while *fmt.add(i) != 0 { f.push(*fmt.add(i) as char); i += 1; } }
+    let out = format_wsprintf(&f, &mut va);
+    let b = out.as_bytes();
+    let n = b.len().min(4095);
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, n); *buf.add(n) = 0; }
+    n as i32
+}
 
 /// gp[0]=r8, gp[1]=r9 (the first two args buf/fmt were consumed by the
 /// trampoline); stack points at the 5th argument and beyond.
@@ -668,6 +697,7 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("kernel32.dll", "GetPrivateProfileSectionW", k32_get_private_profile_section_w as usize),
         ("kernel32.dll", "GetPrivateProfileStringW", k32_get_private_profile_string_w as usize),
         ("user32.dll", "wsprintfW", windulator_wsprintf_w as usize),
+        ("user32.dll", "wsprintfA", windulator_wsprintf_a as usize),
         ("user32.dll", "GetCaretBlinkTime", u32_get_caret_blink_time as usize),
         ("user32.dll", "GetSysColor", gdi_get_sys_color as usize),
         ("shlwapi.dll", "StrChrW", shlw_str_chr_w as usize),
