@@ -50,4 +50,17 @@ sys.exit(0 if p == (255, 0, 0) else 1)
 PYE
 [ $? -eq 0 ] || { echo "Present to window frame failed"; ok=0; }
 rm -rf "$WROOT"
+# P5.2 pipeline: texture sampling (POINT + LINEAR), depth buffer (R32_FLOAT
+# DSV + LESS test), alpha blend (SRC_ALPHA/INV_SRC_ALPHA), rasterizer cull
+# (BACK keeps front, FRONT culls it).
+"$CC" -O1 "$HERE/d3d11_probe2.c" -o "$OUT/d3d11_probe2.exe" -ld3d11 -ldxgi -luser32 -ldxguid -luuid 2>/dev/null
+o2="$(WINDULATOR_ROOT="$WROOT" timeout 25 "$RT" "$OUT/d3d11_probe2.exe" 2>/dev/null | tr -d '\r')"
+echo "$o2"
+echo "$o2" | grep -qE '^tex srv=00000000 point TL=2[0-9][0-9],[0-9]+,([0-9]|[1-5][0-9]) TR=([0-9]|[1-5][0-9]),2[0-9][0-9],([0-9]|[1-5][0-9]) BL=([0-9]|[1-5][0-9]),([0-9]|[1-5][0-9]),2[0-9][0-9] BR=2[0-9][0-9],2[0-9][0-9],2[0-9][0-9]$' || { echo "texture POINT sampling failed"; ok=0; }
+echo "$o2" | grep -qE '^tex linear mid=[0-9]+,[0-9]+,[0-9]+$' || { echo "texture LINEAR sampling failed"; ok=0; }
+echo "$o2" | grep -qx 'depth pixel=0,0,255 (expect blue 0,0,255)' || { echo "depth test failed"; ok=0; }
+echo "$o2" | grep -qE '^blend pixel=1[0-9][0-9],1[0-9][0-9],0 ' || { echo "alpha blend failed"; ok=0; }
+echo "$o2" | grep -qx 'cull back pixel=0,0,255 (expect blue 0,0,255)' || { echo "cull back failed"; ok=0; }
+echo "$o2" | grep -qx 'cull front pixel=0,0,0 (expect 0,0,0)' || { echo "cull front failed"; ok=0; }
+echo "$o2" | grep -qx 'RESULT tex=1 linear=1 depth=1 blend=1 cull=1/1' || { echo "d3d11 pipeline summary failed"; ok=0; }
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_D3D11_PASS"; else echo "P4_MODERN_D3D11_FAIL"; exit 1; fi

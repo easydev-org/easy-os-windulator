@@ -44,6 +44,7 @@ const K_BLEND: u32 = 13;
 const K_RAST: u32 = 14;
 const K_SAMPLER: u32 = 15;
 const K_DSS: u32 = 16;
+const K_SRV: u32 = 17;
 
 #[repr(C)]
 pub(crate) struct Obj {
@@ -89,6 +90,8 @@ const IID_ID3D11_VS: [u8; 16] = [0x64,0x1d,0x30,0x3b, 0x78,0xd6, 0x89,0x42, 0x88
 const IID_ID3D11_PS: [u8; 16] = [0x0d,0xe4,0x82,0xea, 0xdc,0x51, 0x33,0x4f, 0x93,0xd4,0xdb,0x7c,0x91,0x25,0xae,0x8c];
 // IID_ID3D11InputLayout {e4819ddc-4cf0-4025-bd26-5de82a3e07b7}
 const IID_ID3D11_IL: [u8; 16] = [0xdc,0x9d,0x81,0xe4, 0xf0,0x4c, 0x25,0x40, 0xbd,0x26,0x5d,0xe8,0x2a,0x3e,0x07,0xb7];
+// IID_ID3D11ShaderResourceView {b0e06fe0-8192-4e1a-b1ca-36d7414710b2}
+const IID_ID3D11_SRV: [u8; 16] = [0xe0,0x6f,0xe0,0xb0, 0x92,0x81, 0x1a,0x4e, 0xb1,0xca,0x36,0xd7,0x41,0x47,0x10,0xb2];
 // IID_ID3D11BlendState {75b57b81-b9e9-4ae9-8a9b-6f7b1b1b1b1b}? (real: {75b57b81-b9e9-4ae9-8a9b-6f7b1b1b1b1b})
 const IID_ID3D11_BLEND: [u8; 16] = [0x81,0x7b,0xb5,0x75, 0xe9,0xb9, 0xe9,0x4a, 0x8a,0x9b,0x6f,0x7b,0x1b,0x1b,0x1b,0x1b];
 
@@ -109,6 +112,8 @@ struct Texture {
     row_pitch: u32,
 }
 struct Rtv { texture: *mut Obj, w: u32, h: u32 }
+/// Shader resource view over a texture (P5.2).
+struct Srv { texture: *mut Obj }
 struct Dsv { texture: *mut Obj, w: u32, h: u32 }
 struct Buffer { data: Vec<u8>, desc: [u8; 24] }
 struct Shader { bytecode: Vec<u8> }
@@ -135,7 +140,14 @@ struct CtxState {
     // shader constants: PSSetShaderResources slot 0 = constant buffer pointer
     ps_cb0: u64,
     vs_cb0: u64,
-    // clear colour is stored nowhere; ClearRenderTargetView acts immediately
+    // P5.2: texture sampling + pipeline states
+    srv0: u64,
+    sampler0: u64,
+    blend: u64,
+    rast: u64,
+    dss: u64,
+    /// optional per-vertex TEXCOORD (float2) semantic from the input layout
+    tex_off: u32, tex_fmt: u32, has_tex: bool,
 }
 
 struct Context {
@@ -204,6 +216,7 @@ extern "win64" fn d3d_release(this: *mut Obj) -> u32 {
                     K_RAST => drop(Box::from_raw(o.ptr as *mut RastState)),
                     K_SAMPLER => drop(Box::from_raw(o.ptr as *mut SamplerState)),
                     K_DSS => drop(Box::from_raw(o.ptr as *mut Dss)),
+                    K_SRV => drop(Box::from_raw(o.ptr as *mut Srv)),
                     _ => {}
                 }
             }
@@ -386,7 +399,30 @@ extern "win64" fn dev_create_dsv(this: *mut Obj, res: *mut Obj, _desc: *const u8
     unsafe { (*res).refs.fetch_add(1, Ordering::SeqCst); *out = obj_new(vt_dsv(), K_DSV, Box::into_raw(r) as *mut u8); }
     0
 }
-extern "win64" fn dev_create_srv(_this: *mut Obj, _res: *mut Obj, _d: *const u8, out: *mut *mut Obj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0x8000_4005u32 as i32 }
+extern "win64" fn dev_create_srv(_this: *mut Obj, res: *mut Obj, _d: *const u8, out: *mut *mut Obj) -> i32 {
+    if res.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    if unsafe { (*res).kind } != K_TEXTURE { unsafe { *out = core::ptr::null_mut(); } return 0x8007_0057u32 as i32; }
+    let s = Box::new(Srv { texture: res });
+    unsafe { (*res).refs.fetch_add(1, Ordering::SeqCst); *out = obj_new(vt_srv(), K_SRV, Box::into_raw(s) as *mut u8); }
+    0
+}
+extern "win64" fn srv_get_resource(this: *mut Obj, out: *mut *mut Obj) -> i32 {
+    if this.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    let s = unsafe { &*((*this).ptr as *const Srv) };
+    unsafe { (*s.texture).refs.fetch_add(1, Ordering::SeqCst); *out = s.texture; }
+    0
+}
+extern "win64" fn vt_srv() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![
+            d3d_qi as usize, d3d_addref as usize, d3d_release as usize,
+            tex_get_device as usize, dxgi_get_private as usize, dxgi_set_private as usize, dxgi_noop3 as usize,
+            srv_get_resource as usize, view_get_desc as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
 extern "win64" fn dev_create_input_layout(this: *mut Obj, elems: *const u8, count: u32, _bc: *const u8, _bclen: usize, out: *mut *mut Obj) -> i32 {
     if elems.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
     // D3D11_INPUT_ELEMENT_DESC (32 bytes on x64): SemanticName@0 (LPCSTR),
@@ -480,7 +516,7 @@ extern "win64" fn vt_device() -> *const usize {
         v.push(dev_noop_out as usize);               // 4 CreateTexture1D
         v.push(dev_create_texture2d as usize);       // 5
         v.push(dev_noop_out as usize);               // 6 CreateTexture3D
-        v.push(dev_noop_out as usize);               // 7 CreateShaderResourceView
+        v.push(dev_create_srv as usize);             // 7 CreateShaderResourceView
         v.push(dev_noop_out as usize);               // 8 CreateUnorderedAccessView
         v.push(dev_create_rtv as usize);             // 9
         v.push(dev_create_dsv as usize);             // 10
@@ -569,11 +605,7 @@ extern "win64" fn ctx_rs_set_scissor(this: *mut Obj, n: u32, rects: *const i32) 
     if n == 0 || rects.is_null() { c.st.scissor = None; } else { c.st.scissor = Some(unsafe { [*rects, *rects.add(1), *rects.add(2), *rects.add(3)] }); }
     0
 }
-extern "win64" fn ctx_om_set_blend(this: *mut Obj, st: *mut Obj, f: *const f32, mask: u32) -> i32 {
-    let c = unsafe { &mut *( (*this).ptr as *mut Context) };
-    if !f.is_null() { unsafe { c.st.blend_factor = [*f, *f.add(1), *f.add(2), *f.add(3)]; } }
-    let _ = (st, mask); 0
-}
+
 extern "win64" fn ctx_ps_set_cb(this: *mut Obj, start: u32, n: u32, bufs: *const *mut Obj) -> i32 {
     if start == 0 && n > 0 && !bufs.is_null() { let c = unsafe { &mut *( (*this).ptr as *mut Context) }; c.st.ps_cb0 = unsafe { *bufs as u64 }; }
     0
@@ -594,7 +626,16 @@ extern "win64" fn ctx_clear_rtv(this: *mut Obj, rtv: *mut Obj, color: *const f32
     for px in t.data.chunks_exact_mut(4) { px[0] = rr; px[1] = g; px[2] = b; px[3] = a; }
     0
 }
-extern "win64" fn ctx_clear_dsv(_this: *mut Obj, _dsv: *mut Obj, _flags: u32, _depth: f32, _stencil: u8) -> i32 { 0 }
+extern "win64" fn ctx_clear_dsv(_this: *mut Obj, dsv: *mut Obj, flags: u32, depth: f32, _stencil: u8) -> i32 {
+    if dsv.is_null() || unsafe { (*dsv).kind } != K_DSV { return 0; }
+    let d = unsafe { &*((*dsv).ptr as *const Dsv) };
+    let t = unsafe { &mut *((*d.texture).ptr as *mut Texture) };
+    if flags & 0x1 != 0 {
+        let b = depth.to_le_bytes();
+        for px in t.data.chunks_exact_mut(4) { px.copy_from_slice(&b); }
+    }
+    0
+}
 extern "win64" fn ctx_flush(_this: *mut Obj) -> i32 { 0 }
 extern "win64" fn ctx_copy_resource(this: *mut Obj, dst: *mut Obj, src: *mut Obj) -> i32 {
     if dst.is_null() || src.is_null() { return 0; }
@@ -702,7 +743,135 @@ fn read_attr(data: &[u8], base: usize, stride: usize, v: usize, off: u32, fmt: u
         _ => [f(0), f(4), 0.0, 1.0],
     }
 }
+/// Per-vertex position with depth: POSITION float3 (fmt 6) gives z in p[2];
+/// float2/float4 use w or default 0.5.
+fn read_pos_z(data: &[u8], base: usize, stride: usize, v: usize, off: u32, fmt: u32) -> f32 {
+    let p = base + v * stride + off as usize;
+    let f = |o: usize| -> f32 { if p + o + 4 <= data.len() { f32::from_le_bytes(data[p+o..p+o+4].try_into().unwrap()) } else { 0.0 } };
+    match fmt {
+        2 => f(8),        // R32G32B32A32: z
+        6 => f(8),        // R32G32B32: z
+        _ => 0.5,         // float2: default depth
+    }
+}
 
+/// Pipeline state for the software rasteriser (P5.2).
+#[derive(Clone)]
+struct RasterState {
+    vp: [f32; 4],
+    scissor: Option<[i32; 4]>,
+    /// alpha blend: src*a + dst*(1-a)
+    blend: bool,
+    /// depth test enabled + write
+    depth_test: bool, depth_write: bool, depth_func: u32, // 1 LESS, 2 EQUAL, 3 LEQUAL, 4 GREATER, 5 NOTEQUAL, 6 ALWAYS
+    /// cull: 0 none, 1 front (CCW), 2 back (CW)
+    cull: u32,
+    /// texture sampler: None = untextured; Some((texture data ptr, w, h, linear))
+    tex: Option<(*const u8, u32, u32, bool)>,
+}
+impl Default for RasterState {
+    fn default() -> Self { RasterState { vp: [0.0; 4], scissor: None, blend: false, depth_test: false, depth_write: false, depth_func: 1, cull: 0, tex: None } }
+}
+/// Read an RGBA8 texel with nearest or bilinear filtering (u,v in 0..1).
+fn sample_tex(tex: &(*const u8, u32, u32, bool), u: f32, v: f32) -> [f32; 4] {
+    let (ptr, w, h, linear) = *tex;
+    if ptr.is_null() || w == 0 || h == 0 { return [1.0, 0.0, 1.0, 1.0]; }
+    let data = unsafe { core::slice::from_raw_parts(ptr, (w * h * 4) as usize) };
+    let at = |x: i32, y: i32| -> [f32; 4] {
+        let xx = x.rem_euclid(w as i32) as usize; let yy = y.rem_euclid(h as i32) as usize;
+        let o = (yy * w as usize + xx) * 4;
+        [data[o] as f32 / 255.0, data[o+1] as f32 / 255.0, data[o+2] as f32 / 255.0, data[o+3] as f32 / 255.0]
+    };
+    let fx = u * w as f32 - 0.5; let fy = v * h as f32 - 0.5;
+    if !linear { return at(fx.round() as i32, fy.round() as i32); }
+    let x0 = fx.floor() as i32; let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32; let ty = fy - y0 as f32;
+    let c00 = at(x0, y0); let c10 = at(x0 + 1, y0); let c01 = at(x0, y0 + 1); let c11 = at(x0 + 1, y0 + 1);
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        let a = c00[i] + (c10[i] - c00[i]) * tx;
+        let b = c01[i] + (c11[i] - c01[i]) * tx;
+        out[i] = a + (b - a) * ty;
+    }
+    out
+}
+/// Rasterise one triangle with full pipeline state (P5.2): depth test/write
+/// into an optional depth buffer, alpha blending, backface culling and
+/// texture sampling with per-vertex TEXCOORD interpolation.
+fn raster_triangle_ex(rtv: &mut Texture, rs: &RasterState, p: [[f32; 2]; 3], z: [f32; 3], c: [[f32; 4]; 3], uv: [[f32; 2]; 3], depth: Option<&mut Vec<f32>>) {
+    let (vx, vy, vw, vh) = (rs.vp[0], rs.vp[1], rs.vp[2].max(0.0), rs.vp[3].max(0.0));
+    let sp = |q: [f32; 2]| -> [f32; 2] {
+        let nx = (q[0] + 1.0) * 0.5; let ny = (1.0 - (q[1] + 1.0) * 0.5);
+        [vx + nx * vw, vy + ny * vh]
+    };
+    let a = sp(p[0]); let b = sp(p[1]); let d = sp(p[2]);
+    let area = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]);
+    if area.abs() < 1e-6 { return; }
+    // Backface culling: with y-down screen space a clockwise triangle has
+    // negative signed area (D3D default FrontCounterClockwise=FALSE => front).
+    // CullMode: 1=FRONT, 2=BACK, 3=both.
+    let front = area < 0.0;
+    if rs.cull == 1 && front { return; }
+    if rs.cull == 2 && !front { return; }
+    if rs.cull == 3 { return; }
+    let minx = a[0].min(b[0]).min(d[0]).floor().max(0.0) as i32;
+    let maxx = a[0].max(b[0]).max(d[0]).ceil().min(rtv.w as f32 - 1.0) as i32;
+    let miny = a[1].min(b[1]).min(d[1]).floor().max(0.0) as i32;
+    let maxy = a[1].max(b[1]).max(d[1]).ceil().min(rtv.h as f32 - 1.0) as i32;
+    if maxx < minx || maxy < miny { return; }
+    let (sx0, sy0, sx1, sy1) = if let Some(s) = rs.scissor { (s[0], s[1], s[2], s[3]) } else { (0, 0, rtv.w as i32, rtv.h as i32) };
+    let edge = |p0: [f32; 2], p1: [f32; 2], x: f32, y: f32| -> f32 { (x - p0[0]) * (p1[1] - p0[1]) - (y - p0[1]) * (p1[0] - p0[0]) };
+    let mut depth = depth;
+    for y in miny.max(sy0)..=maxy.min(sy1 - 1) {
+        for x in minx.max(sx0)..=maxx.min(sx1 - 1) {
+            let px = x as f32 + 0.5; let py = y as f32 + 0.5;
+            let w0 = edge(b, d, px, py); let w1 = edge(d, a, px, py); let w2 = edge(a, b, px, py);
+            let b0 = -w0 / area; let b1 = -w1 / area; let b2 = -w2 / area;
+            if !(b0 >= -1e-6 && b1 >= -1e-6 && b2 >= -1e-6) { continue; }
+            let zz = b0 * z[0] + b1 * z[1] + b2 * z[2];
+            let o = ((y as u32 * rtv.w + x as u32) * 4) as usize;
+            let di = (y as u32 * rtv.w + x as u32) as usize;
+            if let Some(dbuf) = depth.as_deref_mut() {
+                if rs.depth_test && di < dbuf.len() {
+                    let cur = dbuf[di];
+                    let pass = match rs.depth_func {
+                        1 => false, 2 => zz < cur, 3 => (zz - cur).abs() < 1e-6, 4 => zz <= cur,
+                        5 => zz > cur, 6 => (zz - cur).abs() >= 1e-6, 7 => zz >= cur, _ => true,
+                    };
+                    if !pass { continue; }
+                    if rs.depth_write { dbuf[di] = zz; }
+                } else if rs.depth_write && di < dbuf.len() { dbuf[di] = zz; }
+            }
+            let mut col = if let Some(t) = &rs.tex {
+                let u = b0 * uv[0][0] + b1 * uv[1][0] + b2 * uv[2][0];
+                let v = b0 * uv[0][1] + b1 * uv[1][1] + b2 * uv[2][1];
+                let tc = sample_tex(t, u, v);
+                [tc[0], tc[1], tc[2], tc[3]]
+            } else {
+                [
+                    b0 * c[0][0] + b1 * c[1][0] + b2 * c[2][0],
+                    b0 * c[0][1] + b1 * c[1][1] + b2 * c[2][1],
+                    b0 * c[0][2] + b1 * c[1][2] + b2 * c[2][2],
+                    b0 * c[0][3] + b1 * c[1][3] + b2 * c[2][3],
+                ]
+            };
+            for k in 0..4 { col[k] = col[k].clamp(0.0, 1.0); }
+            if rs.blend {
+                let da = rtv.data[o + 3] as f32 / 255.0;
+                let sa = col[3];
+                let oa = sa + da * (1.0 - sa);
+                let mix = |s: f32, dd: f32| -> f32 { if oa > 1e-6 { (s * sa + dd * da * (1.0 - sa)) / oa } else { s } };
+                rtv.data[o] = (mix(col[0], rtv.data[o] as f32 / 255.0) * 255.0).round() as u8;
+                rtv.data[o+1] = (mix(col[1], rtv.data[o+1] as f32 / 255.0) * 255.0).round() as u8;
+                rtv.data[o+2] = (mix(col[2], rtv.data[o+2] as f32 / 255.0) * 255.0).round() as u8;
+                rtv.data[o+3] = (oa * 255.0).round() as u8;
+            } else {
+                rtv.data[o] = (col[0] * 255.0).round() as u8; rtv.data[o+1] = (col[1] * 255.0).round() as u8;
+                rtv.data[o+2] = (col[2] * 255.0).round() as u8; rtv.data[o+3] = (col[3] * 255.0).round() as u8;
+            }
+        }
+    }
+}
 /// Rasterise one triangle into the bound RTV (with viewport + scissor + top-left rule).
 fn raster_triangle(rtv: &mut Texture, vp: [f32; 4], scissor: Option<[i32; 4]>, p: [[f32; 2]; 3], c: [[f32; 4]; 3]) {
     let (vx, vy, vw, vh) = (vp[0], vp[1], vp[2].max(0.0), vp[3].max(0.0));
@@ -765,6 +934,7 @@ extern "win64" fn ctx_draw_impl(this: *mut Obj, count: u32, start_v: u32, start_
     let c = unsafe { &*( (*this).ptr as *const Context) };
     let st = &c.st;
     if st.rtv0 == 0 { return 0; }
+    if std::env::var_os("WINDULATOR_TRACE_D3D").is_some() { eprintln!("[d3d] draw count={} topo={} rtv0={:#x} dsv={:#x} srv={:#x} smp={:#x} blend={:#x} dss={:#x} rast={:#x}", count, st.topology, st.rtv0, st.dsv, st.srv0, st.sampler0, st.blend, st.dss, st.rast); }
     let rtv = unsafe { &mut *( (*(st.rtv0 as *mut Obj)).ptr as *mut Rtv) };
     let rt = unsafe { &mut *((*rtv.texture).ptr as *mut Texture) };
     // Vertex buffer memory.
@@ -794,7 +964,7 @@ extern "win64" fn ctx_draw_impl(this: *mut Obj, count: u32, start_v: u32, start_
     let get_vi = |prim_v: u32| -> u32 {
         if indexed {
             let idx = start_i + prim_v;
-            if st.ib_format == 57 /* R32_UINT */ { if (idx as usize + 1) * 4 <= ib_data.len() { return u32::from_le_bytes(ib_data[idx as usize * 4..idx as usize * 4 + 4].try_into().unwrap()); } return 0; }
+            if st.ib_format == 42 /* R32_UINT */ { if (idx as usize + 1) * 4 <= ib_data.len() { return u32::from_le_bytes(ib_data[idx as usize * 4..idx as usize * 4 + 4].try_into().unwrap()); } return 0; }
             if (idx as usize + 1) * 2 <= ib_data.len() { return u16::from_le_bytes(ib_data[idx as usize * 2..idx as usize * 2 + 2].try_into().unwrap()) as u32; }
             return 0;
         }
@@ -808,18 +978,94 @@ extern "win64" fn ctx_draw_impl(this: *mut Obj, count: u32, start_v: u32, start_
     };
     let topo = st.topology;
     let _ = instanced;
+    // P5.2 pipeline state
+    let mut rs = RasterState { vp: st.vp, scissor: st.scissor, ..Default::default() };
+    if st.blend != 0 {
+        // D3D11_BLEND_DESC: AlphaToCoverageEnable@0, IndependentBlendEnable@1,
+        // RenderTarget[0].BlendEnable@4, SrcBlend@8, DestBlend@12, BlendOp@16,
+        // SrcBlendAlpha@20, DestBlendAlpha@24, BlendOpAlpha@28, ...
+        let bs = unsafe { &*( (*(st.blend as *mut Obj)).ptr as *const BlendState) };
+        let be = bs.desc[8] != 0;
+        let src = u32::from_le_bytes([bs.desc[12], bs.desc[13], bs.desc[14], bs.desc[15]]);
+        let dst = u32::from_le_bytes([bs.desc[16], bs.desc[17], bs.desc[18], bs.desc[19]]);
+        // 5 = SRC_ALPHA, 6 = INV_SRC_ALPHA, 1 = ONE, 0 = ZERO, 2 = SRC_COLOR, 4 = INV_DEST_COLOR
+        if be && src == 5 && dst == 6 { rs.blend = true; }
+        else if be && src == 1 && dst == 0 { rs.blend = false; }
+        else if be { rs.blend = true; }
+    }
+    if st.dss != 0 {
+        let ds = unsafe { &*( (*(st.dss as *mut Obj)).ptr as *const Dss) };
+        // D3D11_DEPTH_STENCIL_DESC: DepthEnable@0, DepthWriteMask@4, DepthFunc@8
+        rs.depth_test = ds.desc[0] != 0;
+        rs.depth_write = u32::from_le_bytes([ds.desc[4], ds.desc[5], ds.desc[6], ds.desc[7]]) != 0;
+        let f = u32::from_le_bytes([ds.desc[8], ds.desc[9], ds.desc[10], ds.desc[11]]);
+        // D3D11_COMPARISON_FUNC: 1 NEVER, 2 LESS, 3 EQUAL, 4 LESS_EQUAL, 5 GREATER, 6 NOT_EQUAL, 7 GREATER_EQUAL, 8 ALWAYS
+        rs.depth_func = if (1..=8).contains(&f) { f } else { 8 };
+    }
+    if st.rast != 0 {
+        let r = unsafe { &*( (*(st.rast as *mut Obj)).ptr as *const RastState) };
+        // D3D11_RASTERIZER_DESC: FillMode@0, CullMode@4, FrontCounterClockwise@8, ...
+        let cm = u32::from_le_bytes([r.desc[4], r.desc[5], r.desc[6], r.desc[7]]);
+        let ccw = r.desc[8] != 0;
+        // D3D11_CULL_MODE: 1 NONE, 2 FRONT, 3 BACK
+        rs.cull = match cm { 2 => 1, 3 => 2, _ => 0 };
+        let _ = ccw;
+    }
+    // Texture sampling: SRV slot 0 + sampler slot 0.
+    let mut tex_ptr: *const u8 = core::ptr::null();
+    let mut tex_w = 0u32; let mut tex_h = 0u32; let mut tex_linear = false;
+    if st.srv0 != 0 {
+        let srv = unsafe { &*( (*(st.srv0 as *mut Obj)).ptr as *const Srv) };
+        let t = unsafe { &*((*srv.texture).ptr as *const Texture) };
+        tex_ptr = t.data.as_ptr(); tex_w = t.w; tex_h = t.h;
+        if st.sampler0 != 0 {
+            let sm = unsafe { &*( (*(st.sampler0 as *mut Obj)).ptr as *const SamplerState) };
+            // D3D11_SAMPLER_DESC: Filter@0 (1 MIN_MAG_MIP_POINT, 0x15/0x55 = LINEAR...), AddressU@4 ...
+            let filt = u32::from_le_bytes([sm.desc[0], sm.desc[1], sm.desc[2], sm.desc[3]]);
+            tex_linear = filt != 1; // 1 = POINT
+        }
+        rs.tex = Some((tex_ptr, tex_w, tex_h, tex_linear));
+    }
+    // Optional depth buffer from the bound DSV (texture is R32_FLOAT: 4 bytes/pixel).
+    let mut depth_buf: Option<Vec<f32>> = None;
+    let dsv_info: Option<(*mut Texture, usize)> = if st.dsv != 0 {
+        let d = unsafe { &*( (*(st.dsv as *mut Obj)).ptr as *const Dsv) };
+        let t = unsafe { (*d.texture).ptr as *mut Texture };
+        let len = unsafe { (*t).w as usize * (*t).h as usize };
+        Some((t, len))
+    } else { None };
+    if let Some((t, len)) = dsv_info {
+        let t = unsafe { &*t };
+        let mut v = vec![0f32; len];
+        for i in 0..len.min(t.data.len() / 4) { v[i] = f32::from_le_bytes(t.data[i*4..i*4+4].try_into().unwrap()); }
+        depth_buf = Some(v);
+    }
+    // TEXCOORD semantic offsets from the input layout
+    let (mut tex_off, mut tex_fmt, mut has_tex) = (0u32, 16u32, false);
+    if st.il != 0 {
+        let il = unsafe { &*( (*(st.il as *mut Obj)).ptr as *const InputLayout) };
+        for e in &il.elems { if e.semantic == "TEXCOORD" && e.index == 0 { tex_off = e.offset; tex_fmt = e.format; has_tex = true; } }
+    }
+    let vert2 = |vi: u32| -> ([f32; 2], [f32; 4], [f32; 2], f32) {
+        let v = vi as usize;
+        let p = read_attr(vdata, 0, vb_stride as usize, v, pos_off, pos_fmt);
+        let col = if has_col { read_attr(vdata, 0, vb_stride as usize, v, col_off, col_fmt) } else { const_col };
+        let uv = if has_tex { let t = read_attr(vdata, 0, vb_stride as usize, v, tex_off, tex_fmt); [t[0], t[1]] } else { [0.0, 0.0] };
+        let z = read_pos_z(vdata, 0, vb_stride as usize, v, pos_off, pos_fmt);
+        ([p[0], p[1]], col, uv, z)
+    };
     match topo {
         4 /* TRIANGLELIST */ => {
             for t in 0..count / 3 {
-                let (p0, c0) = vert(get_vi(t * 3)); let (p1, c1) = vert(get_vi(t * 3 + 1)); let (p2, c2) = vert(get_vi(t * 3 + 2));
-                raster_triangle(rt, st.vp, st.scissor, [p0, p1, p2], [c0, c1, c2]);
+                let (p0, c0, u0, z0) = vert2(get_vi(t * 3)); let (p1, c1, u1, z1) = vert2(get_vi(t * 3 + 1)); let (p2, c2, u2, z2) = vert2(get_vi(t * 3 + 2));
+                raster_triangle_ex(rt, &rs, [p0, p1, p2], [z0, z1, z2], [c0, c1, c2], [u0, u1, u2], depth_buf.as_mut());
             }
         }
         5 /* TRIANGLESTRIP */ => {
             for t in 0..count.saturating_sub(2) {
-                let (p0, c0) = vert(get_vi(t)); let (p1, c1) = vert(get_vi(t + 1)); let (p2, c2) = vert(get_vi(t + 2));
-                if t % 2 == 0 { raster_triangle(rt, st.vp, st.scissor, [p0, p1, p2], [c0, c1, c2]); }
-                else { raster_triangle(rt, st.vp, st.scissor, [p1, p0, p2], [c1, c0, c2]); }
+                let (p0, c0, u0, z0) = vert2(get_vi(t)); let (p1, c1, u1, z1) = vert2(get_vi(t + 1)); let (p2, c2, u2, z2) = vert2(get_vi(t + 2));
+                if t % 2 == 0 { raster_triangle_ex(rt, &rs, [p0, p1, p2], [z0, z1, z2], [c0, c1, c2], [u0, u1, u2], depth_buf.as_mut()); }
+                else { raster_triangle_ex(rt, &rs, [p1, p0, p2], [z1, z0, z2], [c1, c0, c2], [u1, u0, u2], depth_buf.as_mut()); }
             }
         }
         2 /* LINELIST */ => {
@@ -827,21 +1073,54 @@ extern "win64" fn ctx_draw_impl(this: *mut Obj, count: u32, start_v: u32, start_
         }
         _ => { /* points / unknown: nothing */ }
     }
+    if let (Some((t, len)), Some(d)) = (dsv_info, depth_buf.as_ref()) {
+        let t = unsafe { &mut *t };
+        for i in 0..len.min(d.len()).min(t.data.len() / 4) { let b = d[i].to_le_bytes(); t.data[i*4..i*4+4].copy_from_slice(&b); }
+    }
     0
 }
 extern "win64" fn ctx_draw(this: *mut Obj, vc: u32, start_v: u32) -> i32 { ctx_draw_impl(this, vc, start_v, 0, false, 1) }
 extern "win64" fn ctx_draw_indexed(this: *mut Obj, ic: u32, start_i: u32, _base_v: i32) -> i32 { ctx_draw_impl(this, ic, 0, start_i, true, 1) }
 extern "win64" fn ctx_draw_instanced(this: *mut Obj, vc: u32, start_v: u32, inst: u32, _s: u32) -> i32 { ctx_draw_impl(this, vc, start_v, 0, false, inst) }
 extern "win64" fn ctx_draw_indexed_instanced(this: *mut Obj, ic: u32, start_i: u32, _base_v: i32, inst: u32, _s: u32) -> i32 { ctx_draw_impl(this, ic, 0, start_i, true, inst) }
-extern "win64" fn ctx_set_shader_resources(_this: *mut Obj, _start: u32, _n: u32, _v: *const *mut Obj) -> i32 { 0 }
-extern "win64" fn ctx_set_samplers(_this: *mut Obj, _start: u32, _n: u32, _s: *const *mut Obj) -> i32 { 0 }
+extern "win64" fn ctx_set_shader_resources(this: *mut Obj, start: u32, n: u32, v: *const *mut Obj) -> i32 {
+    if this.is_null() || start != 0 { return 0; }
+    let c = unsafe { &mut *((*this).ptr as *mut Context) };
+    c.st.srv0 = if n == 0 || v.is_null() { 0 } else { unsafe { *v as u64 } };
+    0
+}
+extern "win64" fn ctx_set_samplers(this: *mut Obj, start: u32, n: u32, s: *const *mut Obj) -> i32 {
+    if this.is_null() || start != 0 { return 0; }
+    let c = unsafe { &mut *((*this).ptr as *mut Context) };
+    c.st.sampler0 = if n == 0 || s.is_null() { 0 } else { unsafe { *s as u64 } };
+    0
+}
+extern "win64" fn ctx_om_set_blend_state(this: *mut Obj, st: *mut Obj, f: *const f32, mask: u32) -> i32 {
+    if this.is_null() { return 0; }
+    let c = unsafe { &mut *((*this).ptr as *mut Context) };
+    c.st.blend = st as u64;
+    if !f.is_null() { unsafe { c.st.blend_factor = [*f, *f.add(1), *f.add(2), *f.add(3)]; } }
+    let _ = mask;
+    0
+}
+extern "win64" fn ctx_om_set_dss(this: *mut Obj, d: *mut Obj, st: u32) -> i32 {
+    if this.is_null() { return 0; }
+    let c = unsafe { &mut *((*this).ptr as *mut Context) };
+    c.st.dss = d as u64;
+    let _ = st;
+    0
+}
+extern "win64" fn ctx_rs_set_state(this: *mut Obj, r: *mut Obj) -> i32 {
+    if this.is_null() { return 0; }
+    let c = unsafe { &mut *((*this).ptr as *mut Context) };
+    c.st.rast = r as u64;
+    0
+}
 extern "win64" fn ctx_om_set_rt_uav(this: *mut Obj, n: u32, rtvs: *const *mut Obj, dsv: *mut Obj, _u0: u32, _un: u32, _uavs: *const *mut Obj, _init: *const u32) -> i32 {
     let c = unsafe { &mut *( (*this).ptr as *mut Context) };
     c.st.rtv0 = if n == 0 || rtvs.is_null() { 0 } else { unsafe { *rtvs as u64 } };
     c.st.dsv = dsv as u64; 0
 }
-extern "win64" fn ctx_om_set_dss(_this: *mut Obj, _d: *mut Obj, _st: u32) -> i32 { 0 }
-extern "win64" fn ctx_rs_set_state(_this: *mut Obj, _r: *mut Obj) -> i32 { 0 }
 extern "win64" fn ctx_generic(_this: *mut Obj, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, _g: u64) -> i32 { 0 }
 extern "win64" fn vt_context() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -872,7 +1151,7 @@ extern "win64" fn vt_context() -> *const usize {
         v[11] = ctx_set_vs as usize; v[12] = ctx_draw_indexed as usize; v[13] = ctx_draw as usize; v[14] = ctx_map as usize; v[15] = ctx_unmap as usize;
         v[16] = ctx_ps_set_cb as usize; v[17] = ctx_set_il as usize; v[18] = ctx_set_vb as usize; v[19] = ctx_set_ib as usize;
         v[20] = ctx_draw_indexed_instanced as usize; v[21] = ctx_draw_instanced as usize; v[23] = ctx_set_vs as usize; v[24] = ctx_set_topology as usize;
-        v[29] = ctx_get_data as usize; v[33] = ctx_om_set_rt as usize; v[34] = ctx_om_set_rt_uav as usize; v[35] = ctx_om_set_blend as usize; v[36] = ctx_om_set_dss as usize;
+        v[29] = ctx_get_data as usize; v[33] = ctx_om_set_rt as usize; v[34] = ctx_om_set_rt_uav as usize; v[35] = ctx_om_set_blend_state as usize; v[36] = ctx_om_set_dss as usize;
         v[43] = ctx_rs_set_state as usize; v[44] = ctx_rs_set_viewports as usize; v[45] = ctx_rs_set_scissor as usize;
         v[46] = ctx_copy_subregion as usize; v[47] = ctx_copy_resource as usize; v[48] = ctx_update_subresource as usize;
         v[50] = ctx_clear_rtv as usize; v[53] = ctx_clear_dsv as usize; v[58] = ctx_noop as usize;
@@ -1111,7 +1390,7 @@ extern "win64" fn d3d11_create_device(adapter: *mut Obj, _driver: u32, _sw: *mut
     let level = 0xb100u32; // D3D_FEATURE_LEVEL_11_1
     let dev = Box::new(Device { feature_level: level, immediate: core::ptr::null_mut(), adapter: adapter_obj });
     let d = obj_new(vt_device(), K_DEVICE, Box::into_raw(dev) as *mut u8);
-    let c = Box::new(Context { device: d, st: CtxState { vs: 0, ps: 0, il: 0, topology: 4, vb0: 0, vb0_offset: 0, vb0_stride: 0, ib: 0, ib_format: 0, ib_offset: 0, rtv0: 0, dsv: 0, vp: [0.0, 0.0, 0.0, 0.0], scissor: None, blend_factor: [0.0; 4], ps_cb0: 0, vs_cb0: 0 }, mapped: Vec::new() });
+    let c = Box::new(Context { device: d, st: CtxState { vs: 0, ps: 0, il: 0, topology: 4, vb0: 0, vb0_offset: 0, vb0_stride: 0, ib: 0, ib_format: 0, ib_offset: 0, rtv0: 0, dsv: 0, vp: [0.0, 0.0, 0.0, 0.0], scissor: None, blend_factor: [0.0; 4], ps_cb0: 0, vs_cb0: 0, srv0: 0, sampler0: 0, blend: 0, rast: 0, dss: 0, tex_off: 0, tex_fmt: 0, has_tex: false }, mapped: Vec::new() });
     let cobj = obj_new(vt_context(), K_CONTEXT, Box::into_raw(c) as *mut u8);
     unsafe {
         (*( (*d).ptr as *mut Device)).immediate = cobj;

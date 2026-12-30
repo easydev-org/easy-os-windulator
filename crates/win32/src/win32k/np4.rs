@@ -125,9 +125,7 @@ windulator_wsprintf_a:
     add rsp, 56
     ret
 "#);
-extern "C" { fn windulator_wsprintf_a(buf: *mut u8, fmt: *const u8) -> i32; }
-
-extern "C" { fn windulator_wsprintf_w(buf: *mut u16, fmt: *const u16) -> i32; }
+extern "C" { fn windulator_wsprintf_w(buf: *mut u16, fmt: *const u16) -> i32; fn windulator_wsprintf_a(buf: *mut u8, fmt: *const u8) -> i32; }
 
 /// wsprintfA: same formatter as wsprintfW, ANSI buffer/format.
 #[no_mangle]
