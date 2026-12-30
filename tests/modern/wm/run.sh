@@ -33,6 +33,21 @@ echo "$out" | grep -qx 'zorder after=1' || { echo "z-order after-hwnd failed"; o
 echo "$out" | grep -qx 'find=1/1/1' || { echo "FindWindowW failed"; ok=0; }
 echo "$out" | grep -qx 'enable was=1 disabled=1 enabled=1' || { echo "EnableWindow failed"; ok=0; }
 echo "$out" | grep -qx 'activate msgs=1 active_ok=1 fg=1' || { echo "activation failed"; ok=0; }
+# P4.0b: drag-move (caption), drag-resize (corner + right edge), WM_NCHITTEST
+# defaults and the modal input queue (dialog intercepts keys/clicks).
+"$CC" -O1 "$HERE/wm2_probe.c" -o "$OUT/wm2_probe.exe" -luser32 -lgdi32 2>/dev/null
+INP_DRAG=$(printf 'click:200,108\nmousemove:240,138\nmouseup:240,138\nclick:438,328\nmousemove:468,348\nmouseup:468,348\nclick:468,200\nmousemove:488,200\nmouseup:488,200\nquit\n')
+o2="$(WM2_PHASE=drag WINDULATOR_INPUT="$INP_DRAG" WINDULATOR_ROOT="$WROOT" timeout 20 "$RT" "$OUT/wm2_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$o2"
+echo "$o2" | grep -qx 'nchittest cap=2 right=11 bottom=15 corner=17 client=1' || { echo "WM_NCHITTEST default failed"; ok=0; }
+echo "$o2" | grep -qE '^drag move=140,130 size=300x200 size_msgs=[0-9]+$' || { echo "caption drag-move failed"; ok=0; }
+echo "$o2" | grep -qE '^drag corner=350x220 size_msgs=[0-9]+$' || { echo "corner drag-resize failed"; ok=0; }
+echo "$o2" | grep -qE '^drag right=350x220$' || { echo "right-edge drag-resize failed"; ok=0; }
+INP_MODAL=$(printf 'click:150,150\nkey:0x41\nkey:0x0d\nclick:200,200\nkey:0x42\nquit\n')
+o3="$(WM2_PHASE=modal WINDULATOR_INPUT="$INP_MODAL" WINDULATOR_ROOT="$WROOT" timeout 20 "$RT" "$OUT/wm2_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$o3"
+echo "$o3" | grep -qx 'modal ret=2 owner_clicked=0 owner_keyed=0 dlg_keyed=1 owner_enabled=1' || { echo "modal input queue failed"; ok=0; }
+echo "$o3" | grep -qx 'after owner_clicked=1 owner_keyed=1' || { echo "post-modal input routing failed"; ok=0; }
 python3 - "$PPM" <<'PYE'
 import sys
 d = open(sys.argv[1], 'rb').read()

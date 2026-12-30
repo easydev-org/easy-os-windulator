@@ -161,6 +161,14 @@ struct K {
     dialog_result: i64,
     dialog_done: bool,
     modal_depth: u32,
+    /// True while the modal dialog's own message loop is pumping.
+    modal_in_dialog: bool,
+    /// Dialog window currently in a modal loop (for input routing).
+    modal_hwnd: u64,
+    /// Drag-move/drag-size state: (hwnd, mode, start_cursor_x, start_cursor_y, start_rect).
+    drag: Option<(u64, u8, i32, i32, (i32, i32, i32, i32))>,
+    /// Window rect before a drag-resize started (restored when size < minimum).
+    drag_orig: (i32, i32, i32, i32),
     popup: Option<PopupMenu>,
     popup_result: u32,
     popup_done: bool,
@@ -201,6 +209,7 @@ impl K {
             monitors: vec![(0, 0, SCREEN_W, SCREEN_H)],
             input_script: Vec::new(), input_pos: 0, last_error: 0, mouse_down: false,
             bitmaps: HashMap::new(), props: HashMap::new(), dialog_result: 0, dialog_done: false, modal_depth: 0,
+            modal_in_dialog: false, modal_hwnd: 0, drag: None, drag_orig: (0, 0, 0, 0),
             popup: None, popup_result: 0, popup_done: false,
             key_state: [0; 256], key_async: [0; 256], accel: HashMap::new(), msgbox: None, filedlg: None, clipboard_owner: 0, clipboard_open: false, clipboard_has_text: false, active: 0, taskdlg: None,
         };
@@ -873,7 +882,22 @@ fn def_window_proc_inner(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
             0
         }
         0x0083 => 0, // WM_NCCALCSIZE
-        0x0084 => 1, // WM_NCHITTEST -> HTCLIENT
+        0x0084 => { // WM_NCHITTEST: border/caption/client from the screen point
+            let (h, style, r) = { let g = k().lock().unwrap(); match g.windows.get(&hwnd) { Some(w) => (w.hwnd, w.style, w.rect), None => (hwnd, 0, (0,0,0,0)) } };
+            let lp = lparam;
+            let x = (lp & 0xffff) as i16 as i32; let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            let resizable = style & 0x0004_0000 != 0;
+            let caption = style & 0x00C0_0000 == 0x00C0_0000;
+            let b = 5;
+            let _ = h;
+            if resizable && x >= r.2 - b && y >= r.3 - b { 17 /* HTBOTTOMRIGHT */ }
+            else if resizable && x >= r.2 - b { 11 /* HTRIGHT */ }
+            else if resizable && y >= r.3 - b { 15 /* HTBOTTOM */ }
+            else if resizable && x < r.0 + b { 10 /* HTLEFT */ }
+            else if resizable && y < r.1 + b { 12 /* HTTOP */ }
+            else if caption && y < r.1 + 26 { 2 /* HTCAPTION */ }
+            else { 1 /* HTCLIENT */ }
+        }
         _ => 0,
     }
 }
@@ -925,6 +949,32 @@ fn parse_num(t: &str) -> u32 {
     let t = t.trim();
     if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) { u32::from_str_radix(h, 16).unwrap_or(0) } else { t.parse().unwrap_or(0) }
 }
+/// Deepest visible window (descending into children) containing screen point.
+fn hit_test_deep(g: &K, x: i32, y: i32) -> u64 {
+    let mut target = 0u64;
+    for h in g.order.iter().rev() {
+        if let Some(w) = g.windows.get(h) {
+            if w.visible && x >= w.client.0 && x < w.client.2 && y >= w.client.1 && y < w.client.3 {
+                target = *h;
+                let mut parent = *h;
+                loop {
+                    let mut found = 0u64;
+                    if let Some(pw) = g.windows.get(&parent) {
+                        for c in pw.children.iter() {
+                            if let Some(cw) = g.windows.get(c) {
+                                if cw.visible && x >= cw.rect.0 && x < cw.rect.2 && y >= cw.rect.1 && y < cw.rect.3 { found = *c; }
+                            }
+                        }
+                    }
+                    if found == 0 { break; }
+                    target = found; parent = found;
+                }
+                break;
+            }
+        }
+    }
+    target
+}
 fn pump_next(remove: bool) -> Option<WinMsg> {
     let mut g = k().lock().unwrap();
     g.tick += 1;
@@ -969,12 +1019,34 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
     let pending_input = g.queue.iter().any(|e| (0x0100..=0x0109).contains(&e.msg) || (0x0201..=0x020e).contains(&e.msg));
     let pending_paint = g.queue.iter().any(|e| e.msg == 0x000f);
     let only_timers = g.queue.iter().all(|e| e.msg == 0x0113);
-    if !g.quit && (g.modal_depth == 0 || g.dialog_done) && !pending_input && !pending_paint && (g.queue.is_empty() || only_timers) && g.input_pos < g.input_script.len() {
+    // P4.0 modal input queue: while a modal dialog is running, the dialog's
+    // own message loop drains the shared queue first and only then injects
+    // the next scripted event.  The application's outer loop must not consume
+    // scripted events while the dialog is up, but it still drains messages
+    // already queued for other windows.
+    if g.modal_depth > 0 && !g.dialog_done { g.modal_in_dialog = true; }
+    let modal_blocked = g.modal_depth > 0 && !g.dialog_done && !g.modal_in_dialog;
+    if !g.quit && !modal_blocked && !pending_input && !pending_paint && (g.queue.is_empty() || only_timers) && g.input_pos < g.input_script.len() {
         let ev = g.input_script[g.input_pos].clone();
         g.input_pos += 1;
         let focus = if g.focus != 0 { g.focus } else { g.order.first().copied().unwrap_or(0) };
         if let Some(rest) = ev.strip_prefix("key:") {
+            'key: {
             let vk: u32 = parse_num(rest.trim());
+            // P4.0 modal input queue: keyboard input goes to the modal dialog
+            // (or its focused child), never to the disabled owner.
+            if g.modal_depth > 0 && !g.dialog_done && g.modal_hwnd != 0 {
+                let dlg = g.modal_hwnd;
+                let focus = if g.focus != 0 && (g.focus == dlg || g.windows.get(&dlg).map(|d| d.children.contains(&g.focus)).unwrap_or(false)) { g.focus } else { dlg };
+                g.focus = focus;
+                if vk < 256 { g.key_state[vk as usize] |= 0x01; g.key_async[vk as usize] |= 0x80; }
+                let cur = g.cursor; let t = g.tick;
+                let lp = 1u64 | (((vk & 0xff) as u64) << 16) | (1u64 << 30);
+                g.queue.push_back(MsgEvent { hwnd: focus, msg: 0x0100 /* WM_KEYDOWN */, wparam: vk as u64, lparam: lp as i64, time: t, pt: cur });
+                if vk < 256 { g.key_state[vk as usize] &= !0x01; g.key_async[vk as usize] &= !0x80; }
+                g.queue.push_back(MsgEvent { hwnd: focus, msg: 0x0101 /* WM_KEYUP */, wparam: vk as u64, lparam: (lp | (1 << 30) | (1 << 31)) as i64, time: t, pt: cur });
+                break 'key;
+            }
             let cur = g.cursor; let t = g.tick;
             if vk < 256 { g.key_state[vk as usize] |= 0x01; g.key_async[vk as usize] |= 0x80; }
             // P3.6: hotkey match (RegisterHotKey) takes precedence over WM_KEYDOWN.
@@ -995,6 +1067,7 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
                 let lparam = 1u64 | (((vk & 0xff) as u64) << 16) | ((if g.key_async[0x12] & 0x80 != 0 { 1u64 << 29 } else { 0 }) | ((if g.key_async[0x12] & 0x80 != 0 { 1u64 << 31 } else { 0 })));
                 let msg = if g.key_async[0x12] & 0x80 != 0 { 0x0104 /* WM_SYSKEYDOWN */ } else { 0x0100 };
                 g.queue.push_back(MsgEvent { hwnd: focus, msg, wparam: vk as u64, lparam: lparam as i64, time: t, pt: cur });
+            }
             }
         } else if let Some(rest) = ev.strip_prefix("keyup:") {
             let vk: u32 = parse_num(rest.trim());
@@ -1028,6 +1101,32 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             let y: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
             g.cursor = (x, y);
             let t = g.tick;
+            // P4.0 drag-move / drag-resize: while a drag is active the move
+            // resizes/moves the window and no WM_MOUSEMOVE is queued.
+            if let Some((dh, mode, sx, sy, r0)) = g.drag {
+                let (dx, dy) = (x - sx, y - sy);
+                if mode == 0 {
+                    if let Some(w) = g.windows.get_mut(&dh) {
+                        let nx = r0.0 + dx; let ny = r0.1 + dy;
+                        let (rw, rh) = (r0.2 - r0.0, r0.3 - r0.1);
+                        w.rect.0 = nx; w.rect.1 = ny; w.rect.2 = nx + rw; w.rect.3 = ny + rh;
+                        w.client.0 = nx; w.client.1 = ny; w.client.2 = nx + rw; w.client.3 = ny + rh;
+                    }
+                } else {
+                    let min_w = 80; let min_h = 40;
+                    let mut nw = r0.2 - r0.0; let mut nh = r0.3 - r0.1;
+                    if mode == 1 || mode == 3 { nw = (nw + dx).max(min_w); }
+                    if mode == 2 || mode == 3 { nh = (nh + dy).max(min_h); }
+                    if let Some(w) = g.windows.get_mut(&dh) {
+                        w.rect.2 = w.rect.0 + nw; w.rect.3 = w.rect.1 + nh;
+                        w.client.2 = w.client.0 + nw; w.client.3 = w.client.1 + nh;
+                        let dc = w.dc;
+                        if let Some(dc_h) = dc { if let Some(d) = g.dcs.get_mut(&dc_h) { d.w = nw.max(1); d.h = nh.max(1); d.px.resize((nw.max(1) * nh.max(1)) as usize, 0); } }
+                    }
+                }
+                g.composite();
+                // fall through to the end of the branch without queuing input
+            } else {
             let (target, lx, ly) = if g.capture != 0 {
                 let (ox, oy) = g.windows.get(&g.capture).map(|w| (w.rect.0, w.rect.1)).unwrap_or((0, 0));
                 (g.capture, x - ox, y - oy)
@@ -1048,6 +1147,7 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             input::track_mouse_move(&mut g, x, y);
             input::send_set_cursor(&mut g, target, lx, ly);
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0200, wparam: md, lparam, time: t, pt: (x, y) });
+            }
         } else if let Some(rest) = ev.strip_prefix("ime:") {
             // P3.6: scripted IME composition -> WM_IME_START/COMPOSITION/END.
             input::script_ime(&mut g, rest);
@@ -1060,7 +1160,27 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             let ch = it.next().map(|s| parse_num(s) as u16).unwrap_or(0);
             let ctrl = it.next().map(|s| parse_num(s)).unwrap_or(0);
             crate::con_input_push_key(vk, ch, ctrl);
+        } else if let Some(rest) = ev.strip_prefix("mouseup:") {
+            let mut it = rest.split(',');
+            let x: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+            let y: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+            g.cursor = (x, y);
+            let drag = g.drag.take();
+            let target = if g.capture != 0 { g.capture } else { hit_test_deep(&g, x, y) };
+            if let Some((dh, _, _, _, _)) = drag {
+                let t = g.tick;
+                g.queue.push_back(MsgEvent { hwnd: dh, msg: 0x0005 /* WM_SIZE */, wparam: 0, lparam: 0, time: t, pt: (x, y) });
+            }
+            if target != 0 {
+                let (ox, oy) = g.windows.get(&target).map(|w| (w.client.0, w.client.1)).unwrap_or((0, 0));
+                let (lx, ly) = (x - ox, y - oy);
+                let t = g.tick;
+                let lp = ((ly as i64 & 0xffff) << 16) | (lx as i64 & 0xffff);
+                g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0202 /* WM_LBUTTONUP */, wparam: 0, lparam: lp, time: t, pt: (x, y) });
+            }
+            g.mouse_down = false;
         } else if let Some(rest) = ev.strip_prefix("click:") {
+            'click: {
             let mut it = rest.split(',');
             let x: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
             let y: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
@@ -1101,6 +1221,54 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
                 let (ox, oy) = g.windows.get(&g.capture).map(|w| (w.rect.0, w.rect.1)).unwrap_or((0, 0));
                 (g.capture, x - ox, y - oy)
             } else { (target, local_x, local_y) };
+            // P4.0 modal input queue: while a modal dialog is active, mouse
+            // input outside the dialog is discarded (the dialog and its
+            // children are the only windows that can receive input).
+            if g.modal_depth > 0 && !g.dialog_done && g.modal_hwnd != 0 {
+                let dlg = g.modal_hwnd;
+                let inside = g.windows.get(&dlg).map(|d| x >= d.rect.0 && x < d.rect.2 && y >= d.rect.1 && y < d.rect.3).unwrap_or(false);
+                let in_child = g.windows.get(&dlg).map(|d| d.children.iter().any(|c| g.windows.get(c).map(|cw| cw.visible && x >= cw.rect.0 && x < cw.rect.2 && y >= cw.rect.1 && y < cw.rect.3).unwrap_or(false))).unwrap_or(false);
+                if !inside && !in_child { break 'click; }
+            }
+            // P4.0 drag borders: a click on a resizable top-level window's
+            // border/corner starts a drag-resize; a click on its caption (when
+            // the window has WS_CAPTION and no app-drawn title) starts a drag-move.
+            if g.capture == 0 && target != 0 {
+                let is_top = g.windows.get(&target).map(|w| w.parent == 0).unwrap_or(false);
+                if is_top {
+                    if let Some(w) = g.windows.get(&target) {
+                        let r = w.rect;
+                        let style = w.style;
+                        let resizable = style & 0x0004_0000 /* WS_THICKFRAME */ != 0;
+                        let caption = style & 0x00C0_0000 /* WS_CAPTION */ == 0x00C0_0000;
+                        let border = 5;
+                        let right = x >= r.2 - border && x < r.2 && y >= r.1 && y < r.3;
+                        let bottom = y >= r.3 - border && y < r.3 && x >= r.0 && x < r.2;
+                        let on_left = x >= r.0 && x < r.0 + border && y >= r.1 && y < r.3;
+                        let on_top = y >= r.1 && y < r.1 + border && x >= r.0 && x < r.2;
+                        if resizable && (right || bottom) && !on_left && !on_top {
+                            let mode = if right && bottom { 3 } else if right { 1 } else { 2 };
+                            g.drag = Some((target, mode, x, y, (r.0, r.1, r.2, r.3)));
+                            break 'click;
+                        }
+                        if resizable && (on_left || on_top) {
+                            // left/top edges: move the opposite corner (unsupported resize direction: treat as move)
+                            g.drag = Some((target, 0, x, y, (r.0, r.1, r.2, r.3)));
+                            break 'click;
+                        }
+                        // caption drag-move: within the 26px caption band at the top
+                        // of a top-level window (excluding border), only when no
+                        // child window covers the point.
+                        let over_child = g.windows.get(&target).map(|w| w.children.iter().any(|c| g.windows.get(c).map(|cw| cw.visible && x >= cw.rect.0 && x < cw.rect.2 && y >= cw.rect.1 && y < cw.rect.3).unwrap_or(false))).unwrap_or(false);
+                        if caption && !over_child && y >= r.1 && y < r.1 + 26 && x >= r.0 + border && x < r.2 - border {
+                            // Only top-level windows whose client area starts at the
+                            // rect origin (no chrome offset) treat the band as caption.
+                            g.drag = Some((target, 0, x, y, (r.0, r.1, r.2, r.3)));
+                            break 'click;
+                        }
+                    }
+                }
+            }
             let lparam = ((local_y as i64 & 0xffff) << 16) | (local_x as i64 & 0xffff);
             let t = g.tick;
             if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] click ({},{}) -> target={:#x} local=({},{})", x, y, target, local_x, local_y); }
@@ -1110,7 +1278,7 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0201, wparam: 1, lparam, time: t, pt: (x, y) });
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0202, wparam: 0, lparam, time: t + 1, pt: (x, y) });
             g.mouse_down = false;
-
+            }
         } else if ev == "timer" {
             g.timers.push((focus, 1, 16, now));
             // Also mark the focused window dirty so WM_PAINT is delivered

@@ -283,7 +283,12 @@ fn create_dialog_from_bytes(inst: u64, bytes: &[u8], parent: u64, proc: u64, par
 /// keyboard default handling (Enter -> IDOK, Esc -> IDCANCEL) and returns
 /// when EndDialog was called.
 fn dialog_modal_loop(dlg: u64) -> i64 {
-    k().lock().unwrap().modal_depth += 1;
+    {
+        let mut g = k().lock().unwrap();
+        g.modal_depth += 1;
+        g.modal_in_dialog = true;
+        g.modal_hwnd = dlg;
+    }
     loop {
         let next = pump_next(true);
         match next {
@@ -314,6 +319,7 @@ fn dialog_modal_loop(dlg: u64) -> i64 {
         if k().lock().unwrap().dialog_done { break; }
     }
     let (r, quit_before) = { let mut g = k().lock().unwrap(); g.modal_depth = g.modal_depth.saturating_sub(1);
+        if g.modal_depth == 0 { g.modal_in_dialog = false; g.modal_hwnd = 0; }
         let owner = g.windows.get(&dlg).map(|w| w.owner).unwrap_or(0);
         if owner != 0 { if let Some(ow) = g.windows.get_mut(&owner) { ow.modal_disabled = false; } }
         (g.dialog_result, g.quit) };
