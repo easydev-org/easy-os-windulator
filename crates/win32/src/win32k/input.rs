@@ -209,6 +209,70 @@ extern "win64" fn u_to_unicode_ex(_vk: u32, _sc: u32, _state: *const u8, buf: *m
     0
 }
 
+// ---- PostThreadMessage / GetMessage for thread-targeted messages ---------------
+/// Thread id of the UI thread that owns the message queue (the thread that
+/// first calls GetCurrentThreadId in the GUI context; GetCurrentThreadId is
+/// the host gettid, so we compare against the caller's id).
+static UI_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn note_ui_thread() { let me = unsafe { windulator_sys::libc::gettid() as u32 }; UI_TID.store(me, std::sync::atomic::Ordering::SeqCst); }
+pub(crate) fn ui_tid() -> u32 { let t = UI_TID.load(std::sync::atomic::Ordering::SeqCst); if t != 0 { t } else { unsafe { windulator_sys::libc::gettid() as u32 } } }
+/// PostThreadMessageW(tid, msg, w, l): queue a message with hwnd == 0 for the
+/// UI thread (only the UI thread's queue exists in this model; posting to the
+/// current thread id always succeeds, other ids fail with ERROR_INVALID_THREAD_ID).
+extern "win64" fn u_post_thread_message(tid: u32, msg: u32, w: u64, l: i64) -> i32 {
+    let me = unsafe { windulator_sys::libc::gettid() as u32 };
+    if tid != me && tid != ui_tid() { crate::set_last_error_win(1444); return 0; }
+    let mut g = k().lock().unwrap();
+    let t = g.tick; let cur = g.cursor;
+    g.queue.push_back(MsgEvent { hwnd: 0, msg, wparam: w, lparam: l, time: t, pt: cur });
+    1
+}
+/// WM_UNICHAR (0x0109) + script `unichar:<codepoint>`: deliver a UTF-16
+/// character as WM_UNICHAR (return 1) to the focused window, or WM_CHAR for
+/// characters outside the BMP (surrogates).
+pub(crate) fn script_unichar(g: &mut K, cp: u32) {
+    let target = if g.focus != 0 { g.focus } else { g.active };
+    let t = g.tick; let cur = g.cursor;
+    if cp <= 0xffff {
+        g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0109 /* WM_UNICHAR */, wparam: cp as u64, lparam: 1, time: t, pt: cur });
+    } else {
+        let v = cp - 0x10000;
+        let hi = 0xD800 + (v >> 10); let lo = 0xDC00 + (v & 0x3ff);
+        g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0102, wparam: hi as u64, lparam: 1, time: t, pt: cur });
+        g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0102, wparam: lo as u64, lparam: 1, time: t, pt: cur });
+    }
+}
+/// Menu mnemonic: when Alt is held and a key is pressed, look up a top-level
+/// menu item whose text has `&X` matching the key; post WM_COMMAND(id) and
+/// WM_MENUCHAR so the app can act.  Returns true if handled.
+pub(crate) fn try_menu_mnemonic(g: &mut K, vk: u32) -> bool {
+    if g.key_async[0x12] & 0x80 == 0 { return false; }
+    let ch = match vk { 0x30..=0x39 => vk as u8, 0x41..=0x5A => (vk as u8) + 32, _ => return false };
+    let hwnd = g.active; if hwnd == 0 { return false; }
+    let (t, cur) = (g.tick, g.cursor);
+    let menu = g.windows.get(&hwnd).map(|w| w.menu).unwrap_or(0);
+    if menu == 0 { return false; }
+    // NOTE: called with the win32k lock held (pump_next) — look up directly in
+    // g.menu_items instead of re-locking via menu_mnemonic_lookup.
+    let want = (ch as char).to_ascii_lowercase();
+    let mut cmd: Option<u64> = None;
+    if let Some(items) = g.menu_items.get(&menu) {
+        for it in items.iter() {
+            let b = it.text.as_bytes();
+            for k in 0..b.len().saturating_sub(1) {
+                if b[k] == b'&' && b[k + 1] != b'&' {
+                    if (b[k + 1] as char).to_ascii_lowercase() == want { cmd = Some(it.id as u64); }
+                    break;
+                }
+            }
+            if cmd.is_some() { break; }
+        }
+    }
+    let Some(cmd) = cmd else { return false; };
+    g.queue.push_back(MsgEvent { hwnd, msg: 0x0111 /* WM_COMMAND */, wparam: cmd & 0xffff, lparam: 0, time: t, pt: cur });
+    true
+}
+
 pub(crate) fn input_exports() -> Vec<(&'static str, usize)> {
     vec![
         ("TrackMouseEvent", u_track_mouse_event_stub as usize),
@@ -243,6 +307,8 @@ pub(crate) fn input_exports() -> Vec<(&'static str, usize)> {
         ("ToUnicodeEx", u_to_unicode_ex as usize),
         ("ImmGetCompositionStringW", imm_get_composition_string_w as usize),
         ("ImmGetCompositionStringA", imm_get_composition_string_w as usize),
+        ("PostThreadMessageW", u_post_thread_message as usize),
+        ("PostThreadMessageA", u_post_thread_message as usize),
     ]
 }
 /// TRACKMOUSEEVENT { cbSize@0, dwFlags@4, hwndTrack@8, dwHoverTime@16 }.

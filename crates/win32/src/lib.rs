@@ -1725,8 +1725,57 @@ extern "win64" fn adv_safer_compute_token_from_level(_handle: *mut usize, _level
 extern "win64" fn adv_noop() -> i32 { 1 }
 
 // ---- kernel32: console input / process memory (phase 4/M4) -------------------
-extern "win64" fn k32_read_console_input_a(_h: HANDLE, _rec: *mut u8, _len: DWORD, read: *mut DWORD) -> BOOL { if !read.is_null() { unsafe { *read = 0; } } TRUE }
-extern "win64" fn k32_read_console_input_w(_h: HANDLE, _rec: *mut u8, _len: DWORD, read: *mut DWORD) -> BOOL { if !read.is_null() { unsafe { *read = 0; } } TRUE }
+// Console input queue: INPUT_RECORD (20 bytes; EventType@0, Event union@4;
+// KEY_EVENT_RECORD: bKeyDown@0, wRepeatCount@4, wVirtualKeyCode@6, uChar@10,
+// dwControlKeyState@12).  Filled by scripted `conkey:<vk>[:<char>]` and read
+// by ReadConsoleInputW / PeekConsoleInputW / FlushConsoleInputBuffer.
+static CON_INPUT: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<[u8; 20]>>> = std::sync::OnceLock::new();
+fn con_input() -> &'static std::sync::Mutex<std::collections::VecDeque<[u8; 20]>> { CON_INPUT.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new())) }
+/// Push a key-down + key-up INPUT_RECORD pair for a virtual key / char.
+pub(crate) fn con_input_push_key(vk: u16, ch: u16, ctrl: u32) {
+    let mut q = con_input().lock().unwrap();
+    for down in [1u8, 0u8] {
+        let mut rec = [0u8; 20];
+        rec[0..2].copy_from_slice(&1u16.to_le_bytes()); // KEY_EVENT
+        rec[4] = down;
+        rec[8..10].copy_from_slice(&1u16.to_le_bytes()); // wRepeatCount
+        rec[10..12].copy_from_slice(&vk.to_le_bytes());
+        rec[14..16].copy_from_slice(&ch.to_le_bytes());
+        rec[16..20].copy_from_slice(&ctrl.to_le_bytes());
+        q.push_back(rec);
+    }
+}
+extern "win64" fn k32_read_console_input_a(h: HANDLE, rec: *mut u8, len: DWORD, read: *mut DWORD) -> BOOL { k32_read_console_input_w(h, rec, len, read) }
+extern "win64" fn k32_read_console_input_w(_h: HANDLE, rec: *mut u8, len: DWORD, read: *mut DWORD) -> BOOL {
+    if rec.is_null() { return FALSE; }
+    let mut q = con_input().lock().unwrap();
+    let mut n = 0u32;
+    while n < len && !q.is_empty() {
+        let r = q.pop_front().unwrap();
+        unsafe { core::ptr::copy_nonoverlapping(r.as_ptr(), rec.add(n as usize * 20), 20); }
+        n += 1;
+    }
+    if !read.is_null() { unsafe { *read = n; } }
+    TRUE
+}
+extern "win64" fn k32_peek_console_input_w(_h: HANDLE, rec: *mut u8, len: DWORD, read: *mut DWORD) -> BOOL {
+    if rec.is_null() { return FALSE; }
+    let q = con_input().lock().unwrap();
+    let mut n = 0u32;
+    for r in q.iter() {
+        if n >= len { break; }
+        unsafe { core::ptr::copy_nonoverlapping(r.as_ptr(), rec.add(n as usize * 20), 20); }
+        n += 1;
+    }
+    if !read.is_null() { unsafe { *read = n; } }
+    TRUE
+}
+extern "win64" fn k32_flush_console_input_buffer(_h: HANDLE) -> BOOL { con_input().lock().unwrap().clear(); TRUE }
+extern "win64" fn k32_get_number_of_console_input_events(_h: HANDLE, n: *mut DWORD) -> BOOL {
+    if n.is_null() { return FALSE; }
+    unsafe { *n = con_input().lock().unwrap().len() as DWORD; }
+    TRUE
+}
 extern "win64" fn k32_read_process_memory(_p: HANDLE, base: *const u8, buf: *mut u8, size: usize, read: *mut usize) -> BOOL {
     if buf.is_null() || base.is_null() { return FALSE; }
     unsafe { core::ptr::copy_nonoverlapping(base, buf, size); if !read.is_null() { *read = size; } }
@@ -2120,14 +2169,6 @@ extern "win64" fn k32_get_version_ex_a(info: *mut u8) -> BOOL {
     TRUE
 }
 extern "win64" fn k32_get_logical_drives() -> DWORD { 0x4 /* C: */ }
-extern "win64" fn k32_get_number_of_console_input_events(_h: HANDLE, n: *mut DWORD) -> BOOL {
-    if !n.is_null() { unsafe { *n = 0; } }
-    TRUE
-}
-extern "win64" fn k32_peek_console_input_w(_h: HANDLE, _rec: *mut u8, _len: DWORD, read: *mut DWORD) -> BOOL {
-    if !read.is_null() { unsafe { *read = 0; } }
-    TRUE
-}
 extern "win64" fn k32_set_console_output_cp(cp: UINT) -> BOOL { if cp == 0 { TRUE } else { TRUE } }
 extern "win64" fn k32_set_console_screen_buffer_size(_h: HANDLE, _size: u32) -> BOOL { TRUE }
 extern "win64" fn k32_set_console_text_attribute(_h: HANDLE, _attr: u16) -> BOOL { TRUE }

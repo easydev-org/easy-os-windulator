@@ -871,6 +871,8 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
                 // Alt+F4: WM_SYSCOMMAND SC_CLOSE (0xF060) to the active window.
                 let target = if g.active != 0 { g.active } else { focus };
                 g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0112, wparam: 0xF060, lparam: 0, time: t, pt: cur });
+            } else if input::try_menu_mnemonic(&mut g, vk) {
+                // consumed as WM_COMMAND from the Alt+letter mnemonic
             } else if vk == 0x20 /* VK_SPACE */ && g.key_async[0x12] & 0x80 != 0 {
                 // Alt+Space: WM_SYSCOMMAND SC_KEYMENU (0xF100)
                 let target = if g.active != 0 { g.active } else { focus };
@@ -936,6 +938,15 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
         } else if let Some(rest) = ev.strip_prefix("ime:") {
             // P3.6: scripted IME composition -> WM_IME_START/COMPOSITION/END.
             input::script_ime(&mut g, rest);
+        } else if let Some(rest) = ev.strip_prefix("unichar:") {
+            input::script_unichar(&mut g, parse_num(rest));
+        } else if let Some(rest) = ev.strip_prefix("conkey:") {
+            // conkey:<vk>[:<char>[:<ctrlstate>]] -> INPUT_RECORD pair for ReadConsoleInputW
+            let mut it = rest.split(':');
+            let vk = parse_num(it.next().unwrap_or("0")) as u16;
+            let ch = it.next().map(|s| parse_num(s) as u16).unwrap_or(0);
+            let ctrl = it.next().map(|s| parse_num(s)).unwrap_or(0);
+            crate::con_input_push_key(vk, ch, ctrl);
         } else if let Some(rest) = ev.strip_prefix("click:") {
             let mut it = rest.split(',');
             let x: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
@@ -1008,6 +1019,7 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
 
 extern "win64" fn u32_get_message_w(msg: *mut WinMsg, _hwnd: HWND, _min: u32, _max: u32) -> i32 {
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] GetMessage"); }
+    input::note_ui_thread();
     if msg.is_null() { return 0; }
     loop {
         if let Some(m) = pump_next(true) {
@@ -1593,6 +1605,23 @@ extern "win64" fn u32_destroy_menu(menu: u64) -> i32 { k().lock().unwrap().menu_
 extern "win64" fn u32_set_menu(hwnd: HWND, menu: u64) -> i32 {
     if let Some(w) = k().lock().unwrap().windows.get_mut(&(hwnd as u64)) { w.menu = menu; }
     1
+}
+/// Find a top-level menu item whose text has an `&X` mnemonic matching `ch`
+/// (case-insensitive).  Returns (item index, command id).
+pub(crate) fn menu_mnemonic_lookup(menu: u64, ch: char) -> Option<(usize, u64)> {
+    let g = k().lock().unwrap();
+    let items = g.menu_items.get(&menu)?;
+    let want = ch.to_ascii_lowercase();
+    for (i, it) in items.iter().enumerate() {
+        let b = it.text.as_bytes();
+        for k in 0..b.len().saturating_sub(1) {
+            if b[k] == b'&' && b[k + 1] != b'&' {
+                if (b[k + 1] as char).to_ascii_lowercase() == want { return Some((i, it.id as u64)); }
+                break;
+            }
+        }
+    }
+    None
 }
 extern "win64" fn u32_get_menu(hwnd: HWND) -> u64 {
     k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.menu).unwrap_or(0)
