@@ -1840,6 +1840,20 @@ extern "win64" fn k32_create_file_a(path: LPCSTR, access: DWORD, share: DWORD, s
 extern "win64" fn k32_create_file_w(path: LPCWSTR, access: DWORD, share: DWORD, sa: *mut c_void, disp: DWORD, flags: DWORD, _tmpl: HANDLE) -> HANDLE {
     let _ = (share, flags);
     let p = unsafe { wstr_to_string(path) };
+    // P4.3: named pipe client open: \\.\pipe\name -> connect to the unix
+    // socket the server created.
+    let low = p.to_ascii_lowercase();
+    if low.starts_with("\\\\.\\pipe\\") || low.starts_with("//./pipe/") {
+        let bare: String = low.trim_start_matches("\\\\.\\pipe\\").trim_start_matches("//./pipe/").to_string();
+        if let Some(fd) = windulator_win32::win32k::pipe_connect(&bare) {
+            let h = fd as u64 + 0x10000;
+            files_m().lock().unwrap().insert(h, fd);
+            register_handle(h, HandleKind::File, false);
+            return h as HANDLE;
+        }
+        set_last_error(2);
+        return INVALID_HANDLE_VALUE;
+    }
     let h = open_win_file(&p, access, disp);
     if h != INVALID_HANDLE_VALUE && !h.is_null() && unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
     h
@@ -2859,6 +2873,16 @@ fn exit_current_os_thread(code: u32) -> ! {
     unsafe { syscall(60 /* SYS_exit */, code as usize, 0usize, 0usize, 0usize, 0usize, 0usize); }
     loop { windulator_sys::thread::yield_now(); }
 }
+/// C-ABI helper (win32 ipc): register an accepted named-pipe fd under handle
+/// `h` so ReadFile/WriteFile/CloseHandle operate on it.
+#[no_mangle]
+pub extern "C" fn __windulator_register_file(h: u64, fd: i32) {
+    files_m().lock().unwrap().insert(h, fd);
+    register_handle(h, HandleKind::File, false);
+}
+/// C-ABI helper: close a registered file fd (pipe disconnect).
+#[no_mangle]
+pub extern "C" fn __windulator_close_fd(fd: i32) { unsafe { close(fd); } }
 /// C-ABI helper for msvcp/concrt (std::thread): spawn a Win64 thread and
 /// return its Win32 thread id (0 on failure).  The trampoline runs the Win64
 /// start routine on a real thread with its own TEB.

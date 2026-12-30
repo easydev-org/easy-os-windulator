@@ -1265,7 +1265,7 @@ extern "win64" fn adv_reg_open_key_ex_w(root: usize, sub: LPCWSTR, _opts: u32, _
     if out.is_null() { return 2; }
     reg_load();
     let path = unsafe { wstr(sub) };
-    let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
+    let prefix = match root as u32 { 0x80000001 => "HKCU", 0x80000002 => "HKLM", 0x80000000 => "HKCR", _ => "HKEY" };
     let full = if path.is_empty() { prefix.to_string() } else { format!("{prefix}\\{path}") };
     let mut g = reg_keys().lock().unwrap();
     if let Some((id, _)) = g.iter().find(|(_, k)| k.path.eq_ignore_ascii_case(&full)) {
@@ -1284,7 +1284,7 @@ extern "win64" fn adv_reg_open_key_ex_w(root: usize, sub: LPCWSTR, _opts: u32, _
 extern "win64" fn adv_reg_create_key_ex_w(root: usize, sub: LPCWSTR, _reserved: u32, _class: *mut u16, _opts: u32, _sam: u32, _sa: *mut c_void, out: *mut usize, disp: *mut u32) -> i32 {
     reg_load();
     let path = unsafe { wstr(sub) };
-    let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
+    let prefix = match root as u32 { 0x80000001 => "HKCU", 0x80000002 => "HKLM", 0x80000000 => "HKCR", _ => "HKEY" };
     let full = if path.is_empty() { prefix.to_string() } else { format!("{prefix}\\{path}") };
     let mut g = reg_keys().lock().unwrap();
     if let Some((id, _)) = g.iter().find(|(_, k)| k.path.eq_ignore_ascii_case(&full)) {
@@ -1494,12 +1494,12 @@ fn reg_save() {
     let _ = windulator_sys::fs::write(path, out);
 }
 fn reg_full_path(root: usize, sub: &str) -> String {
-    let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
+    let prefix = match root as u32 { 0x80000001 => "HKCU", 0x80000002 => "HKLM", 0x80000000 => "HKCR", _ => "HKEY" };
     if sub.is_empty() { prefix.to_string() } else { format!("{prefix}\\{sub}") }
 }
 fn reg_open_path(root: usize, sub: &str) -> usize {
     reg_load();
-    let prefix = match root { 0x80000001 => "HKCU", 0x80000002 => "HKLM", _ => "HKEY" };
+    let prefix = match root as u32 { 0x80000001 => "HKCU", 0x80000002 => "HKLM", 0x80000000 => "HKCR", _ => "HKEY" };
     let full = if sub.is_empty() { prefix.to_string() } else { format!("{prefix}\\{sub}") };
     let mut g = reg_keys().lock().unwrap();
     if let Some((id, _)) = g.iter().find(|(_, k)| k.path == full) { return *id; }
@@ -2076,6 +2076,8 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("RtlInstallFunctionTableCallback", k32_rtl_install_function_table_callback as usize),
         ("WerRegisterRuntimeExceptionModule", k32_wer_register_runtime_exception_module as usize),
     ] { m.insert(n.to_string(), a as u64); }
+    // P4.3: named pipes (unix-socket backed) override the legacy stubs.
+    for (n, a) in win32k::ipc_exports() { m.insert(n.to_string(), a as u64); }
     m
 }
 extern "win64" fn k32_write_process_memory(_p: HANDLE, dst: *mut u8, src: *const u8, size: usize, written: *mut usize) -> BOOL {
@@ -2250,7 +2252,7 @@ extern "win64" fn adv_deregister_event_source(h: HANDLE) -> BOOL { let _ = h; TR
 extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32, _strings: u32, _slen: u32, _data: *const u8, _dlen: u32, _raw: *const u8) -> BOOL { TRUE }
 
 
-extern "C" { fn __windulator_set_last_error(e: u32); }
+extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); }
 pub fn set_last_error_win(e: u32) { unsafe { __windulator_set_last_error(e); } }
 
 // ---- .NET CoreCLR kernel32 breadth ----------------------------------------
@@ -3044,9 +3046,11 @@ extern "win64" fn com_clsid_from_progid(progid: LPCWSTR, out: *mut c_void) -> i3
     let name = if progid.is_null() { String::new() } else { unsafe { wstr(progid) } };
     if name.is_empty() || out.is_null() { return -2147221164; }
     let Some(pg) = storage::clsid_from_progid(&name) else {
-        // Also consult the registry's CLSID\<ProgID> entries.
-        let key = format!("CLSID\\{}", name);
-        let reg = reg_query_string("HKCU", &key, "");
+        // Registry lookup: HKCR\<ProgID>\CLSID (default value) and variants.
+        let mut reg = reg_query_string("HKCR", &format!("{name}\\CLSID"), "");
+        if reg.is_empty() { reg = reg_query_string("HKCR", &format!("CLSID\\{name}"), ""); }
+        if reg.is_empty() { reg = reg_query_string("HKCU", &format!("Software\\Classes\\{name}\\CLSID"), ""); }
+        if reg.is_empty() { reg = reg_query_string("HKLM", &format!("Software\\Classes\\{name}\\CLSID"), ""); }
         if let Some(g) = com::Guid::parse(&reg) { unsafe { core::ptr::copy_nonoverlapping(g.to_bytes().as_ptr(), out as *mut u8, 16); return 0; } }
         return -2147221164;
     };
@@ -3054,15 +3058,91 @@ extern "win64" fn com_clsid_from_progid(progid: LPCWSTR, out: *mut c_void) -> i3
     unsafe { core::ptr::copy_nonoverlapping(g.to_bytes().as_ptr(), out as *mut u8, 16); }
     0
 }
-fn reg_query_string(_root: &str, _key: &str, _val: &str) -> String { String::new() }
+/// Query a registry string value from the in-memory/persisted registry.
+fn reg_query_string(root: &str, key: &str, val: &str) -> String {
+    reg_load();
+    let full = if key.is_empty() { root.to_string() } else { format!("{root}\\{key}") };
+    let g = reg_keys().lock().unwrap();
+    for k in g.values() {
+        if k.path.eq_ignore_ascii_case(&full) {
+            if let Some((t, bytes)) = k.values.get(val) {
+                if *t == 1 {
+                    let v: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let s = String::from_utf16_lossy(&v);
+                    return s.trim_end_matches('\0').to_string();
+                }
+                if *t == 2 { return String::from_utf8_lossy(bytes).trim_end_matches('\0').to_string(); }
+            }
+        }
+    }
+    String::new()
+}
+/// Read a REG_DWORD value (None if missing).
+#[allow(dead_code)]
+fn reg_query_dword(root: &str, key: &str, val: &str) -> Option<u32> {
+    reg_load();
+    let full = if key.is_empty() { root.to_string() } else { format!("{root}\\{key}") };
+    let g = reg_keys().lock().unwrap();
+    for k in g.values() {
+        if k.path.eq_ignore_ascii_case(&full) {
+            if let Some((t, bytes)) = k.values.get(val) {
+                if *t == 4 && bytes.len() >= 4 { return Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])); }
+            }
+        }
+    }
+    None
+}
 extern "win64" fn com_progid_from_clsid(clsid: *const c_void, out: *mut u16) -> i32 {
     if clsid.is_null() || out.is_null() { return -2147221164; }
     let g = unsafe { *(clsid as *const com::Guid) };
-    match storage::progid_from_clsid(&g) {
-        Some(p) => { let w: Vec<u16> = p.encode_utf16().chain(Some(0)).collect(); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()); } 0 }
-        None => -2147221164,
+    if let Some(p) = storage::progid_from_clsid(&g) {
+        let w: Vec<u16> = p.encode_utf16().chain(Some(0)).collect();
+        unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()); }
+        return 0;
     }
+    // Registry: HKCR\CLSID\{guid}\ProgID (default value).
+    let s = format!("{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
+        g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    let mut pid = reg_query_string("HKCR", &format!("CLSID\\{s}\\ProgID"), "");
+    if pid.is_empty() { pid = reg_query_string("HKCR", &format!("CLSID\\{s}"), "ProgID"); }
+    if pid.is_empty() { return -2147221164; }
+    let w: Vec<u16> = pid.encode_utf16().chain(Some(0)).collect();
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()); }
+    0
 }
+/// P4.3: registry-driven COM in-proc activation.  Returns Some(hr) when the
+/// CLSID is registered with an InprocServer32 DLL and the DLL was loaded;
+/// None when no registration exists (caller falls back to built-in CLSIDs).
+pub(crate) fn com_registry_activate(g: &com::Guid, outer: *mut c_void, riid: *const com::Guid, ppv: *mut *mut c_void) -> Option<i32> {
+    let gs = format!("{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
+        g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    let mut dll = reg_query_string("HKCR", &format!("CLSID\\{gs}\\InprocServer32"), "");
+    if dll.is_empty() { dll = reg_query_string("HKCU", &format!("Software\\Classes\\CLSID\\{gs}\\InprocServer32"), ""); }
+    if dll.is_empty() { dll = reg_query_string("HKLM", &format!("Software\\Classes\\CLSID\\{gs}\\InprocServer32"), ""); }
+    if dll.is_empty() { return None; }
+    let host = windulator_desktop::host_path(&dll);
+    let module = dllmgr::load_library(if std::path::Path::new(&host).is_file() { &host } else { &dll })?;
+    let gco = dllmgr::export_of(module.base, Some("DllGetClassObject"), 0)?;
+    let mut factory: *mut c_void = core::ptr::null_mut();
+    let f: extern "win64" fn(*const com::Guid, *const com::Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(gco) };
+    // DllGetClassObject takes the class ID and the *factory* interface id
+    // (IID_IClassFactory), not the caller's riid.
+    let icf: com::Guid = com::Guid { d1: 0x0000_0001, d2: 0, d3: 0, d4: [0xc0,0,0,0,0,0,0,0x46] };
+    let hr = f(g as *const com::Guid, &icf as *const com::Guid, &mut factory);
+    if hr < 0 || factory.is_null() { return Some(if hr < 0 { hr } else { 0x8000_4015u32 as i32 }); }
+    let vt = unsafe { *(factory as *const *const usize) };
+    if vt.is_null() { return Some(0x8000_4005u32 as i32); }
+    let ci: extern "win64" fn(*mut c_void, *mut c_void, *const com::Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*(vt.add(3))) };
+    let hr2 = ci(factory, outer, riid, ppv);
+    let rel: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(*(vt.add(2))) };
+    rel(factory);
+    Some(hr2)
+}
+/// Register an accepted named-pipe fd under handle `h` (kernel32 bridge).
+pub(crate) fn kernel_register_file(h: u64, fd: i32) {
+    unsafe { __windulator_register_file(h, fd); }
+}
+
 extern "win64" fn com_noop1(_a: usize) -> i32 { 0 }
 extern "win64" fn com_noop2(_a: usize, _b: usize) -> i32 { 0 }
 extern "win64" fn com_noop3(_a: usize, _b: usize, _c: usize) -> i32 { 0 }
@@ -3958,6 +4038,15 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         // compat_exports list is for DLLs not built from the win32k tables.
         if dll.eq_ignore_ascii_case("user32.dll") && dlls.get("user32.dll").map(|m| m.contains_key(name)).unwrap_or(false) { continue; }
         dlls.entry(dll.to_string()).or_insert_with(HashMap::new).insert(name.to_string(), addr as u64);
+    }
+    // P4.3: named pipes + rpcrt4 essentials.
+    {
+        let mut k = dlls.get("kernel32.dll").cloned().unwrap_or_default();
+        for (n, a) in win32k::ipc_exports() { k.insert(n.to_string(), a as u64); }
+        dlls.insert("kernel32.dll".into(), k.clone());
+        let mut r = dlls.get("rpcrt4.dll").cloned().unwrap_or_default();
+        for (n, a) in win32k::rpc_exports() { r.insert(n.to_string(), a as u64); }
+        dlls.insert("rpcrt4.dll".into(), r);
     }
     // P4.1: real software D3D11/DXGI implementations take precedence over any
     // compat stub entries above.

@@ -26,6 +26,7 @@ mod wic;
 mod theme;
 mod dpi;
 mod d3d;
+mod ipc;
 mod input;
 pub fn wic_factory() -> *mut c_void { wic::create_factory() }
 mod np4;
@@ -3215,6 +3216,10 @@ pub fn gdiplus_table() -> HashMap<String, u64> { gdiplus::table() }
 pub fn dwm_table() -> HashMap<String, u64> { theme::dwm_table() }
 pub fn dpi_exports() -> Vec<(&'static str, usize)> { dpi::dpi_exports() }
 pub fn d3d11_exports() -> Vec<(&'static str, usize)> { d3d::d3d11_table() }
+pub fn ipc_exports() -> Vec<(&'static str, usize)> { ipc::ipc_exports() }
+pub fn rpc_exports() -> Vec<(&'static str, usize)> { ipc::rpc_exports() }
+/// Connect to a named pipe (bare name after \\.\pipe\); returns a host fd.
+pub fn pipe_connect(bare: &str) -> Option<i32> { ipc::pipe_connect(bare) }
 pub fn dxgi_exports() -> Vec<(&'static str, usize)> { d3d::dxgi_table() }
 pub fn input_exports() -> Vec<(&'static str, usize)> { input::input_exports() }
 pub(crate) use input::imm_get_composition_string_w as input_imm_get_composition_string_w;

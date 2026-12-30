@@ -823,6 +823,33 @@ pub fn host_dlerror() -> Option<String> {
     let e = unsafe { libc::dlerror() };
     if e.is_null() { None } else { Some(unsafe { std::ffi::CStr::from_ptr(e) }.to_string_lossy().into_owned()) }
 }
+/// Unix-domain socket helpers for named pipes (host sockets live in sys).
+/// Create a listening unix socket bound at `path` (stale socket files removed).
+pub fn unix_listen(path: &str) -> Option<i32> {
+    use std::os::unix::net::UnixListener;
+    let _ = std::fs::remove_file(path);
+    let l = UnixListener::bind(path).ok()?;
+    use std::os::unix::io::IntoRawFd;
+    Some(l.into_raw_fd())
+}
+/// Accept one connection on a listening unix socket fd (blocking).
+pub fn unix_accept(lfd: i32) -> Option<i32> {
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::io::FromRawFd;
+    let l = unsafe { UnixListener::from_raw_fd(lfd) };
+    let r = l.accept().ok();
+    // The listener fd is consumed by the accept call; callers must not close
+    // it again (we leak the listener object to avoid double close).
+    std::mem::forget(l);
+    r.map(|(s, _)| { use std::os::unix::io::IntoRawFd; s.into_raw_fd() })
+}
+/// Connect to a unix socket at `path`, returning the raw fd.
+pub fn unix_connect(path: &str) -> Option<i32> {
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::io::IntoRawFd;
+    UnixStream::connect(path).ok().map(|s| s.into_raw_fd())
+}
+pub fn unix_close(fd: i32) { unsafe { libc::close(fd); } }
 /// Raw host fd of a TcpStream (for TLS libraries that take an fd).
 pub fn host_tcp_fd(t: &std::net::TcpStream) -> i32 {
     use std::os::unix::io::AsRawFd;

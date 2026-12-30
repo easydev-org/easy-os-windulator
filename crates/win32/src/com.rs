@@ -199,6 +199,13 @@ pub extern "win64" fn co_create_instance(clsid: *const Guid, outer: *mut c_void,
         let r = registry().lock().unwrap();
         r.iter().rev().find(|r| r.clsid == g).map(|r| r.factory)
     };
+    // P4.3: registry-driven COM activation.  Look for
+    // HKCR/HKCU/HKLM\Software\Classes\CLSID\{guid}\InprocServer32 (default
+    // value = DLL path).  Load the DLL, call DllGetClassObject(clsid, riid,
+    // &factory) and IClassFactory::CreateInstance(outer, riid, ppv).
+    if reg.is_none() {
+        if let Some(hr) = crate::com_registry_activate(&g, outer, riid, ppv) { return hr; }
+    }
     let Some(factory) = reg else {
         // CLSID_FileOpenDialog / CLSID_FileSaveDialog (modern COM file dialogs).
         // P3.4 depth: CLSID_FileOperation {3ad05575-8857-4850-9277-11b85bdb8e09},

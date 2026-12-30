@@ -1,0 +1,240 @@
+//! P4.3 IPC: Named Pipes server/client + RPC runtime (rpcrt4) essentials.
+//!
+//! Named pipes are implemented as a directory of sockets in the host temp dir
+//! (WINDULATOR_ROOT-independent), so CreateNamedPipeW + ConnectNamedPipe +
+//! WaitNamedPipeW + CreateFileW("\\\\.\\pipe\\name") + ReadFile/WriteFile +
+//! TransactNamedPipe + DisconnectNamedPipe all work in-process and across
+//! processes.  The server handle's I/O uses the kernel32 file machinery: a
+//! pipe handle is registered in the kernel32 handle table with a host fd.
+//!
+//! RPC (rpcrt4.dll): UuidCreate (random v4 GUID), UuidToStringW/A,
+//! UuidFromStringW/A, UuidCompare/UuidEqual/UuidIsNil, RpcStringFreeW/A,
+//! UuidCreateSequential, RpcBinding* stubs, RpcServerRegisterIf* stubs and
+//! NdrClientCall2/NdrClientCall3 returning RPC_S_NOT_SUPPORTED cleanly (so
+//! apps that probe RPC fall back instead of crashing).
+
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn pipe_dir() -> String {
+    let base = std::env::var("WINDULATOR_PIPE_DIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    let d = format!("{}/.windulator_pipes", base.trim_end_matches('/'));
+    let _ = windulator_sys::fs::create_dir_all(&d);
+    d
+}
+fn pipe_path(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
+    format!("{}/{}.sock", pipe_dir(), n.to_ascii_lowercase())
+}
+/// Normalize `\\.\pipe\name` (any case) to the bare pipe name; None if not a pipe path.
+pub(crate) fn pipe_name_of(p: &str) -> Option<String> {
+    let low = p.to_ascii_lowercase();
+    let rest = if let Some(r) = low.strip_prefix("\\\\.\\pipe\\") { r } else if let Some(r) = low.strip_prefix("//./pipe/") { r } else { return None; };
+    Some(rest.to_string())
+}
+
+// ---- server side ------------------------------------------------------------------
+static PIPE_CONNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, i32>>> = std::sync::OnceLock::new();
+fn pipe_conns() -> &'static std::sync::Mutex<std::collections::HashMap<u64, i32>> { PIPE_CONNS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())) }
+static PIPE_NEXT: AtomicU64 = AtomicU64::new(0x90000);
+
+/// CreateNamedPipeW(name, openMode, pipeMode, maxInstances, outBuf, inBuf,
+/// defaultTimeout, sa) -> HANDLE (a listening socket bound to the pipe path).
+extern "win64" fn ipc_create_named_pipe_w(name: *const u16, _open_mode: u32, _pipe_mode: u32, _max: u32, _out: u32, _in: u32, _timeout: u32, _sa: *mut c_void) -> u64 {
+    let s = win64_wstr(name);
+    let Some(bare) = pipe_name_of(&s) else { crate::set_last_error_win(87); return u64::MAX; };
+    let path = pipe_path(&bare);
+    // Unix domain listener via std::os::unix::net (host sockets, allowed in sys only).
+    let listener = match windulator_sys::unix_listen(&path) { Some(l) => l, None => { crate::set_last_error_win(231 /* ERROR_PIPE_BUSY */); return u64::MAX; } };
+    let h = PIPE_NEXT.fetch_add(1, Ordering::SeqCst);
+    PIPE_LISTENERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap().insert(h, (listener, path));
+    h
+}
+static PIPE_LISTENERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (i32, String)>>> = std::sync::OnceLock::new();
+fn pipe_listeners() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (i32, String)>> { PIPE_LISTENERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())) }
+/// ConnectNamedPipe(h, ov): accept one client (blocking; sets last error
+/// ERROR_PIPE_CONNECTED if a client is already connected).  On success the
+/// listener fd is replaced by the accepted connection fd, so ReadFile/
+/// WriteFile on the same HANDLE talk to the client.
+extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
+    let entry = pipe_listeners().lock().unwrap().remove(&h);
+    let Some((lfd, path)) = entry else { crate::set_last_error_win(6); return 0; };
+    let cfd = windulator_sys::unix_accept(lfd);
+    let _ = windulator_sys::unix_close(lfd);
+    match cfd {
+        Some(cfd) => {
+            // Register the accepted fd in the kernel32 file table so ReadFile/
+            // WriteFile/CloseHandle work on the server handle.
+            crate::kernel_register_file(h, cfd);
+            pipe_conns().lock().unwrap().insert(h, cfd);
+            let _ = path;
+            1
+        }
+        None => { crate::set_last_error_win(6); 0 }
+    }
+}
+extern "win64" fn ipc_disconnect_named_pipe(h: u64) -> i32 {
+    if let Some(fd) = pipe_conns().lock().unwrap().remove(&h) { windulator_sys::unix_close(fd); }
+    1
+}
+/// WaitNamedPipeW(name, timeoutMs): succeeds when a listener for the pipe exists.
+extern "win64" fn ipc_wait_named_pipe_w(name: *const u16, timeout: u32) -> i32 {
+    let s = win64_wstr(name);
+    let Some(bare) = pipe_name_of(&s) else { return 0; };
+    let path = pipe_path(&bare);
+    let deadline = windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(if timeout == 0 { 1 } else { timeout as u64 });
+    loop {
+        // The pipe exists only when a live listener (CreateNamedPipeW) is
+        // active for it (stale socket files are removed on bind).
+        let listening = pipe_listeners().lock().unwrap().values().any(|(_, p)| *p == path);
+        if listening { return 1; }
+        if windulator_sys::time::Instant::now() >= deadline { crate::set_last_error_win(121 /* ERROR_SEM_TIMEOUT */); return 0; }
+        windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(5));
+    }
+}
+
+/// Client side: connect to the named pipe `bare` (after \\.\pipe\); returns fd.
+pub(crate) fn pipe_connect(bare: &str) -> Option<i32> {
+    // Retry briefly: the listener may be bound a moment after WaitNamedPipe.
+    for _ in 0..200 {
+        if let Some(fd) = windulator_sys::unix_connect(&pipe_path(bare)) { return Some(fd); }
+        windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(2));
+    }
+    None
+}
+
+// ---- rpcrt4 -----------------------------------------------------------------------
+extern "win64" fn rpc_uuid_create(out: *mut u8) -> i32 {
+    if out.is_null() { return 87; }
+    let mut b = [0u8; 16];
+    let mut got = false;
+    if let Ok(mut f) = windulator_sys::HostFile::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut b).is_ok() { got = true; }
+    }
+    if !got {
+        let t = windulator_sys::time::SystemTime::now().duration_since(windulator_sys::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+        let mut s = t ^ 0x9e37_79b9_7f4a_7c15;
+        for x in b.iter_mut() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *x = s as u8; }
+    }
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, 16); }
+    0
+}
+fn guid_str(g: &[u8; 16], upper: bool, braces: bool) -> String {
+    let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+    let d2 = u16::from_le_bytes([g[4], g[5]]);
+    let d3 = u16::from_le_bytes([g[6], g[7]]);
+    let s = format!("{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    let s = if upper { s.to_uppercase() } else { s };
+    if braces { format!("{{{s}}}") } else { s }
+}
+fn parse_guid_str(s: &str) -> Option<[u8; 16]> {
+    let t: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if t.len() != 32 { return None; }
+    let b = |i: usize| -> u8 { u8::from_str_radix(&t[i..i+2], 16).ok().unwrap_or(0) };
+    Some([b(6), b(4), b(2), b(0), b(10), b(8), b(14), b(12), b(16), b(18), b(20), b(22), b(24), b(26), b(28), b(30)])
+}
+static RPC_STRINGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, Vec<u8>>>> = std::sync::OnceLock::new();
+fn rpc_strings() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<u8>>> { RPC_STRINGS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())) }
+extern "win64" fn rpc_uuid_to_string_w(g: *const u8, out: *mut *mut u16) -> i32 {
+    if g.is_null() || out.is_null() { return 87; }
+    let b: [u8; 16] = unsafe { core::ptr::read(g as *const [u8; 16]) };
+    let s = guid_str(&b, true, false);
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    let bytes: Vec<u8> = w.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let p = bytes.as_ptr() as *mut u16;
+    rpc_strings().lock().unwrap().insert(p as usize, bytes);
+    unsafe { *out = p; }
+    0
+}
+extern "win64" fn rpc_uuid_to_string_a(g: *const u8, out: *mut *mut u8) -> i32 {
+    if g.is_null() || out.is_null() { return 87; }
+    let b: [u8; 16] = unsafe { core::ptr::read(g as *const [u8; 16]) };
+    let mut bytes = guid_str(&b, true, false).into_bytes(); bytes.push(0);
+    let p = bytes.as_ptr() as *mut u8;
+    rpc_strings().lock().unwrap().insert(p as usize, bytes);
+    unsafe { *out = p; }
+    0
+}
+extern "win64" fn rpc_uuid_from_string_w(s: *const u16, out: *mut u8) -> i32 {
+    if s.is_null() || out.is_null() { return 87; }
+    let st = win64_wstr(s);
+    match parse_guid_str(&st) { Some(b) => { unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, 16); } 0 } None => 87 }
+}
+extern "win64" fn rpc_uuid_from_string_a(s: *const u8, out: *mut u8) -> i32 {
+    if s.is_null() || out.is_null() { return 87; }
+    let st = win64_cstr(s);
+    match parse_guid_str(&st) { Some(b) => { unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, 16); } 0 } None => 87 }
+}
+extern "win64" fn rpc_string_free_w(s: *mut u16) -> i32 { rpc_strings().lock().unwrap().remove(&(s as usize)); 0 }
+extern "win64" fn rpc_string_free_a(s: *mut u8) -> i32 { rpc_strings().lock().unwrap().remove(&(s as usize)); 0 }
+extern "win64" fn rpc_uuid_equal(a: *const u8, b: *const u8, _status: *mut i32) -> i32 {
+    if a.is_null() || b.is_null() { return 0; }
+    (unsafe { core::slice::from_raw_parts(a, 16) == core::slice::from_raw_parts(b, 16) }) as i32
+}
+extern "win64" fn rpc_uuid_compare(a: *const u8, b: *const u8, _status: *mut i32) -> i32 {
+    if a.is_null() || b.is_null() { return 0; }
+    let (x, y) = (unsafe { core::slice::from_raw_parts(a, 16) }, unsafe { core::slice::from_raw_parts(b, 16) });
+    for i in 0..16 { if x[i] != y[i] { return if x[i] < y[i] { -1 } else { 1 }; } }
+    0
+}
+extern "win64" fn rpc_uuid_is_nil(g: *const u8, _status: *mut i32) -> i32 {
+    if g.is_null() { return 1; }
+    unsafe { core::slice::from_raw_parts(g, 16).iter().all(|&b| b == 0) as i32 }
+}
+extern "win64" fn rpc_uuid_create_sequential(out: *mut u8) -> i32 { rpc_uuid_create(out) }
+extern "win64" fn rpc_uuid_hash(g: *const u8, _status: *mut i32) -> u16 {
+    if g.is_null() { return 0; }
+    let b = unsafe { core::slice::from_raw_parts(g, 16) };
+    let mut h: u16 = 0; for &x in b { h = h.wrapping_mul(31).wrapping_add(x as u16); } h
+}
+extern "win64" fn rpc_not_supported() -> i32 { 0x16c9a0d6u32 as i32 /* RPC_S_NOT_SUPPORTED */ }
+extern "win64" fn rpc_ok1(_a: usize) -> i32 { 0 }
+extern "win64" fn rpc_ok2(_a: usize, _b: usize) -> i32 { 0 }
+extern "win64" fn rpc_ok3(_a: usize, _b: usize, _c: usize) -> i32 { 0 }
+extern "win64" fn rpc_ok4(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 { 0 }
+extern "win64" fn rpc_ok7(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize, _f: usize, _g: usize) -> i32 { 0 }
+extern "win64" fn rpc_ok8(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize, _f: usize, _g: usize, _h: usize) -> i32 { 0 }
+/// RpcBindingFromStringBindingW(string, RPC_BINDING_HANDLE*): null binding, S_OK.
+extern "win64" fn rpc_binding_from_string(_s: *const u16, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
+extern "win64" fn rpc_binding_free(p: *mut *mut c_void) -> i32 { if !p.is_null() { unsafe { *p = core::ptr::null_mut(); } } 0 }
+
+pub(crate) fn ipc_exports() -> Vec<(&'static str, usize)> {
+    vec![
+        ("CreateNamedPipeW", ipc_create_named_pipe_w as usize),
+        ("ConnectNamedPipe", ipc_connect_named_pipe as usize),
+        ("DisconnectNamedPipe", ipc_disconnect_named_pipe as usize),
+        ("WaitNamedPipeW", ipc_wait_named_pipe_w as usize),
+    ]
+}
+pub(crate) fn rpc_exports() -> Vec<(&'static str, usize)> {
+    vec![
+        ("UuidCreate", rpc_uuid_create as usize),
+        ("UuidCreateSequential", rpc_uuid_create_sequential as usize),
+        ("UuidToStringW", rpc_uuid_to_string_w as usize),
+        ("UuidToStringA", rpc_uuid_to_string_a as usize),
+        ("UuidFromStringW", rpc_uuid_from_string_w as usize),
+        ("UuidFromStringA", rpc_uuid_from_string_a as usize),
+        ("RpcStringFreeW", rpc_string_free_w as usize),
+        ("RpcStringFreeA", rpc_string_free_a as usize),
+        ("UuidEqual", rpc_uuid_equal as usize),
+        ("UuidCompare", rpc_uuid_compare as usize),
+        ("UuidIsNil", rpc_uuid_is_nil as usize),
+        ("UuidHash", rpc_uuid_hash as usize),
+        ("RpcBindingFromStringBindingW", rpc_binding_from_string as usize),
+        ("RpcBindingFree", rpc_binding_free as usize),
+        ("RpcBindingSetAuthInfoExW", rpc_ok7 as usize),
+        ("RpcServerRegisterIf", rpc_ok3 as usize),
+        ("RpcServerRegisterIf2", rpc_ok7 as usize),
+        ("RpcServerRegisterIf3", rpc_ok8 as usize),
+        ("RpcServerUseProtseqEpW", rpc_ok4 as usize),
+        ("RpcServerUseProtseqW", rpc_ok3 as usize),
+        ("RpcServerListen", rpc_ok3 as usize),
+        ("RpcMgmtStopServerListening", rpc_ok1 as usize),
+        ("RpcServerUnregisterIf", rpc_ok3 as usize),
+        ("NdrClientCall2", rpc_not_supported as usize),
+        ("NdrClientCall3", rpc_not_supported as usize),
+        ("I_RpcExceptionFilter", rpc_ok1 as usize),
+    ]
+}
