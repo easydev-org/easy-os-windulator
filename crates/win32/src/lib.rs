@@ -3946,7 +3946,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("user32.dll".into(), u32t);
     dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
     dlls.insert("winhttp.dll".into(), winhttp::table());
-    dlls.insert("wininet.dll".into(), winhttp::inet_table());
+    { let mut wi = winhttp::inet_table(); for (k, v) in winhttp::inet_table2() { wi.insert(k, v); } dlls.insert("wininet.dll".into(), wi); }
     { let mut w = dlls.get("ws2_32.dll").cloned().unwrap_or_default(); for (k, v) in winhttp::ws_ext_table() { w.insert(k, v); } dlls.insert("ws2_32.dll".into(), w); }
     { let mut d = dlls.get("dnsapi.dll").cloned().unwrap_or_default(); for (k, v) in winhttp::ws_ext_table() { if k.starts_with("Dns") { d.insert(k, v); } } dlls.insert("dnsapi.dll".into(), d); }
     dlls.insert("gdiplus.dll".into(), win32k::gdiplus_table());

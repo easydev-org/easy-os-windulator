@@ -19,6 +19,40 @@ def handle(c):
             d=c.recv(4096)
             if not d: break
             body+=d
+        if path==b'/ws':
+            # RFC 6455 WebSocket handshake + echo one text frame.
+            import base64, hashlib
+            key=b''
+            for l in lines[1:]:
+                if l.lower().startswith(b'sec-websocket-key:'): key=l.split(b':',1)[1].strip()
+            acc=base64.b64encode(hashlib.sha1(key+b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
+            c.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+acc+b'\r\n\r\n')
+            def rx(n):
+                d=b''
+                while len(d)<n:
+                    x=c.recv(n-len(d))
+                    if not x: return d
+                    d+=x
+                return d
+            h=rx(2)
+            op=h[0]&0x0f; ln=h[1]&0x7f; masked=h[1]&0x80
+            if ln==126: ln=int.from_bytes(rx(2),'big')
+            elif ln==127: ln=int.from_bytes(rx(8),'big')
+            mk=rx(4) if masked else b''
+            pl=rx(ln)
+            if masked: pl=bytes(b^mk[i%4] for i,b in enumerate(pl))
+            if op==8:
+                c.sendall(bytes([0x88,2])+pl[:2]); return
+            out=b'echo:'+pl
+            c.sendall(bytes([0x81,len(out)])+out)
+            h2=rx(2)
+            if h2 and (h2[0]&0x0f)==8:
+                ln2=h2[1]&0x7f
+                mk2=rx(4) if h2[1]&0x80 else b''
+                pl2=rx(ln2)
+                if h2[1]&0x80: pl2=bytes(b^mk2[i%4] for i,b in enumerate(pl2))
+                c.sendall(bytes([0x88,len(pl2)])+pl2)
+            return
         if path==b'/hello':
             c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello')
         elif path==b'/echo':
@@ -55,4 +89,24 @@ http=socket.socket(); http.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); 
 echo=socket.socket(); echo.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); echo.bind(('127.0.0.1',18082)); echo.listen(16)
 threading.Thread(target=http_loop,args=(http,),daemon=True).start()
 threading.Thread(target=echo_loop,args=(echo,),daemon=True).start()
+# minimal HTTP proxy on 18083: answers absolute-URI requests directly
+def proxy_handle(c):
+    try:
+        data=b''
+        while b'\r\n\r\n' not in data:
+            d=c.recv(4096)
+            if not d: return
+            data+=d
+        line=data.split(b'\r\n',1)[0].decode('latin1')
+        body=('proxied:'+line).encode()
+        c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body)
+    except Exception: pass
+    finally: c.close()
+def proxy_loop(s):
+    while True:
+        try: c,_=s.accept()
+        except Exception: return
+        threading.Thread(target=proxy_handle,args=(c,),daemon=True).start()
+proxy=socket.socket(); proxy.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); proxy.bind(('127.0.0.1',18083)); proxy.listen(16)
+threading.Thread(target=proxy_loop,args=(proxy,),daemon=True).start()
 time.sleep(120)

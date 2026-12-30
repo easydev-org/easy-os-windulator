@@ -87,6 +87,15 @@ echo "$n2" | grep -qE '^tcp bind=0 listen=0 port=1 connect=0 accept=1 send=8 rec
 echo "$n2" | grep -qE '^ioctl fionbio=0/0 keepalive=0 poll_fn=1 bytes=8 poll=0$' || { echo "WSAIoctl failed"; ok=0; }
 echo "$n2" | grep -qx 'udp sendto=8 recvfrom=8 data=udp-ping fromport_ok=1' || { echo "UDP failed"; ok=0; }
 echo "$n2" | grep -qx 'winhttp timeouts=1 connect=6000(1) send=7000(1) cb_prev=1/1' || { echo "WinHTTP options failed"; ok=0; }
+# P4.4 depth: WinHTTP status callbacks, named proxy (absolute URI), WebSocket
+# RFC 6455 handshake/send/receive/close, WinINet session API.
+"$CC" -O1 "$HERE/net3_probe.c" -o "$OUT/net3_probe.exe" -lwinhttp -lwininet -lws2_32 -luser32 2>/dev/null
+n3="$(WINDULATOR_ROOT="$WROOT" timeout 25 "$RT" "$OUT/net3_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$n3"
+echo "$n3" | grep -qE '^cb calls=[0-9]+ resolving=1 connected=1 sent=1 recv=1 read=1 closed=1 body=hello$' || { echo "WinHTTP status callbacks failed"; ok=0; }
+echo "$n3" | grep -qx 'proxy ok=1 status=200 body=proxied:GET http://127.0.0.1:18081/hello HTTP/1.1' || { echo "WinHTTP proxy failed"; ok=0; }
+echo "$n3" | grep -qx 'ws upgrade=1 send=0 recv=0/12 data=echo:ping-ws close=0 status=1000' || { echo "WinHTTP WebSocket failed"; ok=0; }
+echo "$n3" | grep -qx 'wininet open=1/1 send=1 status=200 read=1 data=hello' || { echo "WinINet session API failed"; ok=0; }
 kill $SRV 2>/dev/null || true
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P3_MODERN_NET_PASS"; else echo "P3_MODERN_NET_FAIL"; exit 1; fi
