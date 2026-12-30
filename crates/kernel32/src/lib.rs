@@ -2008,6 +2008,13 @@ extern "win64" fn k32_create_file_w(path: LPCWSTR, access: DWORD, share: DWORD, 
 }
 fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
     let p0 = p;
+    // P6.1: console device names (CMake's stdio setup probes CONOUT$/CONIN$):
+    // accept them and map to the corresponding standard handle.
+    let low = p.trim().to_ascii_lowercase();
+    if low == "conout$" || low == "conin$" {
+        let h = if low == "conout$" { 0x101u64 } else { 0x100u64 } as HANDLE;
+        return h;
+    }
     let p = windulator_msvcrt::win_path(p);
     if std::env::var_os("WINDULATOR_TRACE_FILE").is_some() { eprintln!("[file] open {:?} -> {:?}", p0, p); }
     // DELETE (0x00010000) and FILE_READ_ATTRIBUTES need at least a readable handle.
