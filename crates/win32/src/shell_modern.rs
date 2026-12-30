@@ -387,6 +387,11 @@ pub extern "win64" fn sh_create_item_from_parsing_name(path: *const u16, _pbc: *
     if path.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
     let mut n = 0usize; unsafe { while *path.add(n) != 0 { n += 1; } }
     let s = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(path, n) });
+    // IID_IShellItemImageFactory {bcc18b79-ba16-442f-80c4-8a59c30c463b}
+    if guid_eq_strip(_riid, [0x79,0x8b,0xc1,0xbc, 0x16,0xba, 0x2f,0x44, 0x80,0xc4,0x8a,0x59,0xc3,0x0c,0x46,0x3b]) {
+        unsafe { *out = crate::shell_extra::create_image_factory(&s); }
+        return 0;
+    }
     unsafe { *out = make_shell_item(&s); } 0
 }
 

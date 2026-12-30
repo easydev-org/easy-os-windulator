@@ -27,6 +27,7 @@ pub mod font;
 pub mod shell;
 pub mod shell_folder;
 pub mod shell_modern;
+pub mod shell_extra;
 pub mod storage;
 pub mod msvcp;
 pub mod autostub;

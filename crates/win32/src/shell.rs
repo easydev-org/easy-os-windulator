@@ -857,6 +857,7 @@ pub fn shell32_table() -> HashMap<String, u64> {
     ];
     let mut m: HashMap<String, u64> = entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect();
     for (n, f) in crate::shell_modern::shell32_modern_exports() { m.insert(n.to_string(), f as u64); }
+    for (n, f) in crate::shell_extra::shell32_exports() { m.insert(n.to_string(), f as u64); }
     m
 }
 pub extern "win64" fn shell_extract_icon_ex_w(_file: *const u16, _index: i32, large: *mut u64, small: *mut u64, _count: *mut u32) -> u32 {

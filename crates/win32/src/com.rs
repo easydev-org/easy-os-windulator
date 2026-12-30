@@ -201,6 +201,24 @@ pub extern "win64" fn co_create_instance(clsid: *const Guid, outer: *mut c_void,
     };
     let Some(factory) = reg else {
         // CLSID_FileOpenDialog / CLSID_FileSaveDialog (modern COM file dialogs).
+        // P3.4 depth: CLSID_FileOperation {3ad05575-8857-4850-9277-11b85bdb8e09},
+        // CLSID_TaskbarList {56fdf344-fd6d-11d0-958a-006097c9a090}.
+        if g.d1 == 0x3ad0_5575 && g.d2 == 0x8857 && g.d3 == 0x4850 && g.d4 == [0x92,0x77,0x11,0xb8,0x5b,0xdb,0x8e,0x09] {
+            let obj = crate::shell_extra::create_file_operation();
+            let vt = unsafe { *(obj as *const *const usize) };
+            let qi: extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*vt) };
+            let hr = qi(obj, riid, ppv);
+            if hr < 0 { let rel: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(*(vt.add(2))) }; rel(obj); }
+            return hr;
+        }
+        if g.d1 == 0x56fd_f344 && g.d2 == 0xfd6d && g.d3 == 0x11d0 && g.d4 == [0x95,0x8a,0x00,0x60,0x97,0xc9,0xa0,0x90] {
+            let obj = crate::shell_extra::create_taskbar_list();
+            let vt = unsafe { *(obj as *const *const usize) };
+            let qi: extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*vt) };
+            let hr = qi(obj, riid, ppv);
+            if hr < 0 { let rel: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(*(vt.add(2))) }; rel(obj); }
+            return hr;
+        }
         if let Some(obj) = crate::shell_modern::create_by_clsid(&g) {
             let vt = unsafe { *(obj as *const *const usize) };
             if vt.is_null() { return 0x8000_4005u32 as i32; }

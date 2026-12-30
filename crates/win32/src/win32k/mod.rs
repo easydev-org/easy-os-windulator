@@ -789,6 +789,7 @@ extern "win64" fn u32_def_window_proc_w(hwnd: HWND, msg: u32, wparam: u64, lpara
 }
 extern "win64" fn u32_def_window_proc_a(hwnd: HWND, msg: u32, wparam: u64, lparam: i64) -> i64 { u32_def_window_proc_w(hwnd, msg, wparam, lparam) }
 
+pub fn send_message_pub(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 { send_message_inner(hwnd, msg, wparam, lparam) }
 extern "win64" fn u32_send_message_w(hwnd: HWND, msg: u32, wparam: u64, lparam: i64) -> i64 {
     send_message_inner(hwnd as u64, msg, wparam, lparam)
 }
@@ -3131,3 +3132,5 @@ pub fn comdlg32_table() -> HashMap<String, u64> {
     ])
 }
 
+
+pub(crate) use gdi::gdi_create_bitmap_pub;

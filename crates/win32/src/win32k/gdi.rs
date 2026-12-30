@@ -1070,3 +1070,11 @@ pub(crate) extern "win64" fn gdi_get_glyph_outline_w(dc: HDC, ch: u32, format: u
     }
     size
 }
+
+/// Create an HBITMAP from 0x00RRGGBB pixels (used by shell_extra thumbnails).
+pub(crate) fn gdi_create_bitmap_pub(w: i32, h: i32, px: &[u32]) -> u64 {
+    let mut g = k().lock().unwrap();
+    let hb = g.new_obj(GdiObj { kind: 4, color: 0, width: 0, face: format!("{w}x{h}") });
+    g.bitmaps.insert(hb, Bitmap { w: w.max(1), h: h.max(1), px: px.to_vec(), dib: None, top_down: true });
+    hb
+}
