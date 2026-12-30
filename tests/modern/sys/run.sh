@@ -31,4 +31,21 @@ echo "$out" | grep -qx 'version=10.0.19045 ok=1' || { echo "GetVersionExW failed
 echo "$out" | grep -qE '^sysinfo arch=9 procs=[1-9][0-9]* mem=[1-9][0-9]*MB computername_ok=1 wow64=1 native=34404$' || { echo "system info failed"; ok=0; }
 echo "$out" | grep -qx 'dll_directory_ok=1' || { echo "AddDllDirectory failed"; ok=0; }
 echo "$out" | grep -qx 'child created=1 exit=7' || { echo "CreateProcessW child exit failed"; ok=0; }
+# P3.12 depth: STARTUPINFOEXW attribute list + CreateProcessW(EXTENDED_STARTUPINFO_PRESENT)
+# and AddDllDirectory + LoadLibraryExW(LOAD_LIBRARY_SEARCH_USER_DIRS).
+"$CC" -O1 "$HERE/sys2_probe.c" -o "$OUT/sys2_probe.exe" -luser32 2>/dev/null
+"$CC" -O1 -shared "$HERE/p3test.c" -o "$OUT/p3test.dll" 2>/dev/null
+WROOT2="$(mktemp -d "$WTMP/windulator_modern_sys2.XXXXXX")"
+mkdir -p "$WROOT2/C:/Users/user/AppData/Local/Temp/p3dlls"
+cp "$OUT/p3test.dll" "$WROOT2/C:/Users/user/AppData/Local/Temp/p3dlls/"
+set +e
+out2="$(WINDULATOR_ROOT="$WROOT2" timeout 20 "$RT" "$OUT/sys2_probe.exe" "$OUT/exit7.exe" 2>/dev/null | tr -d '\r')"
+rc2=$?
+set -e
+echo "$out2"
+rm -rf "$WROOT2"
+[ "$rc2" -eq 0 ] || { echo "sys2 exit $rc2"; ok=0; }
+echo "$out2" | grep -qx 'procattr size_ok=1 init=1 update=1' || { echo "procattr init failed"; ok=0; }
+echo "$out2" | grep -qx 'procattr child created=1 exit=7' || { echo "CreateProcessW EXTENDED_STARTUPINFO failed"; ok=0; }
+echo "$out2" | grep -qx 'dll dir cookie=1 load=1 add=42 remove=1' || { echo "AddDllDirectory/LoadLibraryExW failed"; ok=0; }
 if [ "$ok" -eq 1 ]; then echo "P3_MODERN_SYS_PASS"; else echo "P3_MODERN_SYS_FAIL"; exit 1; fi

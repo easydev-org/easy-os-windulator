@@ -2379,9 +2379,38 @@ extern "win64" fn k32_app_policy_get_process_termination_method(_token: HANDLE, 
     if !out.is_null() { unsafe { *out = 0; } } // AppPolicyProcessTerminationMethod_ExitProcess
     0
 }
-extern "win64" fn k32_set_default_dll_directories(_flags: u32) -> BOOL { TRUE }
-extern "win64" fn k32_add_dll_directory(_path: LPCWSTR) -> HANDLE { 0x1234_0001 as HANDLE }
-extern "win64" fn k32_remove_dll_directory(_h: HANDLE) -> BOOL { TRUE }
+static USER_DLL_DIRS: OnceLock<Mutex<Vec<(u64, String)>>> = OnceLock::new();
+fn user_dll_dirs() -> &'static Mutex<Vec<(u64, String)>> { USER_DLL_DIRS.get_or_init(|| Mutex::new(Vec::new())) }
+static DEFAULT_DLL_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+extern "win64" fn k32_set_default_dll_directories(flags: u32) -> BOOL { DEFAULT_DLL_FLAGS.store(flags, std::sync::atomic::Ordering::SeqCst); TRUE }
+/// AddDllDirectory(path): records a user DLL search directory and returns a
+/// cookie (NULL if the directory does not exist).
+extern "win64" fn k32_add_dll_directory(path: LPCWSTR) -> HANDLE {
+    if path.is_null() { set_last_error(87); return core::ptr::null_mut(); }
+    let p = kpath(&unsafe { wstr_to_string(path) });
+    if !std::path::Path::new(&p).is_dir() { set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return core::ptr::null_mut(); }
+    let mut g = user_dll_dirs().lock().unwrap();
+    let id = 0x1234_0001u64 + g.len() as u64;
+    g.push((id, p));
+    id as HANDLE
+}
+extern "win64" fn k32_remove_dll_directory(h: HANDLE) -> BOOL {
+    let mut g = user_dll_dirs().lock().unwrap();
+    let n = g.len();
+    g.retain(|(id, _)| *id != h as u64);
+    (g.len() != n) as BOOL
+}
+/// Search the user DLL directories (LOAD_LIBRARY_SEARCH_USER_DIRS/DEFAULT_DIRS)
+/// for a bare DLL name; returns the host path when found.
+fn find_in_user_dirs(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cands = [base.to_string(), format!("{base}.dll")];
+    let g = user_dll_dirs().lock().unwrap();
+    for d in g.iter().map(|(_, d)| d) {
+        for c in &cands { let p = format!("{d}/{c}"); if std::path::Path::new(&p).is_file() { return Some(p); } }
+    }
+    None
+}
 extern "win64" fn k32_close_threadpool_work(p: *mut c_void) { threadpool::close_work(p) }
 extern "win64" fn k32_close_threadpool_timer(p: *mut c_void) { threadpool::close_timer(p) }
 extern "win64" fn k32_close_threadpool_wait(p: *mut c_void) { threadpool::close_wait(p) }
@@ -3565,7 +3594,6 @@ fn create_process_common(
     app: Option<String>, cmdline: Option<String>, inherit: BOOL, flags: DWORD,
     env: *const u8, wide_env: bool, cwd: Option<String>, si: *const u8, pi: *mut u8,
 ) -> BOOL {
-    let _ = (inherit, flags);
     if pi.is_null() { set_last_error(87); return FALSE; }
     unsafe { for i in 0..24 { *pi.add(i) = 0; } }
     let line = cmdline.unwrap_or_default();
@@ -3595,12 +3623,21 @@ fn create_process_common(
             if std::path::Path::new(&hp).is_dir() { cmd.current_dir(hp); }
         }
     }
+    // STARTUPINFOEXW (EXTENDED_STARTUPINFO_PRESENT): lpAttributeList at +104;
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST restricts inheritance to the listed
+    // handles (others are not passed to the child).
+    let mut only_handles: Option<Vec<u64>> = None;
+    if flags & 0x0008_0000 != 0 && !si.is_null() {
+        let list = unsafe { *(si.add(104) as *const usize) };
+        if list != 0 { only_handles = windulator_win32::procattr::handle_list(list); }
+    }
     // Extra handle inheritance: every inheritable file/pipe handle is passed
     // to the child through `$WINDULATOR_INHERITED_HANDLES` (handle:fd pairs)
     // with FD_CLOEXEC cleared so the fd survives exec.
     if inherit != 0 {
         let mut pairs = Vec::new();
         for (h, fd) in inheritable_files() {
+            if let Some(only) = &only_handles { if !only.contains(&h) { continue; } }
             // Standard handles are inherited through stdio redirection below.
             if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&h) { continue; }
             
@@ -3687,6 +3724,13 @@ extern "win64" fn k32_load_library_ex_a(name: LPCSTR, _h: HANDLE, _flags: DWORD)
 extern "win64" fn k32_load_library_ex_w(name: LPCWSTR, _h: HANDLE, flags: DWORD) -> HMODULE {
     if name.is_null() { return 0x140000000 as HMODULE; }
     let n = unsafe { wstr_to_string(name) };
+    // LOAD_LIBRARY_SEARCH_USER_DIRS (0x400) / LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    // (0x1000): look in directories registered with AddDllDirectory first.
+    if flags & 0x1400 != 0 && !n.contains('/') && !n.contains('\\') {
+        if let Some(full) = find_in_user_dirs(&n) {
+            if let Some(m) = windulator_win32::dllmgr::load_library(&full) { return m.base as HMODULE; }
+        }
+    }
     if flags & 0x2 != 0 { // LOAD_LIBRARY_AS_DATAFILE / LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
         if let Some(m) = windulator_win32::dllmgr::load_library_as_data(&n) { return m.base as HMODULE; }
         set_last_error(ERROR_MOD_NOT_FOUND);

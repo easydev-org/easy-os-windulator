@@ -20,6 +20,7 @@ pub mod ntdll;
 pub mod winhttp;
 pub mod crypto_modern;
 pub mod crypto_bcrypt2;
+pub mod procattr;
 pub mod crypt32_modern;
 pub mod com;
 pub mod font;
@@ -1937,9 +1938,9 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("ReadFileEx", k32_read_file_ex as usize),
         ("SetFileInformationByHandle", k32_set_file_information_by_handle as usize),
         ("CreateNamedPipeW", k32_create_named_pipe_w as usize),
-        ("InitializeProcThreadAttributeList", k32_initialize_proc_thread_attribute_list as usize),
-        ("UpdateProcThreadAttribute", k32_update_proc_thread_attribute as usize),
-        ("DeleteProcThreadAttributeList", k32_delete_proc_thread_attribute_list as usize),
+        ("InitializeProcThreadAttributeList", procattr::table()[0].1),
+        ("UpdateProcThreadAttribute", procattr::table()[1].1),
+        ("DeleteProcThreadAttributeList", procattr::table()[2].1),
         ("WaitOnAddress", k32_wait_on_address as usize),
         ("WakeByAddressAll", k32_wake_by_address_all as usize),
         ("WakeByAddressSingle", k32_wake_by_address_single as usize),
