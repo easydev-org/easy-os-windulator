@@ -24,6 +24,7 @@ mod d2d;
 mod dwrite;
 mod wic;
 mod theme;
+mod dpi;
 pub fn wic_factory() -> *mut c_void { wic::create_factory() }
 mod np4;
 pub use np4::compat_exports;
@@ -629,6 +630,7 @@ fn create_window_common(
         scroll: [[0, 0, 0, 0, 1], [0, 0, 0, 0, 1]],
     };
     g.windows.insert(hwnd, win);
+    dpi::win_track_created(hwnd, (ax, ay, ax + cw, ay + ch));
     if parent != 0 {
         if let Some(pw) = g.windows.get_mut(&parent) { pw.children.push(hwnd); }
     } else {
@@ -1208,6 +1210,8 @@ extern "win64" fn u32_set_window_pos(hwnd: HWND, _after: HWND, x: i32, y: i32, c
         send_message_inner(hwnd as u64, 0x0005 /* WM_SIZE */, 0, ((hc as i64 & 0xffff) << 16) | (wc as i64 & 0xffff));
     }
     k().lock().unwrap().composite();
+    // P3.5: report WM_DPICHANGED when the window lands on a different-DPI monitor.
+    if !hwnd.is_null() { dpi::notify_dpi_change(hwnd as u64); }
     1
 }
 extern "win64" fn u32_move_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32 {
@@ -2770,7 +2774,6 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("MessageBoxW", u32_message_box_w as usize),
         ("MessageBoxA", u32_message_box_a as usize),
         ("GetSystemMetrics", u32_get_system_metrics as usize),
-        ("SystemParametersInfoW", u32_system_parameters_info_w as usize),
         ("LoadIconW", u32_load_icon_w as usize),
         ("LoadIconA", u32_load_icon_a as usize),
         ("LoadCursorW", u32_load_cursor_w as usize),
@@ -2860,12 +2863,8 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetCursorPos", u32_get_cursor_pos as usize),
         ("SetCursorPos", u32_set_cursor_pos as usize),
         ("DestroyIcon", u32_destroy_icon as usize),
-        ("MonitorFromWindow", u32_monitor_from_window as usize),
-        ("MonitorFromPoint", u32_monitor_from_window as usize),
-        ("MonitorFromRect", u32_monitor_from_window as usize),
         ("GetMonitorInfoA", u32_get_monitor_info_a as usize),
         ("GetMonitorInfoW", u32_get_monitor_info_a as usize),
-        ("EnumDisplayMonitors", u32_enum_display_monitors as usize),
         ("MapVirtualKeyW", u32_map_virtual_key_w as usize),
         ("MapVirtualKeyA", u32_map_virtual_key_w as usize),
         ("WindowFromPoint", u32_window_from_point as usize),
@@ -2921,6 +2920,9 @@ pub fn user32_extra_aliases() -> Vec<(&'static str, usize)> {
 pub(crate) mod gdiplus;
 pub fn gdiplus_table() -> HashMap<String, u64> { gdiplus::table() }
 pub fn dwm_table() -> HashMap<String, u64> { theme::dwm_table() }
+pub fn dpi_exports() -> Vec<(&'static str, usize)> { dpi::dpi_exports() }
+pub fn shcore_dpi_exports() -> Vec<(&'static str, usize)> { dpi::shcore_dpi_exports() }
+pub fn dpi_of_window(hwnd: u64) -> u32 { dpi::dpi_of_window(hwnd) }
 pub fn uxtheme_table() -> HashMap<String, u64> { theme::uxtheme_table() }
 pub fn comctl_task_table() -> Vec<(&'static str, usize)> { theme::comctl_task_table() }
 pub fn gdi32_table() -> HashMap<String, u64> {

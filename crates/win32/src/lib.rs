@@ -3658,6 +3658,8 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     let mut u32t = win32k::user32_table();
     let _ = &mut u32t;
     if !u32t.contains_key("CharUpperA") { u32t.insert("CharUpperA".into(), k32_char_upper_a as usize as u64); }
+    let mut u32t = u32t;
+    for (n, f) in win32k::dpi_exports() { u32t.insert(n.to_string(), f as u64); }
     dlls.insert("user32.dll".into(), u32t);
     dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
     dlls.insert("gdiplus.dll".into(), win32k::gdiplus_table());
@@ -3780,7 +3782,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("GetDpiForMonitor", shcore_get_dpi_for_monitor as usize),
         ("SetCurrentProcessExplicitAppUserModelID", shell_set_app_user_model_id_ok as usize),
     ]);
-    let _ = &mut shcore;
+    for (n, f) in win32k::shcore_dpi_exports() { shcore.insert(n.to_string(), f as u64); }
     dlls.insert("shcore.dll".into(), shcore);
     let mut ole = table(vec![
         ("SysAllocString", ole_sys_alloc_string as usize),

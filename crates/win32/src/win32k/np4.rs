@@ -673,8 +673,6 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("kernel32.dll", "GetPrivateProfileSectionW", k32_get_private_profile_section_w as usize),
         ("kernel32.dll", "GetPrivateProfileStringW", k32_get_private_profile_string_w as usize),
         ("user32.dll", "wsprintfW", windulator_wsprintf_w as usize),
-        ("user32.dll", "GetDpiForSystem", u32_get_dpi_for_system as usize),
-        ("user32.dll", "GetDpiForWindow", u32_get_dpi_for_window as usize),
         ("user32.dll", "GetCaretBlinkTime", u32_get_caret_blink_time as usize),
         ("user32.dll", "GetSysColor", gdi_get_sys_color as usize),
         ("shlwapi.dll", "StrChrW", shlw_str_chr_w as usize),
