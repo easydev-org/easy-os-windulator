@@ -25,6 +25,7 @@ mod dwrite;
 mod wic;
 mod theme;
 mod dpi;
+mod input;
 pub fn wic_factory() -> *mut c_void { wic::create_factory() }
 mod np4;
 pub use np4::compat_exports;
@@ -807,6 +808,10 @@ extern "win64" fn u32_post_quit_message(code: i32) { let mut g = k().lock().unwr
 #[derive(Clone, Copy)]
 struct WinMsg { hwnd: u64, message: u32, _pad: u32, wParam: u64, lParam: i64, time: u32, _pad2: u32, pt: (i32, i32) }
 
+fn parse_num(t: &str) -> u32 {
+    let t = t.trim();
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) { u32::from_str_radix(h, 16).unwrap_or(0) } else { t.parse().unwrap_or(0) }
+}
 fn pump_next(remove: bool) -> Option<WinMsg> {
     let mut g = k().lock().unwrap();
     g.tick += 1;
@@ -856,14 +861,28 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
         g.input_pos += 1;
         let focus = if g.focus != 0 { g.focus } else { g.order.first().copied().unwrap_or(0) };
         if let Some(rest) = ev.strip_prefix("key:") {
-            let vk: u32 = rest.trim().parse().unwrap_or(0);
+            let vk: u32 = parse_num(rest.trim());
             let cur = g.cursor; let t = g.tick;
             if vk < 256 { g.key_state[vk as usize] |= 0x01; g.key_async[vk as usize] |= 0x80; }
-            // WM_KEYDOWN with repeat count 1 and scan code in the high byte.
-            let lparam = 1u64 | (((vk & 0xff) as u64) << 16);
-            g.queue.push_back(MsgEvent { hwnd: focus, msg: 0x0100, wparam: vk as u64, lparam: lparam as i64, time: t, pt: cur });
+            // P3.6: hotkey match (RegisterHotKey) takes precedence over WM_KEYDOWN.
+            if input::try_hotkey(&mut g, vk) {
+                // consumed as WM_HOTKEY
+            } else if vk == 0x73 /* VK_F4 */ && g.key_async[0x12] & 0x80 != 0 {
+                // Alt+F4: WM_SYSCOMMAND SC_CLOSE (0xF060) to the active window.
+                let target = if g.active != 0 { g.active } else { focus };
+                g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0112, wparam: 0xF060, lparam: 0, time: t, pt: cur });
+            } else if vk == 0x20 /* VK_SPACE */ && g.key_async[0x12] & 0x80 != 0 {
+                // Alt+Space: WM_SYSCOMMAND SC_KEYMENU (0xF100)
+                let target = if g.active != 0 { g.active } else { focus };
+                g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0112, wparam: 0xF100, lparam: 0x20, time: t, pt: cur });
+            } else {
+                // WM_KEYDOWN (or WM_SYSKEYDOWN when Alt is held)
+                let lparam = 1u64 | (((vk & 0xff) as u64) << 16) | ((if g.key_async[0x12] & 0x80 != 0 { 1u64 << 29 } else { 0 }) | ((if g.key_async[0x12] & 0x80 != 0 { 1u64 << 31 } else { 0 })));
+                let msg = if g.key_async[0x12] & 0x80 != 0 { 0x0104 /* WM_SYSKEYDOWN */ } else { 0x0100 };
+                g.queue.push_back(MsgEvent { hwnd: focus, msg, wparam: vk as u64, lparam: lparam as i64, time: t, pt: cur });
+            }
         } else if let Some(rest) = ev.strip_prefix("keyup:") {
-            let vk: u32 = rest.trim().parse().unwrap_or(0);
+            let vk: u32 = parse_num(rest.trim());
             let cur = g.cursor; let t = g.tick;
             if vk < 256 { g.key_state[vk as usize] &= !0x01; g.key_async[vk as usize] &= !0x80; }
             let lparam = 1u64 | (((vk & 0xff) as u64) << 16) | (1u64 << 30) | (1u64 << 31);
@@ -897,12 +916,26 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             let (target, lx, ly) = if g.capture != 0 {
                 let (ox, oy) = g.windows.get(&g.capture).map(|w| (w.rect.0, w.rect.1)).unwrap_or((0, 0));
                 (g.capture, x - ox, y - oy)
-            } else {
+            } else if g.focus != 0 {
                 (g.focus, x, y)
+            } else {
+                // No focus: route to the topmost visible window under the pointer.
+                let mut t = 0u64; let mut lx = x; let mut ly = y;
+                for h in g.order.iter().rev() {
+                    if let Some(w) = g.windows.get(h) {
+                        if w.visible && x >= w.rect.0 && x < w.rect.2 && y >= w.rect.1 && y < w.rect.3 { t = *h; lx = x - w.rect.0; ly = y - w.rect.1; break; }
+                    }
+                }
+                (t, lx, ly)
             };
             let lparam = ((ly as i64 & 0xffff) << 16) | (lx as i64 & 0xffff);
             let md = if g.mouse_down { 1u64 } else { 0 };
+            input::track_mouse_move(&mut g, x, y);
+            input::send_set_cursor(&mut g, target, lx, ly);
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0200, wparam: md, lparam, time: t, pt: (x, y) });
+        } else if let Some(rest) = ev.strip_prefix("ime:") {
+            // P3.6: scripted IME composition -> WM_IME_START/COMPOSITION/END.
+            input::script_ime(&mut g, rest);
         } else if let Some(rest) = ev.strip_prefix("click:") {
             let mut it = rest.split(',');
             let x: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
@@ -948,6 +981,7 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             let t = g.tick;
             if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] click ({},{}) -> target={:#x} local=({},{})", x, y, target, local_x, local_y); }
             if g.capture == 0 && target != 0 { set_focus_inner(&mut g, target); }
+            input::send_set_cursor(&mut g, target, local_x, local_y);
             g.mouse_down = true;
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0201, wparam: 1, lparam, time: t, pt: (x, y) });
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0202, wparam: 0, lparam, time: t + 1, pt: (x, y) });
@@ -2921,6 +2955,8 @@ pub(crate) mod gdiplus;
 pub fn gdiplus_table() -> HashMap<String, u64> { gdiplus::table() }
 pub fn dwm_table() -> HashMap<String, u64> { theme::dwm_table() }
 pub fn dpi_exports() -> Vec<(&'static str, usize)> { dpi::dpi_exports() }
+pub fn input_exports() -> Vec<(&'static str, usize)> { input::input_exports() }
+pub(crate) use input::imm_get_composition_string_w as input_imm_get_composition_string_w;
 pub fn shcore_dpi_exports() -> Vec<(&'static str, usize)> { dpi::shcore_dpi_exports() }
 pub fn dpi_of_window(hwnd: u64) -> u32 { dpi::dpi_of_window(hwnd) }
 pub fn uxtheme_table() -> HashMap<String, u64> { theme::uxtheme_table() }

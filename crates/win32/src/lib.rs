@@ -3660,6 +3660,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     if !u32t.contains_key("CharUpperA") { u32t.insert("CharUpperA".into(), k32_char_upper_a as usize as u64); }
     let mut u32t = u32t;
     for (n, f) in win32k::dpi_exports() { u32t.insert(n.to_string(), f as u64); }
+    for (n, f) in win32k::input_exports() { u32t.insert(n.to_string(), f as u64); }
     dlls.insert("user32.dll".into(), u32t);
     dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
     dlls.insert("gdiplus.dll".into(), win32k::gdiplus_table());

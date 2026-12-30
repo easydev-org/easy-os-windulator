@@ -649,11 +649,6 @@ extern "win64" fn imm_set_composition_window(_himc: *mut c_void, _cf: *const u8)
 extern "win64" fn imm_set_composition_font_w(_himc: *mut c_void, _lf: *const u8) -> i32 { 1 }
 extern "win64" fn imm_set_open_status(_himc: *mut c_void, _open: i32) -> i32 { 1 }
 extern "win64" fn imm_get_open_status(_himc: *mut c_void) -> i32 { 0 }
-extern "win64" fn imm_get_composition_string_w(_himc: *mut c_void, _index: u32, buf: *mut u8, len: u32) -> i32 {
-    // No IME composition in this environment: 0 bytes.
-    if !buf.is_null() && len > 0 { unsafe { *buf = 0; } }
-    0
-}
 extern "win64" fn imm_get_conversion_status(_himc: *mut c_void) -> i32 { 0 }
 extern "win64" fn imm_set_conversion_status(_himc: *mut c_void, _s: i32) -> i32 { 1 }
 extern "win64" fn imm_get_default_ime_wnd(_hwnd: *mut c_void) -> *mut c_void { core::ptr::null_mut() }
@@ -687,12 +682,13 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("imm32.dll", "ImmSetCompositionFontW", imm_set_composition_font_w as usize),
         ("imm32.dll", "ImmSetOpenStatus", imm_set_open_status as usize),
         ("imm32.dll", "ImmGetOpenStatus", imm_get_open_status as usize),
-        ("imm32.dll", "ImmGetCompositionStringW", imm_get_composition_string_w as usize),
         ("imm32.dll", "ImmGetConversionStatus", imm_get_conversion_status as usize),
         ("imm32.dll", "ImmSetConversionStatus", imm_set_conversion_status as usize),
         ("imm32.dll", "ImmGetDefaultIMEWnd", imm_get_default_ime_wnd as usize),
         ("imm32.dll", "ImmIsIME", imm_is_ime as usize),
         ("imm32.dll", "ImmNotifyIME", imm_notify_ime as usize),
+        ("imm32.dll", "ImmGetCompositionStringW", crate::win32k::input_imm_get_composition_string_w as usize),
+        ("imm32.dll", "ImmGetCompositionStringA", crate::win32k::input_imm_get_composition_string_w as usize),
         ("d3d11.dll", "D3D11CreateDevice", d3d11_create_device as usize),
         ("dxgi.dll", "CreateDXGIFactory1", dxgi_create_factory1 as usize),
         ("comctl32.dll", "SetWindowSubclass", comctl_set_window_subclass as usize),
