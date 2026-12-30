@@ -3152,7 +3152,7 @@ extern "win64" fn k32_read_file_ex(h: HANDLE, buf: *mut c_void, n: DWORD, _ov: *
 }
 extern "win64" fn k32_set_file_information_by_handle(h: HANDLE, cls: i32, info: *mut c_void, len: DWORD) -> BOOL {
     if info.is_null() { set_last_error_win(87); return FALSE; }
-    extern "C" {
+    extern "win64" {
         fn __windulator_delete_on_close(h: *mut c_void) -> i32;
         fn __windulator_seek_file(h: *mut c_void, off: i64) -> i32;
         fn __windulator_truncate_file(h: *mut c_void, size: i64) -> i32;

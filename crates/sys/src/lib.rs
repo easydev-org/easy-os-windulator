@@ -812,3 +812,24 @@ pub fn host_dlsym(handle: usize, sym: &str) -> Option<usize> {
     let p = unsafe { libc::dlsym(handle as *mut core::ffi::c_void, c.as_ptr() as *const i8) };
     if p.is_null() { None } else { Some(p as usize) }
 }
+/// dlopen with an explicit flag (RTLD_LAZY=1, RTLD_NOW=2).
+pub fn host_dlopen_flags(lib: &str, flag: i32) -> Option<usize> {
+    let mut c = lib.as_bytes().to_vec(); c.push(0);
+    let h = unsafe { libc::dlopen(c.as_ptr() as *const i8, flag) };
+    if h.is_null() { None } else { Some(h as usize) }
+}
+/// Last dlopen/dlsym error message (for diagnostics).
+pub fn host_dlerror() -> Option<String> {
+    let e = unsafe { libc::dlerror() };
+    if e.is_null() { None } else { Some(unsafe { std::ffi::CStr::from_ptr(e) }.to_string_lossy().into_owned()) }
+}
+/// Raw host fd of a TcpStream (for TLS libraries that take an fd).
+pub fn host_tcp_fd(t: &std::net::TcpStream) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    t.as_raw_fd()
+}
+/// Resolve a host name + port to socket addresses (host resolver).
+pub fn resolve_host(host: &str, port: u16) -> Vec<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    (host, port).to_socket_addrs().map(|it| it.collect()).unwrap_or_default()
+}

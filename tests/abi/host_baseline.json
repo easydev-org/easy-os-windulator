@@ -2,7 +2,7 @@
   "files": {
     "crates/kernel32/src/lib.rs": {
       "dlopen": 0,
-      "extern_c": 4,
+      "extern_c": 1,
       "proc_self": 0,
       "raw_syscall": 0,
       "std_fs": 0,
@@ -133,7 +133,7 @@
   },
   "totals": {
     "dlopen": 0,
-    "extern_c": 46,
+    "extern_c": 43,
     "proc_self": 0,
     "raw_syscall": 0,
     "std_fs": 0,

@@ -21,7 +21,6 @@ use windulator_sys::time::Duration;
 
 // ---- TLS via dlopen libssl.so.3 -------------------------------------------------
 struct Ssl {
-    handle: *mut c_void,
     tls_client_method: unsafe extern "C" fn() -> *const c_void,
     ctx_new: unsafe extern "C" fn(*const c_void) -> *mut c_void,
     ctx_free: unsafe extern "C" fn(*mut c_void),
@@ -43,18 +42,15 @@ unsafe impl Sync for Ssl {}
 fn ssl() -> Option<&'static Ssl> {
     static S: OnceLock<Option<Ssl>> = OnceLock::new();
     S.get_or_init(|| unsafe {
-        let h = windulator_sys::libc::dlopen(c"libssl.so.3".as_ptr(), 1);
-        if h.is_null() {
+        let Some(h) = windulator_sys::host_dlopen_flags("libssl.so.3", 1) else {
             if std::env::var_os("WINDULATOR_TRACE_NET").is_some() {
-                let e = windulator_sys::libc::dlerror();
-                if !e.is_null() { eprintln!("[winhttp] dlopen err={}", std::ffi::CStr::from_ptr(e).to_string_lossy()); }
+                if let Some(e) = windulator_sys::host_dlerror() { eprintln!("[winhttp] dlopen err={e}"); }
             }
             return None;
-        }
-        let sym = |n: &str| -> *mut c_void { let c = std::ffi::CString::new(n).unwrap(); windulator_sys::libc::dlsym(h, c.as_ptr()) };
+        };
+        let sym = |n: &str| -> *mut c_void { windulator_sys::host_dlsym(h, n).map(|p| p as *mut c_void).unwrap_or(core::ptr::null_mut()) };
         let g = |n: &str| -> Option<*mut c_void> { let p = sym(n); if p.is_null() { None } else { Some(p) } };
         Some(Ssl {
-            handle: h,
             tls_client_method: std::mem::transmute(g("TLS_client_method")?),
             ctx_new: std::mem::transmute(g("SSL_CTX_new")?),
             ctx_free: std::mem::transmute(g("SSL_CTX_free")?),
@@ -158,8 +154,7 @@ fn connect_stream(host: &str, port: u16, secure: bool) -> Option<Stream> {
         let _ = (s.ctx_set_cipher_list)(ctx, c"DEFAULT:@SECLEVEL=0".as_ptr());
         let ssl = (s.ssl_new)(ctx);
         if ssl.is_null() { (s.ctx_free)(ctx); return None; }
-        use std::os::unix::io::AsRawFd;
-        (s.ssl_set_fd)(ssl, tcp.as_raw_fd());
+        (s.ssl_set_fd)(ssl, windulator_sys::host_tcp_fd(&tcp));
         let h = std::ffi::CString::new(host).ok()?;
         // SNI: SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME=55, TLSEXT_NAMETYPE_host_name=0, host)
         (s.ssl_ctrl)(ssl, 55, 0, h.as_ptr() as *mut c_void);
@@ -586,22 +581,21 @@ extern "win64" fn get_addr_info_w(node: *const u16, service: *const u16, _hints:
     unsafe { *out = core::ptr::null_mut(); }
     let host = wstr(node);
     let port: u16 = if service.is_null() { 0 } else { wstr(service).parse().unwrap_or(0) };
-    use std::net::ToSocketAddrs;
-    let Ok(it) = (host.as_str(), port).to_socket_addrs() else { return 11001 /* WSAHOST_NOT_FOUND */ };
-    let addrs: Vec<std::net::SocketAddr> = it.collect();
+    let addrs: Vec<windulator_sys::net::SocketAddr> = windulator_sys::resolve_host(&host, port);
+    if addrs.is_empty() { return 11001 /* WSAHOST_NOT_FOUND */; }
     let mut head: *mut AddrInfoW = core::ptr::null_mut();
     let mut tail: *mut AddrInfoW = core::ptr::null_mut();
     for a in addrs.iter().rev() {
         // Build a sockaddr_in(16 bytes) / sockaddr_in6(28 bytes) on the heap.
         let (fam, sockaddr): (i32, Vec<u8>) = match a {
-            std::net::SocketAddr::V4(v4) => {
+            windulator_sys::net::SocketAddr::V4(v4) => {
                 let mut sa = vec![0u8; 16];
                 sa[0..2].copy_from_slice(&2u16.to_le_bytes());
                 sa[2..4].copy_from_slice(&v4.port().to_be_bytes());
                 sa[4..8].copy_from_slice(&v4.ip().octets());
                 (2, sa)
             }
-            std::net::SocketAddr::V6(v6) => {
+            windulator_sys::net::SocketAddr::V6(v6) => {
                 let mut sa = vec![0u8; 28];
                 sa[0..2].copy_from_slice(&23u16.to_le_bytes());
                 sa[2..4].copy_from_slice(&v6.port().to_be_bytes());
@@ -635,13 +629,13 @@ extern "win64" fn dns_query_w(name: *const u16, qtype: u16, _opts: u32, _servers
     if out.is_null() { return 87; }
     unsafe { *out = core::ptr::null_mut(); }
     let host = wstr(name);
-    use std::net::ToSocketAddrs;
-    let Ok(it) = (host.as_str(), 0u16).to_socket_addrs() else { return 9003 /* DNS_ERROR_RCODE_NAME_ERROR */ };
+    let it = windulator_sys::resolve_host(&host, 0);
+    if it.is_empty() { return 9003 /* DNS_ERROR_RCODE_NAME_ERROR */; }
     let mut recs: Vec<DnsRecord> = Vec::new();
     for a in it {
         match (qtype, a) {
-            (1, std::net::SocketAddr::V4(v4)) => recs.push(DnsRecord { next: core::ptr::null_mut(), name: core::ptr::null_mut(), rtype: 1, data_len: 4, flags: 0, data: { let mut d = [0u8; 8]; d[..4].copy_from_slice(&v4.ip().octets()); d } }),
-            (28, std::net::SocketAddr::V6(v6)) => recs.push(DnsRecord { next: core::ptr::null_mut(), name: core::ptr::null_mut(), rtype: 28, data_len: 16, flags: 0, data: { let mut d = [0u8; 8]; d.copy_from_slice(&v6.ip().octets()[..8]); d } }),
+            (1, windulator_sys::net::SocketAddr::V4(v4)) => recs.push(DnsRecord { next: core::ptr::null_mut(), name: core::ptr::null_mut(), rtype: 1, data_len: 4, flags: 0, data: { let mut d = [0u8; 8]; d[..4].copy_from_slice(&v4.ip().octets()); d } }),
+            (28, windulator_sys::net::SocketAddr::V6(v6)) => recs.push(DnsRecord { next: core::ptr::null_mut(), name: core::ptr::null_mut(), rtype: 28, data_len: 16, flags: 0, data: { let mut d = [0u8; 8]; d.copy_from_slice(&v6.ip().octets()[..8]); d } }),
             _ => {}
         }
     }

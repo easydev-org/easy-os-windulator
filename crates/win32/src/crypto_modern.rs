@@ -89,9 +89,8 @@ unsafe impl Sync for Crypto {}
 fn crypto() -> Option<&'static Crypto> {
     static C: std::sync::OnceLock<Option<Crypto>> = std::sync::OnceLock::new();
     C.get_or_init(|| unsafe {
-        let h = windulator_sys::libc::dlopen(c"libcrypto.so.3".as_ptr(), 1);
-        if h.is_null() { return None; }
-        let sym = |n: &str| -> *mut c_void { let c = std::ffi::CString::new(n).unwrap(); windulator_sys::libc::dlsym(h, c.as_ptr()) };
+        let h = windulator_sys::host_dlopen_flags("libcrypto.so.3", 1)?;
+        let sym = |n: &str| -> *mut c_void { windulator_sys::host_dlsym(h, n).map(|p| p as *mut c_void).unwrap_or(core::ptr::null_mut()) };
         let g = |n: &str| -> Option<*mut c_void> { let p = sym(n); if p.is_null() { None } else { Some(p) } };
         Some(Crypto {
             rsa_new: std::mem::transmute(g("RSA_new")?),
