@@ -207,6 +207,16 @@ pub extern "win64" fn co_create_instance(clsid: *const Guid, outer: *mut c_void,
         if g.d1 == 0x0002_1401 && g.d2 == 0 && g.d3 == 0 && g.d4 == [0xc0, 0, 0, 0, 0, 0, 0, 0x46] {
             return shelllink_create_instance(riid, ppv);
         }
+        // CLSID_WICImagingFactory {cacaf262-9370-4615-a13b-9f5539da4c0a}: the
+        // WIC factory (windowscodecs.dll) — in-proc server on Windows.
+        if g.d1 == 0xcaca_f262 && g.d2 == 0x9370 && g.d3 == 0x4615 && g.d4 == [0xa1,0x3b,0x9f,0x55,0x39,0xda,0x4c,0x0a] {
+            let obj = crate::win32k::wic_factory() as *mut c_void;
+            if obj.is_null() { return 0x8000_4005u32 as i32; }
+            // obj is a WicObj; call its QueryInterface directly.
+            let vt = unsafe { *(obj as *const *const usize) };
+            let qi: extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*vt) };
+            return qi(obj, riid, ppv);
+        }
         if g.d1 == 0 && g.d2 == 0 && g.d3 == 0 && g.d4[0..7] == [0, 0, 0, 0, 0, 0, 0] && g.d4[7] == 1 {
             // Built-in test object.
             let obj = Box::into_raw(Box::new(BuiltinObject { vtable: builtin_vtbl(), refs: AtomicU32::new(1), name: "windulator.builtin".into() }));

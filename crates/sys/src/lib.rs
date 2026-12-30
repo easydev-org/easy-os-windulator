@@ -27,6 +27,8 @@
 
 #![allow(non_snake_case)]
 
+pub mod codec;
+
 use core::ffi::c_void;
 
 // ---- raw Linux x86_64 syscalls ---------------------------------------------

@@ -22,6 +22,8 @@ mod dialog;
 mod filedlg;
 mod d2d;
 mod dwrite;
+mod wic;
+pub fn wic_factory() -> *mut c_void { wic::create_factory() }
 mod np4;
 pub use np4::compat_exports;
 pub(crate) use dialog::u32_get_dlg_item;
@@ -2863,6 +2865,9 @@ pub fn user32_extra_aliases() -> Vec<(&'static str, usize)> {
     vec![]
 }
 
+// ---- P3.1 GDI+ (gdiplus.dll) flat API over the software surface ---------------
+pub(crate) mod gdiplus;
+pub fn gdiplus_table() -> HashMap<String, u64> { gdiplus::table() }
 pub fn gdi32_table() -> HashMap<String, u64> {
     t(vec![
         ("CreateCompatibleDC", gdi_create_compatible_dc as usize),
