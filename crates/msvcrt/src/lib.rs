@@ -1561,7 +1561,17 @@ extern "win64" fn crt_fullpath(buf: *mut u8, path: *const u8, _max: usize) -> *m
     buf
 }
 #[no_mangle]
-extern "win64" fn crt_mkdir(path: *const u8) -> i32 { match windulator_sys::fs::create_dir(unsafe { read_cstr(path) }) { Ok(_) => 0, Err(_) => -1 } }
+extern "win64" fn crt_mkdir(path: *const u8) -> i32 {
+    // P6.1: map Windows paths ("C:\\..." / POSIX) through win_path; CMake's
+    // SystemTools::MakeDirectory calls _wmkdir (kwsys) and then _wchdir.
+    match windulator_sys::fs::create_dir(win_path(&unsafe { read_cstr(path) })) { Ok(_) => 0, Err(e) => { set_errno(if e.kind() == std::io::ErrorKind::AlreadyExists { 17 } else { 2 }); -1 } }
+}
+#[no_mangle]
+pub extern "win64" fn crt_wmkdir(path: *const u16) -> i32 {
+    let s = wstr_to_string(path);
+    let mut b = s.into_bytes(); b.push(0);
+    crt_mkdir(b.as_ptr())
+}
 #[no_mangle]
 extern "win64" fn crt_unlink(path: *const u8) -> i32 { match windulator_sys::fs::remove_file(unsafe { read_cstr(path) }) { Ok(_) => 0, Err(_) => -1 } }
 
@@ -1980,8 +1990,15 @@ pub extern "win64" fn crt_filbuf(f: *mut c_void) -> i32 {
 }
 #[no_mangle]
 pub extern "win64" fn crt_chdir(path: *const u8) -> i32 {
-    let p = win_path(&unsafe { read_cstr(path) });
-    match std::env::set_current_dir(p) { Ok(_) => 0, Err(_) => { set_errno(2); -1 } }
+    let mut raw = unsafe { read_cstr(path) };
+    while raw.ends_with("\\.") || raw.ends_with("/.") { raw.truncate(raw.len() - 2); }
+    let p = win_path(&raw);
+    match std::env::set_current_dir(&p) {
+        Ok(_) => 0,
+        Err(e) => {
+            set_errno(2); -1
+        }
+    }
 }
 #[no_mangle]
 pub extern "win64" fn crt_wchdir(path: *const u16) -> i32 {
@@ -4068,7 +4085,7 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("_stat64", crt_stat64 as usize),
         ("_fstat64", crt_fstat64 as usize),
         ("_fullpath", crt_fullpath as usize),
-        ("_mkdir", crt_mkdir as usize),
+        ("_mkdir", crt_mkdir as usize), ("_wmkdir", crt_wmkdir as usize),
         ("_unlink", crt_unlink as usize),
         ("_findfirst64i32", crt_findfirst64i32 as usize),
         ("_findnext64i32", crt_findnext64i32 as usize),

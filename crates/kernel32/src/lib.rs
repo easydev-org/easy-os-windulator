@@ -1837,7 +1837,15 @@ extern "win64" fn k32_is_processor_feature_present(feature: DWORD) -> BOOL {
 // files
 /// Normalize a Windows path (backslashes -> slashes, drive letter stripped and
 /// rooted at the host root) for host file operations.
-fn kpath(p: &str) -> String { windulator_msvcrt::win_path(p) }
+fn kpath(p: &str) -> String {
+    // P6.1: Windows accepts trailing "\.", "/." and repeated separators in
+    // paths (tools such as CMake build them from GetCurrentDirectoryW); Linux
+    // rejects the chdir/mkdir chains.
+    let mut p: String = p.to_string();
+    while p.ends_with("\\.") || p.ends_with("/.") { p.truncate(p.len() - 2); }
+    if p.is_empty() { p = ".".into(); }
+    windulator_msvcrt::win_path(&p)
+}
 unsafe fn sa_inherit(sa: *const c_void) -> bool {
     if sa.is_null() { return false; }
     // SECURITY_ATTRIBUTES x64: nLength@0, lpSecurityDescriptor@8, bInheritHandle@16.
@@ -2817,7 +2825,12 @@ extern "win64" fn k32_set_current_directory_a(path: LPCSTR) -> BOOL {
     match std::env::set_current_dir(kpath(&unsafe { cstr_to_string(path) })) { Ok(_) => TRUE, Err(_) => FALSE }
 }
 extern "win64" fn k32_set_current_directory_w(path: LPCWSTR) -> BOOL {
-    match std::env::set_current_dir(kpath(&unsafe { wstr_to_string(path) })) { Ok(_) => TRUE, Err(_) => FALSE }
+    let raw = unsafe { wstr_to_string(path) };
+    let p = kpath(&raw);
+    match std::env::set_current_dir(&p) {
+        Ok(_) => TRUE,
+        Err(_) => { set_last_error(3); FALSE }
+    }
 }
 
 
