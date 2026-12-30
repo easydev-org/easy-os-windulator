@@ -276,10 +276,25 @@ pub extern "win64" fn wh_send_request(req: usize, headers: *const u16, hlen: i32
     let use_tls = r.secure && r.proxy.is_none();
     let Some(mut stream) = connect_stream(&target.0, target.1, use_tls) else { if std::env::var_os("WINDULATOR_TRACE_NET").is_some() { eprintln!("[winhttp] connect_stream failed"); } return 0; };
     crate::winhttp::fire_chain(&cb_handles, 0x0000_0008 /* CONNECTED */, core::ptr::null_mut(), 0);
+    // P5.5: proxy authentication — Proxy-Authorization: Basic from
+    // WINDULATOR_PROXY_USERPASS ("user:pass") on CONNECT and plain proxy requests.
+    let proxy_auth = std::env::var("WINDULATOR_PROXY_USERPASS").ok().filter(|s| !s.is_empty()).map(|up| {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new(); let b = up.as_bytes();
+        for c in b.chunks(3) {
+            let (a, bb, cc) = (c[0] as u32, if c.len() > 1 { c[1] as u32 } else { 0 }, if c.len() > 2 { c[2] as u32 } else { 0 });
+            out.push(T[((a >> 2) & 63) as usize] as char);
+            out.push(T[(((a & 3) << 4) | ((bb >> 4) & 15)) as usize] as char);
+            out.push(if c.len() > 1 { T[(((bb & 15) << 2) | ((cc >> 6) & 3)) as usize] as char } else { '=' });
+            out.push(if c.len() > 2 { T[(cc & 63) as usize] as char } else { '=' });
+        }
+        out
+    });
     if r.proxy.is_some() && r.secure {
         // HTTPS through the proxy: CONNECT tunnel to host:port, then TLS over
         // the tunnel (SNI = origin host, as a browser would send).
-        let connect_req = format!("CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: keep-alive\r\n\r\n", r.host, r.port, r.host, r.port);
+        let auth = proxy_auth.as_ref().map(|a| format!("Proxy-Authorization: Basic {a}\r\n")).unwrap_or_default();
+        let connect_req = format!("CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n{}\r\n", r.host, r.port, r.host, r.port, auth);
         if !stream.write_all(connect_req.as_bytes()) { return 0; }
         let hdr = stream.read_headers();
         let htxt = String::from_utf8_lossy(&hdr);
@@ -295,15 +310,25 @@ pub extern "win64" fn wh_send_request(req: usize, headers: *const u16, hlen: i32
         // absolute URI for proxy requests
         format!("{} http://{}:{}{} HTTP/1.1\r\n", r.verb, r.host, r.port, r.path)
     } else { format!("{} {} HTTP/1.1\r\n", r.verb, r.path) };
+    if r.proxy.is_some() { if let Some(a) = &proxy_auth { head.push_str(&format!("Proxy-Authorization: Basic {a}\r\n")); } }
     if !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Host")) { head.push_str(&format!("Host: {}:{}\r\n", r.host, r.port)); }
     head.push_str("User-Agent: windulator-winhttp/3.8\r\n");
     for (k, v) in &r.headers { head.push_str(&format!("{k}: {v}\r\n")); }
-    if !r.body.is_empty() && !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Length")) { head.push_str(&format!("Content-Length: {}\r\n", r.body.len())); }
+    let is_chunked_hdr = r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_ascii_lowercase().contains("chunked"));
+    if !r.body.is_empty() && !is_chunked_hdr && !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Length")) { head.push_str(&format!("Content-Length: {}\r\n", r.body.len())); }
     if !r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Connection")) { head.push_str("Connection: close\r\n"); }
     head.push_str("\r\n");
     crate::winhttp::fire_chain(&cb_handles, 0x0000_0010 /* SENDING_REQUEST */, core::ptr::null_mut(), 0);
     if !stream.write_all(head.as_bytes()) { return 0; }
-    if !r.body.is_empty() && !stream.write_all(&r.body) { return 0; }
+    let chunked = r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Transfer-Encoding") && v.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        // Send the body as one chunk: "<hex>\r\n<body>\r\n0\r\n\r\n"
+        if !r.body.is_empty() {
+            let mut frame = format!("{:x}\r\n", r.body.len()).into_bytes();
+            frame.extend_from_slice(&r.body); frame.extend_from_slice(b"\r\n0\r\n\r\n");
+            if !stream.write_all(&frame) { return 0; }
+        }
+    } else if !r.body.is_empty() && !stream.write_all(&r.body) { return 0; }
     crate::winhttp::fire_chain(&cb_handles, 0x0040_0000 /* SENDREQUEST_COMPLETE */, core::ptr::null_mut(), 0);
     r.stream = Some(stream);
     1

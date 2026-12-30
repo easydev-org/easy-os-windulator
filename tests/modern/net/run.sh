@@ -114,11 +114,17 @@ echo "$n2" | grep -qx 'winhttp timeouts=1 connect=6000(1) send=7000(1) cb_prev=1
 # RFC 6455 handshake/send/receive/close, WinINet session API.
 "$CC" -O1 "$HERE/net3_probe.c" -o "$OUT/net3_probe.exe" -lwinhttp -lwininet -lws2_32 -luser32 2>/dev/null
 n3="$(WINDULATOR_ROOT="$WROOT" timeout 25 "$RT" "$OUT/net3_probe.exe" 2>/dev/null | tr -d '\r')"
+# P5.5 proxy auth with credentials: WINDULATOR_PROXY_USERPASS is read when set
+"$CC" -O1 "$HERE/net3_probe.c" -o "$OUT/net3_probe.exe" -lwinhttp -lwininet -lws2_32 -luser32 2>/dev/null
+n3auth="$(WINDULATOR_PROXY_USERPASS='user:pass' WINDULATOR_ROOT="$WROOT" timeout 25 "$RT" "$OUT/net3_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$n3auth" | grep -qx 'proxy-auth status=200' || { echo "proxy Basic auth with creds failed"; ok=0; }
 echo "$n3"
 echo "$n3" | grep -qE '^cb calls=[0-9]+ resolving=1 connected=1 sent=1 recv=1 read=1 closed=1 body=hello$' || { echo "WinHTTP status callbacks failed"; ok=0; }
 echo "$n3" | grep -qx 'proxy ok=1 status=200 body=proxied:GET http://127.0.0.1:18081/hello HTTP/1.1' || { echo "WinHTTP proxy failed"; ok=0; }
 echo "$n3" | grep -qx 'ws upgrade=1 send=0 recv=0/12 data=echo:ping-ws close=0 status=1000' || { echo "WinHTTP WebSocket failed"; ok=0; }
 echo "$n3" | grep -qx 'wininet open=1/1 send=1 status=200 read=1 data=hello' || { echo "WinINet session API failed"; ok=0; }
+echo "$n3" | grep -qx 'proxy-auth status=407' || { echo "proxy 407 failed"; ok=0; }
+echo "$n3" | grep -qx 'chunked-upload status=200 body=chunked-echo:chunk-body' || { echo "chunked upload failed"; ok=0; }
 kill $SRV 2>/dev/null || true
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P3_MODERN_NET_PASS"; else echo "P3_MODERN_NET_FAIL"; exit 1; fi

@@ -75,6 +75,30 @@ int main(void) {
     USHORT cstatus = 0; DWORD crlen = 0;
     if (wsock) WinHttpWebSocketQueryCloseStatus(wsock, &cstatus, NULL, 0, &crlen);
     printf("ws upgrade=%d send=%lu recv=%lu/%lu data=%s close=%lu status=%u\n", wsock != NULL, (unsigned long)sw, (unsigned long)srecv, (unsigned long)wgot, wbuf, (unsigned long)sclose, (unsigned)cstatus);
+    /* --- P5.5: proxy auth 407 without creds (env unset) --- */
+    {
+        HINTERNET ases = WinHttpOpen(L"auth", WINHTTP_ACCESS_TYPE_NAMED_PROXY, L"http://127.0.0.1:18084", NULL, 0);
+        HINTERNET acon = WinHttpConnect(ases, L"127.0.0.1", (INTERNET_PORT)_wtoi(PORT), 0);
+        HINTERNET areq = WinHttpOpenRequest(acon, L"GET", L"/hello", NULL, NULL, NULL, 0);
+        WinHttpSendRequest(areq, NULL, (DWORD)-1L, NULL, 0, 0, 0); WinHttpReceiveResponse(areq, NULL);
+        DWORD ast = 0, asl = sizeof ast; WinHttpQueryHeaders(areq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &ast, &asl, NULL);
+        printf("proxy-auth status=%lu\n", (unsigned long)ast);
+        WinHttpCloseHandle(areq); WinHttpCloseHandle(acon); WinHttpCloseHandle(ases);
+    }
+    /* --- P5.5: chunked upload --- */
+    {
+        HINTERNET cses = WinHttpOpen(L"chunk", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+        HINTERNET ccon = WinHttpConnect(cses, L"127.0.0.1", (INTERNET_PORT)_wtoi(PORT), 0);
+        HINTERNET creq = WinHttpOpenRequest(ccon, L"POST", L"/chunked-upload", NULL, NULL, NULL, 0);
+        WinHttpAddRequestHeaders(creq, L"Transfer-Encoding: chunked\r\n", (DWORD)-1L, 0);
+        WinHttpSendRequest(creq, NULL, (DWORD)-1L, (LPVOID)"chunk-body", 10, 10, 0);
+        WinHttpReceiveResponse(creq, NULL);
+        DWORD cst = 0, csl = sizeof cst; WinHttpQueryHeaders(creq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &cst, &csl, NULL);
+        char cb[128]; memset(cb, 0, sizeof cb); DWORD crd = 0;
+        WinHttpQueryDataAvailable(creq, &crd); WinHttpReadData(creq, cb, 127, &crd);
+        printf("chunked-upload status=%lu body=%s\n", (unsigned long)cst, cb);
+        WinHttpCloseHandle(creq); WinHttpCloseHandle(ccon); WinHttpCloseHandle(cses);
+    }
     /* --- WinINet session API --- */
     HINTERNET ises = InternetOpenW(L"probe", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
     HINTERNET icon = InternetConnectW(ises, L"127.0.0.1", 18081, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);

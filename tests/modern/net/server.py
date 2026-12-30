@@ -19,6 +19,18 @@ def handle(c):
             d=c.recv(4096)
             if not d: break
             body+=d
+        if path==b'/chunked-upload':
+            # read chunked request body and echo it
+            hdr=data.split(b'\r\n\r\n',1)
+            body=hdr[1] if len(hdr)>1 else b''
+            while b'\r\n0\r\n\r\n' not in body:
+                d=c.recv(4096)
+                if not d: break
+                body+=d
+            txt=body.split(b'\r\n',1)[1].rsplit(b'\r\n0\r\n',1)[0] if b'\r\n' in body else b''
+            out=b'chunked-echo:'+txt
+            c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: '+str(len(out)).encode()+b'\r\nConnection: close\r\n\r\n'+out)
+            return
         if path==b'/ws':
             # RFC 6455 WebSocket handshake + echo one text frame.
             import base64, hashlib
@@ -90,13 +102,17 @@ echo=socket.socket(); echo.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); 
 threading.Thread(target=http_loop,args=(http,),daemon=True).start()
 threading.Thread(target=echo_loop,args=(echo,),daemon=True).start()
 # minimal HTTP proxy on 18083: answers absolute-URI requests directly
-def proxy_handle(c):
+def proxy_handle(c, auth=False):
     try:
         data=b''
         while b'\r\n\r\n' not in data:
             d=c.recv(4096)
             if not d: return
             data+=d
+        if auth:
+            hdrs=data.split(b'\r\n\r\n',1)[0].lower()
+            if b'proxy-authorization: basic dxnlcjpwyxnz' not in hdrs:
+                c.sendall(b'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="test"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); return
         line=data.split(b'\r\n',1)[0].decode('latin1')
         if line.startswith('CONNECT '):
             # HTTPS proxy tunnel: connect to the requested origin and relay bytes.
@@ -117,11 +133,14 @@ def proxy_handle(c):
         c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body)
     except Exception: pass
     finally: c.close()
-def proxy_loop(s):
+def proxy_loop(s, auth=False):
     while True:
         try: c,_=s.accept()
         except Exception: return
-        threading.Thread(target=proxy_handle,args=(c,),daemon=True).start()
+        threading.Thread(target=proxy_handle,args=(c,auth),daemon=True).start()
 proxy=socket.socket(); proxy.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); proxy.bind(('127.0.0.1',18083)); proxy.listen(16)
 threading.Thread(target=proxy_loop,args=(proxy,),daemon=True).start()
+# auth proxy on 18084: requires Proxy-Authorization: Basic user:pass
+proxy2=socket.socket(); proxy2.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); proxy2.bind(('127.0.0.1',18084)); proxy2.listen(16)
+threading.Thread(target=proxy_loop,args=(proxy2,True),daemon=True).start()
 time.sleep(120)
