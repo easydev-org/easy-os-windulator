@@ -3596,7 +3596,11 @@ extern "win64" fn k32_set_thread_context(h: HANDLE, ctx: *const c_void) -> BOOL 
 
 // ---- console / process / volume / console-info breadth (phase 3) -------------
 extern "win64" fn k32_are_file_apis_ansi() -> BOOL { TRUE }
-extern "win64" fn k32_get_acp() -> UINT { 0 }
+/// P6.1: GetACP must return a real ANSI code page (Windows returns 1252 on
+/// en-US without a UTF-8 manifest).  Returning 0 makes tools (CMake's
+/// ConsoleBuf) pass codepage 0 to WideCharToMultiByte, which fails and leaves
+/// std::cout in a bad state (observed as cmake --version looping).
+extern "win64" fn k32_get_acp() -> UINT { 1252 }
 extern "win64" fn k32_get_console_cp() -> UINT { 0 /* OEM CP */ }
 extern "win64" fn k32_get_console_output_cp() -> UINT { 0 }
 extern "win64" fn k32_get_console_window() -> HWND { 0 as HWND }
