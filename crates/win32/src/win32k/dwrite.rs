@@ -73,6 +73,13 @@ pub(crate) const K_DW_INLINE: u32 = 8;
 pub(crate) const K_DW_GDIIOP: u32 = 9;
 pub(crate) const K_DW_RENDERING: u32 = 10;
 pub(crate) const K_DW_GLYPHANALYSIS: u32 = 11;
+pub(crate) const K_DW_STRINGS: u32 = 12;
+/// IDWriteLocalizedStrings payload: (locale, string) entries.
+pub(crate) struct DwStrings { pub items: Vec<(String, String)> }
+/// IDWriteFontFamily payload: family name.
+pub(crate) struct DwFamily { pub name: String }
+/// IDWriteFont payload: family name + weight.
+pub(crate) struct DwFont { pub family: String, pub weight: u32 }
 
 /// Shared text formatting state (IDWriteTextFormat, and the base of
 /// IDWriteTextLayout which adds max width/height + metrics).
@@ -171,6 +178,9 @@ extern "win64" fn common_release(this: *mut DwObj) -> u32 {
             if !o.payload.is_null() {
                 match o.kind {
                     K_DW_FORMAT | K_DW_LAYOUT => drop(Box::from_raw(o.payload as *mut DwTextFormat)),
+                    K_DW_STRINGS => drop(Box::from_raw(o.payload as *mut DwStrings)),
+                    K_DW_FAMILY => drop(Box::from_raw(o.payload as *mut DwFamily)),
+                    K_DW_FONT => drop(Box::from_raw(o.payload as *mut DwFont)),
                     K_DW_COLLECTION | K_DW_FAMILY | K_DW_FONT | K_DW_TYPOGRAPHY | K_DW_INLINE | K_DW_GDIIOP | K_DW_FACTORY | K_DW_RENDERING | K_DW_GLYPHANALYSIS => {
                         if o.kind != K_DW_FACTORY { drop(Box::from_raw(o.payload as *mut u8)); }
                     }
@@ -408,31 +418,114 @@ extern "win64" fn fac_create_rendering_params(this: *mut DwObj, out: *mut *mut D
     0
 }
 
-// ---- IDWriteFontCollection ------------------------------------------------------
-extern "win64" fn coll_get_font_family_count(_this: *mut DwObj) -> u32 { 1 }
-extern "win64" fn coll_get_font_family(this: *mut DwObj, _idx: u32, out: *mut *mut DwObj) -> i32 {
-    if out.is_null() { return e_invalidarg(); }
-    unsafe { *out = new_obj(vt_family(), K_DW_FAMILY, (*this).factory, Box::into_raw(Box::new(0u8)) as *mut u8); }
+// ---- font family table ---------------------------------------------------------
+/// Families exposed by the system font collection (the faces the software
+/// font engine can actually find, DejaVu first).
+pub(crate) const FONT_FAMILIES: [&str; 5] = ["DejaVu Sans", "DejaVu Sans Mono", "DejaVu Serif", "Liberation Sans", "Noto Sans"];
+
+fn make_strings(fac: *const u8, items: Vec<(String, String)>) -> *mut DwObj {
+    new_obj(vt_strings(), K_DW_STRINGS, fac, Box::into_raw(Box::new(DwStrings { items })) as *mut u8)
+}
+fn make_family(fac: *const u8, name: &str) -> *mut DwObj {
+    new_obj(vt_family(), K_DW_FAMILY, fac, Box::into_raw(Box::new(DwFamily { name: name.to_string() })) as *mut u8)
+}
+fn make_font(fac: *const u8, family: &str, weight: u32) -> *mut DwObj {
+    new_obj(vt_font(), K_DW_FONT, fac, Box::into_raw(Box::new(DwFont { family: family.to_string(), weight })) as *mut u8)
+}
+extern "win64" fn fam_name_of(o: *mut DwObj) -> String {
+    if o.is_null() { return String::new(); }
+    let (k, p) = unsafe { ((*o).kind, (*o).payload) };
+    if k == K_DW_FAMILY && !p.is_null() { return unsafe { &*(p as *const DwFamily) }.name.clone(); }
+    if k == K_DW_FONT && !p.is_null() { return unsafe { &*(p as *const DwFont) }.family.clone(); }
+    String::new()
+}
+
+// ---- IDWriteLocalizedStrings (7 slots) ------------------------------------------
+extern "win64" fn strings_get_count(this: *mut DwObj) -> u32 {
+    let (k, p) = if this.is_null() { (0, core::ptr::null_mut()) } else { unsafe { ((*this).kind, (*this).payload) } };
+    if k == K_DW_STRINGS && !p.is_null() { unsafe { &*(p as *const DwStrings) }.items.len() as u32 } else { 0 }
+}
+extern "win64" fn strings_find_locale_name(this: *mut DwObj, locale: *const u16, index: *mut u32, exists: *mut i32) -> i32 {
+    let want = u16s(locale, -1).to_lowercase();
+    let mut found: Option<usize> = None;
+    let (k, p) = if this.is_null() { (0, core::ptr::null_mut()) } else { unsafe { ((*this).kind, (*this).payload) } };
+    if k == K_DW_STRINGS && !p.is_null() {
+        let items = &unsafe { &*(p as *const DwStrings) }.items;
+        for (i, (loc, _)) in items.iter().enumerate() {
+            if !want.is_empty() && loc.to_lowercase().starts_with(&want[..want.len().min(2)]) { found = Some(i); break; }
+        }
+        if found.is_none() && !items.is_empty() { found = Some(0); }
+    }
+    if !index.is_null() { unsafe { *index = found.unwrap_or(0) as u32; } }
+    if !exists.is_null() { unsafe { *exists = if found.is_some() { 1 } else { 0 }; } }
     0
 }
-extern "win64" fn coll_find_family_name(_this: *mut DwObj, _name: *const u16, _idx: *mut u32) -> i32 { 1 } // S_OK? -> FALSE (not found) is 0 (S_OK means found via exists)
+extern "win64" fn strings_get_string_length(this: *mut DwObj, index: u32, len: *mut u32) -> i32 {
+    if len.is_null() { return e_invalidarg(); }
+    let (k, p) = if this.is_null() { (0, core::ptr::null_mut()) } else { unsafe { ((*this).kind, (*this).payload) } };
+    let n = if k == K_DW_STRINGS && !p.is_null() {
+        unsafe { &*(p as *const DwStrings) }.items.get(index as usize).map(|(_, s)| s.encode_utf16().count() as u32).unwrap_or(0)
+    } else { 0 };
+    unsafe { *len = n; }
+    0
+}
+extern "win64" fn strings_get_string(this: *mut DwObj, index: u32, buf: *mut u16, size: u32) -> i32 {
+    if buf.is_null() || size == 0 { return e_invalidarg(); }
+    let (k, p) = if this.is_null() { (0, core::ptr::null_mut()) } else { unsafe { ((*this).kind, (*this).payload) } };
+    let s = if k == K_DW_STRINGS && !p.is_null() {
+        unsafe { &*(p as *const DwStrings) }.items.get(index as usize).map(|(_, s)| s.clone()).unwrap_or_default()
+    } else { String::new() };
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let n = w.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
+    0
+}
+
+// ---- IDWriteFontCollection ------------------------------------------------------
+extern "win64" fn coll_get_font_family_count(_this: *mut DwObj) -> u32 { FONT_FAMILIES.len() as u32 }
+extern "win64" fn coll_get_font_family(this: *mut DwObj, idx: u32, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let name = FONT_FAMILIES.get(idx as usize).copied().unwrap_or(FONT_FAMILIES[0]);
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    unsafe { *out = make_family(fac, name); }
+    0
+}
+extern "win64" fn coll_find_family_name(this: *mut DwObj, name: *const u16, index: *mut u32, exists: *mut i32) -> i32 {
+    let want = u16s(name, -1);
+    let pos = FONT_FAMILIES.iter().position(|f| f.eq_ignore_ascii_case(&want));
+    if !index.is_null() { unsafe { *index = pos.unwrap_or(0) as u32; } }
+    if !exists.is_null() { unsafe { *exists = if pos.is_some() { 1 } else { 0 }; } }
+    0
+}
 extern "win64" fn coll_get_font_from_font_face(_this: *mut DwObj, _face: *mut DwObj, out: *mut *mut DwObj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
 
 // ---- IDWriteFontFamily / IDWriteFontList / IDWriteFont -----------------------------
 extern "win64" fn fam_get_font_collection(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
-    if !out.is_null() { unsafe { *out = new_obj(vt_collection(), K_DW_COLLECTION, (*this).factory, Box::into_raw(Box::new(0u8)) as *mut u8); } } 0
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    unsafe { *out = new_obj(vt_collection(), K_DW_COLLECTION, fac, Box::into_raw(Box::new(0u8)) as *mut u8); } 0
 }
 extern "win64" fn fam_get_font_count(_this: *mut DwObj) -> u32 { 1 }
 extern "win64" fn fam_get_font(this: *mut DwObj, _idx: u32, out: *mut *mut DwObj) -> i32 {
     if out.is_null() { return e_invalidarg(); }
-    unsafe { *out = new_obj(vt_font(), K_DW_FONT, (*this).factory, Box::into_raw(Box::new(0u8)) as *mut u8); } 0
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let name = fam_name_of(this);
+    unsafe { *out = make_font(fac, if name.is_empty() { FONT_FAMILIES[0] } else { &name }, 400); } 0
 }
-extern "win64" fn fam_get_family_names(_this: *mut DwObj, out: *mut *mut DwObj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
-extern "win64" fn fam_get_first_matching_font(this: *mut DwObj, _w: u32, _s: u32, _st: u32, out: *mut *mut DwObj) -> i32 {
+extern "win64" fn fam_get_family_names(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
     if out.is_null() { return e_invalidarg(); }
-    unsafe { *out = new_obj(vt_font(), K_DW_FONT, (*this).factory, Box::into_raw(Box::new(0u8)) as *mut u8); } 0
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let name = fam_name_of(this);
+    unsafe { *out = make_strings(fac, vec![("en-us".into(), if name.is_empty() { FONT_FAMILIES[0].into() } else { name })]); }
+    0
 }
-extern "win64" fn fam_get_matching_fonts(this: *mut DwObj, _w: u32, _s: u32, _st: u32, out: *mut *mut DwObj) -> i32 { fam_get_first_matching_font(this, 0, 0, 0, out) }
+extern "win64" fn fam_get_first_matching_font(this: *mut DwObj, w: u32, _s: u32, _st: u32, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let name = fam_name_of(this);
+    unsafe { *out = make_font(fac, if name.is_empty() { FONT_FAMILIES[0] } else { &name }, w); } 0
+}
+extern "win64" fn fam_get_matching_fonts(this: *mut DwObj, w: u32, s: u32, st: u32, out: *mut *mut DwObj) -> i32 { fam_get_first_matching_font(this, w, s, st, out) }
 
 // ---- IDWriteTypography / InlineObject -------------------------------------------------
 extern "win64" fn typo_noop1(_this: *mut DwObj, _a: u32) -> i32 { 0 }
@@ -648,6 +741,41 @@ extern "win64" fn lay_draw(this: *mut DwObj, ctx: *mut c_void, renderer: *mut c_
 extern "win64" fn lay_hit_test_point(_this: *mut DwObj, _x: f32, _y: f32, _trailing: *mut i32, _hit: *mut u8) -> i32 { 0 }
 extern "win64" fn lay_hit_test_text_range(_this: *mut DwObj, _pos: u32, _len: u32, _ox: f32, _oy: f32, _out: *mut u8, _count: u32, _actual: *mut u32) -> i32 { if !_actual.is_null() { unsafe { *_actual = 0; } } 0 }
 
+extern "win64" fn vt_strings() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDWriteLocalizedStrings (7 slots): IUnknown + GetCount,
+        // FindLocaleName, GetLocaleNameLength, GetLocaleName, GetStringLength,
+        // GetString.
+        let v: Vec<usize> = vec![
+            common_qi as usize, common_add_ref as usize, common_release as usize,
+            strings_get_count as usize, strings_find_locale_name as usize,
+            strings_get_locale_name_length as usize, strings_get_locale_name as usize,
+            strings_get_string_length as usize, strings_get_string as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn strings_get_locale_name_length(this: *mut DwObj, index: u32, len: *mut u32) -> i32 {
+    if len.is_null() { return e_invalidarg(); }
+    let (k, p) = if this.is_null() { (0, core::ptr::null_mut()) } else { unsafe { ((*this).kind, (*this).payload) } };
+    let n = if k == K_DW_STRINGS && !p.is_null() {
+        unsafe { &*(p as *const DwStrings) }.items.get(index as usize).map(|(l, _)| l.encode_utf16().count() as u32).unwrap_or(0)
+    } else { 0 };
+    unsafe { *len = n; }
+    0
+}
+extern "win64" fn strings_get_locale_name(this: *mut DwObj, index: u32, buf: *mut u16, size: u32) -> i32 {
+    if buf.is_null() || size == 0 { return e_invalidarg(); }
+    let (k, p) = if this.is_null() { (0, core::ptr::null_mut()) } else { unsafe { ((*this).kind, (*this).payload) } };
+    let s = if k == K_DW_STRINGS && !p.is_null() {
+        unsafe { &*(p as *const DwStrings) }.items.get(index as usize).map(|(l, _)| l.clone()).unwrap_or_default()
+    } else { String::new() };
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let n = w.len().min(size as usize - 1);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); *buf.add(n) = 0; }
+    0
+}
 extern "win64" fn vt_collection() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -690,11 +818,24 @@ extern "win64" fn vt_font() -> *const usize {
 extern "win64" fn font_get_family(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
     if out.is_null() { return e_invalidarg(); }
     let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
-    unsafe { *out = new_obj(vt_family(), K_DW_FAMILY, fac, Box::into_raw(Box::new(0u8)) as *mut u8); }
+    let name = fam_name_of(this);
+    unsafe { *out = make_family(fac, if name.is_empty() { FONT_FAMILIES[0] } else { &name }); }
     0
 }
 extern "win64" fn font_is_symbol_font(_this: *mut DwObj) -> i32 { 0 }
-extern "win64" fn font_get_face_names(_this: *mut DwObj, out: *mut *mut DwObj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
+extern "win64" fn font_get_face_names(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let name = fam_name_of(this);
+    let fam = if name.is_empty() { FONT_FAMILIES[0].to_string() } else { name };
+    let w = if this.is_null() { 400 } else {
+        let (k, p) = unsafe { ((*this).kind, (*this).payload) };
+        if k == K_DW_FONT && !p.is_null() { unsafe { &*(p as *const DwFont) }.weight } else { 400 }
+    };
+    let face = if w >= 700 { format!("{} Bold", fam) } else { format!("{} Regular", fam) };
+    unsafe { *out = make_strings(fac, vec![("en-us".into(), face)]); }
+    0
+}
 extern "win64" fn font_get_informational_strings(_this: *mut DwObj, _id: u32, out: *mut *mut DwObj, exists: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } if !exists.is_null() { unsafe { *exists = 0; } } e_notimpl() }
 extern "win64" fn font_get_metrics(_this: *mut DwObj, out: *mut u8) -> i32 { if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 80); *(out as *mut u16) = 2048; *(out.add(2) as *mut u16) = 1493; *(out.add(4) as *mut u16) = 409; *(out.add(6) as *mut u16) = 16; } } 0 }
 extern "win64" fn font_get_simulations(_this: *mut DwObj, out: *mut u32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 0 }

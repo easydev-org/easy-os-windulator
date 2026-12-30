@@ -167,6 +167,26 @@ int main(void) {
     UINT32 nfam = coll ? ((UINT32(*)(DColl*))coll->vt->get_family_count)(coll) : 0;
     printf("collection hr=%08lx families=%u\n", (unsigned long)hr, nfam);
 
+    /* P0-4: font collection / family / localized strings */
+    {
+        typedef struct { void *qi,*ar,*rel,*get_count,*find_locale,*get_loc_len,*get_loc,*get_str_len,*get_str; } StrVt;
+        typedef struct { void *qi,*ar,*rel,*get_coll,*get_count,*get_font,*get_names,*get_first,*get_matching; } FamVt;
+        typedef struct { StrVt *vt; } Str;
+        typedef struct { FamVt *vt; } Fam;
+        Fam *fam = NULL;
+        HRESULT hf = coll ? ((HRESULT(*)(DColl*,UINT32,Fam**))coll->vt->get_font_family)(coll, 0, &fam) : E_FAIL;
+        Str *names = NULL;
+        HRESULT hn = fam ? ((HRESULT(*)(Fam*,Str**))fam->vt->get_names)(fam, &names) : E_FAIL;
+        wchar_t fname[64]; memset(fname, 0, sizeof fname);
+        if (names) ((HRESULT(*)(Str*,UINT32,wchar_t*,UINT32))names->vt->get_str)(names, 0, fname, 64);
+        UINT32 fcount = names ? ((UINT32(*)(Str*))names->vt->get_count)(names) : 0;
+        UINT32 idx = 99; BOOL ex = 0;
+        ((HRESULT(*)(DColl*,const wchar_t*,UINT32*,BOOL*))coll->vt->find_family_name)(coll, L"DejaVu Sans", &idx, &ex);
+        UINT32 idx2 = 0; BOOL ex2 = 1;
+        ((HRESULT(*)(DColl*,const wchar_t*,UINT32*,BOOL*))coll->vt->find_family_name)(coll, L"No Such Font", &idx2, &ex2);
+        printf("fonts families=%u family_ok=%d strings=%u name=%ls find=%d/%u missing=%d\n",
+               nfam, fam != NULL, fcount, fname, ex, idx, ex2);
+    }
     DFormat *fmt = NULL;
     hr = ((HRESULT(*)(DFac*,const wchar_t*,void*,UINT32,UINT32,UINT32,float,const wchar_t*,DFormat**))fac->vt->create_text_format)(fac, L"DejaVu Sans", NULL, 700, 0, 5, 24.0f, L"en-us", &fmt);
     printf("format hr=%08lx ok=%d\n", (unsigned long)hr, fmt != NULL);
