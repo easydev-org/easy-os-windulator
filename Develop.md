@@ -146,6 +146,26 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 - **D2D/DWrite 鲁棒性/泄漏**：`tests/fuzz/d2d_fuzz.c`（空指针/空 brush/空 rect/未配对的 PopAxisAlignedClip/截断 UTF-16/负尺寸布局/NULL 度量指针）与 `d2d_leak.c`（300 轮 RT+兼容 RT+GetBitmap+brush+layout 创建/释放）→ `D2D_FUZZ_PASS`、`D2D_LEAK_PASS`。
 - ABI/autostub：`symbol_gate`/`layout_gate`/`surface_gate`/`host_gate`/`autostub_gate` 全部 PASS，`autostub_baseline.json` 保持全零，assets 18 文件 sha256 通过。
 
+## 6.5 Modern 应用支持路线图（P3.0–P3.12）
+
+面向“现代 Win64 应用”（Win10/11 时代、MSVC/UCRT、x64、Win32/COM/D2D/DWrite、CoreCLR）需要补的**全部**能力已整理为 `docs/MODERN_PLAN.md`：12 条工作流，每条含目标、具体 API/COM 面、验收探针/门禁、依赖顺序。
+
+- P3.0 ABI/CRT 加固（API-set 全契约、kernelbase、UCRT/MSVC 边角、SEH 未处理异常）
+- P3.1 成像：WIC（windowscodecs.dll，当前 0 实现）+ GDI+（636 导出 0 实现）
+- P3.2 Direct2D 1.1+（DeviceContext/Device/Effect/Bitmap1）+ DirectWrite 1.x（TextLayout1、FontFallback、FontFace 真实度量、下划线回调）
+- P3.3 主题/DWM/窗口外观（DwmSetWindowAttribute 暗色/圆角、uxtheme 真实 DrawThemeBackground、TaskDialog）
+- P3.4 现代 Shell（IFileOpenDialog/IShellItem、IFileOperation、.lnk、ShellExecuteEx、Shell_NotifyIcon、ITaskbarList3、OLE 拖放）
+- P3.5 DPI/多显示器（SetProcessDpiAwarenessContext、WM_DPICHANGED、EnumDisplayMonitors、按 DPI 缩放渲染）
+- P3.6 输入补全（TrackMouseEvent、WM_SETCURSOR、热键、前台窗口、IME 合成消息、Alt+Space/F4）
+- P3.7 线程/线程池/IOCP/异步 I/O（真实线程池、overlapped 文件/套接字完成包、每线程消息队列）
+- P3.8 网络/TLS（WinHTTP 真实 HTTPS/POST/重定向/分块、WinINet 最小、Winsock overlapped/WSAPoll）
+- P3.9 加密/证书（BCrypt RSA/ECDSA 签名、PBKDF2、Crypt32 系统证书库/链验证/PFX）
+- P3.10 COM/结构化存储（CoInitializeEx STA/MTA、类工厂注册、IStream/IStorage、IDataObject）
+- P3.11 文件系统/控制台（ReadDirectoryChangesW 真实通知、CopyFile2、VT 序列控制台）
+- P3.12 打包/WinRT 桩/系统集成（WinRT 干净降级、包标识返回无包、WinVerifyTrust、版本 10.0.19045）
+
+执行顺序与门禁见 `docs/MODERN_PLAN.md` 末尾表格；全局验收：每个工作流新增 `tests/modern/*` 探针 + Win11 金标，ABI 五门禁与 autostub 基线保持全绿。
+
 ## 7. 下一步清单（建议顺序）
 
 1. 解压 `/root/winvm/windows-11.raw.zst` → QEMU TCG 启动 Win11 → 接通 guest agent（virtio-serial / HTTP hostfwd）→ 采集真实 Windows oracle 金标，替换 `tests/oracle` 的 Wine 对照。
