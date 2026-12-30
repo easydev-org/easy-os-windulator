@@ -121,6 +121,31 @@ python3 tools/abi/surface_gate.py     # 55 DLL / 18265 exports
 - 脚本化输入注入（`pump_next`）：不再要求消息队列完全为空，只要求没有待处理的键盘/鼠标消息和 `WM_PAINT`，队列里只允许 `WM_TIMER`，否则应用自发的定时器/唤醒消息会饿死输入脚本（DirectWrite 模式下 `quit` 无法送达）。
 - `np4.rs` 的 `GetPrivateProfile*` 现在按 Windows 行为解码 UTF-16LE/BE INI（`read_ini_text`），Notepad4 自带的 UTF-16 `Notepad4.ini` 能被正确读取。
 
+### 6.4 P0–P2（2026-12-30）：D2D/DWrite 补完 + GUI 交互深度 + 测试保真度
+
+**P0 D2D/DWrite 静默失败补完（787a11a..c965aed）**
+- `d2d.rs`/`dwrite.rs`：接受 `ID2D1Factory1/2/3`、`IDWriteFactory1/2/3`（`D2D1CreateFactory`/`DWriteCreateFactory` + `QueryInterface`），Factory vtable 追加 Factory1 槽。
+- `d2d.rs`：真正的 `ID2D1PathGeometry` + `ID2D1GeometrySink`（21 槽 geometry vtable、16 槽 sink vtable；BeginFigure/AddLine(s)/AddBezier(s)/AddQuadraticBezier(s)/AddArc/EndFigure/Close，曲线在 add 时采样为多边形；FillGeometry 4×4 超采样扫描线填充，DrawGeometry 逐边描边；GetBounds/FillContainsPoint/Open）。
+- `dwrite.rs`：`IDWriteTextLayout::Draw` 按行回调 `renderer->DrawGlyphRun`（真实 `DWRITE_GLYPH_RUN` + 描述，可选 GetCurrentTransform/GetPixelsPerDip）；`d2d.rs`：`ID2D1RenderTarget::DrawGlyphRun`（槽 29）用 TrueType 引擎逐字形光栅化。
+- `dwrite.rs`：`IDWriteLocalizedStrings`（9 槽）+ 系统字体集合 5 个真实字族（DejaVu Sans/Mono/Serif、Liberation Sans、Noto Sans）、`FindFamilyName`、`GetFontFamily`、`GetFamilyNames`/`GetFaceNames`。
+- **P0-5 新应用验收**：`tests/7zg`（`P0_7ZG_GUI_PASS`）运行 `7zG.exe x demo.zip -o<dir>`：真实解压（a.txt/b.txt 内容校验）、进度对话框窗口树（button &Close、msctls_progress32）、帧缓冲 38.8% 非黑、autostub 0；顺带实现 kernel32 `DosDateTimeToFileTime`、`LocalFileTimeToFileTime`；`tests/assets/manifest.json` 加入 `x64ex/7zG.exe`（sha256）。
+
+**P1 GUI 交互深度（e45c590）**
+- 滚动条：每窗口 `[min,max,pos,page,enabled]×2`，`Set/GetScrollInfo`、`Set/GetScrollPos`、`Set/GetScrollRange`、`ShowScrollBar`、`EnableScrollBar`、`ScrollWindow/Ex`；脚本输入新增 `wheel:delta[,x,y]`、`mousemove:x,y`；控件上的 `WM_MOUSEWHEEL` 路由到父窗口（combobox 改选中项并通知 CBN_SELCHANGE，list/tree 滚动）。
+- 捕获：鼠标点击/移动按 capture 窗口客户坐标路由；`SetCapture`/`ReleaseCapture` 发送 `WM_CAPTURECHANGED`。
+- 焦点：`SetFocus` 投递 `WM_KILLFOCUS`/`WM_SETFOCUS`；`SetActiveWindow` 维护独立的 active 窗口。
+- 剪贴板：`OpenClipboard`/`GetClipboardOwner`/`GetOpenClipboardWindow` 跟踪 owner；`EmptyClipboard` 发送 `WM_DESTROYCLIPBOARD`（0x307）；按格式登记（只设 CF_UNICODETEXT 时 count=1、CF_TEXT 不可用，与 Windows 一致）。
+- 控件：ComboBox 全套 CB_* 消息 + 下拉点击选中；TreeView 键盘（上下/Home/End/左右展开折叠）+ 点击选中 + `TVN_SELCHANGED`；combobox/treeview 渲染。
+- imm32：`ImmGetContext/ReleaseContext/SetCompositionWindow/SetCompositionFontW/SetOpenStatus/GetOpenStatus/GetCompositionStringW/GetConversionStatus/SetConversionStatus/GetDefaultIMEWnd/ImmIsIME/ImmNotifyIME`。
+- `tests/interaction`：新增 `interact2.c` 探针与断言（滚动信息、combobox、treeview、捕获、焦点、剪贴板 owner、imm32、滚轮）。
+- 修复：`K_DW_FAMILY`/`K_DW_FONT` 始终携带 `DwFamily`/`DwFont` payload（此前 Notepad4 走 `font_get_family` 时崩溃）。
+
+**P2 测试保真度与 ABI 门禁（56c21eb..9a51839）**
+- **Win11 GUI 金标**（`tests/oracle/probe_gui.c` + `golden/win11_gui.txt`，真实 Win11 VM 采集）：固定窗口树（edit/button/combobox/syslistview32：小写类名、标题、id、父客户区坐标、WS_VISIBLE）、控件状态、GDI DIB 像素（红/蓝/绿）；`tests/oracle/run.sh` 归一化对比；字体相关的文本/Unicode 像素数只做范围检查。补 `GetClassNameW/A`、`EnumChildWindows`、`GetWindowLongPtrW(-16)` 返回 style、gdi32 `GetPixel`/`GdiFlush`。
+- **oracle probe4**（`tests/oracle/probe4.c` + `golden/win11_probe4.txt`）：注册表 REG_SZ/REG_DWORD/REG_BINARY 类型（注册表值现在保存类型，`RegQueryValueExW` 正确回传；持久化格式 `name=type:hex`）、UTF-16LE INI 的 `GetPrivateProfileStringW`、COM `CoInitialize` + `CoCreateInstance(CLSID_ShellLink, 未知 IID)` → `E_NOINTERFACE` 且 `*ppv=NULL`（`com.rs` 新增最小 ShellLink 对象）、剪贴板格式可用性/计数。oracle 现共 95 行与 Win11 金标一致（`ORACLE_WINDOWS_GOLDEN_PASS`）。
+- **D2D/DWrite 鲁棒性/泄漏**：`tests/fuzz/d2d_fuzz.c`（空指针/空 brush/空 rect/未配对的 PopAxisAlignedClip/截断 UTF-16/负尺寸布局/NULL 度量指针）与 `d2d_leak.c`（300 轮 RT+兼容 RT+GetBitmap+brush+layout 创建/释放）→ `D2D_FUZZ_PASS`、`D2D_LEAK_PASS`。
+- ABI/autostub：`symbol_gate`/`layout_gate`/`surface_gate`/`host_gate`/`autostub_gate` 全部 PASS，`autostub_baseline.json` 保持全零，assets 18 文件 sha256 通过。
+
 ## 7. 下一步清单（建议顺序）
 
 1. 解压 `/root/winvm/windows-11.raw.zst` → QEMU TCG 启动 Win11 → 接通 guest agent（virtio-serial / HTTP hostfwd）→ 采集真实 Windows oracle 金标，替换 `tests/oracle` 的 Wine 对照。
