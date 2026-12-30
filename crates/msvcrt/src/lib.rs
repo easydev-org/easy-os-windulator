@@ -139,10 +139,31 @@ fn mall_chk() -> bool {
 }
 #[inline]
 unsafe fn mall_hdr(p: *mut u8) -> (*mut u64, usize) { (p.sub(16) as *mut u64, 0) }
+static CRT_GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn crt_guard() -> bool { *CRT_GUARD.get_or_init(|| std::env::var_os("WINDULATOR_CRT_GUARD").is_some()) }
+/// Guard-page variant (debug): block ends at a page boundary followed by a
+/// PROT_NONE guard page (mirrors kernel32's WINDULATOR_HEAP_GUARD).
+fn crt_guard_alloc(sz: usize) -> *mut u8 {
+    use windulator_sys::libc::{mmap, mprotect};
+    let asz = (sz + 15) & !15;
+    let need = 16 + asz;
+    let pages = (need + 0xfff) / 0x1000;
+    let len = (pages + 1) * 0x1000;
+    let base = unsafe { mmap(core::ptr::null_mut(), len, 3, 0x22, -1, 0) };
+    if base.is_null() || base as usize == usize::MAX { return core::ptr::null_mut(); }
+    unsafe { mprotect(base.add(pages * 0x1000), 0x1000, 0); }
+    let p = unsafe { base.add(pages * 0x1000 - asz) };
+    unsafe {
+        core::ptr::write_unaligned(p.sub(16) as *mut u64, MALL_MAGIC);
+        core::ptr::write_unaligned(p.sub(8) as *mut u64, sz as u64);
+    }
+    p
+}
 #[no_mangle]
 #[export_name = "crt_malloc_impl"]
 extern "win64" fn crt_malloc(n: SIZE_T) -> *mut u8 {
     let sz = if n == 0 { 1 } else { n };
+    if crt_guard() { return crt_guard_alloc(sz); }
     let p = unsafe { malloc(sz + 32) };
     if p.is_null() { return p; }
     unsafe {
@@ -166,6 +187,14 @@ extern "win64" fn crt_realloc(p: *mut u8, n: SIZE_T) -> *mut u8 {
 #[export_name = "crt_free_impl"]
 extern "win64" fn crt_free(p: *mut u8) {
     if p.is_null() { return; }
+    if crt_guard() {
+        let sz = unsafe { core::ptr::read_unaligned(p.sub(8) as *const u64) } as usize;
+        let asz = (sz + 15) & !15;
+        let pages = (16 + asz + 0xfff) / 0x1000;
+        let base = unsafe { p.add(asz).sub(pages * 0x1000) };
+        unsafe { windulator_sys::libc::munmap(base, (pages + 1) * 0x1000); }
+        return;
+    }
     unsafe {
         let h = p.sub(16);
         if mall_chk() {
