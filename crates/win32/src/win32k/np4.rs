@@ -645,6 +645,27 @@ extern "win64" fn shell_sh_get_new_link_info_w(psz_folder: *const u16, psz_path:
 extern "win64" fn libc_malloc(n: usize) -> *mut u8 { unsafe { windulator_sys::libc::malloc(n) } }
 extern "win64" fn libc_free(p: *mut u8) { unsafe { windulator_sys::libc::free(p) } }
 
+// ---- P1-d imm32 minimal (IME context / composition window) -------------------
+extern "win64" fn imm_get_context(hwnd: *mut c_void) -> *mut c_void {
+    // Non-zero pseudo context so callers keep a stable HIMC per window.
+    if hwnd.is_null() { core::ptr::null_mut() } else { hwnd }
+}
+extern "win64" fn imm_release_context(_hwnd: *mut c_void, _himc: *mut c_void) -> i32 { 1 }
+extern "win64" fn imm_set_composition_window(_himc: *mut c_void, _cf: *const u8) -> i32 { 1 }
+extern "win64" fn imm_set_composition_font_w(_himc: *mut c_void, _lf: *const u8) -> i32 { 1 }
+extern "win64" fn imm_set_open_status(_himc: *mut c_void, _open: i32) -> i32 { 1 }
+extern "win64" fn imm_get_open_status(_himc: *mut c_void) -> i32 { 0 }
+extern "win64" fn imm_get_composition_string_w(_himc: *mut c_void, _index: u32, buf: *mut u8, len: u32) -> i32 {
+    // No IME composition in this environment: 0 bytes.
+    if !buf.is_null() && len > 0 { unsafe { *buf = 0; } }
+    0
+}
+extern "win64" fn imm_get_conversion_status(_himc: *mut c_void) -> i32 { 0 }
+extern "win64" fn imm_set_conversion_status(_himc: *mut c_void, _s: i32) -> i32 { 1 }
+extern "win64" fn imm_get_default_ime_wnd(_hwnd: *mut c_void) -> *mut c_void { core::ptr::null_mut() }
+extern "win64" fn imm_is_ime(_hwnd: *mut c_void) -> i32 { 0 }
+extern "win64" fn imm_notify_ime(_hwnd: *mut c_void, _w: u32, _l: i64) -> i32 { 0 }
+
 pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
     vec![
         // (dll, name, addr) is built below; tuple order kept simple: (dll, name, addr)
@@ -674,6 +695,18 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("uxtheme.dll", "CloseThemeData", uxtheme_close_theme_data as usize),
         ("d2d1.dll", "D2D1CreateFactory", crate::win32k::d2d::d2d1_create_factory as usize),
         ("dwrite.dll", "DWriteCreateFactory", crate::win32k::dwrite::dwrite_create_factory as usize),
+        ("imm32.dll", "ImmGetContext", imm_get_context as usize),
+        ("imm32.dll", "ImmReleaseContext", imm_release_context as usize),
+        ("imm32.dll", "ImmSetCompositionWindow", imm_set_composition_window as usize),
+        ("imm32.dll", "ImmSetCompositionFontW", imm_set_composition_font_w as usize),
+        ("imm32.dll", "ImmSetOpenStatus", imm_set_open_status as usize),
+        ("imm32.dll", "ImmGetOpenStatus", imm_get_open_status as usize),
+        ("imm32.dll", "ImmGetCompositionStringW", imm_get_composition_string_w as usize),
+        ("imm32.dll", "ImmGetConversionStatus", imm_get_conversion_status as usize),
+        ("imm32.dll", "ImmSetConversionStatus", imm_set_conversion_status as usize),
+        ("imm32.dll", "ImmGetDefaultIMEWnd", imm_get_default_ime_wnd as usize),
+        ("imm32.dll", "ImmIsIME", imm_is_ime as usize),
+        ("imm32.dll", "ImmNotifyIME", imm_notify_ime as usize),
         ("d3d11.dll", "D3D11CreateDevice", d3d11_create_device as usize),
         ("dxgi.dll", "CreateDXGIFactory1", dxgi_create_factory1 as usize),
         ("comctl32.dll", "SetWindowSubclass", comctl_set_window_subclass as usize),

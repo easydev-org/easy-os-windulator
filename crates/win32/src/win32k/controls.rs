@@ -33,6 +33,10 @@ pub(crate) struct ControlData {
     pub(crate) caret: usize,
     pub(crate) checked: bool,
     pub(crate) scroll_pos: i32,
+    pub(crate) cb_items: Vec<String>,
+    pub(crate) cb_sel: i32,
+    pub(crate) cb_dropped: bool,
+    pub(crate) tv_sel: u64,
 }
 
 pub(crate) fn ctl_of(cl: &str) -> bool {
@@ -270,6 +274,154 @@ pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64
     }
     if msg == TCM_FIRST + 61 || msg == TCM_FIRST + 6 { return Some(1); }
     if msg == TCM_FIRST + 9 { guard_ctl(hwnd, |c| c.tabs.clear()); return Some(1); }
+    // ---- P1-b ComboBox messages (CB_* at 0x0140..) ----
+    if (cls == "combobox" || cls == "comboboxex32") && msg == 0x020A {
+        // Wheel over a combobox: change selection by one (CBN_SELCHANGE).
+        let delta = ((w >> 16) as i16) as i32;
+        let c = control_data(hwnd).unwrap();
+        if !c.cb_items.is_empty() && delta != 0 {
+            let step = if delta > 0 { -1 } else { 1 };
+            let cur = if c.cb_sel < 0 { 0 } else { c.cb_sel };
+            let next = (cur + step).clamp(0, c.cb_items.len() as i32 - 1);
+            if next != c.cb_sel {
+                c.cb_sel = next;
+                let t = c.cb_items[next as usize].clone();
+                if let Some(win) = k().lock().unwrap().windows.get_mut(&hwnd) { win.title = t; }
+                notify_parent(hwnd, 1);
+            }
+        }
+        return Some(0);
+    }
+    if (cls == "syslistview32" || cls == "systreeview32") && msg == 0x020A {
+        // Wheel over list/tree: scroll_pos moves by 3 rows; repaint.
+        let delta = ((w >> 16) as i16) as i32;
+        let c = control_data(hwnd).unwrap();
+        c.scroll_pos = (c.scroll_pos - delta / 120 * 3).max(0);
+        k().lock().unwrap().composite();
+        return Some(0);
+    }
+    if cls == "combobox" || cls == "comboboxex32" {
+        const CB_ADDSTRING: u32 = 0x0143;
+        const CB_DELETESTRING: u32 = 0x0144;
+        const CB_GETCOUNT: u32 = 0x0146;
+        const CB_GETCURSEL: u32 = 0x0147;
+        const CB_GETLBTEXT: u32 = 0x0148;
+        const CB_GETLBTEXTLEN: u32 = 0x0149;
+        const CB_INSERTSTRING: u32 = 0x014A;
+        const CB_RESETCONTENT: u32 = 0x014B;
+        const CB_FINDSTRING: u32 = 0x014C;
+        const CB_SETCURSEL: u32 = 0x014E;
+        const CB_SHOWDROPDOWN: u32 = 0x014F;
+        const CB_GETDROPPEDCONTROLRECT: u32 = 0x0152;
+        const CB_SETDROPPEDWIDTH: u32 = 0x0160;
+        let wide = msg == CB_ADDSTRING || msg == CB_INSERTSTRING || msg == CB_GETLBTEXT || msg == CB_GETLBTEXTLEN || msg == CB_FINDSTRING;
+        // In-memory CB_ADDSTRING uses the window's title text; the W/A variants
+        // take the string from lParam.  Detect by message: CB_ADDSTRING is the
+        // ANSI form, CB_ADDSTRINGW? Windows has no W suffix; for Unicode
+        // windows the string pointer is UTF-16 (we treat all as UTF-16 when
+        // the window is a Unicode control, i.e. always for combobox here).
+        match msg {
+            CB_ADDSTRING | CB_INSERTSTRING => {
+                let text = if l == 0 { String::new() } else { unsafe { win64_wstr(l as *const u16) } };
+                let c = control_data(hwnd).unwrap();
+                let idx = if msg == CB_INSERTSTRING { (w as i32).clamp(0, c.cb_items.len() as i32) as usize } else { c.cb_items.len() };
+                c.cb_items.insert(idx, text);
+                return Some(if c.cb_sel < 0 && msg == CB_ADDSTRING { -1 } else { idx as i64 });
+            }
+            CB_DELETESTRING => {
+                let c = control_data(hwnd).unwrap();
+                let i = w as i32;
+                if i >= 0 && (i as usize) < c.cb_items.len() {
+                    c.cb_items.remove(i as usize);
+                    if c.cb_sel == i { c.cb_sel = -1; } else if c.cb_sel > i { c.cb_sel -= 1; }
+                    return Some(c.cb_items.len() as i64);
+                }
+                return Some(-1);
+            }
+            CB_GETCOUNT => return Some(control_data(hwnd).unwrap().cb_items.len() as i64),
+            CB_GETCURSEL => return Some(control_data(hwnd).unwrap().cb_sel as i64),
+            CB_GETLBTEXT => {
+                let c = control_data(hwnd).unwrap();
+                let i = w as i32;
+                let text = if i >= 0 { c.cb_items.get(i as usize).cloned().unwrap_or_default() } else { String::new() };
+                let p = l as *mut u16;
+                if !p.is_null() {
+                    let wv: Vec<u16> = text.encode_utf16().collect();
+                    unsafe { core::ptr::copy_nonoverlapping(wv.as_ptr(), p, wv.len()); *p.add(wv.len()) = 0; }
+                }
+                return Some(text.encode_utf16().count() as i64);
+            }
+            CB_GETLBTEXTLEN => {
+                let c = control_data(hwnd).unwrap();
+                let i = w as i32;
+                return Some(c.cb_items.get(i.max(0) as usize).map(|s| s.encode_utf16().count() as i64).unwrap_or(-1));
+            }
+            CB_RESETCONTENT => { let c = control_data(hwnd).unwrap(); c.cb_items.clear(); c.cb_sel = -1; c.cb_dropped = false; return Some(0); }
+            CB_FINDSTRING => {
+                let c = control_data(hwnd).unwrap();
+                let pat = if l == 0 { String::new() } else { unsafe { win64_wstr(l as *const u16) } };
+                let start = (w as i32) + 1;
+                for k in 0..c.cb_items.len() {
+                    let i = (start as usize + k) % c.cb_items.len();
+                    if c.cb_items[i].to_lowercase().starts_with(&pat.to_lowercase()) { return Some(i as i64); }
+                }
+                return Some(-1);
+            }
+            CB_SETCURSEL => {
+                let c = control_data(hwnd).unwrap();
+                let i = w as i32;
+                let ok = i == -1 || (i >= 0 && (i as usize) < c.cb_items.len());
+                if !ok { return Some(-1); }
+                let changed = c.cb_sel != i;
+                c.cb_sel = i;
+                if changed { notify_parent(hwnd, 1 /* CBN_SELCHANGE */); }
+                let t = if i >= 0 { c.cb_items[i as usize].clone() } else { String::new() };
+                if let Some(win) = k().lock().unwrap().windows.get_mut(&hwnd) { win.title = t; }
+                return Some(i as i64);
+            }
+            CB_SHOWDROPDOWN => { let c = control_data(hwnd).unwrap(); c.cb_dropped = w != 0; return Some(1); }
+            CB_SETDROPPEDWIDTH => { return Some(0); }
+            CB_GETDROPPEDCONTROLRECT => {
+                let r = l as *mut i32;
+                if !r.is_null() {
+                    let (x, y, w_, h) = k().lock().unwrap().windows.get(&hwnd).map(|w| (w.rect.0, w.rect.1, w.rect.2 - w.rect.0, w.rect.3 - w.rect.1)).unwrap_or((0, 0, 100, 24));
+                    let c = control_data(hwnd).unwrap();
+                    let rows = if c.cb_dropped { c.cb_items.len() as i32 } else { 0 };
+                    unsafe { *r = x; *r.add(1) = y; *r.add(2) = x + w_; *r.add(3) = y + h + rows * 18; }
+                }
+                return Some(1);
+            }
+            _ => {}
+        }
+        let _ = (wide,);
+    }
+    if cls == "systreeview32" && msg == 0x0100 {
+        // P1-c keyboard navigation in the tree: up/down move the selection
+        // between visible items; left/right collapse/expand.
+        let c = control_data(hwnd).unwrap();
+        let mut items: Vec<u64> = c.tv_items.keys().copied().collect();
+        items.sort();
+        if items.is_empty() { return Some(0); }
+        let cur = c.tv_sel;
+        let pos = items.iter().position(|&h| h == cur).unwrap_or(0);
+        let next = match w as u32 {
+            0x28 /* VK_DOWN */ => (pos + 1).min(items.len() - 1),
+            0x26 /* VK_UP */ => pos.saturating_sub(1),
+            0x24 /* VK_HOME */ => 0,
+            0x23 /* VK_END */ => items.len() - 1,
+            0x27 /* VK_RIGHT */ => { if cur != 0 { tv_expand(hwnd as HWND, cur, 2); } pos }
+            0x25 /* VK_LEFT */ => { if cur != 0 { tv_expand(hwnd as HWND, cur, 1); } pos }
+            _ => pos,
+        };
+        let h = items[next];
+        if h != cur {
+            c.tv_sel = h;
+            if let Some(it) = c.tv_items.get_mut(&h) { it.state |= 2; }
+            notify_parent(hwnd, 0xFFFF_F9F0 /* TVN_SELCHANGEDW */);
+            k().lock().unwrap().composite();
+        }
+        return Some(0);
+    }
     if cls == "button" && msg == 0x00F0 { return Some(button_get_check(hwnd as HWND) as i64); }
     if cls == "button" && msg == 0x00F1 { return Some(button_set_check(hwnd as HWND, w as i32) as i64); }
     if cls == "button" && msg == 0x00F5 /* BM_CLICK */ {
@@ -387,6 +539,44 @@ pub(crate) fn control_message(hwnd: u64, msg: u32, w: u64, l: i64) -> Option<i64
                     let cur = button_get_check(hwnd as HWND);
                     button_set_check(hwnd as HWND, if cur != 0 { 0 } else { 1 });
                     notify_parent(hwnd, 0);
+                }
+                return Some(0);
+            }
+            "combobox" | "comboboxex32" => {
+                if msg == 0x0201 {
+                    let c = control_data(hwnd).unwrap();
+                    if c.cb_dropped {
+                        let idx = ((y - 24) / 18) as i32;
+                        if idx >= 0 && (idx as usize) < c.cb_items.len() {
+                            let changed = c.cb_sel != idx;
+                            c.cb_sel = idx;
+                            c.cb_dropped = false;
+                            let t = c.cb_items[idx as usize].clone();
+                            if let Some(win) = k().lock().unwrap().windows.get_mut(&hwnd) { win.title = t; }
+                            if changed { notify_parent(hwnd, 1 /* CBN_SELCHANGE */); }
+                            k().lock().unwrap().composite();
+                        } else {
+                            c.cb_dropped = false;
+                        }
+                    } else {
+                        c.cb_dropped = true;
+                    }
+                }
+                return Some(0);
+            }
+            "systreeview32" => {
+                if msg == 0x0201 {
+                    let c = control_data(hwnd).unwrap();
+                    let mut items: Vec<u64> = c.tv_items.keys().copied().collect();
+                    items.sort();
+                    let idx = ((y - 4) / 18) as usize;
+                    if idx < items.len() {
+                        let h = items[idx];
+                        c.tv_sel = h;
+                        for (k, it) in c.tv_items.iter_mut() { if *k == h { it.state |= 2; } else { it.state &= !2; } }
+                        notify_parent(hwnd, 0xFFFF_F9F0 /* TVN_SELCHANGEDW */);
+                        k().lock().unwrap().composite();
+                    }
                 }
                 return Some(0);
             }
@@ -665,6 +855,7 @@ pub(crate) extern "win64" fn tv_expand(hwnd: HWND, hitem: u64, code: u32) -> i32
     0
 }
 pub(crate) extern "win64" fn tv_select_item(hwnd: HWND, hitem: u64) -> i32 {
+    if let Some(c) = control_data(hwnd as u64) { c.tv_sel = hitem; }
     if let Some(c) = control_data(hwnd as u64) {
         if let Some(it) = c.tv_items.get_mut(&hitem) { it.state |= 0x2; return 1; }
     }

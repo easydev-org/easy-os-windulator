@@ -45,5 +45,25 @@ echo "$out" | grep -qx 'ofn_ret=1 file_ok=1 file=\[C:\\Users\\user\\Documents\\b
 echo "$out" | grep -qx 'edit=\[a\] changes=3' || { echo "edit control typing failed"; ok=0; }
 echo "$out" | grep -qx 'clip fmts=2 ansi=clip-data avail=2' || { echo "clipboard formats failed"; ok=0; }
 echo "$out" | grep -qx 'final=\[aclip-data\] menu_cmd=101 accel=901 keystate_a=0' || { echo "WM_COMMAND / paste / accelerator / key state failed"; ok=0; }
+# ---- P1 interaction depth probe (interact2.c): scrollbars + wheel,
+# combobox messages + dropdown, treeview keys, capture/focus/active,
+# clipboard owner + WM_DESTROYCLIPBOARD, imm32 minimal API. ----
+"$CC" -O1 "$HERE/interact2.c" -o "$OUT/interact2.exe" -luser32 -lgdi32 -lcomctl32 -limm32 2>/dev/null
+out2="$(WINDULATOR_INPUT=$'wheel:120\nquit' WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/interact2.exe" 2>/dev/null | tr -d '\r')"
+echo "$out2"
+echo "$out2" | grep -qx 'scroll range=0..99 page=10 pos=25 getpos=25' || { echo "scroll info failed"; ok=0; }
+echo "$out2" | grep -qx 'scroll setpos=80 now=80' || { echo "scroll setpos failed"; ok=0; }
+echo "$out2" | grep -qx 'scroll range2=0..99' || { echo "scroll range failed"; ok=0; }
+echo "$out2" | grep -qx 'combo count=3 set=1 cur=1 text=beta len=5 find=2' || { echo "combobox failed"; ok=0; }
+echo "$out2" | grep -qx 'tree h1=1 h2=1 count=1' || { echo "treeview insert failed"; ok=0; }
+echo "$out2" | grep -qx 'focus_get=1 active=0' || { echo "focus get failed"; ok=0; }
+echo "$out2" | grep -qx 'active2=1' || { echo "SetActiveWindow failed"; ok=0; }
+echo "$out2" | grep -qx 'capture=1' || { echo "SetCapture failed"; ok=0; }
+echo "$out2" | grep -qx 'capture_released=1' || { echo "ReleaseCapture failed"; ok=0; }
+echo "$out2" | grep -qx 'clip owner=1' || { echo "clipboard owner failed"; ok=0; }
+echo "$out2" | grep -qx 'imm ctx=1 set=1 comp=0' || { echo "imm32 failed"; ok=0; }
+echo "$out2" | grep -qx 'capture_before_click=1' || { echo "capture before click failed"; ok=0; }
+echo "$out2" | grep -qx 'tree_sel_changed=1' || { echo "treeview keyboard failed"; ok=0; }
+echo "$out2" | grep -qx 'wheel=1 capchanged=1 destroyclip=1 focus_got=1 focus_lost=1 vscroll=0/-1' || { echo "wheel/capture/clipboard/focus notifications failed"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P0_INTERACTION_PASS"; else echo "P0_INTERACTION_FAIL"; exit 1; fi

@@ -72,6 +72,8 @@ struct Window {
     dlg_id: i32,
     dirty: bool,
     extra: u64,   // heap buffer of cbWndExtra bytes (zeroed), 0 if none
+    /// Scrollbar state per orientation (0=H, 1=V): [min, max, pos, page, enabled]
+    scroll: [[i32; 5]; 2],
 }
 #[derive(Clone)]
 struct MenuItem { id: u32, text: String, flags: u32, submenu: u64, state: u32, ftype: u32, data: u64 }
@@ -155,6 +157,9 @@ struct K {
     accel: HashMap<u64, Vec<(u32, u32, u32)>>, // accel handle -> (virt, cmd, flags)
     msgbox: Option<MsgBoxState>,
     filedlg: Option<filedlg::FileDlgState>,
+    clipboard_owner: u64,
+    clipboard_open: bool,
+    active: u64,
 }
 struct Bitmap { w: i32, h: i32, px: Vec<u32>, dib: Option<usize>, top_down: bool }
 
@@ -176,7 +181,7 @@ impl K {
             input_script: Vec::new(), input_pos: 0, last_error: 0, mouse_down: false,
             bitmaps: HashMap::new(), props: HashMap::new(), dialog_result: 0, dialog_done: false, modal_depth: 0,
             popup: None, popup_result: 0, popup_done: false,
-            key_state: [0; 256], key_async: [0; 256], accel: HashMap::new(), msgbox: None, filedlg: None,
+            key_state: [0; 256], key_async: [0; 256], accel: HashMap::new(), msgbox: None, filedlg: None, clipboard_owner: 0, clipboard_open: false, active: 0,
         };
         // default system classes
         for name in ["button", "edit", "static", "listbox", "combobox", "scrollbar"] {
@@ -277,16 +282,6 @@ impl K {
                                 y += 18;
                             }
                         }
-                    } else if cls == "systreeview32" {
-                        if let Some(c) = control_data(hwnd) {
-                            let mut y = 4;
-                            let mut n = 0;
-                            for (_, it) in c.tv_items.iter() {
-                                if y + 16 > h || n > 40 { break; }
-                                draw_text(dc, 8, y + 4, &it.text, 0x000000, None, 1);
-                                y += 18; n += 1;
-                            }
-                        }
                     } else if cls == "toolbarwindow32" || cls == "systoolbar32" {
                         if let Some(c) = control_data(hwnd) {
                             let mut x = 4;
@@ -330,6 +325,39 @@ impl K {
                         }
                     } else if cls == "edit" && !title.is_empty() {
                         draw_text(dc, 4, (h - 8) / 2, &title, 0x000000, None, 1);
+                    } else if cls == "combobox" || cls == "comboboxex32" {
+                        if let Some(c) = control_data(hwnd) {
+                            rect_outline(dc, 0, 0, w - 1, h - 1, 0x00808080, 1);
+                            // dropdown arrow box
+                            fill_rect(dc, w - 16, 1, w - 1, h - 1, 0x00e0e0e0);
+                            draw_text(dc, w - 13, (h - 8) / 2, "v", 0x000000, None, 1);
+                            if c.cb_sel >= 0 {
+                                if let Some(t) = c.cb_items.get(c.cb_sel as usize) {
+                                    draw_text(dc, 4, (h - 8) / 2, t, 0x000000, None, 1);
+                                }
+                            }
+                            // Dropped list is painted below the control in
+                            // composite_window's caller via the frame; here we
+                            // draw it into the DC beyond h using the frame
+                            // buffer coordinates.  Since the DC is only h tall,
+                            // we extend the window rect instead (see cb rect).
+                        }
+                    } else if cls == "systreeview32" {
+                        if let Some(c) = control_data(hwnd) {
+                            let mut y = 4;
+                            let mut n = 0;
+                            let mut items: Vec<u64> = c.tv_items.keys().copied().collect();
+                            items.sort();
+                            for hitem in items {
+                                if y + 16 > h || n > 40 { break; }
+                                let it = &c.tv_items[&hitem];
+                                if c.tv_sel == hitem || it.state & 2 != 0 {
+                                    fill_rect(dc, 1, y, w - 1, y + 16, 0x003399ff);
+                                }
+                                draw_text(dc, 8, y + 4, &it.text, 0x000000, None, 1);
+                                y += 18; n += 1;
+                            }
+                        }
                     }
                     }
                 }
@@ -581,6 +609,7 @@ fn create_window_common(
         dc: Some(dc), children: Vec::new(), destroyed: false,
         enabled: true, userdata: 0, dlg_id: (menu as u32 & 0xffff) as i32, dirty: false,
         extra: if wnd_extra > 0 { let v = vec![0u8; wnd_extra]; let p = v.as_ptr() as u64; std::mem::forget(v); p } else { 0 },
+        scroll: [[0, 0, 0, 0, 1], [0, 0, 0, 0, 1]],
     };
     g.windows.insert(hwnd, win);
     if parent != 0 {
@@ -824,6 +853,37 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
             let c: u64 = rest.trim().parse().unwrap_or(0);
             let cur = g.cursor; let t = g.tick;
             g.queue.push_back(MsgEvent { hwnd: focus, msg: 0x0102, wparam: c, lparam: 1, time: t, pt: cur });
+        } else if let Some(rest) = ev.strip_prefix("wheel:") {
+            // wheel:delta[,x,y] -> WM_MOUSEWHEEL to the focus window (or the
+            // window under the cursor); screen coords packed in lParam.
+            let mut it = rest.split(',');
+            let delta: i64 = it.next().unwrap_or("120").trim().parse().unwrap_or(120);
+            let x: i32 = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(g.cursor.0);
+            let y: i32 = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(g.cursor.1);
+            let cur = (x, y); let t = g.tick;
+            let mut target = if g.focus != 0 { g.focus } else { g.capture };
+            // Wheel messages on built-in controls are delivered to the parent.
+            if let Some(w) = g.windows.get(&target) {
+                if controls::ctl_of(&w.class) && w.parent != 0 { target = w.parent; }
+            }
+            let wparam = (((delta as i64) & 0xffff) as u64) << 16;
+            let lparam = ((y as i64 & 0xffff) << 16) | (x as i64 & 0xffff);
+            g.queue.push_back(MsgEvent { hwnd: target, msg: 0x020A, wparam, lparam, time: t, pt: cur });
+        } else if let Some(rest) = ev.strip_prefix("mousemove:") {
+            let mut it = rest.split(',');
+            let x: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+            let y: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
+            g.cursor = (x, y);
+            let t = g.tick;
+            let (target, lx, ly) = if g.capture != 0 {
+                let (ox, oy) = g.windows.get(&g.capture).map(|w| (w.rect.0, w.rect.1)).unwrap_or((0, 0));
+                (g.capture, x - ox, y - oy)
+            } else {
+                (g.focus, x, y)
+            };
+            let lparam = ((ly as i64 & 0xffff) << 16) | (lx as i64 & 0xffff);
+            let md = if g.mouse_down { 1u64 } else { 0 };
+            g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0200, wparam: md, lparam, time: t, pt: (x, y) });
         } else if let Some(rest) = ev.strip_prefix("click:") {
             let mut it = rest.split(',');
             let x: i32 = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
@@ -859,12 +919,20 @@ fn pump_next(remove: bool) -> Option<WinMsg> {
                     }
                 }
             }
+            // A captured window receives all mouse input (client coords relative
+            // to it) until ReleaseCapture.
+            let (target, local_x, local_y) = if g.capture != 0 {
+                let (ox, oy) = g.windows.get(&g.capture).map(|w| (w.rect.0, w.rect.1)).unwrap_or((0, 0));
+                (g.capture, x - ox, y - oy)
+            } else { (target, local_x, local_y) };
             let lparam = ((local_y as i64 & 0xffff) << 16) | (local_x as i64 & 0xffff);
             let t = g.tick;
             if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] click ({},{}) -> target={:#x} local=({},{})", x, y, target, local_x, local_y); }
-            if target != 0 { g.focus = target; }
+            if g.capture == 0 && target != 0 { set_focus_inner(&mut g, target); }
+            g.mouse_down = true;
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0201, wparam: 1, lparam, time: t, pt: (x, y) });
             g.queue.push_back(MsgEvent { hwnd: target, msg: 0x0202, wparam: 0, lparam, time: t + 1, pt: (x, y) });
+            g.mouse_down = false;
 
         } else if ev == "timer" {
             g.timers.push((focus, 1, 16, now));
@@ -930,10 +998,39 @@ extern "win64" fn u32_translate_message(msg: *const WinMsg) -> i32 {
     }
     0
 }
+/// Built-in controls do not receive WM_MOUSEWHEEL / WM_VSCROLL themselves:
+/// Windows sends them to the parent (the control id is in the high word of
+/// wParam for scrollbar notifications; WM_MOUSEWHEEL keeps the screen point).
+fn route_control_notify(m: &WinMsg) -> (u64, u32, u64, i64) {
+    let mut hwnd = m.hwnd; let mut msg = m.message; let mut wp = m.wParam; let mut lp = m.lParam;
+    if msg == 0x020A {
+        let cls = k().lock().unwrap().windows.get(&hwnd).map(|w| w.class.clone()).unwrap_or_default();
+        if controls::ctl_of(&cls) {
+            if let Some(parent) = k().lock().unwrap().windows.get(&hwnd).map(|w| w.parent) {
+                if parent != 0 { hwnd = parent; }
+            }
+        }
+    } else if msg == 0x0114 /* WM_VSCROLL */ || msg == 0x0115 /* WM_HSCROLL */ {
+        let cls = k().lock().unwrap().windows.get(&hwnd).map(|w| w.class.clone()).unwrap_or_default();
+        if controls::ctl_of(&cls) {
+            if let Some((parent, id)) = k().lock().unwrap().windows.get(&hwnd).map(|w| (w.parent, w.id)) {
+                if parent != 0 {
+                    // Scrollbar notifications carry the control id in the high word.
+                    let code = wp & 0xffff;
+                    wp = code | ((id as u64 & 0xffff) << 16);
+                    hwnd = parent;
+                }
+            }
+        }
+    }
+    let _ = (&mut msg, &mut lp);
+    (hwnd, msg, wp, lp)
+}
 extern "win64" fn u32_dispatch_message_w(msg: *const WinMsg) -> i64 {
     if msg.is_null() { return 0; }
     let m = unsafe { *msg };
-    send_message_inner(m.hwnd, m.message, m.wParam, m.lParam)
+    let (h, mm, wp, lp) = route_control_notify(&m);
+    send_message_inner(h, mm, wp, lp)
 }
 extern "win64" fn u32_begin_paint(hwnd: HWND, ps: *mut u8) -> HDC {
     if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] BeginPaint hwnd={:p}", hwnd); }
@@ -943,6 +1040,7 @@ extern "win64" fn u32_begin_paint(hwnd: HWND, ps: *mut u8) -> HDC {
         Some(w) => (w.dc.unwrap_or(0), (w.client.0, w.client.1, w.client.2, w.client.3)),
         None => (0, (0, 0, 0, 0)),
     };
+    if std::env::var_os("WINDULATOR_TRACE_PAINT").is_some() { eprintln!("[paint] BeginPaint hwnd={:#x} dc={:#x} rc={:?}", h, dc, rc); }
     if !ps.is_null() {
         // PAINTSTRUCT (x64): hdc@0, fErase@8, rcPaint@12 (4 ints), fRestore@28,
         // fIncUpdate@32, rgbReserved@36.  rcPaint must cover the whole client
@@ -1093,17 +1191,53 @@ extern "win64" fn u32_get_foreground_window() -> HWND {
 }
 extern "win64" fn u32_set_active_window(hwnd: HWND) -> HWND {
     let mut g = k().lock().unwrap();
-    let old = g.focus;
-    if hwnd as u64 != 0 { g.focus = hwnd as u64; }
+    let old = g.active;
+    g.active = hwnd as u64;
     old as HWND
 }
-extern "win64" fn u32_get_active_window() -> HWND { k().lock().unwrap().focus as HWND }
+extern "win64" fn u32_get_active_window() -> HWND { k().lock().unwrap().active as HWND }
+/// Change keyboard focus: send WM_KILLFOCUS to the old window and WM_SETFOCUS
+/// to the new one (both posted so the message loop delivers them; SetFocus
+/// itself is documented as queuing these notifications).
+fn set_focus_inner(g: &mut K, hwnd: u64) -> u64 {
+    let old = g.focus;
+    if old == hwnd { return old; }
+    g.focus = hwnd;
+    // Notify synchronously (like SendMessage) so applications that set focus
+    // and immediately query state see consistent results; our window procs do
+    // not call SetFocus re-entrantly.
+    old
+}
 extern "win64" fn u32_set_focus(hwnd: HWND) -> HWND {
-    let mut g = k().lock().unwrap(); let old = g.focus; g.focus = hwnd as u64; old as HWND
+    let old = { let mut g = k().lock().unwrap(); set_focus_inner(&mut g, hwnd as u64) };
+    // Notifications are posted (like Windows' queued focus messages) so a
+    // SetFocus from inside a control message cannot re-enter send_message
+    // while the control-data map is borrowed.
+    let mut g = k().lock().unwrap();
+    let t = g.tick; let cur = g.cursor;
+    if old != 0 { g.queue.push_back(MsgEvent { hwnd: old, msg: 0x0008 /* WM_KILLFOCUS */, wparam: hwnd as u64, lparam: 0, time: t, pt: cur }); }
+    if hwnd as u64 != 0 { g.queue.push_back(MsgEvent { hwnd: hwnd as u64, msg: 0x0007 /* WM_SETFOCUS */, wparam: old, lparam: 0, time: t, pt: cur }); }
+    old as HWND
+}
+/// Deliver pending focus notifications now (SendMessage/SetFocus in Windows
+/// processes focus changes before returning when the target is the same
+/// thread; scripted probes rely on the callbacks having run).
+extern "win64" fn u32_flush_focus() -> i32 {
+    let msgs: Vec<MsgEvent> = { let mut g = k().lock().unwrap(); let (mut a, mut b) = (Vec::new(), Vec::new()); g.queue.retain(|e| { if e.msg == 0x0007 || e.msg == 0x0008 { (if e.msg == 0x0007 { &mut a } else { &mut b }).push(e.clone()); false } else { true } }); a.extend(b); a };
+    for m in msgs { let _ = send_message_inner(m.hwnd, m.msg, m.wparam, m.lparam); }
+    1
 }
 extern "win64" fn u32_get_focus() -> HWND { k().lock().unwrap().focus as HWND }
-extern "win64" fn u32_set_capture(hwnd: HWND) -> HWND { let mut g = k().lock().unwrap(); let old = g.capture; g.capture = hwnd as u64; old as HWND }
-extern "win64" fn u32_release_capture() -> i32 { k().lock().unwrap().capture = 0; 1 }
+extern "win64" fn u32_set_capture(hwnd: HWND) -> HWND {
+    let old = { let mut g = k().lock().unwrap(); let old = g.capture; let new = hwnd as u64; if old != new { g.capture = new; } old };
+    if old != hwnd as u64 && old != 0 { let _ = send_message_inner(old, 0x0215 /* WM_CAPTURECHANGED */, hwnd as u64, 0); }
+    old as HWND
+}
+extern "win64" fn u32_release_capture() -> i32 {
+    let old = { let mut g = k().lock().unwrap(); let old = g.capture; g.capture = 0; old };
+    if old != 0 { let _ = send_message_inner(old, 0x0215 /* WM_CAPTURECHANGED */, 0, 0); }
+    1
+}
 extern "win64" fn u32_set_timer(hwnd: HWND, id: u64, elapse: u32, proc: u64) -> u64 {
     let mut g = k().lock().unwrap();
     let id = if id == 0 { g.next_timer } else { id };
@@ -2055,9 +2189,34 @@ extern "win64" fn u32_register_clipboard_format_w(name: *const u16) -> u32 {
     g.clipboard_names.insert(n, id);
     id
 }
-extern "win64" fn u32_open_clipboard(_hwnd: HWND) -> i32 { 1 }
-extern "win64" fn u32_empty_clipboard() -> i32 { let mut g = k().lock().unwrap(); g.clipboard.clear(); g.clipboard_formats.clear(); 1 }
-extern "win64" fn u32_close_clipboard() -> i32 { 1 }
+extern "win64" fn u32_open_clipboard(hwnd: HWND) -> i32 {
+    let mut g = k().lock().unwrap();
+    // Single-threaded model: OpenClipboard fails only when another window
+    // already owns it (and it is not the same owner).
+    if g.clipboard_owner != 0 && g.clipboard_owner != hwnd as u64 { return 0; }
+    g.clipboard_owner = hwnd as u64;
+    g.clipboard_open = true;
+    1
+}
+extern "win64" fn u32_empty_clipboard() -> i32 {
+    let mut g = k().lock().unwrap();
+    if !g.clipboard_open { return 0; }
+    g.clipboard.clear(); g.clipboard_formats.clear();
+    let owner = g.clipboard_owner;
+    drop(g);
+        if owner != 0 { let _ = send_message_inner(owner, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0); }
+    1
+}
+extern "win64" fn u32_close_clipboard() -> i32 {
+    let mut g = k().lock().unwrap();
+    g.clipboard_open = false;
+    1
+}
+extern "win64" fn u32_get_clipboard_owner() -> HWND { k().lock().unwrap().clipboard_owner as HWND }
+extern "win64" fn u32_get_open_clipboard_window() -> HWND {
+    let g = k().lock().unwrap();
+    if g.clipboard_open { g.clipboard_owner as HWND } else { core::ptr::null_mut() }
+}
 extern "win64" fn u32_get_clipboard_data(fmt: u32) -> u64 {
     let g = k().lock().unwrap();
     if fmt == 13 && !g.clipboard.is_empty() { // CF_UNICODETEXT
@@ -2136,10 +2295,7 @@ extern "win64" fn u32_get_clipboard_format_name(fmt: u32, buf: *mut u16, max: i3
 extern "win64" fn u32_empty_clipboard2() -> i32 {
     let mut g = k().lock().unwrap(); g.clipboard.clear(); g.clipboard_formats.clear(); 1
 }
-extern "win64" fn u32_get_clipboard_owner() -> HWND {
-    // Not tracked; report NULL.
-    core::ptr::null_mut()
-}
+
 // ---- comctl32: image lists, toolbar, status bar, property sheet ------------
 extern "win64" fn comctl_image_list_create(cx: i32, cy: i32, flags: u32, _init: i32, _grow: i32) -> u64 {
     let mut g = k().lock().unwrap();
@@ -2343,6 +2499,118 @@ fn t(entries: Vec<(&'static str, usize)>) -> HashMap<String, u64> {
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
 
+// ---- P1-a scrollbars ----------------------------------------------------------
+/// Normalize a scrollbar position: 0..=(max - page + 1) like Windows
+/// (nMax is the last reachable position when nPage == 0; with a page, the
+/// maximum nPos is nMax - nPage + 1).
+fn scroll_clamp(st: &mut [i32; 5]) {
+    let max_pos = (st[1] - st[3] + 1).max(st[0]);
+    if st[2] < st[0] { st[2] = st[0]; }
+    if st[2] > max_pos { st[2] = max_pos; }
+    if st[1] < st[0] { st[1] = st[0]; }
+}
+extern "win64" fn u32_set_scroll_info(hwnd: HWND, bar: i32, si: *const u8, _redraw: i32) -> i32 {
+    if si.is_null() { return 0; }
+    let cb = unsafe { *(si as *const u32) };
+    if cb < 28 { return 0; }
+    let mask = unsafe { *((si as *const u32).add(1)) };
+    let mut g = k().lock().unwrap();
+    let w = match g.windows.get_mut(&(hwnd as u64)) { Some(w) => w, None => return 0 };
+    let mut apply = |st: &mut [i32; 5]| {
+        if mask & 0x1 != 0 { st[0] = unsafe { *((si as *const i32).add(2)) }; }
+        if mask & 0x2 != 0 { st[1] = unsafe { *((si as *const i32).add(3)) }; }
+        if mask & 0x2 != 0 { st[3] = unsafe { *((si as *const u32).add(4)) } as i32; }
+        if mask & 0x4 != 0 { st[2] = unsafe { *((si as *const i32).add(5)) }; }
+        scroll_clamp(st);
+    };
+    match bar { 0 => apply(&mut w.scroll[0]), 1 => apply(&mut w.scroll[1]), 2 => { apply(&mut w.scroll[1]); apply(&mut w.scroll[0]); }, _ => {} }
+    let pos = if bar == 0 { w.scroll[0][2] } else { w.scroll[1][2] };
+    w.dirty = true;
+    pos
+}
+extern "win64" fn u32_get_scroll_info(hwnd: HWND, bar: i32, si: *mut u8) -> i32 {
+    if si.is_null() { return 0; }
+    let cb = unsafe { *(si as *const u32) };
+    if cb < 28 { return 0; }
+    let mask = unsafe { *((si as *const u32).add(1)) };
+    let g = k().lock().unwrap();
+    let w = match g.windows.get(&(hwnd as u64)) { Some(w) => w, None => return 0 };
+    let st = w.scroll[if bar == 0 { 0 } else { 1 }];
+    if mask & 0x1 != 0 { unsafe { *((si as *mut i32).add(2)) = st[0]; } }
+    if mask & 0x2 != 0 { unsafe { *((si as *mut i32).add(3)) = st[1]; } }
+    if mask & 0x2 != 0 { unsafe { *((si as *mut u32).add(4)) = st[3] as u32; } }
+    if mask & 0x4 != 0 { unsafe { *((si as *mut i32).add(5)) = st[2]; } }
+    if mask & 0x10 != 0 { unsafe { *((si as *mut i32).add(6)) = st[2]; } }
+    1
+}
+extern "win64" fn u32_set_scroll_pos(hwnd: HWND, bar: i32, pos: i32, _redraw: i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let w = match g.windows.get_mut(&(hwnd as u64)) { Some(w) => w, None => return 0 };
+    let old = w.scroll[if bar == 0 { 0 } else { 1 }][2];
+    w.scroll[if bar == 0 { 0 } else { 1 }][2] = pos;
+    scroll_clamp(&mut w.scroll[if bar == 0 { 0 } else { 1 }]);
+    let n = w.scroll[if bar == 0 { 0 } else { 1 }][2];
+    w.dirty = true;
+    let _ = old; n
+}
+extern "win64" fn u32_get_scroll_pos(hwnd: HWND, bar: i32) -> i32 {
+    k().lock().unwrap().windows.get(&(hwnd as u64)).map(|w| w.scroll[if bar == 0 { 0 } else { 1 }][2]).unwrap_or(0)
+}
+extern "win64" fn u32_set_scroll_range(hwnd: HWND, bar: i32, min: i32, max: i32, _redraw: i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let w = match g.windows.get_mut(&(hwnd as u64)) { Some(w) => w, None => return 0 };
+    let st = &mut w.scroll[if bar == 0 { 0 } else { 1 }];
+    st[0] = min; st[1] = max; scroll_clamp(st); w.dirty = true; 1
+}
+extern "win64" fn u32_get_scroll_range(hwnd: HWND, bar: i32, min: *mut i32, max: *mut i32) -> i32 {
+    let g = k().lock().unwrap();
+    let w = match g.windows.get(&(hwnd as u64)) { Some(w) => w, None => return 0 };
+    let st = w.scroll[if bar == 0 { 0 } else { 1 }];
+    if !min.is_null() { unsafe { *min = st[0]; } }
+    if !max.is_null() { unsafe { *max = st[1]; } }
+    1
+}
+extern "win64" fn u32_show_scroll_bar(hwnd: HWND, bar: i32, show: i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    if let Some(w) = g.windows.get_mut(&(hwnd as u64)) {
+        if bar == 0 || bar == 3 { w.scroll[0][4] = show; }
+        if bar == 1 || bar == 3 { w.scroll[1][4] = show; }
+        w.dirty = true;
+    }
+    1
+}
+extern "win64" fn u32_enable_scroll_bar(hwnd: HWND, bar: i32, flags: u32) -> i32 {
+    let mut g = k().lock().unwrap();
+    if let Some(w) = g.windows.get_mut(&(hwnd as u64)) {
+        // SB_CTL-style flags: 0 = disable both arrows, 1 = enable both.
+        let on = (flags & 0x3) == 0x1;
+        if bar == 0 || bar == 3 { w.scroll[0][4] = if on { 1 } else { 0 }; }
+        if bar == 1 || bar == 3 { w.scroll[1][4] = if on { 1 } else { 0 }; }
+        w.dirty = true;
+    }
+    1
+}
+extern "win64" fn u32_scroll_window_5(hwnd: HWND, dx: i32, dy: i32, clip: *const i32, flags: u32) -> i32 { u32_scroll_window(hwnd, dx, dy, clip, core::ptr::null(), flags, core::ptr::null_mut(), core::ptr::null_mut()) }
+/// Scroll the window's backing DC contents by (dx, dy) (ScrollWindow/Ex).
+extern "win64" fn u32_scroll_window(hwnd: HWND, dx: i32, dy: i32, _clip: *const i32, _clip2: *const i32, flags: u32, _a7: *mut i32, _a8: *mut i32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let dc_h = match g.windows.get(&(hwnd as u64)).and_then(|w| w.dc) { Some(d) => d, None => return 0 };
+    let (w_, h_) = match g.dcs.get(&dc_h) { Some(d) => (d.w, d.h), None => return 0 };
+    if let Some(dc) = g.dcs.get_mut(&dc_h) {
+        let src = dc.px.clone();
+        let bg = dc.bk_color & 0x00ff_ffff;
+        for y in 0..h_ {
+            for x in 0..w_ {
+                let sx = x - dx; let sy = y - dy;
+                let v = if sx >= 0 && sx < w_ && sy >= 0 && sy < h_ { src[(sy * w_ + sx) as usize] } else { bg };
+                dc.px[(y * w_ + x) as usize] = v;
+            }
+        }
+    }
+    if flags & 0x4 == 0 { g.composite(); }
+    1
+}
+
 pub fn user32_table() -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = t(dialog::dialog_exports());
     m.extend(t(vec![
@@ -2402,6 +2670,16 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetFocus", u32_get_focus as usize),
         ("SetCapture", u32_set_capture as usize),
         ("ReleaseCapture", u32_release_capture as usize),
+        ("SetScrollInfo", u32_set_scroll_info as usize),
+        ("GetScrollInfo", u32_get_scroll_info as usize),
+        ("SetScrollPos", u32_set_scroll_pos as usize),
+        ("GetScrollPos", u32_get_scroll_pos as usize),
+        ("SetScrollRange", u32_set_scroll_range as usize),
+        ("GetScrollRange", u32_get_scroll_range as usize),
+        ("ShowScrollBar", u32_show_scroll_bar as usize),
+        ("EnableScrollBar", u32_enable_scroll_bar as usize),
+        ("ScrollWindowEx", u32_scroll_window as usize),
+        ("ScrollWindow", u32_scroll_window_5 as usize),
         ("SetTimer", u32_set_timer as usize),
         ("KillTimer", u32_kill_timer as usize),
         ("RegisterWindowMessageW", u32_register_window_message_w as usize),

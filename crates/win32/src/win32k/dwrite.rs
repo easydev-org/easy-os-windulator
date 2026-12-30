@@ -181,7 +181,7 @@ extern "win64" fn common_release(this: *mut DwObj) -> u32 {
                     K_DW_STRINGS => drop(Box::from_raw(o.payload as *mut DwStrings)),
                     K_DW_FAMILY => drop(Box::from_raw(o.payload as *mut DwFamily)),
                     K_DW_FONT => drop(Box::from_raw(o.payload as *mut DwFont)),
-                    K_DW_COLLECTION | K_DW_FAMILY | K_DW_FONT | K_DW_TYPOGRAPHY | K_DW_INLINE | K_DW_GDIIOP | K_DW_FACTORY | K_DW_RENDERING | K_DW_GLYPHANALYSIS => {
+                    K_DW_COLLECTION | K_DW_TYPOGRAPHY | K_DW_INLINE | K_DW_GDIIOP | K_DW_FACTORY | K_DW_RENDERING | K_DW_GLYPHANALYSIS => {
                         if o.kind != K_DW_FACTORY { drop(Box::from_raw(o.payload as *mut u8)); }
                     }
                     _ => {}
@@ -429,6 +429,7 @@ fn make_strings(fac: *const u8, items: Vec<(String, String)>) -> *mut DwObj {
 fn make_family(fac: *const u8, name: &str) -> *mut DwObj {
     new_obj(vt_family(), K_DW_FAMILY, fac, Box::into_raw(Box::new(DwFamily { name: name.to_string() })) as *mut u8)
 }
+fn new_font_obj(fac: *const u8, family: &str, weight: u32) -> *mut DwObj { make_font(fac, family, weight) }
 fn make_font(fac: *const u8, family: &str, weight: u32) -> *mut DwObj {
     new_obj(vt_font(), K_DW_FONT, fac, Box::into_raw(Box::new(DwFont { family: family.to_string(), weight })) as *mut u8)
 }
@@ -537,7 +538,7 @@ extern "win64" fn typo_get_feature(_this: *mut DwObj, _a: u32, _b: *mut c_void) 
 extern "win64" fn gdi_create_font_from_logfont(_this: *mut DwObj, lf: *const u8, out: *mut *mut DwObj) -> i32 {
     if out.is_null() { return e_invalidarg(); }
     let _ = lf;
-    unsafe { *out = new_obj(vt_font(), K_DW_FONT, core::ptr::null(), Box::into_raw(Box::new(0u8)) as *mut u8); }
+    unsafe { *out = new_font_obj(core::ptr::null(), FONT_FAMILIES[0], 400); }
     0
 }
 extern "win64" fn gdi_convert_font_to_logfont(_this: *mut DwObj, _font: *mut DwObj, lf: *mut u8) -> i32 {
