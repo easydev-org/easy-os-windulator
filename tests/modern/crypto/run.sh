@@ -33,6 +33,25 @@ echo "$out" | grep -qx 'rsa tampered rejected=1' || { echo "RSA tampered not rej
 echo "$out" | grep -qE '^ecdsa sign ok=1 siglen=[0-9]+$' || { echo "ECDSA sign failed"; ok=0; }
 echo "$out" | grep -qx 'ecdsa verify ok=1' || { echo "ECDSA verify failed"; ok=0; }
 echo "$out" | grep -qx 'pbkdf2=120fb6cffcf8b32c43e7225256c4f837' || { echo "PBKDF2 vector mismatch"; ok=0; }
+# P3.9 depth: SHA1/SHA384/SHA512/MD5/HMAC, BCryptHash, AES-CBC 128/192/256,
+# AES-GCM, RSA-PSS, RSA-OAEP.
+"$CC" -O1 "$HERE/crypto2_probe.c" -o "$OUT/crypto2_probe.exe" -lbcrypt 2>/dev/null
+set +e
+out2="$(WINDULATOR_ROOT="$WROOT" timeout 40 "$RT" "$OUT/crypto2_probe.exe" 2>/dev/null | tr -d '\r')"
+rc2=$?
+set -e
+echo "$out2"
+[ "$rc2" -eq 0 ] || { echo "crypto2 exit $rc2"; ok=0; }
+echo "$out2" | grep -qx 'sha1=a9993e364706816aba3e25717850c26c9cd0d89d' || { echo "SHA1 failed"; ok=0; }
+echo "$out2" | grep -qx 'sha384=cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7' || { echo "SHA384 failed"; ok=0; }
+echo "$out2" | grep -qx 'sha512=ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f' || { echo "SHA512 failed"; ok=0; }
+echo "$out2" | grep -qx 'md5=900150983cd24fb0d6963f7d28e17f72' || { echo "MD5 failed"; ok=0; }
+echo "$out2" | grep -qx 'hmac=f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8' || { echo "HMAC-SHA256 failed"; ok=0; }
+echo "$out2" | grep -qx 'oneshot=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' || { echo "BCryptHash failed"; ok=0; }
+echo "$out2" | grep -qx 'aes-cbc 128=1 192=1 256=1' || { echo "AES-CBC failed"; ok=0; }
+echo "$out2" | grep -qx 'aes-gcm ok=1 tamper=c000a002' || { echo "AES-GCM failed"; ok=0; }
+echo "$out2" | grep -qx 'rsa-pss sign=00000000 verify=00000000 tampered_rejected=1 siglen=256' || { echo "RSA-PSS failed"; ok=0; }
+echo "$out2" | grep -qx 'rsa-oaep enc=00000000 dec=00000000 roundtrip=1' || { echo "RSA-OAEP failed"; ok=0; }
 # Certificates
 if command -v openssl >/dev/null 2>&1; then
   CERTDIR="$WROOT/certs"; mkdir -p "$CERTDIR"

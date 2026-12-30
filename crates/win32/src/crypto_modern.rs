@@ -177,6 +177,34 @@ static NEXT_KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 pub(crate) fn next_key_id() -> usize { NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::SeqCst) }
 const KSHANDLE_TAG: usize = 0x6000_0000; // secret agreement handles; unrelated
 
+/// Public helpers for crypto_bcrypt2.rs (RSA-PSS/OAEP and multi-hash).
+pub(crate) fn wstr_pub(p: *const u16) -> String {
+    if p.is_null() { return String::new(); }
+    let mut n = 0usize; unsafe { while *p.add(n) != 0 { n += 1; } }
+    String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(p, n) })
+}
+pub(crate) fn rsa_of(key: usize) -> Option<*mut c_void> {
+    let g = keys().lock().unwrap();
+    match &g.get(&key)?.mat { KeyMat::Rsa { rsa, .. } => Some(*rsa), _ => None }
+}
+pub(crate) fn bits_of(key: usize) -> Option<u32> {
+    let g = keys().lock().unwrap();
+    match &g.get(&key)?.mat { KeyMat::Rsa { bits, .. } => Some(*bits), KeyMat::Ec { bits, .. } => Some(*bits), _ => None }
+}
+/// OpenSSL EVP_MD* for a BCrypt algorithm name ("SHA256", "SHA1", "SHA384",
+/// "SHA512", "MD5").
+pub(crate) fn md_by_name(name: &str) -> Option<*const c_void> {
+    let c = crypto()?;
+    let up = name.to_ascii_uppercase();
+    let sym = if up.contains("SHA1") { "EVP_sha1" } else if up.contains("SHA256") { "EVP_sha256" } else if up.contains("SHA384") { "EVP_sha384" } else if up.contains("SHA512") { "EVP_sha512" } else if up.contains("MD5") { "EVP_md5" } else { return None };
+    let h = windulator_sys::host_dlopen_flags("libcrypto.so.3", 1)?;
+    let p = windulator_sys::host_dlsym(h, sym)?;
+    let _ = c;
+    // `sym` is a function returning const EVP_MD*; call it to get the MD object.
+    let f: unsafe extern "C" fn() -> *const c_void = unsafe { std::mem::transmute(p) };
+    let md = unsafe { f() };
+    if md.is_null() { None } else { Some(md) }
+}
 fn bn_bytes(c: &Crypto, bn: *const c_void) -> Vec<u8> {
     if bn.is_null() { return Vec::new(); }
     unsafe { let n = (c.bn_num_bits)(bn) as usize; let len = (n + 7) / 8; let mut v = vec![0u8; len]; (c.bn_bn2bin)(bn, v.as_mut_ptr()); v }
@@ -326,7 +354,18 @@ pub(crate) fn export_key(key: usize, _exportkey: *mut c_void, _blobtype: *const 
 }
 /// BCryptSignHash(key, padinfo, hash, hashlen, sig, siglen, result, flags):
 /// RSA PKCS#1 v1.5 over the pre-hashed digest; ECDSA signs the digest via EVP.
-pub(crate) fn sign_hash(key: usize, _pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *mut u8, siglen: u32, result: *mut u32, _flags: u32) -> i32 {
+/// EVP_MD* from a BCRYPT_PKCS1_PADDING_INFO { pszAlgId } (default SHA256).
+unsafe fn pad_md(c: &Crypto, pad: *mut c_void) -> *const c_void {
+    if !pad.is_null() {
+        let p = *(pad as *const *const u16);
+        let name = wstr_pub(p);
+        if !name.is_empty() { if let Some(m) = md_by_name(&name) { return m; } }
+    }
+    (c.evp_sha256)()
+}
+pub(crate) fn sign_hash(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *mut u8, siglen: u32, result: *mut u32, flags: u32) -> i32 {
+    // BCRYPT_PAD_PSS (8) -> RSA-PSS via crypto_bcrypt2; BCRYPT_PAD_OAEP handled in encrypt.
+    if flags & 8 != 0 { if let Some(r) = crate::crypto_bcrypt2::rsa_pss_sign_verify(true, key, pad as *mut u8, hash, hashlen, sig, siglen, result) { return r; } }
     let Some(c) = crypto() else { return 0xC000_0001u32 as i32; };
     if hash.is_null() { return 0xC000_000Du32 as i32; }
     let hv = unsafe { core::slice::from_raw_parts(hash, hashlen as usize) };
@@ -353,13 +392,13 @@ pub(crate) fn sign_hash(key: usize, _pad: *mut c_void, hash: *const u8, hashlen:
                 let mut ok = 0;
                 if !ctx.is_null() {
                     let si = (c.evp_pkey_sign_init)(ctx);
-                    let pad = (c.pkey_ctx_set_rsa_padding)(ctx, 1 /* RSA_PKCS1_PADDING */);
-                    let md = (c.evp_sha256)();
+                    let padd = (c.pkey_ctx_set_rsa_padding)(ctx, 1 /* RSA_PKCS1_PADDING */);
+                    let md = pad_md(c, pad);
                     let sm = (c.pkey_ctx_set_signature_md)(ctx, md);
                     let mut slen: usize = k;
                     // With signature_md set, EVP_PKEY_sign expects the raw digest.
                     let r = (c.evp_pkey_sign)(ctx, sig, &mut slen, hv.as_ptr(), hv.len());
-                    if std::env::var_os("WINDULATOR_TRACE_CRYPTO").is_some() { eprintln!("[crypto] sign init={} pad={} md={} r={} slen={}", si, pad, sm, r, slen); }
+                    if std::env::var_os("WINDULATOR_TRACE_CRYPTO").is_some() { eprintln!("[crypto] sign init={} pad={} md={} r={} slen={}", si, padd, sm, r, slen); }
                     if r == 1 { ok = 1; if !result.is_null() { *result = slen as u32; } }
                 }
                 if !ctx.is_null() { (c.evp_pkey_ctx_free)(ctx); }
@@ -390,7 +429,8 @@ pub(crate) fn sign_hash(key: usize, _pad: *mut c_void, hash: *const u8, hashlen:
     }
 }
 /// BCryptVerifySignature(key, pad, hash, hashlen, sig, siglen, flags).
-pub(crate) fn verify_signature(key: usize, _pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *const u8, siglen: u32, _flags: u32) -> i32 {
+pub(crate) fn verify_signature(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *const u8, siglen: u32, flags: u32) -> i32 {
+    if flags & 8 != 0 { if let Some(r) = crate::crypto_bcrypt2::rsa_pss_sign_verify(false, key, pad as *mut u8, hash, hashlen, sig as *mut u8, siglen, core::ptr::null_mut()) { return r; } }
     let Some(c) = crypto() else { return 0xC000_0001u32 as i32; };
     if hash.is_null() || sig.is_null() { return 0xC000_000Du32 as i32; }
     let hv = unsafe { core::slice::from_raw_parts(hash, hashlen as usize) };
@@ -410,7 +450,7 @@ pub(crate) fn verify_signature(key: usize, _pad: *mut c_void, hash: *const u8, h
                 let mut ok = 0;
                 if !ctx.is_null() && (c.evp_pkey_verify_init)(ctx) == 1 {
                     (c.pkey_ctx_set_rsa_padding)(ctx, 1);
-                    let md = (c.evp_sha256)();
+                    let md = pad_md(c, pad);
                     (c.pkey_ctx_set_signature_md)(ctx, md);
                     let r = (c.evp_pkey_verify)(ctx, sig, siglen as usize, hv.as_ptr(), hv.len());
                     if r == 1 { ok = 1; }

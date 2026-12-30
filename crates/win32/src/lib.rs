@@ -19,6 +19,7 @@ pub mod tls;
 pub mod ntdll;
 pub mod winhttp;
 pub mod crypto_modern;
+pub mod crypto_bcrypt2;
 pub mod crypt32_modern;
 pub mod com;
 pub mod font;
@@ -713,16 +714,32 @@ extern "win64" fn bcrypt_open_algorithm_provider(ph: *mut usize, alg: LPCWSTR, _
         let _ = name;
         let id = BCRYPT_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         bcrypt_algs().lock().unwrap().insert(id, name.encode_utf16().collect());
+        bcrypt_alg_flags().lock().unwrap().insert(id, _flags);
         *ph = id;
     }
     0
 }
 extern "win64" fn bcrypt_close_algorithm_provider(_h: usize, _flags: u32) -> i32 { 0 }
-extern "win64" fn bcrypt_get_property(_h: usize, _prop: LPCWSTR, _out: *mut u8, _len: u32, outlen: *mut u32, _flags: u32) -> i32 {
+extern "win64" fn bcrypt_get_property(h: usize, prop: LPCWSTR, out: *mut u8, len: u32, outlen: *mut u32, _flags: u32) -> i32 {
+    let pname = unsafe { wstr(prop) };
+    let alg = bcrypt_alg_name(h).to_ascii_uppercase();
+    if pname.eq_ignore_ascii_case("HashDigestLength") {
+        let n: u32 = if alg.contains("SHA1") { 20 } else if alg.contains("SHA256") { 32 } else if alg.contains("SHA384") { 48 } else if alg.contains("SHA512") { 64 } else if alg.contains("MD5") { 16 } else { 32 };
+        if !outlen.is_null() { unsafe { *outlen = 4; } }
+        if !out.is_null() && len >= 4 { unsafe { *(out as *mut u32) = n; } }
+        return 0;
+    }
+    if pname.eq_ignore_ascii_case("BlockLength") || pname.eq_ignore_ascii_case("BlockSizeList") {
+        let n: u32 = if alg.contains("AES") { 16 } else { 64 };
+        if !outlen.is_null() { unsafe { *outlen = 4; } }
+        if !out.is_null() && len >= 4 { unsafe { *(out as *mut u32) = n; } }
+        return 0;
+    }
     if !outlen.is_null() { unsafe { *outlen = 4; } }
     0
 }
-extern "win64" fn bcrypt_create_hash(_alg: usize, h: *mut usize, _hashobj: *mut u8, _hashobjlen: u32, secret: *mut u8, secretlen: u32, _flags: u32) -> i32 {
+extern "win64" fn bcrypt_create_hash(alg: usize, h: *mut usize, _hashobj: *mut u8, _hashobjlen: u32, secret: *mut u8, secretlen: u32, flags: u32) -> i32 {
+    if let Some(r) = crypto_bcrypt2::create_hash(alg, h, secret, secretlen, flags) { return r; }
     if h.is_null() { return -1; }
     let mut g = bcrypt_hashes().lock().unwrap();
     let id = BCRYPT_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1; unsafe { *h = id; }
@@ -731,6 +748,7 @@ extern "win64" fn bcrypt_create_hash(_alg: usize, h: *mut usize, _hashobj: *mut 
     0
 }
 extern "win64" fn bcrypt_hash_data(h: usize, data: *mut u8, len: u32, _flags: u32) -> i32 {
+    if let Some(r) = crypto_bcrypt2::hash_data(h, data, len) { return r; }
     let mut g = bcrypt_hashes().lock().unwrap();
     if let Some(ent) = g.get_mut(&h) {
         if !data.is_null() && len > 0 {
@@ -740,6 +758,7 @@ extern "win64" fn bcrypt_hash_data(h: usize, data: *mut u8, len: u32, _flags: u3
     } else { -1 }
 }
 extern "win64" fn bcrypt_finish_hash(h: usize, out: *mut u8, len: u32, _flags: u32) -> i32 {
+    if let Some(r) = crypto_bcrypt2::finish_hash(h, out, len) { return r; }
     let mut g = bcrypt_hashes().lock().unwrap();
     if let Some(ent) = g.get_mut(&h) {
         if out.is_null() { return -1; }
@@ -760,7 +779,7 @@ extern "win64" fn bcrypt_finish_hash(h: usize, out: *mut u8, len: u32, _flags: u
         0
     } else { -1 }
 }
-extern "win64" fn bcrypt_destroy_hash(h: usize) -> i32 { bcrypt_hashes().lock().unwrap().remove(&h); 0 }
+extern "win64" fn bcrypt_destroy_hash(h: usize) -> i32 { crypto_bcrypt2::destroy_hash(h); bcrypt_hashes().lock().unwrap().remove(&h); 0 }
 /// Algorithm name for a BCryptOpenAlgorithmProvider handle (as a Rust string).
 pub(crate) fn bcrypt_alg_name(h: usize) -> String {
     bcrypt_algs().lock().unwrap().get(&h).map(|v| String::from_utf16_lossy(v)).unwrap_or_default()
@@ -772,9 +791,10 @@ extern "win64" fn bcrypt_import_key_pair(alg: usize, keyobj: *mut c_void, blobty
 extern "win64" fn bcrypt_export_key(key: usize, ex: *mut c_void, bt: *const u16, out: *mut u8, outlen: u32, result: *mut u32, flags: u32) -> i32 { crypto_modern::export_key(key, ex, bt, out, outlen, result, flags) }
 extern "win64" fn bcrypt_sign_hash(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *mut u8, siglen: u32, result: *mut u32, flags: u32) -> i32 { crypto_modern::sign_hash(key, pad, hash, hashlen, sig, siglen, result, flags) }
 extern "win64" fn bcrypt_verify_signature(key: usize, pad: *mut c_void, hash: *const u8, hashlen: u32, sig: *const u8, siglen: u32, flags: u32) -> i32 { crypto_modern::verify_signature(key, pad, hash, hashlen, sig, siglen, flags) }
-extern "win64" fn bcrypt_destroy_key2(h: usize) -> i32 { crypto_modern::destroy_key(h); bcrypt_keys().lock().unwrap().remove(&h); 0 }
+extern "win64" fn bcrypt_destroy_key2(h: usize) -> i32 { crypto_modern::destroy_key(h); crypto_bcrypt2::destroy_sym_key(h); bcrypt_keys().lock().unwrap().remove(&h); 0 }
 extern "win64" fn bcrypt_derive_key_pbkdf2(halg: usize, pw: *const u8, pwlen: u32, salt: *const u8, saltlen: u32, iters: u64, out: *mut u8, outlen: u32, flags: u32) -> i32 { crypto_modern::derive_key_pbkdf2(halg, pw, pwlen, salt, saltlen, iters, out, outlen, flags) }
-extern "win64" fn bcrypt_hash(_alg: usize, _secret: *mut u8, _secretlen: u32, data: *mut u8, datalen: u32, out: *mut u8, outlen: u32) -> i32 {
+extern "win64" fn bcrypt_hash(alg: usize, secret: *mut u8, secretlen: u32, data: *mut u8, datalen: u32, out: *mut u8, outlen: u32) -> i32 {
+    if let Some(r) = crypto_bcrypt2::hash_once(alg, secret, secretlen, data, datalen, out, outlen) { return r; }
     if out.is_null() || outlen < 32 { return -1; }
     let input = if data.is_null() || datalen == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(data, datalen as usize).to_vec() } };
     let d = sha256(&input);
@@ -788,19 +808,28 @@ static BCRYPT_KEYS: OnceLock<Mutex<HashMap<usize, BcryptKey>>> = OnceLock::new()
 fn bcrypt_keys() -> &'static Mutex<HashMap<usize, BcryptKey>> { BCRYPT_KEYS.get_or_init(|| Mutex::new(HashMap::new())) }
 static BCRYPT_ALGS: OnceLock<Mutex<HashMap<usize, Vec<u16>>>> = OnceLock::new();
 fn bcrypt_algs() -> &'static Mutex<HashMap<usize, Vec<u16>>> { BCRYPT_ALGS.get_or_init(|| Mutex::new(HashMap::new())) }
+static BCRYPT_ALG_FLAGS: OnceLock<Mutex<HashMap<usize, u32>>> = OnceLock::new();
+fn bcrypt_alg_flags() -> &'static Mutex<HashMap<usize, u32>> { BCRYPT_ALG_FLAGS.get_or_init(|| Mutex::new(HashMap::new())) }
+static BCRYPT_ALG_CHAIN: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+fn bcrypt_alg_chain() -> &'static Mutex<HashMap<usize, String>> { BCRYPT_ALG_CHAIN.get_or_init(|| Mutex::new(HashMap::new())) }
+pub(crate) fn bcrypt_alg_is_hmac(h: usize) -> bool { bcrypt_alg_flags().lock().unwrap().get(&h).map(|f| f & 8 != 0).unwrap_or(false) }
+pub(crate) fn bcrypt_alg_chaining(h: usize) -> String { bcrypt_alg_chain().lock().unwrap().get(&h).cloned().unwrap_or_else(|| "ChainingModeCBC".into()) }
 extern "win64" fn bcrypt_set_property(obj: usize, prop: LPCWSTR, input: *mut u8, inputlen: u32, _flags: u32) -> i32 {
     let pname = unsafe { wstr(prop) };
     if pname.eq_ignore_ascii_case("ChainingMode") {
         let val = if input.is_null() || inputlen < 2 { String::new() } else { unsafe { wstr(input as *const u16) } };
-        bcrypt_algs().lock().unwrap().insert(obj, val.encode_utf16().collect());
+        // ChainingMode must not overwrite the algorithm-name table (used by
+        // BCryptGenerateSymmetricKey/BCryptCreateHash); keep it separately.
+        bcrypt_alg_chain().lock().unwrap().insert(obj, val);
         return 0;
     }
     0
 }
 extern "win64" fn bcrypt_generate_symmetric_key(alg: usize, phkey: *mut usize, _keyobj: *mut u8, _keyobjlen: u32, secret: *mut u8, secretlen: u32, _flags: u32) -> i32 {
+    if let Some(r) = crypto_bcrypt2::generate_sym_key(alg, phkey, secret, secretlen) { return r; }
     if phkey.is_null() { return -1; }
     let key = if secret.is_null() || secretlen == 0 { Vec::new() } else { unsafe { core::slice::from_raw_parts(secret, secretlen as usize).to_vec() } };
-    let chaining = bcrypt_algs().lock().unwrap().get(&alg).cloned().unwrap_or_else(|| "ChainingModeCBC".encode_utf16().collect());
+    let chaining: Vec<u16> = bcrypt_alg_chaining(alg).encode_utf16().collect();
     let id = BCRYPT_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     bcrypt_keys().lock().unwrap().insert(id, BcryptKey { key, chaining });
     unsafe { *phkey = id; }
@@ -946,7 +975,11 @@ fn aes_decrypt_block(rk: &[u32; 60], block: &mut [u8; 16]) {
         block[c*4+2] = s[c*4+2] ^ (w >> 8) as u8; block[c*4+3] = s[c*4+3] ^ w as u8;
     }
 }
-extern "win64" fn bcrypt_encrypt(hkey: usize, input: *mut u8, inputlen: u32, _pad: *mut c_void, iv: *mut u8, ivlen: u32, output: *mut u8, outputcap: u32, result: *mut u32, flags: u32) -> i32 {
+extern "win64" fn bcrypt_encrypt(hkey: usize, input: *mut u8, inputlen: u32, pad: *mut c_void, iv: *mut u8, ivlen: u32, output: *mut u8, outputcap: u32, result: *mut u32, flags: u32) -> i32 {
+    if flags & 4 != 0 /* BCRYPT_PAD_OAEP */ {
+        if let Some(r) = crypto_bcrypt2::rsa_oaep_op(true, hkey, pad as *mut u8, input, inputlen, output, outputcap, result) { return r; }
+    }
+    if let Some(r) = crypto_bcrypt2::cipher_op(true, hkey, input, inputlen, iv, ivlen, output, outputcap, result, flags, pad as *mut u8) { return r; }
     if input.is_null() || output.is_null() || result.is_null() { return -1; }
     let (key, _) = { let g = bcrypt_keys().lock().unwrap(); match g.get(&hkey) { Some(k) => (k.key.clone(), ()), None => return -1 } };
     let rk = aes256_expand(&key);
@@ -977,7 +1010,11 @@ extern "win64" fn bcrypt_encrypt(hkey: usize, input: *mut u8, inputlen: u32, _pa
     unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), output, outlen); *result = outlen as u32; }
     0
 }
-extern "win64" fn bcrypt_decrypt(hkey: usize, input: *mut u8, inputlen: u32, _pad: *mut c_void, iv: *mut u8, ivlen: u32, output: *mut u8, outputcap: u32, result: *mut u32, flags: u32) -> i32 {
+extern "win64" fn bcrypt_decrypt(hkey: usize, input: *mut u8, inputlen: u32, pad: *mut c_void, iv: *mut u8, ivlen: u32, output: *mut u8, outputcap: u32, result: *mut u32, flags: u32) -> i32 {
+    if flags & 4 != 0 {
+        if let Some(r) = crypto_bcrypt2::rsa_oaep_op(false, hkey, pad as *mut u8, input, inputlen, output, outputcap, result) { return r; }
+    }
+    if let Some(r) = crypto_bcrypt2::cipher_op(false, hkey, input, inputlen, iv, ivlen, output, outputcap, result, flags, pad as *mut u8) { return r; }
     if input.is_null() || output.is_null() || result.is_null() { return -1; }
     let key = { let g = bcrypt_keys().lock().unwrap(); match g.get(&hkey) { Some(k) => k.key.clone(), None => return -1 } };
     let chaining = { let g = bcrypt_keys().lock().unwrap(); g.get(&hkey).map(|k| k.chaining.clone()).unwrap_or_default() };
