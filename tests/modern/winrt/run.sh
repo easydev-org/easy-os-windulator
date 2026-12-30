@@ -50,5 +50,23 @@ echo "$out2" | tail -4
 echo "$out2" | grep -qx 'pkg unpackaged full=122 len=43' || { echo "packaged length negotiation failed"; ok=0; }
 echo "$out2" | grep -qx 'pkg full=0 len=43 (Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe) fam=0 (Windulator.Demo_8wekyb3d8bbwe) aumid=0 (Windulator.Demo!App) id=0 wm=1' || { echo "packaged identity APIs failed"; ok=0; }
 echo "$out2" | grep -Fqx 'pkg idlen=56 path=0 (C:\Program Files\WindowsApps\Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe)' || { echo "package path/package id failed"; ok=0; }
+# P5.3: Storage (folder/file + async + FileIO) and Package.Current
+mkdir -p "$WROOT/C:/work"; printf seed > "$WROOT/C:/work/winrt_io.txt"
+"$CC" -O1 "$HERE/winrt2_probe.c" -o "$OUT/winrt2_probe.exe" -lole32 -luser32 2>/dev/null
+out3="$(WINDULATOR_PACKAGE_FAMILY=Windulator.Demo_8wekyb3d8bbwe WINDULATOR_PACKAGE_FULL_NAME=Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe WINDULATOR_PACKAGE_PATH='C:\Program Files\WindowsApps\Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe' WINDULATOR_ROOT="$WROOT" timeout 20 "$RT" "$OUT/winrt2_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$out3"
+echo "$out3" | grep -qx 'storage folder fac=1 async=00000000 status=1 cb=1 results=00000000 name=' || { echo "WinRT StorageFolder/async failed"; ok=0; }
+echo "$out3" | grep -qx 'storage file fac=1 async=00000000 name=winrt_io.txt type=.txt write=00000000 append=00000000 read=00000000 text=hello winrt!' || { echo "WinRT StorageFile/FileIO failed"; ok=0; }
+echo "$out3" | grep -qx 'package fac=1 hr=00000000 name=Windulator.Demo ver=1.2.3.4 arch=9 pubid=8wekyb3d8bbwe full=Windulator.Demo_1.2.3.4_x64__8wekyb3d8bbwe' || { echo "WinRT Package.Current failed"; ok=0; }
+# P5.3 MSIX DLL activation: a CLSID registered only in the package
+# AppxManifest.xml (InProcessServer Path + ActivatableClassId) is activated
+# through CoCreateInstance -> DllGetClassObject -> IClassFactory::CreateInstance.
+"$CC" -O1 "$HERE/appx_com_probe.c" -o "$OUT/appx_com_probe.exe" -lole32 2>/dev/null
+mkdir -p "$WROOT/C:/pkg"; cp "$HERE/pkg/AppxManifest.xml" "$WROOT/C:/pkg/"; cp "$OUT/regdemo.dll" "$WROOT/C:/pkg/" 2>/dev/null || cp "$HERE/../ipc/out/regdemo.dll" "$WROOT/C:/pkg/" 2>/dev/null || true
+if [ -f "$WROOT/C:/pkg/regdemo.dll" ]; then
+  aout="$(WINDULATOR_PACKAGE_PATH='C:\pkg' WINDULATOR_PACKAGE_FAMILY=Windulator.Demo_8wekyb3d8bbwe WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/appx_com_probe.exe" 2>/dev/null | tr -d '\r')"
+  echo "$aout"
+  echo "$aout" | grep -qx 'appx com hr=00000000 value=4660' || { echo "MSIX DLL activation failed"; ok=0; }
+else echo "SKIP MSIX DLL activation (regdemo.dll not built)"; fi
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

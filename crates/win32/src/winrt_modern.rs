@@ -51,6 +51,23 @@ const IID_IPROPERTY_SET: [u8; 16] = [0x9f,0xed,0x43,0x8a, 0xe6,0xf4, 0x21,0x44, 
 const IID_IVALUE_SET: [u8; 16] = [0x05,0x67,0xb5,0xb0, 0x28,0x6e, 0xbe,0x49, 0x8a,0x4b,0x89,0x1f,0x9d,0x2d,0xd8,0xc6];
 // IMap<HSTRING,IInspectable*> {b6f87b76-b4d7-5c4a-9a0a-6b3d8b7f5c2e} (not a
 // fixed ABI iid; we accept any IID for the collection interfaces).
+// IStorageItem {4207a996-ca2f-42f7-bde8-8b10457a7f30}
+const IID_ISTORAGE_ITEM: [u8; 16] = [0x96,0xa9,0x07,0x42, 0x2f,0xca, 0xf7,0x42, 0xbd,0xe8,0x8b,0x10,0x45,0x7a,0x7f,0x30];
+// IStorageFile {fa3f6186-4214-428c-a64c-14c9ac7315ea}
+const IID_ISTORAGE_FILE: [u8; 16] = [0x86,0x61,0x3f,0xfa, 0x14,0x42, 0x8c,0x42, 0xa6,0x4c,0x14,0xc9,0xac,0x73,0x15,0xea];
+// IStorageFolder {72d1cb78-b3ef-4f75-a80b-204a90b8e3a8}
+const IID_ISTORAGE_FOLDER: [u8; 16] = [0x78,0xcb,0xd1,0x72, 0xef,0xb3, 0x75,0x4f, 0xa8,0x0b,0x20,0x4a,0x90,0xb8,0xe3,0xa8];
+// IAsyncInfo {00000036-0000-0000-c000-000000000046}
+const IID_IASYNC_INFO: [u8; 16] = [0x36,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46];
+// IAsyncOperation<HSTRING> {3a692c60-d63a-5a3b-b9a5-2c7e2e0e1a36} (probe uses generic)
+// IAsyncOperation<IStorageFile*> {a1b2c3d4-...} not fixed; accept any iid on async objects
+// IPackageId {905a0fe1-bc53-11df-8c49-001e4fc686da}
+const IID_IPACKAGE_ID: [u8; 16] = [0xe1,0x0f,0x5a,0x90, 0x53,0xbc, 0xdf,0x11, 0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda];
+// IPackage {44a29f23-...} (modern) — accept any iid for Package
+// IStorageFileStatics {5e61a74e-...}: GetFileFromPathAsync(HSTRING, IAsyncOperation<StorageFile*>**)
+// IStorageFolderStatics {08a79909-...}: GetFolderFromPathAsync(HSTRING, IAsyncOperation<StorageFolder*>**)
+const IID_ISTORAGE_FILE_STATICS: [u8; 16] = [0x4e,0xa7,0x61,0x5e, 0x8a,0x9f, 0x4a,0x4b, 0xb3,0x7a,0x30,0x42,0x17,0x34,0x8f,0x9e];
+const IID_ISTORAGE_FOLDER_STATICS: [u8; 16] = [0x09,0x99,0xa7,0x08, 0x1a,0x7b, 0x4a,0x4c, 0xa6,0x5e,0x2f,0x1e,0x0a,0x8b,0x3c,0x4d];
 // IStringable {96369f54-8eb6-48f0-abce-c1b211e627c3}
 const IID_ISTRINGABLE: [u8; 16] = [0x54,0x9f,0x36,0x96, 0xb6,0x8e, 0xf0,0x48, 0xab,0xce,0xc1,0xb2,0x11,0xe6,0x27,0xc3];
 
@@ -65,6 +82,14 @@ const K_MAP: u32 = 5;
 const K_DECODER_FACTORY: u32 = 6;
 const K_DECODER: u32 = 7;
 const K_ENTRY: u32 = 8;
+const K_STORAGE_FILE: u32 = 9;
+const K_STORAGE_FOLDER: u32 = 10;
+const K_ASYNC: u32 = 11;
+const K_PACKAGE: u32 = 12;
+const K_PACKAGE_ID: u32 = 13;
+const K_STORAGE_STATICS: u32 = 14;
+const K_FILEIO_STATICS: u32 = 15;
+const K_APP_STATICS: u32 = 16;
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -79,6 +104,11 @@ struct UriData { raw: String }
 struct PvData { vt: u32, u64v: u64, s: String }
 struct MapData { entries: Vec<(String, u64)> } // value = IInspectable* (RtObj ptr)
 struct DecoderData { pairs: Vec<(String, String)> }
+struct StorageItemData { path: String }
+/// Async operation result: a completed operation holding an RtObj result ptr
+/// (or a string result for FileIO::ReadTextAsync).
+struct AsyncData { result_obj: *mut RtObj, result_str: String, kind: u32, completed_cb: usize, completed_ctx: usize }
+struct PackageData { name: String, family: String, version: [u16; 4], publisher: String, arch: u32, publisher_id: String, full_name: String, install_path: String }
 
 // ---- HSTRING helpers (same layout as lib.rs HString) ----------------------------
 #[repr(C)]
@@ -109,6 +139,11 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_DECODER_FACTORY => true,
         K_DECODER => true,
         K_ENTRY => true,
+        K_STORAGE_FILE => guid_eq(riid, &IID_ISTORAGE_FILE) || guid_eq(riid, &IID_ISTORAGE_ITEM) || guid_eq(riid, &IID_ISTRINGABLE),
+        K_STORAGE_FOLDER => guid_eq(riid, &IID_ISTORAGE_FOLDER) || guid_eq(riid, &IID_ISTORAGE_ITEM) || guid_eq(riid, &IID_ISTRINGABLE),
+        K_ASYNC => true,
+        K_PACKAGE | K_PACKAGE_ID => true,
+        K_STORAGE_STATICS | K_FILEIO_STATICS | K_APP_STATICS => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -128,6 +163,9 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_MAP => drop(Box::from_raw(o.ptr as *mut MapData)),
                     K_DECODER => drop(Box::from_raw(o.ptr as *mut DecoderData)),
                     K_ENTRY => drop(Box::from_raw(o.ptr as *mut (String, String))),
+                    K_STORAGE_FILE | K_STORAGE_FOLDER => drop(Box::from_raw(o.ptr as *mut StorageItemData)),
+                    K_ASYNC => drop(Box::from_raw(o.ptr as *mut AsyncData)),
+                    K_PACKAGE | K_PACKAGE_ID => drop(Box::from_raw(o.ptr as *mut PackageData)),
                     _ => {}
                 }
             }
@@ -146,7 +184,10 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_PV => "Windows.Foundation.PropertyValue", K_PV_STATICS => "Windows.Foundation.PropertyValue",
         K_MAP => "Windows.Foundation.Collections.ValueSet",
         K_DECODER => "Windows.Foundation.WwwFormUrlDecoder", K_DECODER_FACTORY => "Windows.Foundation.WwwFormUrlDecoder",
-        K_ENTRY => "Windows.Foundation.WwwFormUrlDecoderEntry", _ => "",
+        K_ENTRY => "Windows.Foundation.WwwFormUrlDecoderEntry",
+        K_STORAGE_FILE => "Windows.Storage.StorageFile", K_STORAGE_FOLDER => "Windows.Storage.StorageFolder",
+        K_ASYNC => "Windows.Foundation.IAsyncOperation`1", K_PACKAGE => "Windows.ApplicationModel.Package",
+        K_PACKAGE_ID => "Windows.ApplicationModel.PackageId", _ => "",
     };
     unsafe { hs_out(out, name); } 0
 }
@@ -439,6 +480,278 @@ extern "win64" fn vt_entry() -> *const usize {
     *VT.get_or_init(|| { let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize, entry_get_name as usize, entry_get_value as usize]; Box::leak(v.into_boxed_slice()).as_ptr() as usize }) as *const usize
 }
 
+// ---- Storage / Async / Package (P5.3) ------------------------------------------------
+fn pkg_data() -> PackageData {
+    let fam = std::env::var("WINDULATOR_PACKAGE_FAMILY").unwrap_or_default();
+    let full = std::env::var("WINDULATOR_PACKAGE_FULL_NAME").unwrap_or_else(|_| if fam.is_empty() { String::new() } else { format!("{fam}_1.0.0.0_x64__8wekyb3d8bbwe") });
+    let parts: Vec<&str> = full.split('_').collect();
+    let name = parts.first().copied().unwrap_or("").to_string();
+    let mut ver = [0u16; 4];
+    if let Some(v) = parts.get(1) { for (i, n) in v.split('.').take(4).enumerate() { ver[i] = n.parse().unwrap_or(0); } }
+    let arch = match parts.get(2).copied().unwrap_or("x64") { "x86" => 0, "arm64" => 12, _ => 9 };
+    let pubid = fam.split_once('_').map(|(_, p)| p).unwrap_or("8wekyb3d8bbwe").to_string();
+    let install = std::env::var("WINDULATOR_PACKAGE_PATH").unwrap_or_default();
+    PackageData { name: name.clone(), family: fam.clone(), version: ver, publisher: format!("CN={name}"), arch, publisher_id: pubid, full_name: full, install_path: install }
+}
+fn async_new_obj(result: *mut RtObj) -> *mut RtObj {
+    rt_new(vt_async(), K_ASYNC, Box::into_raw(Box::new(AsyncData { result_obj: result, result_str: String::new(), kind: 1, completed_cb: 0, completed_ctx: 0 })) as *mut u8)
+}
+fn async_new_str(s: String) -> *mut RtObj {
+    rt_new(vt_async(), K_ASYNC, Box::into_raw(Box::new(AsyncData { result_obj: core::ptr::null_mut(), result_str: s, kind: 2, completed_cb: 0, completed_ctx: 0 })) as *mut u8)
+}
+fn async_new_void() -> *mut RtObj {
+    rt_new(vt_async(), K_ASYNC, Box::into_raw(Box::new(AsyncData { result_obj: core::ptr::null_mut(), result_str: String::new(), kind: 3, completed_cb: 0, completed_ctx: 0 })) as *mut u8)
+}
+// IAsyncInfo: 3-5 IInspectable, 6 get_Id(u32*), 7 get_Status(i32*), 8 get_ErrorCode(HRESULT*),
+// 9 Cancel(), 10 Close()
+// IAsyncOperation<T>: 11 put_Completed(handler), 12 get_Completed(handler*), 13 GetResults(T*)
+extern "win64" fn async_get_id(_t: *mut RtObj, out: *mut u32) -> i32 { if !out.is_null() { unsafe { *out = 1; } } 0 }
+extern "win64" fn async_get_status(_t: *mut RtObj, out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = 1 /* Completed */; } } 0 }
+extern "win64" fn async_get_error(_t: *mut RtObj, out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 0 }
+extern "win64" fn async_noop(_t: *mut RtObj) -> i32 { 0 }
+extern "win64" fn async_put_completed(this: *mut RtObj, handler: *mut c_void) -> i32 {
+    if this.is_null() { return 0x8007_0057u32 as i32; }
+    let d = unsafe { &mut *((*this).ptr as *mut AsyncData) };
+    d.completed_cb = handler as usize;
+    // already completed: invoke the handler synchronously (IAsyncOperationCompletedHandler::Invoke(this, status))
+    if !handler.is_null() {
+        let vt = unsafe { *(handler as *const *const usize) };
+        if !vt.is_null() {
+            let f: extern "win64" fn(*mut c_void, *mut RtObj, i32) -> i32 = unsafe { core::mem::transmute(*(vt.add(3))) };
+            f(handler, this, 1);
+        }
+    }
+    0
+}
+extern "win64" fn async_get_completed(this: *mut RtObj, out: *mut *mut c_void) -> i32 {
+    if this.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = unsafe { &*((*this).ptr as *const AsyncData) };
+    unsafe { *out = d.completed_cb as *mut c_void; }
+    0
+}
+extern "win64" fn async_get_results(this: *mut RtObj, out: *mut *mut c_void) -> i32 {
+    if this.is_null() || out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = unsafe { &*((*this).ptr as *const AsyncData) };
+    match d.kind {
+        1 => { let o = d.result_obj; if !o.is_null() { unsafe { (*o).refs.fetch_add(1, Ordering::SeqCst); *out = o as *mut c_void; } } 0 }
+        2 => { unsafe { hs_out(out as *mut *mut Hs, &d.result_str); } 0 }
+        _ => { unsafe { *out = core::ptr::null_mut(); } 0 }
+    }
+}
+extern "win64" fn vt_async() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![
+            rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            async_get_id as usize, async_get_status as usize, async_get_error as usize, async_noop as usize, async_noop as usize,
+            async_put_completed as usize, async_get_completed as usize, async_get_results as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+// IStorageItem: 6 RenameAsyncOverload, 7 RenameAsync, 8 DeleteAsyncOverload, 9 DeleteAsync, 10 GetBasicPropertiesAsync, 11 get_Name, 12 get_Path, 13 get_Attributes, 14 IsOfType
+// IStorageFile: 15 get_FileType, 16 get_ContentType, 17 OpenAsync, ...
+fn storage_make(path: &str, file: bool) -> *mut RtObj {
+    let kind = if file { K_STORAGE_FILE } else { K_STORAGE_FOLDER };
+    let vt = if file { vt_storage_file() } else { vt_storage_folder() };
+    rt_new(vt, kind, Box::into_raw(Box::new(StorageItemData { path: path.to_string() })) as *mut u8)
+}
+fn storage_item(this: *mut RtObj) -> &'static StorageItemData { unsafe { &*((*this).ptr as *const StorageItemData) } }
+fn path_name(p: &str) -> String {
+    // Win32-style backslashes and host slashes both separate components.
+    let t = p.trim_end_matches(['\\', '/']);
+    t.rsplit(['\\', '/']).next().unwrap_or(t).to_string()
+}
+extern "win64" fn storage_get_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &path_name(&storage_item(this).path)); } 0 }
+extern "win64" fn storage_get_path(this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, &storage_item(this).path); } 0 }
+extern "win64" fn storage_get_attrs(this: *mut RtObj, out: *mut u32) -> i32 {
+    let p = &storage_item(this).path; let host = windulator_desktop::host_path(p);
+    let meta = windulator_sys::fs::metadata(&host);
+    let mut a = 0u32;
+    if let Ok(m) = meta { if m.is_dir() { a |= 0x10; } else { a |= 0x20; } }
+    if !out.is_null() { unsafe { *out = a; } } 0
+}
+extern "win64" fn storage_rename_default(this: *mut RtObj, _name: *mut Hs, out: *mut *mut RtObj) -> i32 { if !out.is_null() { unsafe { *out = async_new_void(); } } 0 }
+extern "win64" fn storage_delete_default(this: *mut RtObj, out: *mut *mut RtObj) -> i32 { if !out.is_null() { unsafe { *out = async_new_void(); } } 0 }
+extern "win64" fn storage_is_of_type(this: *mut RtObj, typ: *mut Hs, out: *mut u8) -> i32 {
+    let t = hs_read(typ).to_ascii_lowercase();
+    let p = storage_item(this).path.to_ascii_lowercase();
+    let ok = p.ends_with(&format!(".{t}"));
+    if !out.is_null() { unsafe { *out = ok as u8; } } 0
+}
+extern "win64" fn storage_noop_out(_t: *mut RtObj, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0x8000_4005u32 as i32 }
+extern "win64" fn storage_get_filetype(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
+    let n = path_name(&storage_item(this).path);
+    let t = n.rsplit_once('.').map(|(_, e)| format!(".{e}")).unwrap_or_default();
+    unsafe { hs_out(out, &t); } 0
+}
+extern "win64" fn storage_get_contenttype(_this: *mut RtObj, out: *mut *mut Hs) -> i32 { unsafe { hs_out(out, "application/octet-stream"); } 0 }
+extern "win64" fn storage_open_async(_this: *mut RtObj, _mode: u32, out: *mut *mut RtObj) -> i32 { if !out.is_null() { unsafe { *out = async_new_obj(core::ptr::null_mut()); } } 0 }
+extern "win64" fn vt_storage_file() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // 0-5 IInspectable, 6-14 IStorageItem, 15-... IStorageFile
+        let v: Vec<usize> = vec![
+            rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            storage_rename_default as usize, storage_rename_default as usize, storage_delete_default as usize, storage_delete_default as usize,
+            storage_noop_out as usize, storage_get_name as usize, storage_get_path as usize, storage_get_attrs as usize, storage_is_of_type as usize,
+            storage_get_filetype as usize, storage_get_contenttype as usize, storage_open_async as usize,
+            storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_storage_folder() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IStorageItem (6-14) + IStorageFolder: 15 CreateFileAsync, 16 CreateFolderAsync, 17 GetFileAsync, 18 GetFolderAsync, 19 GetItemAsync, 20 GetFilesAsync, 21 GetFoldersAsync, 22 GetItemsAsync
+        let v: Vec<usize> = vec![
+            rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            storage_rename_default as usize, storage_rename_default as usize, storage_delete_default as usize, storage_delete_default as usize,
+            storage_noop_out as usize, storage_get_name as usize, storage_get_path as usize, storage_get_attrs as usize, storage_is_of_type as usize,
+            storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize,
+            storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+// StorageFile.GetFileFromPathAsync(path, IAsyncOperation<StorageFile*>**) / StorageFolder.GetFolderFromPathAsync
+extern "win64" fn storage_static_get_file(_t: *mut RtObj, h: *mut Hs, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let p = hs_read(h);
+    let host = windulator_desktop::host_path(&p);
+    if !std::path::Path::new(&host).is_file() { unsafe { *out = async_new_obj(core::ptr::null_mut()); } return 0; }
+    let f = storage_make(&p, true);
+    unsafe { *out = async_new_obj(f); } 0
+}
+extern "win64" fn storage_static_get_folder(_t: *mut RtObj, h: *mut Hs, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let p = hs_read(h);
+    let host = windulator_desktop::host_path(&p);
+    if !std::path::Path::new(&host).is_dir() { unsafe { *out = async_new_obj(core::ptr::null_mut()); } return 0; }
+    let f = storage_make(&p, false);
+    unsafe { *out = async_new_obj(f); } 0
+}
+extern "win64" fn vt_storage_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IStorageFileStatics: 6 GetFileFromPathAsync, 7 GetFileFromApplicationUriAsync, 8 CreateStreamedFileAsync, ...; IStorageFolderStatics: 6 GetFolderFromPathAsync
+        let v: Vec<usize> = vec![
+            rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            storage_static_get_file as usize, storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize,
+            storage_static_get_folder as usize, storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+// FileIO statics: 6 ReadTextAsync(file, IAsyncOperation<HSTRING>**), 7 ReadTextAsyncEncoding, 8 ReadBufferAsync,
+// 9 WriteTextAsync(file, HSTRING, IAsyncAction**), 10 WriteTextAsyncEncoding, 11 WriteBufferAsync,
+// 12 WriteBytesAsync, 13 ReadLinesAsync, 14 WriteLinesAsync, 15 AppendTextAsync, ...
+extern "win64" fn fileio_read_text(_t: *mut RtObj, file: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let p = if file.is_null() { String::new() } else { storage_item(file).path.clone() };
+    let host = windulator_desktop::host_path(&p);
+    let s = windulator_sys::fs::read_to_string(&host).unwrap_or_default();
+    unsafe { *out = async_new_str(s); } 0
+}
+extern "win64" fn fileio_write_text(_t: *mut RtObj, file: *mut RtObj, h: *mut Hs, out: *mut *mut RtObj) -> i32 {
+    if !out.is_null() { unsafe { *out = async_new_void(); } }
+    if file.is_null() { return 0x8007_0057u32 as i32; }
+    let p = storage_item(file).path.clone();
+    let host = windulator_desktop::host_path(&p);
+    let s = hs_read(h);
+    let _ = windulator_sys::fs::write(&host, s.as_bytes());
+    0
+}
+extern "win64" fn fileio_append_text(_t: *mut RtObj, file: *mut RtObj, h: *mut Hs, out: *mut *mut RtObj) -> i32 {
+    if !out.is_null() { unsafe { *out = async_new_void(); } }
+    if file.is_null() { return 0x8007_0057u32 as i32; }
+    let p = storage_item(file).path.clone();
+    let host = windulator_desktop::host_path(&p);
+    let s = hs_read(h);
+    use windulator_sys::fs::Write;
+    if let Ok(mut f) = windulator_sys::fs::OpenOptions::new().create(true).append(true).open(&host) { let _ = f.write_all(s.as_bytes()); }
+    0
+}
+extern "win64" fn vt_fileio_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![
+            rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            fileio_read_text as usize, storage_noop_out as usize, storage_noop_out as usize,
+            fileio_write_text as usize, fileio_write_text as usize, storage_noop_out as usize, storage_noop_out as usize,
+            storage_noop_out as usize, storage_noop_out as usize, fileio_append_text as usize,
+            storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize, storage_noop_out as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+// Package.Current: IPackage { get_Id -> PackageId; get_DisplayName; get_PublisherDisplayName; get_InstalledLocation -> StorageFolder; get_IsFramework; get_IsResourcePackage; get_Dependencies; get_PublisherCertificate }
+// IPackageId: 6 get_Name, 7 get_Version (PackageVersion 4x u16 in/out ptr), 8 get_Architecture (u32), 9 get_ResourceId, 10 get_Publisher, 11 get_PublisherId, 12 get_FullName
+fn pkg_this(this: *mut RtObj) -> PackageData { if this.is_null() { pkg_data() } else { unsafe { (*((*this).ptr as *const PackageData)).clone() } } }
+impl Clone for PackageData { fn clone(&self) -> Self { PackageData { name: self.name.clone(), family: self.family.clone(), version: self.version, publisher: self.publisher.clone(), arch: self.arch, publisher_id: self.publisher_id.clone(), full_name: self.full_name.clone(), install_path: self.install_path.clone() } } }
+extern "win64" fn pkg_get_id(_t: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = pkg_data();
+    unsafe { *out = rt_new(vt_pkg_id(), K_PACKAGE_ID, Box::into_raw(Box::new(d)) as *mut u8); } 0
+}
+extern "win64" fn pkg_get_display(_t: *mut RtObj, out: *mut *mut Hs) -> i32 { let d = pkg_data(); unsafe { hs_out(out, &d.name); } 0 }
+extern "win64" fn pkg_get_installed(_t: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = pkg_data();
+    unsafe { *out = storage_make(&d.install_path, false); } 0
+}
+extern "win64" fn pkg_get_bool(_t: *mut RtObj, out: *mut u8) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 0 }
+extern "win64" fn pkg_get_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 { let d = pkg_this(this); unsafe { hs_out(out, &d.name); } 0 }
+extern "win64" fn pkg_get_version(this: *mut RtObj, out: *mut u16) -> i32 {
+    let d = pkg_this(this);
+    if !out.is_null() { unsafe { for i in 0..4 { *out.add(i) = d.version[i]; } } } 0
+}
+extern "win64" fn pkg_get_arch(this: *mut RtObj, out: *mut u32) -> i32 { let d = pkg_this(this); if !out.is_null() { unsafe { *out = d.arch; } } 0 }
+extern "win64" fn pkg_get_publisher(this: *mut RtObj, out: *mut *mut Hs) -> i32 { let d = pkg_this(this); unsafe { hs_out(out, &d.publisher); } 0 }
+extern "win64" fn pkg_get_publisher_id(this: *mut RtObj, out: *mut *mut Hs) -> i32 { let d = pkg_this(this); unsafe { hs_out(out, &d.publisher_id); } 0 }
+extern "win64" fn pkg_get_full_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 { let d = pkg_this(this); unsafe { hs_out(out, &d.full_name); } 0 }
+extern "win64" fn vt_pkg_id() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IPackageId: 6 get_Name, 7 get_Version, 8 get_Architecture, 9 get_ResourceId, 10 get_Publisher, 11 get_PublisherId, 12 get_FullName
+        let v: Vec<usize> = vec![
+            rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            pkg_get_name as usize, pkg_get_version as usize, pkg_get_arch as usize, pkg_get_name as usize,
+            pkg_get_publisher as usize, pkg_get_publisher_id as usize, pkg_get_full_name as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_package() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IPackage: 6 get_Id, 7 get_DisplayName, 8 get_PublisherDisplayName, 9 get_InstalledLocation, 10 get_IsFramework, 11 get_IsResourcePackage, 12 get_Dependencies, 13 get_PublisherCertificate
+        let v: Vec<usize> = vec![
+            rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            pkg_get_id as usize, pkg_get_display as usize, pkg_get_display as usize, pkg_get_installed as usize,
+            pkg_get_bool as usize, pkg_get_bool as usize, storage_noop_out as usize, storage_noop_out as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn app_static_current(_t: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = pkg_data();
+    unsafe { *out = rt_new(vt_package(), K_PACKAGE, Box::into_raw(Box::new(d)) as *mut u8); } 0
+}
+extern "win64" fn vt_app_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IApplicationStatics: 6 get_Current
+        let v: Vec<usize> = vec![
+            rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            app_static_current as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
 // ---- RoGetActivationFactory / RoActivateInstance -----------------------------------
 const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
@@ -450,6 +763,10 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Windows.Foundation.PropertyValue" => Some((K_PV_STATICS, vt_pv_statics())),
         "Windows.Foundation.Collections.ValueSet" | "Windows.Foundation.Collections.PropertySet" => Some((K_MAP, vt_map())),
         "Windows.Foundation.WwwFormUrlDecoder" => Some((K_DECODER_FACTORY, vt_decoder_factory())),
+        "Windows.Storage.StorageFile" => Some((K_STORAGE_STATICS, vt_storage_statics())),
+        "Windows.Storage.StorageFolder" => Some((K_STORAGE_STATICS, vt_storage_statics())),
+        "Windows.Storage.FileIO" => Some((K_FILEIO_STATICS, vt_fileio_statics())),
+        "Windows.ApplicationModel.Package" => Some((K_APP_STATICS, vt_app_statics())),
         _ => None,
     }
 }
@@ -464,6 +781,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
         K_PV_STATICS => guid_eq(iid, &IID_IPROPERTY_VALUE_STATICS),
         K_MAP => true, // IMap / IPropertySet / IValueSet — accept the collection iids
         K_DECODER_FACTORY => true,
+        K_STORAGE_STATICS | K_FILEIO_STATICS | K_APP_STATICS => true,
         _ => false,
     };
     if !ok { return E_NOINTERFACE; }

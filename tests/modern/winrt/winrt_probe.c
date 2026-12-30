@@ -152,3 +152,4 @@ int main(void) {
     printf("pkg idlen=%lu path=%ld (%ls)\n", (unsigned long)pcap, (long)r7, pthcap ? pkgpath : L"");
     return 0;
 }
+/* P5.3 extension (compiled as winrt2_probe.c): WinRT Storage + Async + Package. */

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="Windulator.Demo" Publisher="CN=Windulator" Version="1.2.3.4" ProcessorArchitecture="x64" />
+  <Applications>
+    <Application Id="App" Executable="app.exe" EntryPoint="Windows.Foundation.CoreApplication">
+      <Extensions>
+        <com:Extension Category="windows.comServer" xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10">
+          <com:ComServer>
+            <com:InProcessServer Path="regdemo.dll">
+              <com:ActivatableClass ActivatableClassId="{7d2b1e4a-5c3d-4f2a-9e8b-112233445566}" ThreadingModel="both" />
+            </com:InProcessServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>

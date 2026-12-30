@@ -3110,6 +3110,44 @@ extern "win64" fn com_progid_from_clsid(clsid: *const c_void, out: *mut u16) -> 
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()); }
     0
 }
+/// P5.3: parse the package's AppxManifest.xml for an <InProcessServer> whose
+/// <ActivatableClass ActivatableClassId="{guid}"> matches `clsid`; returns the
+/// DLL path (relative to the package root) and the class name.
+fn appx_activatable_class(clsid: &str) -> Option<(String, String)> {
+    let pkg = std::env::var("WINDULATOR_PACKAGE_PATH").ok()?;
+    let root = windulator_desktop::host_path(&pkg);
+    let manifest = format!("{root}/AppxManifest.xml");
+    let xml = windulator_sys::fs::read_to_string(&manifest).ok()?;
+    let want = clsid.to_ascii_lowercase();
+    // Line-based scan: within an <...InProcessServer ...> element, read the
+    // Path attribute, then scan following lines until the closing tag for an
+    // ActivatableClass whose ActivatableClassId matches.  Namespace prefixes
+    // (com:) are tolerated.
+    let mut in_server = false;
+    let mut server_path = String::new();
+    for raw in xml.lines() {
+        let line = raw.trim();
+        let l = line.to_ascii_lowercase();
+        if !in_server && l.contains("inprocessserver") && !l.contains("</") {
+            in_server = true;
+            server_path.clear();
+            if let Some(p) = l.find("path=") {
+                let rest = &line[p + 5..];
+                let q = rest.chars().next().unwrap_or('"');
+                let rest = rest.trim_start_matches(q);
+                if let Some(e) = rest.find(q) { server_path = rest[..e].to_string(); }
+            }
+            continue;
+        }
+        if in_server {
+            if l.contains("</") && l.contains("inprocessserver") { in_server = false; server_path.clear(); continue; }
+            if l.contains("activatableclass") && l.contains("activatableclassid=") && l.contains(&want) {
+                return Some((server_path.clone(), String::new()));
+            }
+        }
+    }
+    None
+}
 /// P4.3: registry-driven COM in-proc activation.  Returns Some(hr) when the
 /// CLSID is registered with an InprocServer32 DLL and the DLL was loaded;
 /// None when no registration exists (caller falls back to built-in CLSIDs).
@@ -3119,7 +3157,35 @@ pub(crate) fn com_registry_activate(g: &com::Guid, outer: *mut c_void, riid: *co
     let mut dll = reg_query_string("HKCR", &format!("CLSID\\{gs}\\InprocServer32"), "");
     if dll.is_empty() { dll = reg_query_string("HKCU", &format!("Software\\Classes\\CLSID\\{gs}\\InprocServer32"), ""); }
     if dll.is_empty() { dll = reg_query_string("HKLM", &format!("Software\\Classes\\CLSID\\{gs}\\InprocServer32"), ""); }
-    if dll.is_empty() { return None; }
+    if dll.is_empty() {
+        // P5.3 MSIX DLL activation: an appx package manifest may register the
+        // CLSID as an in-proc ActivatableClass pointing at a DLL inside the
+        // package.  Look for <ActivatableClass> in $WINDULATOR_PACKAGE_PATH/AppxManifest.xml
+        // (or the package path's AppxManifest.xml in the host tree) and read the
+        // `Path` attribute of the matching <InProcessServer>.
+        if let Some((dll_path, _)) = appx_activatable_class(&gs) {
+            // Relative DLL paths resolve against the package root.
+            let pkg = std::env::var("WINDULATOR_PACKAGE_PATH").unwrap_or_default();
+            let full = if dll_path.contains(':') || dll_path.starts_with('\\') || dll_path.starts_with('/') { dll_path.clone() }
+                       else if pkg.is_empty() { dll_path.clone() } else { format!("{pkg}\\{dll_path}") };
+            let host = windulator_desktop::host_path(&full);
+            let module = dllmgr::load_library(if std::path::Path::new(&host).is_file() { &host } else { &full })?;
+            let gco = dllmgr::export_of(module.base, Some("DllGetClassObject"), 0)?;
+            let mut factory: *mut c_void = core::ptr::null_mut();
+            let f: extern "win64" fn(*const com::Guid, *const com::Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(gco) };
+            let icf: com::Guid = com::Guid { d1: 1, d2: 0, d3: 0, d4: [0xc0,0,0,0,0,0,0,0x46] };
+            let hr = f(g as *const com::Guid, &icf as *const com::Guid, &mut factory);
+            if hr < 0 || factory.is_null() { return Some(if hr < 0 { hr } else { 0x8000_4015u32 as i32 }); }
+            let vt = unsafe { *(factory as *const *const usize) };
+            if vt.is_null() { return Some(0x8000_4005u32 as i32); }
+            let ci: extern "win64" fn(*mut c_void, *mut c_void, *const com::Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*(vt.add(3))) };
+            let hr2 = ci(factory, outer, riid, ppv);
+            let rel: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(*(vt.add(2))) };
+            rel(factory);
+            return Some(hr2);
+        }
+        return None;
+    }
     let host = windulator_desktop::host_path(&dll);
     let module = dllmgr::load_library(if std::path::Path::new(&host).is_file() { &host } else { &dll })?;
     let gco = dllmgr::export_of(module.base, Some("DllGetClassObject"), 0)?;
