@@ -82,9 +82,19 @@ unsafe fn read_unicode(us: *const UnicodeString) -> String {
 
 fn win_to_host(p: &str) -> String { windulator_msvcrt_win_path(p) }
 /// Minimal Windows path normalization (kept local; same rules as msvcrt).
+/// P6.1: `C:\tools\...` (the clean Windows form GetModuleFileNameW presents
+/// for modules under $WINDULATOR_ROOT/C:/...) resolves to that synthetic root
+/// when it exists there; otherwise the legacy host-root mapping.
 fn windulator_msvcrt_win_path(p: &str) -> String {
     let p = p.replace('\\', "/");
     if let Some(rest) = p.strip_prefix("C:/").or_else(|| p.strip_prefix("c:/")) {
+        if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
+            let alt = format!("{}/C:/{}", root.trim_end_matches('/'), rest);
+            if std::path::Path::new(&alt).exists() { return alt; }
+            if let Some(i) = alt.rfind('/') {
+                if std::path::Path::new(&alt[..i]).is_dir() { return alt; }
+            }
+        }
         return rest.to_string();
     }
     if let Some(rest) = p.strip_prefix("//?/") { return rest.replace('\\', "/"); }

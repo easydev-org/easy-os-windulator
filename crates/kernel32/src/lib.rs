@@ -1868,6 +1868,7 @@ fn kpath(p: &str) -> String {
             let alt = format!("{}/{drive}:{}{}", root.trim_end_matches('/'), if rest.is_empty() { "" } else { "/" }, rest);
             let probe = match alt.rfind('/') { Some(i) if alt[i + 1..].contains(['*', '?']) => &alt[..i], _ => alt.as_str() };
             if std::path::Path::new(probe).exists() { return alt; }
+            if let Some(i) = alt.rfind('/') { if std::path::Path::new(&alt[..i]).is_dir() { return alt; } }
         }
     }
     windulator_msvcrt::win_path(&p)

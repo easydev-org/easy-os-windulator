@@ -83,6 +83,19 @@ for tool in cl link rc midl; do
   fi
 done
 
+# --- Roslyn inside windulator ------------------------------------------------
+if [ -x "$HERE/roslyn/run.sh" ]; then
+  if out="$(timeout 240 "$HERE/roslyn/run.sh" 2>&1)"; then
+    last="$(echo "$out" | tail -1)"
+    case "$last" in
+      TOOLCHAIN_ROSLYN_PASS*) report roslyn OK "$last (csc.dll inside windulator-rt -> hello.dll == real Win11)" ;;
+      *) report roslyn GAP "$last"; gap=$((gap+1)) ;;
+    esac
+  else
+    report roslyn GAP "roslyn gate failed"; ok=0
+  fi
+fi
+
 # --- cross-toolchain: windulator-built PE runs identically on real Win11 ----
 if [ -x "$HERE/cross/run.sh" ]; then
   if out="$(timeout 180 "$HERE/cross/run.sh" 2>&1)"; then

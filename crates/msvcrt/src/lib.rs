@@ -750,6 +750,12 @@ pub fn win_path(p: &str) -> String {
             if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
                 let alt = format!("{}/{drive}:{s}", root.trim_end_matches('/'));
                 if std::path::Path::new(&alt).exists() { return alt; }
+                // P6.1: a *new* file under a directory that lives in the
+                // synthetic root (e.g. C:\\work\\hello.dll when writing output):
+                // test the parent directory instead.
+                if let Some(i) = alt.rfind('/') {
+                    if std::path::Path::new(&alt[..i]).is_dir() { return alt; }
+                }
             }
         }
     }
