@@ -15,7 +15,7 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-struct Lib {
+pub(crate) struct Lib {
     hmac_ctx_new: unsafe extern "C" fn() -> *mut c_void,
     hmac_ctx_free: unsafe extern "C" fn(*mut c_void),
     hmac_init_ex: unsafe extern "C" fn(*mut c_void, *const c_void, i32, *const c_void, *mut c_void) -> i32,
@@ -460,5 +460,28 @@ pub(crate) fn rsa_oaep_op(encrypt: bool, key: usize, padinfo: *mut u8, input: *c
         (l.pkey_ctx_free)(ctx);
         (l.evp_pkey_free)(pkey);
         if ok == 1 { if !result.is_null() { *result = slen as u32; } Some(0) } else { Some(STATUS_INVALID_PARAMETER) }
+    }
+}
+
+// ---- public helpers for crypt32 (digest by ALG_ID) ----------------------------------
+pub(crate) fn lib_pub() -> Option<&'static Lib> { lib() }
+pub(crate) fn md5_md(l: &Lib) -> *const c_void { unsafe { (l.md5)() } }
+pub(crate) fn sha1_md(l: &Lib) -> *const c_void { unsafe { (l.sha1)() } }
+pub(crate) fn sha256_md(l: &Lib) -> *const c_void { unsafe { (l.sha256)() } }
+pub(crate) fn sha384_md(l: &Lib) -> *const c_void { unsafe { (l.sha384)() } }
+pub(crate) fn sha512_md(l: &Lib) -> *const c_void { unsafe { (l.sha512)() } }
+pub(crate) fn digest_once(l: &Lib, md: *const c_void, data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; 64];
+    unsafe {
+        let ctx = (l.md_ctx_new)();
+        if ctx.is_null() { return None; }
+        let ok = (l.digest_init_ex)(ctx, md, core::ptr::null()) == 1
+            && (data.is_empty() || (l.digest_update)(ctx, data.as_ptr() as *const c_void, data.len()) == 1);
+        let mut n: u32 = 0;
+        let fin = ok && (l.digest_final_ex)(ctx, out.as_mut_ptr(), &mut n) == 1;
+        (l.md_ctx_free)(ctx);
+        if !fin { return None; }
+        out.truncate(n as usize);
+        Some(out)
     }
 }

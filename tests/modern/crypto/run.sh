@@ -62,6 +62,26 @@ if command -v openssl >/dev/null 2>&1; then
   echo "$cout" | grep -qx 'cert subject=windulator-test issuer=windulator-test' || { echo "cert names failed"; ok=0; }
   echo "$cout" | grep -qx 'store first=windulator-test' || { echo "cert store first failed"; ok=0; }
   echo "$cout" | grep -qx 'store certs=1' || { echo "cert store count failed"; ok=0; }
+  # P3.9 depth: chain verify (CA-signed leaf OK, unknown-CA leaf
+  # CERT_E_UNTRUSTEDROOT 800b0109), CertFindCertificateInStore subject+hash,
+  # PFXImportCertStore/PFXVerifyPassword, CryptDecodeObjectEx.
+  CW="$WROOT/chain"; mkdir -p "$CW/store"
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$CW/ca.key" -out "$CW/ca.pem" -days 2 -subj "/CN=Windulator Test CA" >/dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes -keyout "$CW/leaf.key" -out "$CW/leaf.csr" -subj "/CN=windulator-leaf" >/dev/null 2>&1
+  openssl x509 -req -in "$CW/leaf.csr" -CA "$CW/ca.pem" -CAkey "$CW/ca.key" -CAcreateserial -out "$CW/leaf.pem" -days 2 >/dev/null 2>&1
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$CW/other.key" -out "$CW/other.pem" -days 2 -subj "/CN=Other CA" >/dev/null 2>&1
+  openssl req -newkey rsa:2048 -nodes -keyout "$CW/bad.key" -out "$CW/bad.csr" -subj "/CN=bad-leaf" >/dev/null 2>&1
+  openssl x509 -req -in "$CW/bad.csr" -CA "$CW/other.pem" -CAkey "$CW/other.key" -CAcreateserial -out "$CW/bad.pem" -days 2 >/dev/null 2>&1
+  openssl pkcs12 -export -out "$CW/bundle.pfx" -inkey "$CW/leaf.key" -in "$CW/leaf.pem" -certfile "$CW/ca.pem" -passout pass:secret123 >/dev/null 2>&1
+  cp "$CW/ca.pem" "$CW/store/"
+  "$CC" -O1 "$HERE/cert2_probe.c" -o "$OUT/cert2_probe.exe" -lcrypt32 -ladvapi32 2>/dev/null
+  c2="$(WINDULATOR_CERTS_DIR="$CW/store" WINDULATOR_ROOT="$WROOT" timeout 25 "$RT" "$OUT/cert2_probe.exe" "$CW/leaf.pem" "$CW/bad.pem" "$CW/bundle.pfx" secret123 2>/dev/null | tr -d '\r')"
+  echo "$c2"
+  echo "$c2" | grep -qx 'chain leaf get=1 policy=1 err=00000000' || { echo "valid chain failed"; ok=0; }
+  echo "$c2" | grep -qx 'chain bad get=1 policy=1 err=800b0109' || { echo "untrusted chain not rejected"; ok=0; }
+  echo "$c2" | grep -qx 'find subject=1 hash=1 same=1' || { echo "CertFindCertificateInStore failed"; ok=0; }
+  echo "$c2" | grep -qx 'pfx import=1 certs=1 verifypw=1 badpw=0' || { echo "PFXImportCertStore failed"; ok=0; }
+  echo "$c2" | grep -qE '^decode=1 len=[0-9]+ match=1$' || { echo "CryptDecodeObjectEx failed"; ok=0; }
 else
   echo "SKIP certs (openssl not present)"
 fi

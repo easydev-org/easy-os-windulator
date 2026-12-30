@@ -3839,6 +3839,7 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("CryptStringToBinaryW", crypt_string_to_binary_a as usize),
     ]);
     for (k, v) in crypt32_modern::table() { crypt32.insert(k, v as u64); }
+    for (k, v) in crypt32_modern::table2() { crypt32.insert(k, v as u64); }
     dlls.insert("crypt32.dll".into(), crypt32);
     dlls.insert("wintrust.dll".into(), table(vec![
         ("WinVerifyTrust", k32_win_verify_trust as usize),

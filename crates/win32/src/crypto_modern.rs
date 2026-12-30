@@ -205,6 +205,13 @@ pub(crate) fn md_by_name(name: &str) -> Option<*const c_void> {
     let md = unsafe { f() };
     if md.is_null() { None } else { Some(md) }
 }
+/// One-shot digest by Win32 ALG_ID (CALG_MD5=0x8003, CALG_SHA1=0x8004,
+/// CALG_SHA_256=0x800c, CALG_SHA_384=0x800d, CALG_SHA_512=0x800e).
+pub(crate) fn digest_by_algid(algid: u32, data: &[u8]) -> Option<Vec<u8>> {
+    let l = crate::crypto_bcrypt2::lib_pub()?;
+    let md = match algid { 0x8003 => crate::crypto_bcrypt2::md5_md(l), 0x8004 => crate::crypto_bcrypt2::sha1_md(l), 0x800c => crate::crypto_bcrypt2::sha256_md(l), 0x800d => crate::crypto_bcrypt2::sha384_md(l), 0x800e => crate::crypto_bcrypt2::sha512_md(l), _ => return None };
+    crate::crypto_bcrypt2::digest_once(l, md, data)
+}
 fn bn_bytes(c: &Crypto, bn: *const c_void) -> Vec<u8> {
     if bn.is_null() { return Vec::new(); }
     unsafe { let n = (c.bn_num_bits)(bn) as usize; let len = (n + 7) / 8; let mut v = vec![0u8; len]; (c.bn_bn2bin)(bn, v.as_mut_ptr()); v }
