@@ -3660,6 +3660,8 @@ pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("user32.dll".into(), u32t);
     dlls.insert("gdi32.dll".into(), win32k::gdi32_table());
     dlls.insert("gdiplus.dll".into(), win32k::gdiplus_table());
+    dlls.insert("dwmapi.dll".into(), win32k::dwm_table());
+    dlls.insert("uxtheme.dll".into(), win32k::uxtheme_table());
     dlls.insert("comctl32.dll".into(), win32k::comctl32_table());
     dlls.insert("comdlg32.dll".into(), win32k::comdlg32_table());
     dlls.insert("msvcp140.dll".into(), msvcp::msvcp140_table());

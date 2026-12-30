@@ -23,6 +23,7 @@ mod filedlg;
 mod d2d;
 mod dwrite;
 mod wic;
+mod theme;
 pub fn wic_factory() -> *mut c_void { wic::create_factory() }
 mod np4;
 pub use np4::compat_exports;
@@ -163,6 +164,7 @@ struct K {
     clipboard_open: bool,
     clipboard_has_text: bool,
     active: u64,
+    taskdlg: Option<theme::TaskDialogState>,
 }
 struct Bitmap { w: i32, h: i32, px: Vec<u32>, dib: Option<usize>, top_down: bool }
 
@@ -184,7 +186,7 @@ impl K {
             input_script: Vec::new(), input_pos: 0, last_error: 0, mouse_down: false,
             bitmaps: HashMap::new(), props: HashMap::new(), dialog_result: 0, dialog_done: false, modal_depth: 0,
             popup: None, popup_result: 0, popup_done: false,
-            key_state: [0; 256], key_async: [0; 256], accel: HashMap::new(), msgbox: None, filedlg: None, clipboard_owner: 0, clipboard_open: false, clipboard_has_text: false, active: 0,
+            key_state: [0; 256], key_async: [0; 256], accel: HashMap::new(), msgbox: None, filedlg: None, clipboard_owner: 0, clipboard_open: false, clipboard_has_text: false, active: 0, taskdlg: None,
         };
         // default system classes
         for name in ["button", "edit", "static", "listbox", "combobox", "scrollbar"] {
@@ -225,6 +227,7 @@ impl K {
         // window in Win32, drawn above the owner and its children).
         if self.popup.is_some() { self.draw_popup(); }
         if self.msgbox.is_some() { self.draw_msgbox(); }
+        if self.taskdlg.is_some() { self.draw_taskdialog(); }
         self.frame_dirty = true;
         present_backend().present(SCREEN_W, SCREEN_H, &self.frame);
     }
@@ -234,6 +237,10 @@ impl K {
             None => return,
         };
         if !visible && !is_child { return; }
+        // P3.3 DWM: dark/caption-colored title bar + rounded corners for top-level windows.
+        if !is_child {
+            let _ = theme::paint_window_chrome(&mut self.frame, hwnd, rect, &title);
+        }
         if let Some(dc_h) = dc_h {
             if is_child {
                 if let Some(dc) = self.dcs.get_mut(&dc_h) {
@@ -1305,6 +1312,44 @@ impl K {
         rect_outline(&mut dc, bx, by, bx + bw - 1, by + bh - 1, 0x00808080, 1);
         let (tw, _) = crate::font::measure("OK", 16);
         draw_text(&mut dc, bx + (bw - tw) / 2, by + 4, "OK", 0x000000, None, 1);
+        self.frame = dc.px;
+        if let Ok(path) = std::env::var("WINDULATOR_POPUP_DUMP") {
+            let mut buf: Vec<u8> = Vec::with_capacity(self.frame.len() * 3 + 16);
+            buf.extend_from_slice(format!("P6\n{} {} 255\n", SCREEN_W, SCREEN_H).as_bytes());
+            for &p in &self.frame { buf.push(((p >> 16) & 0xff) as u8); buf.push(((p >> 8) & 0xff) as u8); buf.push((p & 0xff) as u8); }
+            let _ = windulator_sys::fs::write(&path, &buf);
+        }
+    }
+}
+impl K {
+    fn draw_taskdialog(&mut self) {
+        let Some(t) = self.taskdlg.clone() else { return };
+        let mut dc = Dc { w: SCREEN_W, h: SCREEN_H, px: core::mem::take(&mut self.frame),
+            sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0x000000, bk_color: 0x00ffffff,
+            bk_mode: 1, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() };
+        fill_rect(&mut dc, t.x, t.y, t.x + t.w, t.y + t.h, 0x00ffffff);
+        rect_outline(&mut dc, t.x, t.y, t.x + t.w - 1, t.y + t.h - 1, 0x00808080, 1);
+        fill_rect(&mut dc, t.x + 1, t.y + 1, t.x + t.w - 1, t.y + 26, 0x00f0f0f0);
+        draw_text(&mut dc, t.x + 10, t.y + 6, &t.title, 0x000000, None, 1);
+        let mut y = t.y + 40;
+        if !t.main.is_empty() { draw_text(&mut dc, t.x + 16, y, &t.main, 0x000000, None, 1); y += 26; }
+        if !t.content.is_empty() {
+            for line in t.content.split('\n') { draw_text(&mut dc, t.x + 16, y, line, 0x000000, None, 1); y += 20; }
+        }
+        let nbtn = t.buttons.len() as i32; let bw = 80; let bh = 24; let gap = 8;
+        let total = nbtn * bw + (nbtn - 1).max(0) * gap;
+        let bx0 = t.x + t.w - total - 16; let by = t.y + t.h - bh - 12;
+        for (i, (_id, label)) in t.buttons.iter().enumerate() {
+            let bx = bx0 + i as i32 * (bw + gap);
+            fill_rect(&mut dc, bx, by, bx + bw, by + bh, 0x00e1e1e1);
+            rect_outline(&mut dc, bx, by, bx + bw - 1, by + bh - 1, 0x00808080, 1);
+            draw_text(&mut dc, bx + 12, by + 4, label, 0x000000, None, 1);
+        }
+        if !t.verify.is_empty() {
+            let vx = t.x + 16; let vy = t.y + t.h - bh - 16;
+            rect_outline(&mut dc, vx, vy, vx + 14, vy + 14, 0x00808080, 1);
+            draw_text(&mut dc, vx + 22, vy, &t.verify, 0x000000, None, 1);
+        }
         self.frame = dc.px;
         if let Ok(path) = std::env::var("WINDULATOR_POPUP_DUMP") {
             let mut buf: Vec<u8> = Vec::with_capacity(self.frame.len() * 3 + 16);
@@ -2868,6 +2913,9 @@ pub fn user32_extra_aliases() -> Vec<(&'static str, usize)> {
 // ---- P3.1 GDI+ (gdiplus.dll) flat API over the software surface ---------------
 pub(crate) mod gdiplus;
 pub fn gdiplus_table() -> HashMap<String, u64> { gdiplus::table() }
+pub fn dwm_table() -> HashMap<String, u64> { theme::dwm_table() }
+pub fn uxtheme_table() -> HashMap<String, u64> { theme::uxtheme_table() }
+pub fn comctl_task_table() -> Vec<(&'static str, usize)> { theme::comctl_task_table() }
 pub fn gdi32_table() -> HashMap<String, u64> {
     t(vec![
         ("CreateCompatibleDC", gdi_create_compatible_dc as usize),
@@ -2937,7 +2985,7 @@ pub fn gdi32_table() -> HashMap<String, u64> {
 }
 
 pub fn comctl32_table() -> HashMap<String, u64> {
-    t(vec![
+    let mut m = t(vec![
         ("InitCommonControlsEx", comctl_init_common_controls_ex as usize),
         ("InitCommonControls", comctl_init_common_controls as usize),
         ("ImageList_Create", comctl_image_list_create as usize),
@@ -2997,7 +3045,9 @@ pub fn comctl32_table() -> HashMap<String, u64> {
         ("TabCtrl_GetCurSel", tab_get_cur_sel as usize),
         ("TabCtrl_SetCurSel", tab_set_cur_sel as usize),
         ("TabCtrl_SetCurFocus", tab_set_cur_focus as usize),
-    ])
+    ]);
+    for (n, f) in comctl_task_table() { m.insert(n.to_string(), f as u64); }
+    m
 }
 pub fn comdlg32_table() -> HashMap<String, u64> {
     t(vec![

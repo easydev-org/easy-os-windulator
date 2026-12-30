@@ -425,13 +425,7 @@ extern "win64" fn shlw_str_trim_w(s: *mut u16) -> *mut u16 {
     s
 }
 
-/// uxtheme probes: report the classic (non-themed) look.
-extern "win64" fn uxtheme_is_app_themed() -> i32 { 0 }
-extern "win64" fn uxtheme_is_theme_active() -> i32 { 0 }
-extern "win64" fn uxtheme_is_theme_service_active() -> i32 { 0 }
-extern "win64" fn uxtheme_is_dark_mode_allowed_for_app() -> i32 { 0 }
-extern "win64" fn uxtheme_open_theme_data(_hwnd: HWND) -> u64 { 0 }
-extern "win64" fn uxtheme_close_theme_data(_h: u64) -> i32 { 1 }
+
 
 /// gdi32 / user32 misc probes Notepad4 needs at startup.
 extern "win64" fn gdi_translate_charset_info(_cs: *mut u8, _def: u32, _out: *mut u8) -> i32 { 1 }
@@ -687,12 +681,6 @@ pub fn compat_exports() -> Vec<(&'static str, &'static str, usize)> {
         ("shlwapi.dll", "StrStrW", shlw_str_str_w as usize),
         ("shlwapi.dll", "StrTrimW", shlw_str_trim_w as usize),
         ("gdi32.dll", "TranslateCharsetInfo", gdi_translate_charset_info as usize),
-        ("uxtheme.dll", "IsAppThemed", uxtheme_is_app_themed as usize),
-        ("uxtheme.dll", "IsThemeActive", uxtheme_is_theme_active as usize),
-        ("uxtheme.dll", "IsThemeServiceActive", uxtheme_is_theme_service_active as usize),
-        ("uxtheme.dll", "IsDarkModeAllowedForApp", uxtheme_is_dark_mode_allowed_for_app as usize),
-        ("uxtheme.dll", "OpenThemeData", uxtheme_open_theme_data as usize),
-        ("uxtheme.dll", "CloseThemeData", uxtheme_close_theme_data as usize),
         ("d2d1.dll", "D2D1CreateFactory", crate::win32k::d2d::d2d1_create_factory as usize),
         ("dwrite.dll", "DWriteCreateFactory", crate::win32k::dwrite::dwrite_create_factory as usize),
         ("imm32.dll", "ImmGetContext", imm_get_context as usize),
