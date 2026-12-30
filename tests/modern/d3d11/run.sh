@@ -56,7 +56,7 @@ rm -rf "$WROOT"
 "$CC" -O1 "$HERE/d3d11_probe2.c" -o "$OUT/d3d11_probe2.exe" -ld3d11 -ldxgi -luser32 -ldxguid -luuid 2>/dev/null
 o2="$(WINDULATOR_ROOT="$WROOT" timeout 25 "$RT" "$OUT/d3d11_probe2.exe" 2>/dev/null | tr -d '\r')"
 echo "$o2"
-echo "$o2" | grep -qE '^tex srv=00000000 point TL=2[0-9][0-9],[0-9]+,([0-9]|[1-5][0-9]) TR=([0-9]|[1-5][0-9]),2[0-9][0-9],([0-9]|[1-5][0-9]) BL=([0-9]|[1-5][0-9]),([0-9]|[1-5][0-9]),2[0-9][0-9] BR=2[0-9][0-9],2[0-9][0-9],2[0-9][0-9]$' || { echo "texture POINT sampling failed"; ok=0; }
+echo "$o2" | grep -qx 'tex srv=00000000 point TL=255,0,0 TR=0,255,0 BL=0,0,255 BR=255,255,255' || { echo "texture POINT sampling failed"; ok=0; }
 echo "$o2" | grep -qE '^tex linear mid=[0-9]+,[0-9]+,[0-9]+$' || { echo "texture LINEAR sampling failed"; ok=0; }
 echo "$o2" | grep -qx 'depth pixel=0,0,255 (expect blue 0,0,255)' || { echo "depth test failed"; ok=0; }
 echo "$o2" | grep -qE '^blend pixel=1[0-9][0-9],1[0-9][0-9],0 ' || { echo "alpha blend failed"; ok=0; }

@@ -32,6 +32,23 @@ Windows 10.0.26200, agent channel `$HOME/winvm/g.py`).
 | `WwwFormUrlDecoder` | object implements only `IWwwFormUrlDecoderRuntimeClass` (GetFirstValueByName@6); `GetIIDs` = {d45a0451…, 00000038…, 876be83b…, b1f00d3b…}; enumeration via QI(IIterable `876be83b…`)->First->Current/HasCurrent/MoveNext; duplicate keys keep the LAST value in last-occurrence order (`a=one&b=two%20x&a=three` -> `b=two x, a=three`, size 2) | vtable exposed Size@8/GetAt directly, all 3 entries with duplicates | fixed (view/iterator objects, GetIIDs, dedupe) |
 | Storage/Package interface IIDs | `IStorageFolder {72d1cb78-b3ef-4f75-a80b-6fd9dae2944b}`, `IPackageId {1adb665e-37c7-4790-9980-dd7ae74e8bb2}`, `IPackage {163c792f-bd75-413c-bf23-b1fe7b95d825}`, statics `{5984c710…}`/`{08f327ff…}`/`{887411eb…}`/`{4e534bdf…}` | invented IIDs | fixed (QI and factory interface checks use real SDK IIDs) |
 
+## Fixed in the P5.9 D3D11 probe / pipeline round
+
+`d3d11_probe2` now produces **identical output on real Windows 11 and windulator**
+(`tex srv=00000000 point TL=255,0,0 TR=0,255,0 BL=0,0,255 BR=255,255,255`,
+`tex linear mid=128,120,120`, `depth pixel=0,0,255`, `blend pixel=128,128,0`,
+`cull back pixel=0,0,255`, `cull front pixel=0,0,0`, `RESULT tex=1 linear=1
+depth=1 blend=1 cull=1/1`).  What was wrong:
+
+| area | real Windows 11 | windulator / probe (before) | fix |
+|---|---|---|---|
+| shaders | `CreateVertexShader`/`CreatePixelShader` only accept real DXBC | probe passed 4 fake bytes (`{1,2,3,4}`); windulator accepted them, real D3D11 rejected the shaders and drew nothing | probe embeds 4 real DXBC blobs compiled on the Windows 11 guest with `d3dcompiler_47` (`vs_tex`/`ps_tex` textured, `vs_col`/`ps_col` colored) |
+| depth format | `CreateDepthStencilView` requires a typed depth format (`DXGI_FORMAT_D32_FLOAT` + explicit `D3D11_DEPTH_STENCIL_VIEW_DESC`); `R32_FLOAT` + NULL desc -> `E_INVALIDARG` | probe used `R32_FLOAT` + NULL desc (windulator accepted) | probe uses `DXGI_FORMAT_D32_FLOAT` + explicit desc; windulator DSV accepts both R32_FLOAT and D32_FLOAT storage |
+| default rasterizer state | `CullMode = BACK`, `FrontCounterClockwise = FALSE` by default | windulator default cull = NONE, so depth/blend passes drew triangles real D3D11 culled | probe sets a `CULL_NONE` rasterizer state for the depth/blend passes and `FrontCounterClockwise = TRUE` for the CCW triangle in the cull test; windulator honours `FrontCounterClockwise` (TRUE => CCW front) |
+| default depth state | `OMSetDepthStencilState(NULL)` restores default `DepthEnable=TRUE, WriteMask=ALL, Func=LESS` | windulator treated NULL as depth-disabled (blend pass drew regardless of the 0.2 depth left from the depth pass) | windulator: NULL DSS restores the D3D11 default depth state when a DSV is bound; probe disables depth explicitly for the blend pass |
+| sampler filter enum | `D3D11_FILTER_MIN_MAG_MIP_POINT = 0`, `MIN_MAG_POINT_MIP_LINEAR = 1`, `MIN_MAG_MIP_LINEAR = 0x15` | windulator treated filter 1 as POINT and everything else as linear, so `POINT` sampled bilinearly (`240,8,8` instead of `255,0,0`) | windulator: filter 0 = POINT, anything else = linear |
+| probe sample points | the `(-1,-1),(1,-1),(-1,1)` triangle covers only the upper-left half of the 32x32 RT | probe sampled `(8,8)` (outside the triangle on real D3D11, hence 0,0,0) | probe samples `(8,24)` inside the triangle for depth/blend/cull reads |
+
 ## Observed divergences (probe / environment specific, not yet "fixed")
 
 | probe | real Windows | windulator | note |
@@ -40,7 +57,6 @@ Windows 10.0.26200, agent channel `$HOME/winvm/g.py`).
 | `crypto_probe` BCryptHash with `alg` = RSA handle | `c000000d` (STATUS_INVALID_PARAMETER) | computes SHA-256 | windulator's BCryptHash ignores the algorithm handle; real Windows rejects non-hash handles. |
 | `com_probe` CoInitializeEx twice | second call `80010106` (RPC_E_CHANGED_MODE) | `0` | real Windows rejects a mode change in the same thread; windulator returns S_OK. |
 | `com_probe` CoRegisterClassObject without CoInitialize | `800401f0` | succeeds | windulator does not require COM init. |
-| `d3d11_probe2` on real Windows | texture/depth/cull readback all 0 — the probe's staging texture is `D3D11_USAGE_STAGING` with `BindFlags=0` and `Map` returns zeros because the RT was created without `D3D11_BIND_RENDER_TARGET` readback support? The probe passed on windulator because windulator's Map returns the live buffer. | matches expectations | probe-side artifact: on real D3D11 the RT texture needs `D3D11_USAGE_DEFAULT` + CopyResource to staging (the probe does that) but `Map` of a staging texture requires `D3D11_MAP_READ` and no `CPUAccessFlags` mismatch; readback zero suggests the RT clear/draw did not bind (real D3D11 needs the viewport set after OMSetRenderTargets — the probe does). Needs a Windows-side fix to the probe, not to windulator. |
 | `sys_probe` WinRT activation on real Windows | unknown class -> `80070057` (E_INVALIDARG) from `RoGetActivationFactory` after `RoInitialize`; before init `800401f0` | unknown class -> `80040154` (REGDB_E_CLASSNOTREG) | real Windows resolves the class name only after activation checks and reports E_INVALIDARG for an unknown class (windulator keeps REGDB_E_CLASSNOTREG; probes assert only the pre-init 800401f0 and null-class 80070057 paths). |
 | `sys3_probe` token/user/SCM | runs elevated as SYSTEM in the agent session (`elev=1`, user `S-1-5-18`, 11 groups, session 0, SCM enum 27 services) | standard user `S-1-5-21-…-1001`, 2 groups, session 1, 7 services | the live agent runs as a SYSTEM service; windulator models a normal interactive user. Both are valid for their contexts; `sys3_probe` expectations were written for the windulator context. |
 

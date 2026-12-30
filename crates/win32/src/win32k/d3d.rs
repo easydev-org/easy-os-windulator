@@ -764,13 +764,15 @@ struct RasterState {
     blend: bool,
     /// depth test enabled + write
     depth_test: bool, depth_write: bool, depth_func: u32, // 1 LESS, 2 EQUAL, 3 LEQUAL, 4 GREATER, 5 NOTEQUAL, 6 ALWAYS
-    /// cull: 0 none, 1 front (CCW), 2 back (CW)
+    /// cull: 0 none, 1 front, 2 back, 3 both
     cull: u32,
+    /// D3D11_RASTERIZER_DESC.FrontCounterClockwise: true = CCW is front
+    front_ccw: bool,
     /// texture sampler: None = untextured; Some((texture data ptr, w, h, linear))
     tex: Option<(*const u8, u32, u32, bool)>,
 }
 impl Default for RasterState {
-    fn default() -> Self { RasterState { vp: [0.0; 4], scissor: None, blend: false, depth_test: false, depth_write: false, depth_func: 1, cull: 0, tex: None } }
+    fn default() -> Self { RasterState { vp: [0.0; 4], scissor: None, blend: false, depth_test: false, depth_write: false, depth_func: 1, cull: 0, front_ccw: false, tex: None } }
 }
 /// Read an RGBA8 texel with nearest or bilinear filtering (u,v in 0..1).
 fn sample_tex(tex: &(*const u8, u32, u32, bool), u: f32, v: f32) -> [f32; 4] {
@@ -807,10 +809,11 @@ fn raster_triangle_ex(rtv: &mut Texture, rs: &RasterState, p: [[f32; 2]; 3], z: 
     let a = sp(p[0]); let b = sp(p[1]); let d = sp(p[2]);
     let area = (b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]);
     if area.abs() < 1e-6 { return; }
-    // Backface culling: with y-down screen space a clockwise triangle has
-    // negative signed area (D3D default FrontCounterClockwise=FALSE => front).
+    // Backface culling: in y-down screen space a visually counter-clockwise
+    // triangle has negative signed area.  D3D11 default FrontCounterClockwise
+    // = FALSE means clockwise = front; TRUE means counter-clockwise = front.
     // CullMode: 1=FRONT, 2=BACK, 3=both.
-    let front = area < 0.0;
+    let front = if rs.front_ccw { area < 0.0 } else { area > 0.0 };
     if rs.cull == 1 && front { return; }
     if rs.cull == 2 && !front { return; }
     if rs.cull == 3 { return; }
@@ -1001,6 +1004,10 @@ extern "win64" fn ctx_draw_impl(this: *mut Obj, count: u32, start_v: u32, start_
         let f = u32::from_le_bytes([ds.desc[8], ds.desc[9], ds.desc[10], ds.desc[11]]);
         // D3D11_COMPARISON_FUNC: 1 NEVER, 2 LESS, 3 EQUAL, 4 LESS_EQUAL, 5 GREATER, 6 NOT_EQUAL, 7 GREATER_EQUAL, 8 ALWAYS
         rs.depth_func = if (1..=8).contains(&f) { f } else { 8 };
+    } else if st.dsv != 0 {
+        // Real D3D11: OMSetDepthStencilState(NULL) restores the default state:
+        // DepthEnable TRUE, DepthWriteMask ALL, DepthFunc LESS.
+        rs.depth_test = true; rs.depth_write = true; rs.depth_func = 2;
     }
     if st.rast != 0 {
         let r = unsafe { &*( (*(st.rast as *mut Obj)).ptr as *const RastState) };
@@ -1009,7 +1016,7 @@ extern "win64" fn ctx_draw_impl(this: *mut Obj, count: u32, start_v: u32, start_
         let ccw = r.desc[8] != 0;
         // D3D11_CULL_MODE: 1 NONE, 2 FRONT, 3 BACK
         rs.cull = match cm { 2 => 1, 3 => 2, _ => 0 };
-        let _ = ccw;
+        rs.front_ccw = ccw;
     }
     // Texture sampling: SRV slot 0 + sampler slot 0.
     let mut tex_ptr: *const u8 = core::ptr::null();
@@ -1020,9 +1027,12 @@ extern "win64" fn ctx_draw_impl(this: *mut Obj, count: u32, start_v: u32, start_
         tex_ptr = t.data.as_ptr(); tex_w = t.w; tex_h = t.h;
         if st.sampler0 != 0 {
             let sm = unsafe { &*( (*(st.sampler0 as *mut Obj)).ptr as *const SamplerState) };
-            // D3D11_SAMPLER_DESC: Filter@0 (1 MIN_MAG_MIP_POINT, 0x15/0x55 = LINEAR...), AddressU@4 ...
+            // D3D11_SAMPLER_DESC: Filter@0 — D3D11_FILTER_MIN_MAG_MIP_POINT = 0,
+            // MIN_MAG_POINT_MIP_LINEAR = 1, MIN_LINEAR_MAG_MIP_POINT = 0x14,
+            // MIN_MAG_MIP_LINEAR = 0x15 (and anisotropic 0x55+): anything that is
+            // not pure POINT (0) is treated as linear.
             let filt = u32::from_le_bytes([sm.desc[0], sm.desc[1], sm.desc[2], sm.desc[3]]);
-            tex_linear = filt != 1; // 1 = POINT
+            tex_linear = filt != 0;
         }
         rs.tex = Some((tex_ptr, tex_w, tex_h, tex_linear));
     }
