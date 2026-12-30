@@ -78,6 +78,15 @@ CEOF
 else
   echo "SKIP https (openssl not present)"
 fi
+# P3.8 depth: Winsock server/client, UDP, WSAIoctl (FIONBIO/keepalive/WSAPoll
+# extension pointer), WinHTTP timeouts/options/callback.
+"$CC" -O1 "$HERE/net2_probe.c" -o "$OUT/net2_probe.exe" -lwinhttp -lws2_32 -luser32 2>/dev/null
+n2="$(WINDULATOR_ROOT="$WROOT" timeout 20 "$RT" "$OUT/net2_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$n2"
+echo "$n2" | grep -qE '^tcp bind=0 listen=0 port=1 connect=0 accept=1 send=8 recv=8/ping-tcp reply=8/pong-tcp$' || { echo "Winsock TCP server failed"; ok=0; }
+echo "$n2" | grep -qE '^ioctl fionbio=0/0 keepalive=0 poll_fn=1 bytes=8 poll=0$' || { echo "WSAIoctl failed"; ok=0; }
+echo "$n2" | grep -qx 'udp sendto=8 recvfrom=8 data=udp-ping fromport_ok=1' || { echo "UDP failed"; ok=0; }
+echo "$n2" | grep -qx 'winhttp timeouts=1 connect=6000(1) send=7000(1) cb_prev=1/1' || { echo "WinHTTP options failed"; ok=0; }
 kill $SRV 2>/dev/null || true
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P3_MODERN_NET_PASS"; else echo "P3_MODERN_NET_FAIL"; exit 1; fi

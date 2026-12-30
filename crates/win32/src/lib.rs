@@ -270,14 +270,59 @@ extern "win64" fn wsa_ioctlsocket(s: SOCKET, cmd: i32, argp: *mut u32) -> i32 {
 fn safe_setbuf(p: *mut u32, v: u32) -> i32 { if p.is_null() { -1 } else { unsafe { *p = v; } 0 } }
 // WSAIoctl: only FIONREAD is commonly needed by curl's thread resolver, which
 // we do not run; report unsupported for everything else.
-extern "win64" fn wsa_ioctl(_s: SOCKET, code: u32, _inbuf: *mut c_void, _inlen: u32, outbuf: *mut c_void, _outlen: u32, ret: *mut u32, _ov: *mut c_void, _done: *mut c_void) -> i32 {
-    if code == FIONREAD as u32 {
-        if !outbuf.is_null() { unsafe { *(outbuf as *mut u32) = 0; } }
-        if !ret.is_null() { unsafe { *ret = 4; } }
-        return 0;
+extern "win64" fn wsa_ioctl(s: SOCKET, code: u32, inbuf: *mut c_void, inlen: u32, outbuf: *mut c_void, outlen: u32, ret: *mut u32, _ov: *mut c_void, _done: *mut c_void) -> i32 {
+    let fd = sock_fd(s);
+    match code {
+        c if c == FIONBIO as u32 => {
+            if inbuf.is_null() || inlen < 4 { wsa_set_err(10022); return -1; }
+            let on = unsafe { *(inbuf as *const u32) } != 0;
+            unsafe { ioctl(fd, FIONBIO as u64, &on as *const bool) };
+            0
+        }
+        c if c == FIONREAD as u32 => {
+            let mut avail: i32 = 0;
+            let r = unsafe { ioctl(fd, FIONREAD as u64, &mut avail as *mut i32) };
+            if r == 0 { if !outbuf.is_null() { unsafe { *(outbuf as *mut u32) = avail.max(0) as u32; } } if !ret.is_null() { unsafe { *ret = 4; } } return 0; }
+            wsa_set_err(10045); -1
+        }
+        // SIO_KEEPALIVE_VALS (0x98000004): { onoff u32, keepalivetime u32, keepaliveinterval u32 }
+        0x9800_0004 => {
+            if inbuf.is_null() || inlen < 12 { wsa_set_err(10022); return -1; }
+            let onoff = unsafe { *(inbuf as *const u32) };
+            let ktime = unsafe { *(inbuf.add(4) as *const u32) };
+            let kint = unsafe { *(inbuf.add(8) as *const u32) };
+            let on: i32 = if onoff != 0 { 1 } else { 0 };
+            unsafe { setsockopt(fd, 1, 9, &on as *const i32 as *const c_void, 4) };
+            if onoff != 0 {
+                let t = ktime.max(1) as i32; let i = kint.max(1) as i32;
+                unsafe { setsockopt(fd, 6, 18, &t as *const i32 as *const c_void, 4); setsockopt(fd, 6, 19, &i as *const i32 as *const c_void, 4); }
+            }
+            if !ret.is_null() { unsafe { *ret = 0; } }
+            0
+        }
+        // SIO_GET_EXTENSION_FUNCTION_POINTER (0xC8000006): GUID -> function pointer.
+        0xC800_0006 => {
+            if inbuf.is_null() || inlen < 16 || outbuf.is_null() || outlen < 8 { wsa_set_err(10022); return -1; }
+            // GUID layout: d1 u32 @0, d2 u16 @4, d3 u16 @6, d4 [u8;8] @8.
+            let g1 = unsafe { *(inbuf as *const u32) };
+            let g2 = unsafe { *(inbuf.add(4) as *const u16) };
+            let g3 = unsafe { *(inbuf.add(6) as *const u16) };
+            let g4 = unsafe { *(inbuf.add(8) as *const [u8; 8]) };
+            let tbl = crate::winhttp::ws_ext_table();
+            let ptr: usize = if g1 == 0x18C7_6F85 && g2 == 0xDC66 && g3 == 0x4964 { tbl.get("WSAPoll").copied().unwrap_or(0) as usize } // WSAID_WSAPOLL
+                else { 0 };
+            if ptr == 0 {
+                // ACCEPTEX/CONNECTEX/WSARecvMsg/etc. are not implemented: report
+                // WSAEOPNOTSUPP so callers fall back to blocking APIs.
+                let _ = (g4, inlen);
+                wsa_set_err(10045); return -1;
+            }
+            unsafe { *(outbuf as *mut usize) = ptr; }
+            if !ret.is_null() { unsafe { *ret = 8; } }
+            0
+        }
+        _ => { wsa_set_err(10045); -1 } // WSAEOPNOTSUPP
     }
-    wsa_set_err(10045); // WSAEOPNOTSUPP
-    -1
 }
 extern "win64" fn wsa_getsockopt(s: SOCKET, level: i32, opt: i32, val: *mut c_void, len: *mut i32) -> i32 {
     if len.is_null() { wsa_set_err(10022); return -1; }

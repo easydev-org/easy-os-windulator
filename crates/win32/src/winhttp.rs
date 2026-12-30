@@ -438,6 +438,39 @@ pub extern "win64" fn wh_create_url(uc: *const u8, _flags: u32, buf: *mut u16, l
     1
 }
 
+/// WinHttpSetTimeouts(h, resolve, connect, send, receive): store on the
+/// session/connect/request object; the host sockets use fixed 30s timeouts.
+static WH_TIMEOUTS: OnceLock<Mutex<HashMap<usize, [i32; 4]>>> = OnceLock::new();
+fn wh_timeouts() -> &'static Mutex<HashMap<usize, [i32; 4]>> { WH_TIMEOUTS.get_or_init(|| Mutex::new(HashMap::new())) }
+pub extern "win64" fn wh_set_timeouts(h: usize, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 {
+    if h == 0 { return 0; }
+    wh_timeouts().lock().unwrap().insert(h, [resolve, connect, send, receive]);
+    1
+}
+/// WinHttpSetStatusCallback(h, cb, flags, reserved): remember the callback for
+/// the handle (callbacks are not invoked asynchronously, but a previous
+/// callback pointer is returned as WinHTTP requires).
+static WH_CALLBACKS: OnceLock<Mutex<HashMap<usize, (usize, u32)>>> = OnceLock::new();
+fn wh_callbacks() -> &'static Mutex<HashMap<usize, (usize, u32)>> { WH_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new())) }
+pub extern "win64" fn wh_set_status_callback(h: usize, cb: usize, flags: u32, _reserved: *mut c_void) -> usize {
+    let mut g = wh_callbacks().lock().unwrap();
+    let prev = g.get(&h).map(|(c, _)| *c).unwrap_or(0);
+    if cb == 0 { g.remove(&h); } else { g.insert(h, (cb, flags)); }
+    prev
+}
+/// WinHttpQueryOption(h, option, buf, len): supported for
+/// WINHTTP_OPTION_CONNECT_TIMEOUT..RECEIVE_TIMEOUT (2..5) from the stored
+/// timeouts; unknown options -> ERROR_INVALID_PARAMETER (0).
+pub extern "win64" fn wh_query_option(h: usize, option: u32, buf: *mut c_void, len: *mut u32) -> i32 {
+    if buf.is_null() || len.is_null() { return 0; }
+    // WINHTTP_OPTION_{RESOLVE=2,CONNECT=3,SEND=5,RECEIVE=6}_TIMEOUT
+    let idx = match option { 2 => 0, 3 => 1, 5 => 2, 6 => 3, _ => return 0 };
+    if unsafe { *len } < 4 { return 0; }
+    let v = wh_timeouts().lock().unwrap().get(&h).map(|t| t[idx]).unwrap_or(60000);
+    unsafe { *(buf as *mut i32) = v; *len = 4; }
+    1
+}
+
 pub fn table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
         ("WinHttpOpen", wh_open as usize), ("WinHttpConnect", wh_connect as usize),
@@ -447,6 +480,8 @@ pub fn table() -> HashMap<String, u64> {
         ("WinHttpQueryHeaders", wh_query_headers as usize), ("WinHttpQueryDataAvailable", wh_query_data_available as usize),
         ("WinHttpSetOption", wh_set_option as usize), ("WinHttpCloseHandle", wh_close_handle as usize),
         ("WinHttpCrackUrl", wh_crack_url as usize), ("WinHttpCreateUrl", wh_create_url as usize),
+        ("WinHttpSetTimeouts", wh_set_timeouts as usize), ("WinHttpSetStatusCallback", wh_set_status_callback as usize),
+        ("WinHttpQueryOption", wh_query_option as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
