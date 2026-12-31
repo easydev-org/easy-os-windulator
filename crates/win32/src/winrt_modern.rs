@@ -1057,7 +1057,11 @@ pub(crate) extern "win64" fn k32_get_package_path_by_full_name(full: *const u16,
     if full.is_null() { return 87; }
     let f: String = unsafe { let mut n = 0usize; while *full.add(n) != 0 { n += 1; } String::from_utf16_lossy(core::slice::from_raw_parts(full, n)) };
     // Real Windows: an empty/unknown full name returns ERROR_MORE_DATA (234) with len untouched.
-    if f.is_empty() { return 234; }
+    // P6.1: leave the caller's buffer empty-terminated (probe/callers print it as a string).
+    if f.is_empty() {
+        if !buf.is_null() && !len.is_null() && unsafe { *len } > 0 { unsafe { *buf = 0; } }
+        return 234;
+    }
     let cur = pkg_full().unwrap_or_default();
     let path = if !cur.is_empty() && cur.eq_ignore_ascii_case(&f) { pkg_path() } else { None };
     copy_wide_name(path.as_deref(), len, buf)
