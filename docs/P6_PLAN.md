@@ -204,11 +204,19 @@ Order (cheapest / most informative first):
   - .NET 8 WinForms: already passes (`P3_WINFORMS_PASS`); kept as a regression
     gate, no further dedicated investment.
   - .NET 8 WPF: best-effort.  Its current blocker is a generic CoreCLR R2R
-    delay-load import slot resolving to a zero rwxp page
-    (`PresentationCore` 0x314390 -> `0x7ffff7404000`), which also affects any
-    R2R .NET assembly (Windows App SDK .NET assemblies included), so fixing it
-    is high-leverage.  If WPF needs extensive milcore/D3D9Ex-specific work it
-    stays best-effort and never blocks WinUI 3.
+    fixup issue: `PresentationCore` R2R code RVA 0x314390 does
+    `call *0x4ace22(%rip)` through the import cell at RVA 0x7c11b8 (file value
+    0x1804362b4 = delay-load thunk).  After load the cell is correctly
+    relocated (0x7fffe7c132b4), but CoreCLR's fixup path overwrites it with
+    `0x7ffff7404000` — the last page of a CoreCLR `rwxp` stub region
+    (`0x7ffff73f4000..0x7ffff7405000`), which is all zeros; jumping there runs
+    into the non-executable `0x7ffff7405000` page (SIGSEGV).  Watchpoint trace:
+    the write happens in coreclr at `0x7ffff6d897c2` (after
+    `call 0x7ffff6d8801c` -> table lookup -> `call 0xbd3a8`, a stub allocator
+    that returns 0x7ffff7404000).  Root cause of the zero stub is not yet
+    identified; it also affects any R2R .NET assembly (Windows App SDK .NET
+    assemblies included), so fixing it is high-leverage.  WPF stays
+    best-effort and never blocks WinUI 3.
   - `tests/apps_matrix` reports WinForms/WPF failures as explicit `GAP` lines
     (`compat`), not as hard failures of the modern matrix.
 - **P5 (WinRT / WinUI 3 / MSIX / AppContainer) — expanded**: `tests/modern/winrt`
