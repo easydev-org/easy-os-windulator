@@ -4716,6 +4716,9 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         let mut dc = dlls.get("dcomp.dll").cloned().unwrap_or_default();
         for (n, a) in win32k::dcomp_exports() { dc.insert(n.to_string(), a as u64); }
         dlls.insert("dcomp.dll".into(), dc);
+        let mut d9 = dlls.get("d3d9.dll").cloned().unwrap_or_default();
+        for (n, a) in win32k::d3d9_exports() { d9.insert(n.to_string(), a as u64); }
+        dlls.insert("d3d9.dll".into(), d9);
     }
     {
         let mut ole32 = com::table();

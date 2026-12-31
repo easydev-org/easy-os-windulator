@@ -457,6 +457,20 @@ Order (cheapest / most informative first):
   a D3D object).  Next: provide `d3d9.dll`/`Direct3DCreate9` (or a WPF
   software-only renderer path) so MILCore can initialize; `tests/p3/run.sh`
   still reports `P3_WPF_FAIL`.
+- **P3 WPF (minimal d3d9.dll, 2026-12-31)**: added `crates/win32/src/win32k/d3d9.rs`
+  (exported as `d3d9.dll`): `Direct3DCreate9`/`Direct3DCreate9Ex` return real
+  COM objects with official vtable orders `IDirect3D9` (17 slots),
+  `IDirect3DDevice9` (IUnknown + 108 methods: TestCooperativeLevel, GetDeviceCaps,
+  CreateTexture/CreateRenderTarget/CreateOffscreenPlainSurface, Present,
+  BeginScene/EndScene/Clear, SetRenderTarget, CreateVertexShader/PixelShader,
+  DrawPrimitive, ...), `IDirect3DSurface9`, `IDirect3DTexture9`,
+  `IDirect3DSwapChain9`.  With `DOTNET_EnableWriteXorExecute=0` the WPF probe
+  (`wpf_min2`) no longer warns `MILCore: Unable to locate Direct3DCreate9`
+  and no longer crashes; it now **hangs** in a wait (gdb: thread 1 blocked in
+  `WaitForSingleObject` after the `"WPF Hello"`/`MediaContextNotificationWindow`
+  windows are created; no `ShowWindow`/`WM_PAINT`/`ContentRendered` yet).
+  Next: find the wait object / dispatcher initialization that blocks
+  `Window.Show()` so `Loaded`/`ContentRendered` fire.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
