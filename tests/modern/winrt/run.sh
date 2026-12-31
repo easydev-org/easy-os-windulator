@@ -206,6 +206,13 @@ echo "$calout"
 echo "$calout" | grep -qx 'desired=224x220 date=20261231' || { echo "XAML CalendarView layout/date wrong"; ok=0; }
 echo "$calout" | grep -qx 'after date=20270115' || { echo "XAML CalendarView put_SelectedDate wrong"; ok=0; }
 echo "$calout" | grep -qx 'xaml-calendar-done ok=1' || { echo "XAML CalendarView probe did not finish"; ok=0; }
+# P5.33 XAML Expander (Header, IsExpanded, 32px header row, slots 40/41).
+"$CC" -O1 "$HERE/xaml_expander_probe.c" -o "$OUT/xaml_expander_probe.exe" -lole32 2>/dev/null
+exout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_expander_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$exout"
+echo "$exout" | grep -qx 'e0=81x32 exp=0 e1=108x56 exp=1' || { echo "XAML Expander layout/state wrong"; ok=0; }
+echo "$exout" | grep -qx 'after exp=1' || { echo "XAML Expander put_IsExpanded wrong"; ok=0; }
+echo "$exout" | grep -qx 'xaml-expander-done ok=1' || { echo "XAML Expander probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"

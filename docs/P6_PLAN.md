@@ -833,6 +833,15 @@ Order (cheapest / most informative first):
   `SelectedDate="2026-12-31"` → `desired=224x220 date=20261231` →
   `put_SelectedDate(20270115)` → `after date=20270115` → `xaml-calendar-done
   ok=1` (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P5 (XAML Expander, 2026-12-31)**: `Expander` parses `Header` and
+  `IsExpanded`; layout is a 32px header row (text width×7 + 32) plus the
+  content children stacked below when expanded; the renderer draws the header
+  (chevron `>`/`v`, fill, border) and the content surface.  UIElement slots
+  40/41 expose `put/get IsExpanded`.  Probe
+  `tests/modern/winrt/xaml_expander_probe.c`: collapsed `81x32 exp=0`,
+  expanded `108x56 exp=1` → `put_IsExpanded(1)` → `after exp=1` →
+  `xaml-expander-done ok=1` (wired into `tests/modern/winrt/run.sh`,
+  `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
