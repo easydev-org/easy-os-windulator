@@ -712,6 +712,17 @@ Order (cheapest / most informative first):
   Text="Gamma"/></ListBox>` → `children=3 desired=43x72`, `item1 text=Beta
   at=4,24 desired=28x16`, `render hr=00000000` → `xaml-items-done ok=1`
   (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P5 (XAML ItemsControl DataTemplate / x:Bind, 2026-12-31)**: `ItemsControl`/
+  `ListBox`/`ListView` accept an inline `ItemTemplate="..."` (escaped XML) or a
+  `<DataTemplate>` child; each child item's `Text` becomes the item data
+  (`Name`/`Text` fields) and the template is instantiated per item with
+  `{Binding Name}` / `{x:Bind Name}` resolved to that data.  Probe
+  `tests/modern/winrt/xaml_datatemplate_probe.c`:
+  `<ListBox ItemTemplate="&lt;Border&gt;&lt;TextBlock Text=&quot;{Binding
+  Name}&quot;/&gt;&lt;/Border&gt;"><TextBlock Text="Alpha"/><TextBlock
+  Text="Beta"/></ListBox>` → `children=2 item0=Alpha item1=Beta border_kids=1`,
+  `desired=59x64` → `xaml-datatemplate-done ok=1` (wired into
+  `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

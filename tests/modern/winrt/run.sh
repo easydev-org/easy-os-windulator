@@ -143,6 +143,15 @@ echo "$itout" | grep -qx 'children=3 desired=43x72' || { echo "XAML ItemsControl
 echo "$itout" | grep -qx 'item1 text=Beta at=4,24 desired=28x16' || { echo "XAML ItemsControl item placement wrong"; ok=0; }
 echo "$itout" | grep -qx 'render hr=00000000' || { echo "XAML ItemsControl render failed"; ok=0; }
 echo "$itout" | grep -qx 'xaml-items-done ok=1' || { echo "XAML ItemsControl probe did not finish"; ok=0; }
+# P5.24 XAML ItemsControl + DataTemplate (inline ItemTemplate="<Border><TextBlock
+# Text="{Binding Name}"/></Border>"): each item's text becomes the data for the
+# instantiated template.
+"$CC" -O1 "$HERE/xaml_datatemplate_probe.c" -o "$OUT/xaml_datatemplate_probe.exe" -lole32 2>/dev/null
+dtout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_datatemplate_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$dtout"
+echo "$dtout" | grep -qx 'children=2 item0=Alpha item1=Beta border_kids=1' || { echo "XAML DataTemplate instantiation wrong"; ok=0; }
+echo "$dtout" | grep -qx 'desired=59x64' || { echo "XAML DataTemplate layout wrong"; ok=0; }
+echo "$dtout" | grep -qx 'xaml-datatemplate-done ok=1' || { echo "XAML DataTemplate probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"

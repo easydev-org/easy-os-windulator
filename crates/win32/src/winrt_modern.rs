@@ -961,6 +961,9 @@ struct XamlElementData {
     cell_w: Vec<f64>, cell_h: Vec<f64>, horizontal: bool,
     checked: bool,
     template: Option<String>,
+    // P5.24: DataTemplate (ItemsControl.ItemTemplate) and the item's data fields
+    content_template: Option<String>,
+    item_fields: Vec<(String, String)>,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1565,14 +1568,15 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "ItemsControl" | "ListBox" | "ListView" => (vt_xaml_items(), K_XAML_ITEMS),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new() };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
         match k.as_str() {
             "Text" | "Content" => {
                 let t = v.trim();
-                if let Some(rest) = t.strip_prefix("{Binding ") {
+                let bind_src = t.strip_prefix("{Binding ").or_else(|| t.strip_prefix("{x:Bind "));
+                if let Some(rest) = bind_src {
                     // {Binding Path} or {Binding Path, Mode=TwoWay} / OneTime
                     let inner = rest.trim_end_matches('}').trim();
                     let mut path = inner.to_string();
@@ -1597,6 +1601,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "Orientation" => d.horizontal = v.trim().eq_ignore_ascii_case("Horizontal"),
             "IsChecked" => d.checked = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1",
             "Template" => d.template = Some(v.clone()),
+            "ItemTemplate" | "ContentTemplate" => d.content_template = Some(v.clone()),
             "Foreground" | "Background" | "Fill" => {
                 if let Some(rest) = v.trim().strip_prefix("{ThemeResource ") {
                     let key = rest.trim_end_matches('}').trim().to_string();
@@ -1724,6 +1729,7 @@ fn xaml_resolve_bindings(el: *mut RtObj, ctx: &[(String, String)]) {
     let Some(d) = xaml_data(el) else { return; };
     let mut merged: Vec<(String, String)> = ctx.to_vec();
     for (k, v) in &d.fields { merged.push((k.clone(), v.clone())); }
+    for (k, v) in &d.item_fields { merged.push((k.clone(), v.clone())); }
     if let Some(b) = d.binding.clone() {
         if let Some((_, v)) = merged.iter().rev().find(|(k, _)| *k == b) { d.text = v.clone(); }
     }
@@ -1751,6 +1757,28 @@ fn xaml_apply_template(o: *mut RtObj) {
 }
 
 /// Load styles+r of a tree via xnode_new_with_style (used by XamlReader.Load)./// Load styles+r of a tree via xnode_new_with_style (used by XamlReader.Load).
+/// Render a DataTemplate node's children into a fresh tree for one item.
+/// Each child element may carry `{Binding Field}` (or `{x:Bind Field}`); the
+/// item's data fields are substituted into a synthetic DataContext.
+fn xaml_build_item_template(tmpl: &XNode, item: &[(String, String)]) -> *mut RtObj {
+    // DataTemplate's single child is the item root (e.g. <StackPanel> or <TextBlock>);
+    // an inline ItemTemplate attribute may instead give the root element directly.
+    let local = tmpl.tag.rsplit('.').next().unwrap_or(&tmpl.tag);
+    let root_node: Option<&XNode> = if local == "DataTemplate" {
+        tmpl.children.iter().find(|c| {
+            let t = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+            t != "Style" && t != "DataTemplate"
+        })
+    } else { Some(tmpl) };
+    let Some(rn) = root_node else { return core::ptr::null_mut(); };
+    let o = xaml_build(rn);
+    if o.is_null() { return o; }
+    if let Some(d) = xaml_data(o) { d.item_fields = item.to_vec(); }
+    // Resolve {Binding}/{x:Bind} inside the instantiated subtree using the item fields.
+    xaml_resolve_bindings(o, item);
+    o
+}
+
 fn xaml_build(n: &XNode) -> *mut RtObj {
     let local = n.tag.rsplit('.').next().unwrap_or(&n.tag);
     if local == "Style" { return core::ptr::null_mut(); }
@@ -1759,15 +1787,64 @@ fn xaml_build(n: &XNode) -> *mut RtObj {
     // rebuild children applying styles for a consistent result.
     if let Some(pd) = xaml_data(o) {
         pd.children.clear();
+        // Collect a DataTemplate node if the parent is an ItemsControl.
+        let mut dt_node: Option<XNode> = None;
         for c in &n.children {
             let cl = c.tag.rsplit('.').next().unwrap_or(&c.tag);
             if cl == "Style" { continue; }
+            if cl == "DataTemplate" {
+                if pd.content_template.is_some() { dt_node = Some(c.clone()); }
+                continue;
+            }
             let co = xaml_build(c);
             if !co.is_null() { pd.children.push(co); xaml_parents().lock().unwrap().push((co as usize, o as usize)); }
+        }
+        // P5.24: ItemsControl with an ItemTemplate: each child is an item whose
+        // text (Text/Content attribute) becomes a data field named "Name" plus
+        // the element's own text; the template is instantiated per item and the
+        // item's binding fields are substituted.
+        // Inline ItemTemplate attribute form: parse the stored XML into a node.
+        if dt_node.is_none() && unsafe { (*o).kind == K_XAML_ITEMS } {
+            if let Some(xml) = pd.content_template.clone() {
+                dt_node = xml_parse(&xml);
+            }
+        }
+        if let (Some(tmpl), true) = (dt_node, unsafe { (*o).kind == K_XAML_ITEMS }) {
+            let tmpl_xml = xnode_to_xml(&tmpl);
+            pd.content_template = Some(tmpl_xml.clone());
+            let mut new_kids: Vec<*mut RtObj> = Vec::new();
+            for k in pd.children.clone() {
+                let item_text = xaml_data(k).map(|kd| kd.text.clone()).unwrap_or_default();
+                let mut fields: Vec<(String, String)> = Vec::new();
+                fields.push(("Name".to_string(), item_text.clone()));
+                fields.push(("Text".to_string(), item_text.clone()));
+                if let Some(kd) = xaml_data(k) { for (fk, fv) in &kd.fields { fields.push((fk.clone(), fv.clone())); } }
+                let inst = xaml_build_item_template(&tmpl, &fields);
+                if !inst.is_null() {
+                    new_kids.push(inst);
+                    xaml_parents().lock().unwrap().push((inst as usize, o as usize));
+                } else {
+                    new_kids.push(k);
+                }
+            }
+            pd.children = new_kids;
         }
     }
     xaml_apply_template(o);
     o
+}
+
+/// Serialize a parsed XNode back to XML (for DataTemplate instantiation and
+/// ContentTemplate storage).
+fn xnode_to_xml(n: &XNode) -> String {
+    let mut out = String::new();
+    out.push('<'); out.push_str(&n.tag);
+    for (k, v) in &n.attrs { out.push(' '); out.push_str(k); out.push_str("=\""); out.push_str(&v.replace('&', "&amp;").replace('"', "&quot;")); out.push('"'); }
+    if n.children.is_empty() { out.push_str("/>"); return out; }
+    out.push('>');
+    for c in &n.children { out.push_str(&xnode_to_xml(c)); }
+    out.push_str("</"); out.push_str(&n.tag); out.push('>');
+    out
 }
 
 // ---- P5.10: x:Name lookup + Styles (StaticResource) + inline Binding ------------
@@ -2151,7 +2228,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new() })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).
