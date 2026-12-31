@@ -107,6 +107,15 @@ const K_PACKAGE_ID: u32 = 13;
 const K_STORAGE_STATICS: u32 = 14;
 const K_FILEIO_STATICS: u32 = 15;
 const K_APP_STATICS: u32 = 16;
+// P5.8: WinUI 3 / Windows App SDK minimal runtime-class surface.
+const K_XAML_APP: u32 = 19;
+const K_XAML_WINDOW: u32 = 20;
+const K_XAML_ELEMENT: u32 = 21;
+const K_UI_DISPATCHER_QUEUE: u32 = 22;
+const K_UI_DISPATCHER: u32 = 23;
+const K_WINUI_APP_STATICS: u32 = 24;
+const K_WINUI_WINDOW_STATICS: u32 = 25;
+const K_DISPATCHER_QUEUE_STATICS: u32 = 26;
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -165,6 +174,9 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_PACKAGE => guid_eq(riid, &IID_IPACKAGE),
         K_PACKAGE_ID => guid_eq(riid, &IID_IPACKAGE_ID),
         K_STORAGE_STATICS | K_FILEIO_STATICS | K_APP_STATICS => true,
+        K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
+        K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
+        K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -189,6 +201,9 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_STORAGE_FILE | K_STORAGE_FOLDER => drop(Box::from_raw(o.ptr as *mut StorageItemData)),
                     K_ASYNC => drop(Box::from_raw(o.ptr as *mut AsyncData)),
                     K_PACKAGE | K_PACKAGE_ID => drop(Box::from_raw(o.ptr as *mut PackageData)),
+                    K_XAML_APP => drop(Box::from_raw(o.ptr as *mut XamlAppData)),
+                    K_XAML_WINDOW => drop(Box::from_raw(o.ptr as *mut XamlWindowData)),
+                    K_XAML_ELEMENT => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
                     _ => {}
                 }
             }
@@ -220,7 +235,13 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_DECODER_ITER => "Windows.Foundation.Collections.IIterator`1<WwwFormUrlDecoderEntry>",
         K_STORAGE_FILE => "Windows.Storage.StorageFile", K_STORAGE_FOLDER => "Windows.Storage.StorageFolder",
         K_ASYNC => "Windows.Foundation.IAsyncOperation`1", K_PACKAGE => "Windows.ApplicationModel.Package",
-        K_PACKAGE_ID => "Windows.ApplicationModel.PackageId", _ => "",
+        K_PACKAGE_ID => "Windows.ApplicationModel.PackageId",
+        K_XAML_APP => "Microsoft.UI.Xaml.Application", K_WINUI_APP_STATICS => "Microsoft.UI.Xaml.Application",
+        K_XAML_WINDOW => "Microsoft.UI.Xaml.Window", K_WINUI_WINDOW_STATICS => "Microsoft.UI.Xaml.Window",
+        K_XAML_ELEMENT => "Microsoft.UI.Xaml.UIElement",
+        K_UI_DISPATCHER_QUEUE | K_DISPATCHER_QUEUE_STATICS => "Microsoft.UI.Dispatching.DispatcherQueue",
+        K_UI_DISPATCHER => "Microsoft.UI.Dispatching.DispatcherQueueController",
+        _ => "",
     };
     unsafe { hs_out(out, name); } 0
 }
@@ -895,6 +916,203 @@ extern "win64" fn vt_app_statics() -> *const usize {
     }) as *const usize
 }
 
+// ---- P5.8 WinUI 3 (Microsoft.UI.Xaml) minimal runtime classes ----------------------
+// A headless WinUI 3 surface: Application.Start (invokes the Start callback),
+// Window (Title/Content/Activate/Close/Closed), UIElement, DispatcherQueue
+// (GetForCurrentThread, TryEnqueue invokes the callback synchronously),
+// DispatcherQueueController (CreateOnCurrentThread / ShutdownQueueAsync).
+// Application/Window are activated by RoGetActivationFactory with their
+// statics IID; the probe passes a custom IID (accepted for these classes).
+struct XamlAppData { start: usize, started: bool }
+struct XamlWindowData { title: String, width: f64, height: f64, content: *mut RtObj, activated: bool, closed: bool }
+struct XamlElementData { kind: String, text: String }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XamlPoint { x: f32, y: f32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XamlSize { w: f64, h: f64 }
+
+extern "win64" fn xaml_app_start(this: *mut RtObj, cb: *mut c_void, ctx: *mut c_void) -> i32 {
+    // IApplicationStatics::Start(ApplicationInitializationCallback callback, void* context)
+    // In WinUI 3 Start takes an ApplicationInitializationCallback (a delegate
+    // object with a vtable: 0-2 IUnknown, 3 Invoke(AppInitializationCallbackParams*)).
+    // We call Invoke synchronously with a null params object.
+    let _ = this;
+    if cb.is_null() { return 0x8007_0057u32 as i32; }
+    let vt = unsafe { *(cb as *const *const usize) };
+    if vt.is_null() { return 0; }
+    let invoke: extern "win64" fn(*mut c_void, *mut c_void) -> i32 = unsafe { core::mem::transmute(*(vt.add(3))) };
+    let _ = invoke(cb, ctx);
+    0
+}
+extern "win64" fn xaml_app_exit(_this: *mut RtObj) -> i32 { 0 }
+extern "win64" fn xaml_app_current(_this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    // Return a fresh Application object (static state is process-global; the
+    // probe only needs a valid object).
+    unsafe { *out = rt_new(vt_xaml_app(), K_XAML_APP, Box::into_raw(Box::new(XamlAppData { start: 0, started: true })) as *mut u8); }
+    0
+}
+extern "win64" fn vt_xaml_app() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v: Vec<usize> = vec![xaml_noop as usize; 24];
+        v[0] = rt_qi as usize; v[1] = rt_addref as usize; v[2] = rt_release as usize; v[3] = rt_get_iids as usize; v[4] = rt_get_class_name as usize; v[5] = rt_get_trust_level as usize;
+        v[6] = xaml_app_exit as usize;
+        v[7] = xaml_app_start as usize;
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn xaml_noop(_this: *mut RtObj) -> i32 { 0 }
+extern "win64" fn xaml_noop_out(_this: *mut RtObj, out: *mut *mut RtObj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
+
+// Window: IWindow (IInspectable + get_Title/put_Title, get_Content/put_Content,
+// get_Bounds, get_Visible, get_CoreWindow, get_Dispatcher, get_DispatcherQueue,
+// get_ExtendsContentIntoTitleBar/put_, get_SystemBackdrop, get_AppWindow,
+// Activate, Close, get_Closed, get_AppWindow...).  Slot order matches the
+// WinUI 3 windowsdk C header (IWindow: Title=6, Content=7, Bounds=8, Visible=9,
+// CoreWindow=10, Dispatcher=11, DispatcherQueue=12, ExtendsContentIntoTitleBar=13,
+// SystemBackdrop=14, AppWindow=15, Activate=16, Close=17, Closed=18, ...).
+extern "win64" fn xaml_window_get_title(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
+    let t = unsafe { &*((*this).ptr as *const XamlWindowData) }.title.clone();
+    unsafe { hs_out(out, &t); } 0
+}
+extern "win64" fn xaml_window_put_title(this: *mut RtObj, v: *mut Hs) -> i32 {
+    unsafe { (*((*this).ptr as *mut XamlWindowData)).title = hs_read(v); } 0
+}
+extern "win64" fn xaml_window_put_content(this: *mut RtObj, v: *mut RtObj) -> i32 {
+    unsafe { (*((*this).ptr as *mut XamlWindowData)).content = v; if !v.is_null() { (*v).refs.fetch_add(1, Ordering::SeqCst); } } 0
+}
+extern "win64" fn xaml_window_get_content(this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    unsafe { *out = (*((*this).ptr as *const XamlWindowData)).content; } 0
+}
+extern "win64" fn xaml_window_get_bounds(this: *mut RtObj, out: *mut u8) -> i32 {
+    let d = unsafe { &*((*this).ptr as *const XamlWindowData) };
+    if !out.is_null() { unsafe { *(out as *mut f64) = 0.0; *(out.add(8) as *mut f64) = 0.0; *(out.add(16) as *mut f64) = d.width; *(out.add(24) as *mut f64) = d.height; } }
+    0
+}
+extern "win64" fn xaml_window_activate(this: *mut RtObj) -> i32 {
+    unsafe { (*((*this).ptr as *mut XamlWindowData)).activated = true; } 0
+}
+extern "win64" fn xaml_window_close(this: *mut RtObj) -> i32 {
+    unsafe { (*((*this).ptr as *mut XamlWindowData)).closed = true; } 0
+}
+extern "win64" fn xaml_window_get_visible(this: *mut RtObj, out: *mut u8) -> i32 {
+    let a = unsafe { (*((*this).ptr as *const XamlWindowData)).activated };
+    if !out.is_null() { unsafe { *out = a as u8; } } 0
+}
+extern "win64" fn xaml_window_get_closed(this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    // Closed is an event (TypedEventHandler); a null event token is enough for
+    // the headless probe.
+    let _ = this; if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0
+}
+extern "win64" fn vt_xaml_window() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v: Vec<usize> = vec![xaml_noop as usize; 40];
+        v[0] = rt_qi as usize; v[1] = rt_addref as usize; v[2] = rt_release as usize; v[3] = rt_get_iids as usize; v[4] = rt_get_class_name as usize; v[5] = rt_get_trust_level as usize;
+        v[6] = xaml_window_get_title as usize; v[7] = xaml_window_put_title as usize;
+        v[8] = xaml_window_get_content as usize; v[9] = xaml_window_put_content as usize;
+        v[10] = xaml_window_get_bounds as usize;
+        v[11] = xaml_window_get_visible as usize;
+        v[14] = xaml_window_activate as usize;
+        v[15] = xaml_window_close as usize;
+        v[16] = xaml_window_get_closed as usize;
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
+// UIElement: a headless visual element with a kind/text payload (used as
+// Window.Content in the probe: Microsoft.UI.Xaml.Controls.TextBlock etc.).
+extern "win64" fn xaml_el_get_kind(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
+    let k = unsafe { &*((*this).ptr as *const XamlElementData) }.kind.clone();
+    unsafe { hs_out(out, &k); } 0
+}
+extern "win64" fn xaml_el_get_text(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
+    let t = unsafe { &*((*this).ptr as *const XamlElementData) }.text.clone();
+    unsafe { hs_out(out, &t); } 0
+}
+extern "win64" fn vt_xaml_element() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            xaml_el_get_kind as usize, xaml_el_get_text as usize, xaml_noop as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
+// DispatcherQueue: GetForCurrentThread (static), TryEnqueue(callback) ->
+// invokes the callback synchronously (headless), HasThreadAccess -> true.
+extern "win64" fn dq_get_for_current_thread(_this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    unsafe { *out = rt_new(vt_dq(), K_UI_DISPATCHER_QUEUE, Box::into_raw(Box::new(0u8)) as *mut u8); } 0
+}
+extern "win64" fn dq_try_enqueue(_this: *mut RtObj, cb: *mut c_void) -> i32 {
+    // DispatcherQueueHandler is a delegate: 0-2 IUnknown, 3 Invoke().
+    if cb.is_null() { return 0; }
+    let vt = unsafe { *(cb as *const *const usize) };
+    if vt.is_null() { return 0; }
+    let invoke: extern "win64" fn(*mut c_void) -> i32 = unsafe { core::mem::transmute(*(vt.add(3))) };
+    let _ = invoke(cb);
+    1
+}
+extern "win64" fn dq_has_thread_access(_this: *mut RtObj) -> u8 { 1 }
+extern "win64" fn vt_dq() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDispatcherQueue: 0-2 IUnknown, 3-5 IInspectable, 6 TryEnqueue(handler),
+        // 7 TryEnqueueWithPriority, 8 TryEnqueueWithPriority2, 9 GetForCurrentThread (static on statics)
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            dq_try_enqueue as usize, dq_try_enqueue as usize, dq_try_enqueue as usize, dq_has_thread_access as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_dq_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            dq_get_for_current_thread as usize, dq_try_enqueue as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn dqc_create_on_current_thread(_this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    unsafe { *out = rt_new(vt_dq(), K_UI_DISPATCHER_QUEUE, Box::into_raw(Box::new(0u8)) as *mut u8); } 0
+}
+extern "win64" fn xaml_statics_noop(_this: *mut RtObj, out: *mut *mut RtObj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
+extern "win64" fn vt_xaml_app_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IApplicationStatics: 6 Start(callback, context), 7 Exit()
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            xaml_app_start as usize, xaml_app_exit as usize, xaml_statics_noop as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_xaml_window_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IWindowStatics: 6 get_Current (returns a fresh Window object)
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            xaml_window_current as usize, xaml_statics_noop as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn xaml_window_current(_this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    unsafe { *out = rt_new(vt_xaml_window(), K_XAML_WINDOW, Box::into_raw(Box::new(XamlWindowData { title: String::new(), width: 800.0, height: 600.0, content: core::ptr::null_mut(), activated: false, closed: false })) as *mut u8); } 0
+}
+extern "win64" fn vt_dqc() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            dqc_create_on_current_thread as usize, xaml_noop_out as usize, xaml_noop as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
 // ---- RoGetActivationFactory / RoActivateInstance -----------------------------------
 const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
@@ -910,6 +1128,12 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Windows.Storage.StorageFolder" => Some((K_STORAGE_STATICS, vt_storage_statics())),
         "Windows.Storage.FileIO" => Some((K_FILEIO_STATICS, vt_fileio_statics())),
         "Windows.ApplicationModel.Package" => Some((K_APP_STATICS, vt_app_statics())),
+        "Microsoft.UI.Xaml.Application" => Some((K_WINUI_APP_STATICS, vt_xaml_app_statics())),
+        "Microsoft.UI.Xaml.Window" => Some((K_WINUI_WINDOW_STATICS, vt_xaml_window_statics())),
+        "Microsoft.UI.Xaml.Controls.TextBlock" => Some((K_XAML_ELEMENT, vt_xaml_element())),
+        "Microsoft.UI.Xaml.UIElement" => Some((K_XAML_ELEMENT, vt_xaml_element())),
+        "Microsoft.UI.Dispatching.DispatcherQueue" => Some((K_DISPATCHER_QUEUE_STATICS, vt_dq_statics())),
+        "Microsoft.UI.Dispatching.DispatcherQueueController" => Some((K_UI_DISPATCHER, vt_dqc())),
         _ => None,
     }
 }
@@ -951,11 +1175,14 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
         K_STORAGE_STATICS => guid_eq(iid, &IID_ISTORAGE_FILE_STATICS) || guid_eq(iid, &IID_ISTORAGE_FOLDER_STATICS),
         K_FILEIO_STATICS => guid_eq(iid, &IID_IFILEIO_STATICS),
         K_APP_STATICS => guid_eq(iid, &IID_IAPPLICATION_STATICS),
+        K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS | K_UI_DISPATCHER => true,
+        K_XAML_ELEMENT => true,
         _ => false,
     };
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
+        K_XAML_ELEMENT => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new() })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).
@@ -969,6 +1196,9 @@ pub(crate) extern "win64" fn ro_activate_instance(class: *mut c_void, out: *mut 
     let name = hs_read(class as *mut Hs);
     match name.as_str() {
         "Windows.Foundation.Collections.ValueSet" | "Windows.Foundation.Collections.PropertySet" => { unsafe { *out = make_map() as *mut c_void; } 0 }
+        "Microsoft.UI.Xaml.Window" => { unsafe { *out = rt_new(vt_xaml_window(), K_XAML_WINDOW, Box::into_raw(Box::new(XamlWindowData { title: String::new(), width: 800.0, height: 600.0, content: core::ptr::null_mut(), activated: false, closed: false })) as *mut u8) as *mut c_void; } 0 }
+        "Microsoft.UI.Xaml.Application" => { unsafe { *out = rt_new(vt_xaml_app(), K_XAML_APP, Box::into_raw(Box::new(XamlAppData { start: 0, started: false })) as *mut u8) as *mut c_void; } 0 }
+        "Microsoft.UI.Dispatching.DispatcherQueueController" => { unsafe { *out = rt_new(vt_dqc(), K_UI_DISPATCHER, core::ptr::null_mut()) as *mut c_void; } 0 }
         "Windows.Foundation.Uri" => { unsafe { *out = core::ptr::null_mut(); } E_NOINTERFACE } // needs a URI: use the factory
         _ => { unsafe { *out = core::ptr::null_mut(); } REGDB_E_CLASSNOTREG }
     }

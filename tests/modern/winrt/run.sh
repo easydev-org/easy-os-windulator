@@ -83,5 +83,16 @@ echo "$acout" | grep -qx 'derive-sid hr=00000000 sid=1' || { echo "DeriveAppCont
 acp="$(WINDULATOR_PACKAGE_FAMILY=Windulator.Demo_8wekyb3d8bbwe WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/appcontainer_probe.exe" 2>/dev/null | tr -d '\r')"
 echo "$acp" | grep -q 'is-appcontainer ok=1 val=1' || { echo "packaged TokenIsAppContainer wrong"; ok=0; }
 echo "$acp" | grep -q 'appcontainer-sid ok=1 valid=1 len=16' || { echo "packaged TokenAppContainerSid wrong"; ok=0; }
+# P5.8 WinUI 3 minimal runtime classes (Microsoft.UI.Xaml.Application/Window,
+# DispatcherQueue, DispatcherQueueController, TextBlock).
+"$CC" -O1 "$HERE/winui3_probe.c" -o "$OUT/winui3_probe.exe" -lole32 2>/dev/null
+wout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/winui3_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$wout"
+echo "$wout" | grep -qx 'app fac=1 start=1 cb=1' || { echo "WinUI3 Application.Start failed"; ok=0; }
+echo "$wout" | grep -qx 'dispatcher statics=1 dq=1 enqueue=1 ran=1' || { echo "WinUI3 DispatcherQueue failed"; ok=0; }
+echo "$wout" | grep -qx 'controller fac=1 ok=1' || { echo "WinUI3 DispatcherQueueController failed"; ok=0; }
+echo "$wout" | grep -qx 'window title=WinUI 3 Hello hr=00000000 textblock=1' || { echo "WinUI3 Window/TextBlock failed"; ok=0; }
+echo "$wout" | grep -qx 'window activated=1 closed=1' || { echo "WinUI3 Window Activate/Close failed"; ok=0; }
+echo "$wout" | grep -qx 'winui3-probe-done' || { echo "WinUI3 probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

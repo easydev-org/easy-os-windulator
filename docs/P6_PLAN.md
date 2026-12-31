@@ -211,6 +211,26 @@ Order (cheapest / most informative first):
     stays best-effort and never blocks WinUI 3.
   - `tests/apps_matrix` reports WinForms/WPF failures as explicit `GAP` lines
     (`compat`), not as hard failures of the modern matrix.
+- **P5 (WinRT / WinUI 3 / MSIX / AppContainer) — expanded**: `tests/modern/winrt`
+  (`P4_MODERN_WINRT_PASS`) covers `Windows.Foundation.Uri`/`PropertyValue`/
+  `ValueSet`/`WwwFormUrlDecoder`, Storage/Async/FileIO, `Package.Current`,
+  MSIX package identity (length negotiation) and MSIX DLL activation from
+  `AppxManifest.xml`.  New this round: AppContainer token/restricted-token
+  surface (`GetTokenInformation` classes 29/30/31, `CreateRestrictedToken`,
+  `CreateAppContainerProfile`, `DeleteAppContainerProfile`,
+  `DeriveAppContainerSidFromAppContainerSid`, `GetAppContainerNamedObjectPath`)
+  via `tests/modern/winrt/appcontainer_probe.c` (unpackaged `TokenIsAppContainer=0`,
+  packaged `=1` + valid SID), and a headless WinUI 3 runtime-class surface in
+  `winrt_modern.rs`: `Microsoft.UI.Xaml.Application` (statics `Start(callback)`
+  invokes the callback, `Exit`), `Microsoft.UI.Xaml.Window` (`Title`/`Content`/
+  `Bounds`/`Visible`/`Activate`/`Close`/`Closed`, statics `Current`),
+  `Microsoft.UI.Xaml.Controls.TextBlock`/`UIElement`,
+  `Microsoft.UI.Dispatching.DispatcherQueue` (`GetForCurrentThread`,
+  `TryEnqueue` invokes the handler synchronously, `HasThreadAccess`),
+  `DispatcherQueueController::CreateOnCurrentThread` — probed by
+  `tests/modern/winrt/winui3_probe.c` (application Start callback, dispatcher
+  enqueue, Window title/content/activate/close).  Still open: real Windows App
+  SDK XAML parser/layout, Composition islands, WinUI 3 app packaging.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
