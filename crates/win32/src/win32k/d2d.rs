@@ -2367,3 +2367,62 @@ pub(crate) fn dcomp_make_dc() -> *mut D2dObj {
 }
 pub(crate) fn dcomp_set_dc_target(dc: *mut D2dObj, target: *mut D2dObj) { dc_set_target(dc, target); }
 pub(crate) fn dcomp_addref(o: *mut D2dObj) { if !o.is_null() { unsafe { (*o).refs.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } } }
+
+
+// ---- P5.18: helpers for the XAML visual renderer (winrt_modern.rs) --------------
+// These wrap the regular D2D vtable calls on a device-context / bitmap in a
+// C-ABI form so the WinRT layer does not need to know the D2dObj layout.
+pub(crate) fn xaml_begin(dc: *mut c_void) {
+    let d = dc as *mut D2dObj;
+    if d.is_null() { return; }
+    dc_begin_draw(d);
+    let white = [1.0f32, 1.0, 1.0, 1.0];
+    dc_clear(d, white.as_ptr() as *const u8);
+}
+pub(crate) fn xaml_end(dc: *mut c_void) {
+    let d = dc as *mut D2dObj;
+    if d.is_null() { return; }
+    let _ = dc_end_draw(d, core::ptr::null_mut(), core::ptr::null_mut());
+}
+fn xaml_brush(dc: *mut D2dObj, rgb: u32) -> *mut D2dObj {
+    let col = [((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0, 1.0f32];
+    let mut out: *mut D2dObj = core::ptr::null_mut();
+    dc_create_solid_brush(dc, col.as_ptr() as *const u8, core::ptr::null(), &mut out);
+    out
+}
+pub(crate) fn xaml_fill_rect(dc: *mut c_void, l: f32, t: f32, r: f32, b: f32, rgb: u32) {
+    let d = dc as *mut D2dObj; if d.is_null() { return; }
+    let br = xaml_brush(d, rgb); if br.is_null() { return; }
+    let rc = [l, t, r, b];
+    dc_fill_rect(d, rc.as_ptr() as *const u8, br);
+    common_release(br);
+}
+pub(crate) fn xaml_draw_rect(dc: *mut c_void, l: f32, t: f32, r: f32, b: f32, rgb: u32) {
+    let d = dc as *mut D2dObj; if d.is_null() { return; }
+    let br = xaml_brush(d, rgb); if br.is_null() { return; }
+    let rc = [l, t, r, b];
+    dc_draw_rect(d, rc.as_ptr() as *const u8, br, 1.0, 0);
+    common_release(br);
+}
+/// Draw text at (x,y) in black: currently uses the built-in 8x8 bitmap font
+/// (the DC text path), rasterized into the D2D target DC.
+pub(crate) fn xaml_draw_text(dc: *mut c_void, x: f32, y: f32, hs: *const c_void, px: f32) {
+    let d = dc as *mut D2dObj; if d.is_null() { return; }
+    // HSTRING layout matches winrt_modern::Hs { len: u32, buf: *mut u16 }
+    if hs.is_null() { return; }
+    let (len, buf) = unsafe { (*(hs as *const u32), *((hs as *const u8).add(8) as *const *const u16)) };
+    if buf.is_null() || len == 0 { return; }
+    let text = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(buf, len as usize) });
+    let _ = px;
+    let tgt = rt_target(d);
+    let (bx, by) = target_apply(&tgt, x, y);
+    with_target_dc(&tgt, |dc| {
+        // simple 7px glyph advance using the DC built-in font
+        let mut cx = bx;
+        for ch in text.chars() {
+            let s = ch.to_string();
+            crate::win32k::draw_text(dc, cx, by, &s, 0x000000, None, 1);
+            cx += 7;
+        }
+    });
+}

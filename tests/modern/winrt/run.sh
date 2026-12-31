@@ -165,5 +165,12 @@ echo "$ipout"
 echo "$ipout" | grep -qx 'island present hr=00000000 target=1 set-root=00000000 commit=00000000' || { echo "island present setup failed"; ok=0; }
 echo "$ipout" | grep -qx 'client=200x160 pixel in=0000ff out=ffffff' || { echo "island composed pixels wrong"; ok=0; }
 echo "$ipout" | grep -qx 'island-present-done ok=1' || { echo "island present probe did not finish"; ok=0; }
+# P5.18 XAML visual renderer -> D2D bitmap
+"$CC" -O1 "$HERE/xaml_render_probe.c" -o "$OUT/xaml_render_probe.exe" -lole32 2>/dev/null
+rout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_render_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$rout"
+echo "$rout" | grep -qx 'render hr=00000000 ok=1' || { echo "XAML render class activation failed"; ok=0; }
+echo "$rout" | grep -qx 'bg=ffffff btn=e0e0e0 txt=808080' || { echo "XAML render pixels wrong"; ok=0; }
+echo "$rout" | grep -qx 'xaml-render-done ok=1' || { echo "XAML render probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

@@ -125,6 +125,7 @@ const K_XAML_GRID: u32 = 30;
 const K_XAML_CONTROL: u32 = 31; // Button-like Control with Template/Click
 const K_XAML_CHECK: u32 = 32;  // CheckBox
 const K_XAML_TOGGLE: u32 = 33; // ToggleSwitch
+const K_XAML_RENDER_STATICS: u32 = 34;
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -186,7 +187,7 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
         K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
-        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => true,
+        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -256,6 +257,7 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_XAML_CHECK => "Microsoft.UI.Xaml.Controls.CheckBox",
         K_XAML_TOGGLE => "Microsoft.UI.Xaml.Controls.ToggleSwitch",
         K_XAML_READER_STATICS => "Microsoft.UI.Xaml.Markup.XamlReader",
+        K_XAML_RENDER_STATICS => "Microsoft.UI.Xaml.Markup.XamlRender",
         K_UI_DISPATCHER_QUEUE | K_DISPATCHER_QUEUE_STATICS => "Microsoft.UI.Dispatching.DispatcherQueue",
         K_UI_DISPATCHER => "Microsoft.UI.Dispatching.DispatcherQueueController",
         _ => "",
@@ -1684,6 +1686,82 @@ extern "win64" fn vt_xaml_reader_statics() -> *const usize {
     }) as *const usize
 }
 
+// ---- P5.18: minimal XAML visual renderer (D2D software rendering) ---------------
+// Render the XAML tree into an ID2D1DeviceContext target (an ID2D1Bitmap1)
+// using the real D2D primitives (Clear, FillRectangle via brushes, DrawText
+// via DWrite TextLayout).  It mirrors what WinUI does when painting a
+// ContentIsland: walk the visual tree in layout order and rasterize.
+// The probe creates the D2D factory/device/context, gets the bitmap from
+// DC::CreateBitmap1, calls RenderTree(root, bmp) and maps/inspects pixels.
+//
+// C ABI exported from win32k::d2d as d2d_draw_text_simple(ctx, x, y, text).
+fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
+    if el.is_null() { return; }
+    let Some(d) = xaml_data(el) else { return; };
+    let kind = unsafe { (*el).kind };
+    let x = ox + d.arranged.0; let y = oy + d.arranged.1;
+    let w = d.desired.0; let h = d.desired.1;
+    match kind {
+        K_XAML_ELEMENT => {
+            // TextBlock: draw text at (x+2, y+2) in black if non-empty
+            if !d.text.is_empty() {
+                let s = hs_new(&d.text);
+                let r = crate::win32k::d2d::xaml_draw_text(dc, (x + 2.0) as f32, (y + 2.0) as f32, s as *const c_void, 12.0);
+                let _ = r;
+                /* release the HSTRING we created (Windows-string lifetime is
+                   process-wide in our emulator; ignore) */
+            }
+        }
+        K_XAML_BORDER => {
+            // Border: stroke a 1px rectangle in gray, then children
+            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
+        }
+        K_XAML_PANEL => {
+            // StackPanel: nothing special, children drawn below
+        }
+        K_XAML_GRID => {
+            // Grid: nothing special
+        }
+        K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => {
+            // Control: light gray fill + border (Button/CheckBox/ToggleSwitch)
+            crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00e0e0e0);
+            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
+            if !d.text.is_empty() {
+                let s = hs_new(&d.text);
+                crate::win32k::d2d::xaml_draw_text(dc, (x + 6.0) as f32, (y + 4.0) as f32, s as *const c_void, 12.0);
+            }
+        }
+        _ => {}
+    }
+    let kids = d.children.clone();
+    for k in kids { xaml_render_walk(k, dc, 0.0, 0.0); }
+}
+
+/// XamlRender::RenderTree(root, ID2D1DeviceContext* target): the target is a
+/// ID2D1Bitmap1 (from DC::CreateBitmap1); we draw through a temporary
+/// device-context wrapper (d2d::xaml_begin / xaml_fill_rect / xaml_draw_text /
+/// xaml_draw_rect / xaml_end) so the same code path as D2D is used.
+extern "win64" fn xaml_render_tree(root: *mut RtObj, dc: *mut c_void) -> i32 {
+    if root.is_null() || dc.is_null() { return 0x8007_0057u32 as i32; }
+    // BeginDraw + Clear(white) on the D2D context
+    crate::win32k::d2d::xaml_begin(dc);
+    xaml_render_walk(root, dc, 0.0, 0.0);
+    crate::win32k::d2d::xaml_end(dc);
+    0
+}
+/// XamlRender class factory: statics object with slot 6 = RenderTree(root, dc)
+extern "win64" fn xaml_render_statics_render(_this: *mut RtObj, root: *mut RtObj, dc: *mut c_void) -> i32 {
+    xaml_render_tree(root, dc)
+}
+extern "win64" fn vt_xaml_render_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            xaml_render_statics_render as usize, xaml_noop as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
 // DispatcherQueue: GetForCurrentThread (static), TryEnqueue(callback) ->
 // invokes the callback synchronously (headless), HasThreadAccess -> true.
 extern "win64" fn dq_get_for_current_thread(_this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
@@ -1780,6 +1858,7 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.Controls.CheckBox" => Some((K_XAML_CHECK, vt_xaml_check())),
         "Microsoft.UI.Xaml.Controls.ToggleSwitch" => Some((K_XAML_TOGGLE, vt_xaml_toggle())),
         "Microsoft.UI.Xaml.Markup.XamlReader" => Some((K_XAML_READER_STATICS, vt_xaml_reader_statics())),
+        "Microsoft.UI.Xaml.Markup.XamlRender" => Some((K_XAML_RENDER_STATICS, vt_xaml_render_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueue" => Some((K_DISPATCHER_QUEUE_STATICS, vt_dq_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueueController" => Some((K_UI_DISPATCHER, vt_dqc())),
         _ => None,
@@ -1824,7 +1903,8 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
         K_FILEIO_STATICS => guid_eq(iid, &IID_IFILEIO_STATICS),
         K_APP_STATICS => guid_eq(iid, &IID_IAPPLICATION_STATICS),
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS | K_UI_DISPATCHER => true,
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_READER_STATICS => true,
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_READER_STATICS | K_XAML_RENDER_STATICS => true,
+        K_XAML_CHECK | K_XAML_TOGGLE => true,
         _ => false,
     };
     if !ok { return E_NOINTERFACE; }

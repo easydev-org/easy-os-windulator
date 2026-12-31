@@ -20,7 +20,7 @@ mod gdi;
 mod controls;
 mod dialog;
 mod filedlg;
-mod d2d;
+pub mod d2d;
 mod dwrite;
 mod wic;
 mod theme;

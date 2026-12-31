@@ -391,6 +391,15 @@ Order (cheapest / most informative first):
   target `SetRoot(root)`, device `Commit` → window DC readback gives
   `client=200x160 pixel in=0000ff out=ffffff` (`island-present-done ok=1`);
   wired into `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).
+- **P5 (XAML visual renderer) — added**: `Microsoft.UI.Xaml.Markup.XamlRender`
+  statics `RenderTree(root, ID2D1DeviceContext*)` rasterizes the XAML visual
+  tree through the real D2D primitives: white Clear, TextBlock text (built-in
+  font), Button/CheckBox/ToggleSwitch fill 0xE0E0E0 + 1px border + text,
+  Border 1px gray stroke, then children.  Probe
+  `tests/modern/winrt/xaml_render_probe.c` (`render hr=00000000 ok=1`,
+  `bg=ffffff btn=e0e0e0 txt=808080`, `xaml-render-done ok=1`) wired into
+  `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  Rendering is software
+  D2D (no GPU text shaping / no real WinUI compositor).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
