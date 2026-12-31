@@ -108,6 +108,15 @@ Order (cheapest / most informative first):
   builds & runs `hello.exe` inside windulator-rt), Roslyn `csc.dll` and
   cross-toolchain dual-run gates. Real MSVC `cl.exe/link.exe/lib.exe` binaries
   are not downloadable in this environment — see P1 below.
+- **P6.2 (GPU stack) — IN PROGRESS**: `vulkan-1.dll` is now a real forwarding
+  layer to the host `libvulkan.so.1` (`crates/win32/src/vulkan.rs`): 263 host
+  exports plus a Win64→SysV generic trampoline (`windulator_vk_tramp`), our
+  own `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr` returning per-name stubs
+  (extension functions resolved through the host loader), and `tests/gpu/run.sh`
+  → `GPU_VULKAN_PASS` (lavapipe: instance, physical device "llvmpipe",
+  logical device + queue, device memory).  Still to do: `VK_KHR_win32_surface`
+  WSI onto the windulator window DC, DXVK `d3d11.dll`/`dxgi.dll` and
+  vkd3d-proton `d3d12.dll`, real `d3dcompiler_47.dll` DXBC.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

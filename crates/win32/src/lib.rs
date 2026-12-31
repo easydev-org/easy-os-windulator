@@ -32,6 +32,7 @@ pub mod shell_extra;
 pub mod storage;
 pub mod msvcp;
 pub mod autostub;
+pub mod vulkan;
 pub mod seh_bridge {
     extern "win64" { #[link_name = "crt_malloc_impl"] pub fn crt_malloc(n: usize) -> *mut u8; #[link_name = "crt_free_impl"] pub fn crt_free(p: *mut u8); }
 }
@@ -2528,7 +2529,9 @@ extern "win64" fn tbb_aligned_free(ptr: *mut u8) { if !ptr.is_null() { unsafe { 
 extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32, _strings: u32, _slen: u32, _data: *const u8, _dlen: u32, _raw: *const u8) -> BOOL { TRUE }
 
 
-extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; }
+extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; fn windulator_vk_tramp(); }
+/// P6.2: address of the Vulkan Win64->SysV trampoline (defined in vulkan.rs).
+pub(crate) fn vk_tramp_addr() -> usize { unsafe { windulator_vk_tramp as usize } }
 /// Rust wrapper around the kernel32 C bridge: allocate a LocalAlloc block.
 pub(crate) unsafe fn local_alloc_bridge(bytes: usize) -> *mut c_void { __windulator_local_alloc(bytes) }
 pub fn set_last_error_win(e: u32) { unsafe { __windulator_set_last_error(e); } }
@@ -4466,6 +4469,8 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("comctl32.dll".into(), win32k::comctl32_table());
     dlls.insert("comdlg32.dll".into(), win32k::comdlg32_table());
     dlls.insert("msvcp140.dll".into(), msvcp::msvcp140_table());
+    // P6.2: real Vulkan (vulkan-1.dll) backed by the host libvulkan.so.1.
+    dlls.insert("vulkan-1.dll".into(), table(vulkan::table()));
     dlls.insert("concrt140.dll".into(), msvcp::concrt140_table());
     let mut adv = table(vec![
         ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),
