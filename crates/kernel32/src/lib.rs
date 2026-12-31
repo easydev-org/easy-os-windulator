@@ -2347,8 +2347,11 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
     // .NET's HostWriter (CreateAppHost) maps a PAGE_READONLY file mapping
     // with FILE_MAP_COPY (0x1) and writes through it (copy-on-write).  A
     // view mapped read-only segfaulted in SafeBuffer.WriteSpan.
-    let copy_on_write = access & 0x1 != 0; // FILE_MAP_COPY
-    let want_write = access & 0x2 != 0 || copy_on_write; // FILE_MAP_WRITE
+    // Only a read-only mapping asked for FILE_MAP_COPY (0x1) is a
+    // copy-on-write private view; FILE_MAP_ALL_ACCESS on a PAGE_READWRITE
+    // mapping must stay MAP_SHARED so writes are visible to other views/file.
+    let copy_on_write = access & 0x1 != 0 && (prot & 0xff) == 0x02; // FILE_MAP_COPY + PAGE_READONLY
+    let want_write = access & 0x2 != 0 || (access & 0x1 != 0 && (prot & 0xff) == 0x02) || copy_on_write; // FILE_MAP_WRITE
     let prot_bits = if want_write { 3 } else { match prot & 0xff {
         0x02 => 1,                       // PAGE_READONLY
         0x04 | 0x08 | 0x40 => 3,         // READWRITE / WRITECOPY / EXECUTE_READWRITE

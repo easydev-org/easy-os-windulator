@@ -368,7 +368,12 @@ pub(crate) fn cipher_op(encrypt: bool, hkey: usize, input: *mut u8, inputlen: u3
         (l.cipher_ctx_set_padding)(ctx, pad);
         let mut total = 0usize;
         if !inbuf.is_empty() {
-            if output.is_null() || (outputcap as usize) < inbuf.len() + 16 { (l.cipher_ctx_free)(ctx); return Some(STATUS_BUFFER_TOO_SMALL); }
+            // P6.1: the output buffer only needs room for the extra padding
+            // block when BCRYPT_BLOCK_PADDING is requested; without padding
+            // the ciphertext length equals the plaintext length (the probe
+            // passes outputcap == inputlen with flags=0).
+            let extra = if block_padding { 16 } else { 0 };
+            if output.is_null() || (outputcap as usize) < inbuf.len() + extra { (l.cipher_ctx_free)(ctx); return Some(STATUS_BUFFER_TOO_SMALL); }
             let mut olen = 0i32;
             let r = if encrypt { (l.encrypt_update)(ctx, output, &mut olen, inbuf.as_ptr(), inbuf.len() as i32) }
                     else { (l.decrypt_update)(ctx, output, &mut olen, inbuf.as_ptr(), inbuf.len() as i32) };
