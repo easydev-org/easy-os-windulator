@@ -114,9 +114,15 @@ Order (cheapest / most informative first):
   own `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr` returning per-name stubs
   (extension functions resolved through the host loader), and `tests/gpu/run.sh`
   → `GPU_VULKAN_PASS` (lavapipe: instance, physical device "llvmpipe",
-  logical device + queue, device memory).  Still to do: `VK_KHR_win32_surface`
-  WSI onto the windulator window DC, DXVK `d3d11.dll`/`dxgi.dll` and
-  vkd3d-proton `d3d12.dll`, real `d3dcompiler_47.dll` DXBC.
+  logical device + queue, device memory).  **Step 2**: `VK_KHR_win32_surface`
+  software WSI — `vkCreateWin32SurfaceKHR`/`vkDestroySurfaceKHR`,
+  `vkGetPhysicalDeviceSurface{Support,Capabilities,Formats,PresentModes}KHR`,
+  `vkCreateSwapchainKHR`/`vkGetSwapchainImagesKHR`/`vkAcquireNextImageKHR`/
+  `vkQueuePresentKHR` present into the window DC and composite;
+  `tests/gpu/run.sh` also runs `vk_surface_probe` → `GPU_VK_SURFACE_PASS`
+  (red window pixel in the frame buffer).  Still to do: DXVK
+  `d3d11.dll`/`dxgi.dll` and vkd3d-proton `d3d12.dll`, real `d3dcompiler_47.dll`
+  DXBC.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

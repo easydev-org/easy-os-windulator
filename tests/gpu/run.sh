@@ -27,3 +27,35 @@ echo "$out" | grep -q '^getQueue=1' || { echo "vkGetDeviceQueue failed"; ok=0; }
 echo "$out" | grep -q '^allocMemory=0 mem=1' || { echo "vkAllocateMemory failed"; ok=0; }
 echo "$out" | grep -q '^vulkan-probe-done' || { echo "probe did not finish"; ok=0; }
 if [ "$ok" -eq 1 ]; then echo "GPU_VULKAN_PASS"; else echo "GPU_VULKAN_FAIL"; exit 1; fi
+
+# ---- VK_KHR_win32_surface software WSI ------------------------------------
+"$CC" -O1 "$HERE/vk_surface_probe.c" -o "$OUT/vk_surface_probe.exe" -lgdi32 2>/dev/null
+WROOT="$(mktemp -d "${TMPDIR:-/tmp}/windulator_gpu_wsi.XXXXXX")"
+PPM="$WROOT/frame.ppm"
+INP=$(printf 'timer\ntimer\nquit\n')
+so="$(VK_ICD_FILENAMES="$ICD" WINDULATOR_INPUT="$INP" WINDULATOR_ROOT="$WROOT" WINDULATOR_FRAMEBUFFER="$PPM" timeout 60 "$RT" "$OUT/vk_surface_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$so"
+ok2=1
+echo "$so" | grep -qx 'window=1' || { echo "window creation failed"; ok2=0; }
+echo "$so" | grep -qx 'gipa=1 create=1 enumpd=1 createSurface=1' || { echo "win32 surface entry points missing"; ok2=0; }
+echo "$so" | grep -qx 'createSurface=0 surf=1' || { echo "vkCreateWin32SurfaceKHR failed"; ok2=0; }
+echo "$so" | grep -qx 'surfaceSupport r=0 sup=1' || { echo "surface support query failed"; ok2=0; }
+echo "$so" | grep -qE '^caps r=0 extent=[0-9]+x[0-9]+ minImages=1' || { echo "surface capabilities failed"; ok2=0; }
+echo "$so" | grep -qx 'formats r=0 n=2' || { echo "surface formats failed"; ok2=0; }
+echo "$so" | grep -qx 'createSwapchain r=0 sc=1' || { echo "vkCreateSwapchainKHR failed"; ok2=0; }
+echo "$so" | grep -qE '^swapImages n=[1-8]' || { echo "vkGetSwapchainImagesKHR failed"; ok2=0; }
+echo "$so" | grep -qE '^acquire r=0 idx=0' || { echo "vkAcquireNextImageKHR failed"; ok2=0; }
+echo "$so" | grep -qx 'present r=0' || { echo "vkQueuePresentKHR failed"; ok2=0; }
+echo "$so" | grep -qx 'vk-surface-probe-done' || { echo "surface probe did not finish"; ok2=0; }
+python3 - "$PPM" <<'PYE'
+import sys
+try: d = open(sys.argv[1], 'rb').read()
+except OSError: sys.exit(1)
+i = d.index(b'255\n') + 4
+W = 1024
+o = i + (100 * W + 100) * 3
+sys.exit(0 if (d[o], d[o+1], d[o+2]) == (255, 0, 0) else 1)
+PYE
+[ $? -eq 0 ] || { echo "Present to window frame failed"; ok2=0; }
+rm -rf "$WROOT"
+if [ "$ok2" -eq 1 ]; then echo "GPU_VK_SURFACE_PASS"; else echo "GPU_VK_SURFACE_FAIL"; exit 1; fi

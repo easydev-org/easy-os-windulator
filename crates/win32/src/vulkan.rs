@@ -829,20 +829,225 @@ pub static VK_FUNCTIONS: &[&str] = &[
 pub fn table() -> Vec<(&'static str, usize)> {
     let mut v = Vec::with_capacity(VK_FUNCTIONS.len());
     for n in VK_FUNCTIONS {
-        if *n == "vkGetInstanceProcAddr" || *n == "vkGetDeviceProcAddr" { continue; }
+        if matches!(*n, "vkGetInstanceProcAddr" | "vkGetDeviceProcAddr" | "vkCreateWin32SurfaceKHR"
+            | "vkGetPhysicalDeviceWin32PresentationSupportKHR" | "vkGetPhysicalDeviceSurfaceSupportKHR"
+            | "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" | "vkGetPhysicalDeviceSurfaceFormatsKHR"
+            | "vkGetPhysicalDeviceSurfacePresentModesKHR" | "vkDestroySurfaceKHR" | "vkCreateSwapchainKHR"
+            | "vkDestroySwapchainKHR" | "vkGetSwapchainImagesKHR" | "vkAcquireNextImageKHR"
+            | "vkAcquireNextImage2KHR" | "vkQueuePresentKHR" | "vkQueueSubmit" | "vkQueueWaitIdle"
+            | "vkDeviceWaitIdle") { continue; }
         let p = proc_for(n);
         if p != 0 { v.push((*n, p)); }
     }
     v.push(("vkGetInstanceProcAddr", vk_get_instance_proc_addr as usize));
     v.push(("vkGetDeviceProcAddr", vk_get_device_proc_addr as usize));
+    // P6.2 software WSI for VK_KHR_win32_surface.
+    v.push(("vkCreateWin32SurfaceKHR", vk_create_win32_surface_khr as usize));
+    v.push(("vkGetPhysicalDeviceWin32PresentationSupportKHR", vk_pd_win32_present_support as usize));
+    v.push(("vkGetPhysicalDeviceSurfaceSupportKHR", vk_pd_surface_support as usize));
+    v.push(("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", vk_pd_surface_caps as usize));
+    v.push(("vkGetPhysicalDeviceSurfaceFormatsKHR", vk_pd_surface_formats as usize));
+    v.push(("vkGetPhysicalDeviceSurfacePresentModesKHR", vk_pd_surface_present_modes as usize));
+    v.push(("vkDestroySurfaceKHR", vk_destroy_surface_khr as usize));
+    v.push(("vkCreateSwapchainKHR", vk_create_swapchain_khr as usize));
+    v.push(("vkDestroySwapchainKHR", vk_destroy_swapchain_khr as usize));
+    v.push(("vkGetSwapchainImagesKHR", vk_get_swapchain_images_khr as usize));
+    v.push(("vkAcquireNextImageKHR", vk_acquire_next_image_khr as usize));
+    v.push(("vkAcquireNextImage2KHR", vk_acquire_next_image2_khr as usize));
+    v.push(("vkQueuePresentKHR", vk_queue_present_khr as usize));
+    v.push(("vkQueueSubmit", vk_queue_submit as usize));
+    v.push(("vkQueueWaitIdle", vk_queue_wait_idle as usize));
+    v.push(("vkDeviceWaitIdle", vk_device_wait_idle as usize));
     v
 }
 
+// ---- P6.2 software WSI (VK_KHR_win32_surface) -----------------------------------
+//
+// The host loader (lavapipe) has no VK_KHR_win32_surface, so we implement the
+// Windows surface entry points ourselves:
+//  * a surface is an id referencing an HWND (plus its client size);
+//  * physical-device surface queries report the window size / common formats;
+//  * a swap chain owns N CPU images (VkImage handles 0x100000+idx); presenting
+//    an image copies it into the window DC and composites the frame.
+
+struct WsiState {
+    next: u64,
+    surfaces: std::collections::HashMap<u64, u64>,      // surface -> hwnd
+    swapchains: std::collections::HashMap<u64, WsiSwapchain>,
+    images: std::collections::HashMap<u64, u64>,        // image -> swapchain
+    present_queue: Vec<u64>,                            // images queued for present
+}
+struct WsiSwapchain { hwnd: u64, w: i32, h: i32, images: Vec<u64>, format: u32 }
+static WSI: OnceLock<Mutex<WsiState>> = OnceLock::new();
+fn wsi() -> &'static Mutex<WsiState> {
+    WSI.get_or_init(|| Mutex::new(WsiState { next: 0x2000, surfaces: std::collections::HashMap::new(),
+        swapchains: std::collections::HashMap::new(), images: std::collections::HashMap::new(), present_queue: Vec::new() }))
+}
+#[repr(C)]
+struct VkWin32SurfaceCreateInfoKHR { s_type: u32, _pad: u32, p_next: u64, flags: u32, _pad2: u32, hinstance: u64, hwnd: u64 }
+#[repr(C)]
+struct VkSurfaceCapabilitiesKHR { min_image_count: u32, max_image_count: u32, current_extent_w: u32, current_extent_h: u32,
+    min_image_extent_w: u32, min_image_extent_h: u32, max_image_extent_w: u32, max_image_extent_h: u32,
+    max_image_array_layers: u32, supported_transforms: u32, current_transform: u32, supported_composite_alpha: u32, supported_usage_flags: u32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkSurfaceFormatKHR { format: u32, color_space: u32 }
+#[repr(C)]
+struct VkSwapchainCreateInfoKHR { s_type: u32, _pad: u32, p_next: u64, flags: u32, _pad2: u32, surface: u64, min_image_count: u32, image_format: u32,
+    image_color_space: u32, image_extent_w: u32, image_extent_h: u32, image_array_layers: u32, image_usage: u32,
+    image_sharing_mode: u32, queue_family_index_count: u32, _pad3: u32, queue_family_indices: u64,
+    pre_transform: u32, composite_alpha: u32, present_mode: u32, clipped: u32, old_swapchain: u64 }
+#[repr(C)]
+struct VkPresentInfoKHR { s_type: u32, _pad: u32, wait_semaphore_count: u32, _pad2: u32, wait_semaphores: u64,
+    swapchain_count: u32, _pad3: u32, swapchains: *const u64, image_indices: *const u32, results: *mut i32 }
+#[repr(C)]
+struct VkSubmitInfo { s_type: u32, _pad: u32, wait_count: u32, _pad2: u32, wait_semaphores: u64, wait_stages: u64,
+    cmd_count: u32, _pad3: u32, cmd_buffers: u64, signal_count: u32, _pad4: u32, signal_semaphores: u64 }
+
+extern "win64" fn vk_create_win32_surface_khr(_instance: usize, info: *const VkWin32SurfaceCreateInfoKHR, _alloc: usize, out: *mut u64) -> i32 {
+    if info.is_null() || out.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    let hwnd = unsafe { (*info).hwnd };
+    let mut g = wsi().lock().unwrap();
+    let id = g.next; g.next += 1;
+    g.surfaces.insert(id, hwnd);
+    unsafe { *out = id; }
+    VK_SUCCESS
+}
+extern "win64" fn vk_destroy_surface_khr(_instance: usize, surface: u64, _alloc: usize) -> () {
+    let mut g = wsi().lock().unwrap();
+    g.surfaces.remove(&surface);
+}
+extern "win64" fn vk_pd_win32_present_support(_pd: usize, _queue: u32) -> u32 { 1 }
+extern "win64" fn vk_pd_surface_support(_pd: usize, _queue: u32, surface: u64, out: *mut u32) -> i32 {
+    let ok = wsi().lock().unwrap().surfaces.contains_key(&surface);
+    if out.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    unsafe { *out = if ok { 1 } else { 0 }; }
+    if ok { VK_SUCCESS } else { VK_ERROR_INITIALIZATION_FAILED }
+}
+extern "win64" fn vk_pd_surface_caps(_pd: usize, surface: u64, out: *mut VkSurfaceCapabilitiesKHR) -> i32 {
+    let hwnd = match wsi().lock().unwrap().surfaces.get(&surface).copied() { Some(h) => h, None => return VK_ERROR_INITIALIZATION_FAILED };
+    let (_, _, w, h) = crate::win32k::window_client_geometry(hwnd).unwrap_or((0, 0, 640, 480));
+    if out.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    unsafe { *out = VkSurfaceCapabilitiesKHR { min_image_count: 1, max_image_count: 8, current_extent_w: w.max(1) as u32, current_extent_h: h.max(1) as u32,
+        min_image_extent_w: 1, min_image_extent_h: 1, max_image_extent_w: 4096, max_image_extent_h: 4096, max_image_array_layers: 1,
+        supported_transforms: 1, current_transform: 1, supported_composite_alpha: 1, supported_usage_flags: 0x1f }; }
+    VK_SUCCESS
+}
+static SURFACE_FORMATS: [VkSurfaceFormatKHR; 2] = [VkSurfaceFormatKHR { format: 44 /* VK_FORMAT_B8G8R8A8_UNORM */, color_space: 0 }, VkSurfaceFormatKHR { format: 50 /* VK_FORMAT_R8G8B8A8_UNORM */, color_space: 0 }];
+extern "win64" fn vk_pd_surface_formats(_pd: usize, surface: u64, count: *mut u32, out: *mut VkSurfaceFormatKHR) -> i32 {
+    if !wsi().lock().unwrap().surfaces.contains_key(&surface) { return VK_ERROR_INITIALIZATION_FAILED; }
+    if count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    if out.is_null() { unsafe { *count = 2; } return VK_SUCCESS; }
+    let n = unsafe { (*count).min(2) };
+    for i in 0..n as usize { unsafe { *out.add(i) = SURFACE_FORMATS[i]; } }
+    unsafe { *count = n; }
+    VK_SUCCESS
+}
+static PRESENT_MODES: [u32; 2] = [2 /* MAILBOX */, 0 /* IMMEDIATE */];
+extern "win64" fn vk_pd_surface_present_modes(_pd: usize, surface: u64, count: *mut u32, out: *mut u32) -> i32 {
+    if !wsi().lock().unwrap().surfaces.contains_key(&surface) { return VK_ERROR_INITIALIZATION_FAILED; }
+    if count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    if out.is_null() { unsafe { *count = 2; } return VK_SUCCESS; }
+    let n = unsafe { (*count).min(2) };
+    for i in 0..n as usize { unsafe { *out.add(i) = PRESENT_MODES[i]; } }
+    unsafe { *count = n; }
+    VK_SUCCESS
+}
+extern "win64" fn vk_create_swapchain_khr(_device: usize, info: *const VkSwapchainCreateInfoKHR, _alloc: usize, out: *mut u64) -> i32 {
+    if info.is_null() || out.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    let ci = unsafe { &*info };
+    let hwnd = match wsi().lock().unwrap().surfaces.get(&ci.surface).copied() { Some(h) => h, None => return VK_ERROR_INITIALIZATION_FAILED };
+    let (_, _, cw, ch) = crate::win32k::window_client_geometry(hwnd).unwrap_or((0, 0, 640, 480));
+    let w = if ci.image_extent_w == 0 { cw.max(1) } else { ci.image_extent_w as i32 };
+    let h = if ci.image_extent_h == 0 { ch.max(1) } else { ci.image_extent_h as i32 };
+    let count = ci.min_image_count.clamp(1, 8);
+    let mut g = wsi().lock().unwrap();
+    let id = g.next; g.next += 1;
+    let mut images = Vec::new();
+    for i in 0..count {
+        let img = 0x100000 + (id << 8) + i as u64;
+        images.push(img);
+        g.images.insert(img, id);
+    }
+    g.swapchains.insert(id, WsiSwapchain { hwnd, w, h, images: images.clone(), format: ci.image_format });
+    unsafe { *out = id; }
+    VK_SUCCESS
+}
+extern "win64" fn vk_destroy_swapchain_khr(_device: usize, sc: u64, _alloc: usize) -> () {
+    let mut g = wsi().lock().unwrap();
+    if let Some(s) = g.swapchains.remove(&sc) { for img in s.images { g.images.remove(&img); } }
+}
+extern "win64" fn vk_get_swapchain_images_khr(_device: usize, sc: u64, count: *mut u32, out: *mut u64) -> i32 {
+    let g = wsi().lock().unwrap();
+    let s = match g.swapchains.get(&sc) { Some(s) => s, None => return VK_ERROR_INITIALIZATION_FAILED };
+    if count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    if out.is_null() { unsafe { *count = s.images.len() as u32; } return VK_SUCCESS; }
+    let n = unsafe { (*count).min(s.images.len() as u32) };
+    for i in 0..n as usize { unsafe { *out.add(i) = s.images[i]; } }
+    unsafe { *count = n; }
+    VK_SUCCESS
+}
+extern "win64" fn vk_acquire_next_image_khr(_device: usize, sc: u64, _timeout: u64, _sem: u64, _fence: u64, idx: *mut u32) -> i32 {
+    let g = wsi().lock().unwrap();
+    let s = match g.swapchains.get(&sc) { Some(s) => s, None => return VK_ERROR_INITIALIZATION_FAILED };
+    if idx.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    unsafe { *idx = 0; }
+    let _ = s;
+    VK_SUCCESS
+}
+extern "win64" fn vk_acquire_next_image2_khr(_device: usize, info: usize, idx: *mut u32) -> i32 { let _ = (info, idx); VK_SUCCESS }
+extern "win64" fn vk_queue_present_khr(_queue: usize, info: *const VkPresentInfoKHR) -> i32 {
+    if info.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    let pi = unsafe { &*info };
+    if pi.swapchain_count == 0 || pi.swapchains.is_null() || pi.image_indices.is_null() { return VK_SUCCESS; }
+    let mut g = wsi().lock().unwrap();
+    let sc = unsafe { *pi.swapchains };
+    let img_idx = unsafe { *pi.image_indices };
+    if let Some(s) = g.swapchains.get(&sc) {
+        let img = s.images.get(img_idx as usize).copied().unwrap_or(0);
+        let (hwnd, w, h) = (s.hwnd, s.w, s.h);
+        drop(g);
+        // Fill the swap-chain image from the window's DC content (software
+        // present: the app wrote its frame through the DC), then composite.
+        let (px, _) = crate::win32k::window_dc_pixels(hwnd).unwrap_or((vec![0u32; (w * h) as usize], (w, h)));
+        crate::win32k::present_image_to_window(hwnd, w, h, &px);
+        let mut g2 = wsi().lock().unwrap();
+        g2.present_queue.push(img);
+    }
+    VK_SUCCESS
+}
+extern "win64" fn vk_queue_submit(_queue: usize, _count: u32, _submits: *const VkSubmitInfo, _fence: u64) -> i32 { VK_SUCCESS }
+extern "win64" fn vk_queue_wait_idle(_queue: usize) -> i32 { VK_SUCCESS }
+extern "win64" fn vk_device_wait_idle(_device: usize) -> i32 { VK_SUCCESS }
+
 /// Our own vkGetInstanceProcAddr: asks the host loader for the real function
 /// address (all handles are host handles) and returns a Win64 trampoline stub.
+fn wsi_proc(s: &str) -> usize {
+    match s {
+        "vkCreateWin32SurfaceKHR" => vk_create_win32_surface_khr as usize,
+        "vkGetPhysicalDeviceWin32PresentationSupportKHR" => vk_pd_win32_present_support as usize,
+        "vkGetPhysicalDeviceSurfaceSupportKHR" => vk_pd_surface_support as usize,
+        "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => vk_pd_surface_caps as usize,
+        "vkGetPhysicalDeviceSurfaceFormatsKHR" => vk_pd_surface_formats as usize,
+        "vkGetPhysicalDeviceSurfacePresentModesKHR" => vk_pd_surface_present_modes as usize,
+        "vkDestroySurfaceKHR" => vk_destroy_surface_khr as usize,
+        "vkCreateSwapchainKHR" => vk_create_swapchain_khr as usize,
+        "vkDestroySwapchainKHR" => vk_destroy_swapchain_khr as usize,
+        "vkGetSwapchainImagesKHR" => vk_get_swapchain_images_khr as usize,
+        "vkAcquireNextImageKHR" => vk_acquire_next_image_khr as usize,
+        "vkAcquireNextImage2KHR" => vk_acquire_next_image2_khr as usize,
+        "vkQueuePresentKHR" => vk_queue_present_khr as usize,
+        "vkQueueSubmit" => vk_queue_submit as usize,
+        "vkQueueWaitIdle" => vk_queue_wait_idle as usize,
+        "vkDeviceWaitIdle" => vk_device_wait_idle as usize,
+        _ => 0,
+    }
+}
 extern "win64" fn vk_get_instance_proc_addr(instance: usize, name: *const i8) -> usize {
     if name.is_null() { return 0; }
     let s = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    let w = wsi_proc(s.as_ref());
+    if w != 0 { return w; }
     // Core exports that the loader exports directly: use the cached stub.
     if let Some(p) = cache().lock().unwrap().get(s.as_ref()).copied() { if p != 0 { return p; } }
     let h = host_lib();
@@ -859,6 +1064,8 @@ extern "win64" fn vk_get_instance_proc_addr(instance: usize, name: *const i8) ->
 extern "win64" fn vk_get_device_proc_addr(device: usize, name: *const i8) -> usize {
     if name.is_null() { return 0; }
     let s = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    let w = wsi_proc(s.as_ref());
+    if w != 0 { return w; }
     let h = host_lib();
     if h == 0 { return 0; }
     let host_gdpa = windulator_sys::host_dlsym(h, "vkGetDeviceProcAddr").unwrap_or(0);

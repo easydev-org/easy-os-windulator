@@ -3020,6 +3020,41 @@ pub(crate) fn filedlg_entry(owner: u64, save: bool, initial_dir: Option<&str>, d
     filedlg::run_file_dialog(owner, save, initial_dir, default_name)
 }
 
+/// P6.2: copy of a window's client DC pixels (0x00RRGGBB) + (w,h).
+pub fn window_dc_pixels(hwnd: u64) -> Option<(Vec<u32>, (i32, i32))> {
+    let g = k().lock().unwrap();
+    let w = g.windows.get(&hwnd)?;
+    let dc_h = w.dc?;
+    let dc = g.dcs.get(&dc_h)?;
+    Some((dc.px.clone(), (dc.w, dc.h)))
+}
+/// P6.2: window size and client origin (screen coords) for the software WSI.
+pub fn window_client_geometry(hwnd: u64) -> Option<(i32, i32, i32, i32)> {
+    let g = k().lock().unwrap();
+    let w = g.windows.get(&hwnd)?;
+    Some((w.client.0, w.client.1, w.client.2 - w.client.0, w.client.3 - w.client.1))
+}
+/// P6.2: copy an RGBA8 image into the window's backing DC and composite.
+/// `px` is w*h u32 pixels (0x00RRGGBB); scaled to the client area if sizes
+/// differ.
+pub fn present_image_to_window(hwnd: u64, w: i32, h: i32, px: &[u32]) {
+    if w <= 0 || h <= 0 || px.len() < (w * h) as usize { return; }
+    let mut g = k().lock().unwrap();
+    let dc_h = g.windows.get(&hwnd).and_then(|win| win.dc);
+    if let Some(dc_h) = dc_h {
+        if let Some(dc) = g.dcs.get_mut(&dc_h) {
+            for y in 0..dc.h {
+                let sy = (y as u64 * h as u64 / dc.h.max(1) as u64) as i32;
+                for x in 0..dc.w {
+                    let sx = (x as u64 * w as u64 / dc.w.max(1) as u64) as i32;
+                    let o = ((sy.min(h - 1) * w + sx.min(w - 1)) as usize) as usize;
+                    dc.px[(y * dc.w + x) as usize] = px[o] & 0x00ff_ffff;
+                }
+            }
+        }
+    }
+    g.composite();
+}
 pub fn dump_windows() {
     if std::env::var_os("WINDULATOR_WINDOWS_DUMP").is_none() { return; }
     eprintln!("[window] dump-begin");
