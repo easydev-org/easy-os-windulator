@@ -2170,7 +2170,8 @@ pub extern "win64" fn crt_fgetc(f: *mut c_void) -> i32 {
 // ---- MSVC C++ ABI entry points (phase 2/M1) --------------------------------
 extern "win64" { #[link_name = "crt_xcpt_filter_impl"] fn crt_xcpt_filter_impl(code: u32, ep: *mut c_void) -> i32;
              #[link_name = "crt_terminate_impl"] fn crt_terminate_impl() -> !;
-             #[link_name = "crt_cxx_frame_handler3_impl"] fn crt_cxx_frame_handler3_impl(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32; }
+             #[link_name = "crt_cxx_frame_handler3_impl"] fn crt_cxx_frame_handler3_impl(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32;
+             #[link_name = "crt_cxx_frame_handler4_impl"] fn crt_cxx_frame_handler4_impl(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32; }
 #[no_mangle] pub extern "win64" fn crt_xcpt_filter(code: u32, ep: *mut c_void) -> i32 { unsafe { crt_xcpt_filter_impl(code, ep) } }
 #[no_mangle] pub extern "win64" fn crt_terminate() -> ! { unsafe { crt_terminate_impl() } }
 core::arch::global_asm!(
@@ -2200,6 +2201,7 @@ core::arch::global_asm!(
 extern "win64" { #[link_name = "crt_throw_from_site"] fn crt_throw_from_site(obj: *mut c_void, info: *mut c_void, site: *const c_void) -> !; }
 extern "C" { fn crt_cxx_throw_exception(obj: *mut c_void, info: *mut c_void) -> !; }
 #[no_mangle] pub extern "win64" fn crt_cxx_frame_handler3(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32 { unsafe { crt_cxx_frame_handler3_impl(a, b, c, d) } }
+#[no_mangle] pub extern "win64" fn crt_cxx_frame_handler4(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32 { unsafe { crt_cxx_frame_handler4_impl(a, b, c, d) } }
 #[no_mangle] pub extern "win64" fn crt_type_info_dtor(_this: *mut c_void) {}
 extern "C" { #[link_name = "crt_find_next_file_w_impl"] fn crt_find_next_file_w_impl(h: *mut c_void, data: *mut u8) -> i32; }
 
@@ -2967,6 +2969,171 @@ static MONTHS: &[&str] = &["January","February","March","April","May","June","Ju
 static mut PGM_PTR: *mut u8 = core::ptr::null_mut();
 static mut WPGM_PTR: *mut u16 = core::ptr::null_mut();
 #[no_mangle] pub extern "win64" fn crt_get_wide_winmain_command_line() -> *mut u16 { core::ptr::null_mut() }
+
+// ---- P1: more CRT exports imported by c1.dll / c1xx.dll / c2.dll ------------
+// The MSVC compiler back-end DLLs import the _nolock stdio family plus a few
+// misc functions; all are thin wrappers over the existing implementations.
+#[no_mangle] pub extern "win64" fn crt_fread_nolock(buf: *mut u8, size: SIZE_T, count: SIZE_T, f: *mut c_void) -> SIZE_T { crt_fread(buf, size, count, f) }
+#[no_mangle] pub extern "win64" fn crt_fwrite_nolock(buf: *const u8, size: SIZE_T, count: SIZE_T, f: *mut c_void) -> SIZE_T { crt_fwrite(buf, size, count, f) }
+#[no_mangle] pub extern "win64" fn crt_fclose_nolock(f: *mut c_void) -> i32 { crt_fclose(f) }
+#[no_mangle] pub extern "win64" fn crt_fflush_nolock(f: *mut c_void) -> i32 { crt_fflush(f) }
+#[no_mangle] pub extern "win64" fn crt_fputc_nolock(c: i32, f: *mut c_void) -> i32 { crt_fputc(c, f) }
+#[no_mangle] pub extern "win64" fn crt_putc_nolock(c: i32, f: *mut c_void) -> i32 { crt_fputc(c, f) }
+#[no_mangle] pub extern "win64" fn crt_fseek_nolock(f: *mut c_void, off: i32, whence: i32) -> i32 { crt_fseek(f, off, whence) }
+#[no_mangle] pub extern "win64" fn crt_ftell_nolock(f: *mut c_void) -> i32 { crt_ftell(f) }
+#[no_mangle] pub extern "win64" fn crt_ftelli64(f: *mut c_void) -> i64 {
+    if stdio_fd(f).is_some() { return -1; }
+    unsafe {
+        use std::io::Seek;
+        let fo = f as *mut FileObj;
+        if (*fo).magic != 0x5746_494c { return -1; }
+        let mut fh = from_raw_fd_dup((*fo).fd);
+        fh.stream_position().map(|p| p as i64).unwrap_or(-1)
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_ungetc_nolock(c: i32, f: *mut c_void) -> i32 { crt_ungetc(c, f) }
+#[no_mangle] pub extern "win64" fn crt_lseek(fd: i32, off: i32, whence: i32) -> i32 { crt_lseeki64(fd, off as i64, whence) as i32 }
+#[no_mangle] pub extern "win64" fn crt_tell(fd: i32) -> i32 { crt_lseeki64(fd, 0, 1) as i32 }
+#[no_mangle] pub extern "win64" fn crt_filelength(fd: i32) -> i32 {
+    let cur = crt_lseeki64(fd, 0, 1);
+    let end = crt_lseeki64(fd, 0, 2);
+    let _ = crt_lseeki64(fd, cur, 0);
+    end as i32
+}
+#[no_mangle] pub extern "win64" fn crt_wsopen_s(pfd: *mut i32, path: *const u16, oflag: i32, _share: i32, _pmode: i32) -> i32 {
+    let s = wstr_to_string(path);
+    let mut b = s.into_bytes(); b.push(0);
+    let fd = crt_open(b.as_ptr(), oflag, 0);
+    if fd < 0 { let e = get_errno(); if !pfd.is_null() { unsafe { *pfd = -1; } } return if e == 0 { 2 } else { e }; }
+    if !pfd.is_null() { unsafe { *pfd = fd; } }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_strlwr_s(s: *mut u8, n: usize) -> i32 {
+    if s.is_null() || n == 0 { return 22; }
+    let len = unsafe { strlen(s) };
+    if len >= n { return 34; }
+    crt_strlwr(s); 0
+}
+#[no_mangle] pub extern "win64" fn crt_resetstkoflw() -> i32 { 1 }
+#[no_mangle] pub extern "win64" fn crt_setmbcp(_cp: i32) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_getmbcp() -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_ismbblead(c: u32) -> i32 { if (c & 0xff) >= 0x81 && (c & 0xff) <= 0xfe { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_iswcntrl(c: u32) -> i32 { if c < 0x20 || c == 0x7f { 1 } else if c >= 0x80 && c <= 0x9f { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_iswprint(c: u32) -> i32 { if c >= 0x20 && c <= 0x7e { 1 } else if c > 0x7e && c < 0x10000 { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_ctime64_s(buf: *mut u8, size: usize, t: *const i64) -> i32 {
+    let p = crt_ctime64(t);
+    if buf.is_null() || size == 0 || p.is_null() { return 22; }
+    let len = unsafe { strlen(p) };
+    if len + 1 > size { return 34; }
+    unsafe { core::ptr::copy_nonoverlapping(p, buf, len + 1); }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_wperror(_s: *const u16) { let e = get_errno(); write_all(2, format!("error {e}\n").as_bytes()); }
+#[no_mangle] pub extern "win64" fn crt_wtempnam(_dir: *const u16, _prefix: *const u16) -> *mut u16 {
+    let name = format!("tmp{:x}", windulator_sys::process::id());
+    let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let p = crt_malloc(w.len() * 2) as *mut u16;
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); }
+    p
+}
+#[no_mangle] pub extern "win64" fn crt_std_type_info_compare(a: *const u8, b: *const u8) -> i32 {
+    // __std_type_info_compare: strcmp of the decorated names (data at +16).
+    if a.is_null() || b.is_null() { return if a == b { 0 } else { 1 }; }
+    let sa = unsafe { a.add(16) }; let sb = unsafe { b.add(16) };
+    let la = unsafe { strlen(sa) }; let lb = unsafe { strlen(sb) };
+    let xa = unsafe { core::slice::from_raw_parts(sa, la) };
+    let xb = unsafe { core::slice::from_raw_parts(sb, lb) };
+    match xa.cmp(xb) { core::cmp::Ordering::Less => -1, core::cmp::Ordering::Equal => 0, core::cmp::Ordering::Greater => 1 }
+}
+#[no_mangle] pub extern "win64" fn crt_local_unwind(_frame: *mut c_void, _target: *mut c_void) {}
+#[no_mangle] pub extern "win64" fn crt_scalable_malloc(n: usize) -> *mut u8 { crt_malloc(n) }
+#[no_mangle] pub extern "win64" fn crt_scalable_free(p: *mut u8) { crt_free(p) }
+#[no_mangle] pub extern "win64" fn crt_scalable_allocation_mode(_t: i32, _f: i32) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_scalable_allocation_command(_c: i32, _p: usize, _r: usize) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_stdio_common_vfscanf(_opts: u64, _stream: *mut c_void, _fmt: *const u8, _loc: *mut c_void, _va: *const u64) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_std_threadpool_noop() -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_std_threadpool_hw_threads() -> i32 { 1 }
+
+// ---- P1: CRT exports needed by real MSVC tools (cl.exe 19.44) ---------------
+#[no_mangle] pub extern "win64" fn crt_waccess_s(path: *const u16, mode: i32) -> i32 {
+    // _waccess_s: 0 if accessible, errno otherwise.
+    let r = crt_waccess(path, mode);
+    if r == 0 { 0 } else { get_errno() }
+}
+#[no_mangle] pub extern "win64" fn crt_wunlink(path: *const u16) -> i32 {
+    let s = wstr_to_string(path);
+    match windulator_sys::fs::remove_file(win_path(&s)) { Ok(_) => 0, Err(_) => { set_errno(2); -1 } }
+}
+#[no_mangle] pub extern "win64" fn crt_wsystem(cmd: *const u16) -> i32 {
+    // cl.exe calls _wsystem(NULL) to probe for a command processor.
+    if cmd.is_null() { return 1; }
+    let s = wstr_to_string(cmd);
+    if s.is_empty() { return 1; }
+    let status = windulator_sys::process::Command::new("/bin/sh").arg("-c").arg(&s).status();
+    match status { Ok(st) => st.code().unwrap_or(1), Err(_) => -1 }
+}
+#[no_mangle] pub extern "win64" fn crt_p_wpgmptr() -> *mut *mut u16 { core::ptr::addr_of_mut!(WPGM_PTR) }
+#[no_mangle] pub extern "win64" fn crt_cputws(s: *const u16) -> i32 { crt_fputws(s); 0 }
+#[no_mangle] pub extern "win64" fn crt_fgetws(buf: *mut u16, n: i32, f: *mut c_void) -> *mut u16 {
+    if buf.is_null() || n <= 0 || f.is_null() { return core::ptr::null_mut(); }
+    let mut i = 0i32;
+    while i + 1 < n {
+        let c = crt_fgetwc(f);
+        if c == 0xffff { break; }
+        unsafe { *buf.add(i as usize) = c as u16; }
+        i += 1;
+        if c == 0x0a { break; }
+    }
+    if i == 0 { return core::ptr::null_mut(); }
+    unsafe { *buf.add(i as usize) = 0; }
+    buf
+}
+#[no_mangle] pub extern "win64" fn crt_getwchar() -> u32 {
+    let p = core::ptr::addr_of_mut!(IOB) as *mut u8;
+    crt_fgetwc(p as *mut c_void)
+}
+#[no_mangle] pub extern "win64" fn crt_wcslwr_s(s: *mut u16, n: usize) -> i32 {
+    if s.is_null() || n == 0 { return 22; }
+    let len = unsafe { crt_wcslen(s) };
+    if len >= n { return 34; }
+    crt_wcslwr(s); 0
+}
+#[no_mangle] pub extern "win64" fn crt_wcsupr_s(s: *mut u16, n: usize) -> i32 {
+    if s.is_null() || n == 0 { return 22; }
+    let len = unsafe { crt_wcslen(s) };
+    if len >= n { return 34; }
+    crt_wcsupr(s); 0
+}
+#[no_mangle] pub extern "win64" fn crt_doserrno_ptr() -> *mut u32 { crt_doserrno() }
+#[no_mangle] pub extern "win64" fn crt_ldsign(d: f64) -> i32 { if d.is_sign_negative() { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_fdsign(d: f32) -> i32 { if d.is_sign_negative() { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_dsign(d: f64) -> i32 { if d.is_sign_negative() { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_fdclass(d: f32) -> i32 { crt_dclass(d as f64) }
+#[no_mangle] pub extern "win64" fn crt_ftime64_s(out: *mut u64) -> i32 {
+    // _ftime64_s: struct __timeb64 { __time64_t time@0; unsigned short millitm@8; short timezone@10; short dstflag@12; }
+    if out.is_null() { return 22; }
+    let (secs, ms) = windulator_sys::time::SystemTime::now().duration_since(windulator_sys::time::UNIX_EPOCH).map(|d| (d.as_secs(), d.subsec_millis() as u16)).unwrap_or((0, 0));
+    unsafe {
+        core::ptr::write_bytes(out as *mut u8, 0, 16);
+        *(out as *mut i64) = secs as i64;
+        *(out as *mut u8).add(8) = ms as u8;
+        *(out as *mut u8).add(9) = (ms >> 8) as u8;
+    }
+    0
+}
+#[no_mangle] pub extern "win64" fn crt_stdio_common_vswprintf_s(_opts: u64, _buf: *mut u16, _cch: usize, fmt: *const u16, _loc: *mut c_void, va: *const u64) -> i32 {
+    // __stdio_common_vswprintf_s(options, buffer, count, format, locale, va_list)
+    let f = wstr_to_string(fmt);
+    let mut r = VaReader { p: va };
+    let mut out = OutBuf { bytes: Vec::new(), limit: usize::MAX - 1 };
+    format_printf_ex(&f, &mut r, &mut out, true);
+    let s = String::from_utf8_lossy(&out.bytes).into_owned();
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if !_buf.is_null() && _cch > 0 { let c = w.len().min(_cch - 1); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), _buf, c); *_buf.add(c) = 0; } }
+    w.len() as i32
+}
+#[no_mangle] pub extern "win64" fn crt_stdio_common_vswscanf(_opts: u64, _buf: *const u16, _fmt: *const u16, _loc: *mut c_void, _va: *const u64) -> i32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_wspawnv(_mode: i32, _path: *const u16, _argv: *const *const u16) -> isize { -1 }
 
 // C++ runtime helpers imported from vcruntime140 by MSVC binaries.
 // vcruntime_exception.h: struct __std_exception_data { char const* _What; bool _DoFree; }
@@ -4078,6 +4245,40 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("wmemchr", crt_wmemchr as usize), ("strcoll", crt_strcoll as usize),
         ("strxfrm", crt_strxfrm as usize),
         ("getenv_s", crt_getenv_s as usize), ("_dupenv_s", crt_dupenv_s as usize),
+        ("_waccess_s", crt_waccess_s as usize), ("_wunlink", crt_wunlink as usize),
+        ("_wsystem", crt_wsystem as usize), ("__p__wpgmptr", crt_p_wpgmptr as usize),
+        ("_cputws", crt_cputws as usize), ("fgetws", crt_fgetws as usize),
+        ("getwchar", crt_getwchar as usize), ("_wcslwr_s", crt_wcslwr_s as usize),
+        ("_wcsupr_s", crt_wcsupr_s as usize), ("__doserrno", crt_doserrno_ptr as usize),
+        ("_ldsign", crt_ldsign as usize), ("_fdsign", crt_fdsign as usize),
+        ("_dsign", crt_dsign as usize), ("_fdclass", crt_fdclass as usize),
+        ("_ftime64_s", crt_ftime64_s as usize),
+        ("__stdio_common_vswprintf_s", crt_stdio_common_vswprintf_s as usize),
+        ("__stdio_common_vswscanf", crt_stdio_common_vswscanf as usize),
+        ("_wspawnv", crt_wspawnv as usize),
+        ("_fread_nolock", crt_fread_nolock as usize), ("_fwrite_nolock", crt_fwrite_nolock as usize),
+        ("_fclose_nolock", crt_fclose_nolock as usize), ("_fflush_nolock", crt_fflush_nolock as usize),
+        ("_fputc_nolock", crt_fputc_nolock as usize), ("_putc_nolock", crt_putc_nolock as usize),
+        ("_fseek_nolock", crt_fseek_nolock as usize), ("_ftell_nolock", crt_ftell_nolock as usize),
+        ("_ftelli64", crt_ftelli64 as usize), ("_ungetc_nolock", crt_ungetc_nolock as usize),
+        ("_lseek", crt_lseek as usize), ("_tell", crt_tell as usize), ("_filelength", crt_filelength as usize),
+        ("_wsopen_s", crt_wsopen_s as usize), ("_strlwr_s", crt_strlwr_s as usize),
+        ("_resetstkoflw", crt_resetstkoflw as usize), ("_setmbcp", crt_setmbcp as usize),
+        ("_getmbcp", crt_getmbcp as usize), ("_ismbblead", crt_ismbblead as usize),
+        ("iswcntrl", crt_iswcntrl as usize), ("iswprint", crt_iswprint as usize),
+        ("_ctime64_s", crt_ctime64_s as usize), ("_wperror", crt_wperror as usize),
+        ("_wtempnam", crt_wtempnam as usize), ("fopen_s", crt_fopen_s as usize),
+        ("__std_type_info_compare", crt_std_type_info_compare as usize),
+        ("_local_unwind", crt_local_unwind as usize),
+        ("scalable_malloc", crt_scalable_malloc as usize), ("scalable_free", crt_scalable_free as usize),
+        ("scalable_allocation_mode", crt_scalable_allocation_mode as usize),
+        ("scalable_allocation_command", crt_scalable_allocation_command as usize),
+        ("__stdio_common_vfscanf", crt_stdio_common_vfscanf as usize),
+        ("__std_bulk_submit_threadpool_work", crt_std_threadpool_noop as usize),
+        ("__std_close_threadpool_work", crt_std_threadpool_noop as usize),
+        ("__std_create_threadpool_work", crt_std_threadpool_noop as usize),
+        ("__std_wait_for_threadpool_work_callbacks", crt_std_threadpool_noop as usize),
+        ("__std_parallel_algorithms_hw_threads", crt_std_threadpool_hw_threads as usize),
         ("_wgetenv_s", crt_wgetenv_s as usize), ("_wdupenv_s", crt_wdupenv_s as usize),
         ("_wgetenv", crt_wgetenv as usize), ("_putenv_s", crt_putenv_s as usize),
         ("_wputenv_s", crt_wputenv_s as usize), ("_wputenv", crt_wputenv as usize),
@@ -4194,7 +4395,7 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("_CxxThrowException", crt_cxx_throw_exception as usize),
         ("__CxxFrameHandler", crt_cxx_frame_handler3 as usize),
         ("__CxxFrameHandler3", crt_cxx_frame_handler3 as usize),
-        ("__CxxFrameHandler4", crt_cxx_frame_handler3 as usize),
+        ("__CxxFrameHandler4", crt_cxx_frame_handler4 as usize),
         ("_iob", core::ptr::addr_of_mut!(_iob) as usize),
         ("fgetc", crt_fgetc as usize),
         ("_beginthreadex", crt_beginthreadex as usize),

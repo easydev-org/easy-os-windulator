@@ -1816,6 +1816,10 @@ extern "win64" fn adv_crypt_acquire_context_a(prov: *mut usize, _cont: *const u8
     if !prov.is_null() { unsafe { *prov = 0x7100; } }
     1
 }
+extern "win64" fn adv_crypt_acquire_context_w(prov: *mut usize, _cont: *const u8, _name: *const u16, _type: u32, _flags: u32) -> i32 {
+    if !prov.is_null() { unsafe { *prov = 0x7100; } }
+    1
+}
 extern "win64" fn adv_crypt_gen_random(_h: usize, len: u32, buf: *mut u8) -> i32 {
     if buf.is_null() { return 0; }
     use std::io::Read;
@@ -4405,6 +4409,7 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("GetSecurityInfo", adv_get_security_info as usize),
         ("SystemFunction036", adv_system_function_036 as usize),
         ("CryptAcquireContextA", adv_crypt_acquire_context_a as usize),
+        ("CryptAcquireContextW", adv_crypt_acquire_context_w as usize),
         ("CryptGenRandom", adv_crypt_gen_random as usize),
         ("CryptReleaseContext", adv_crypt_release_context as usize),
         ("SaferCreateLevel", adv_safer_create_level as usize),

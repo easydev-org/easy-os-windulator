@@ -2235,6 +2235,349 @@ pub unsafe extern "win64" fn crt_cxx_frame_handler3(
     1
 }
 
+// ---- P1: MSVC C++ exception personality version 4 (__CxxFrameHandler4) -----
+//
+// VS2017+ compilers emit compact FH4 descriptors instead of the RVA-based
+// FuncInfo used by __CxxFrameHandler3.  The descriptor starts with a header
+// byte (bit flags) followed by variable-length (7-bit-ish) integers and RVAs.
+// Layout (x64, see MSVC's unwind.h / Wine's handler4.c):
+//   header byte: 0x01 IS_CATCH, 0x02 IS_SEPARATED, 0x04 BBT, 0x08 UNWIND_MAP,
+//                0x10 TRYBLOCK_MAP, 0x20 EHS, 0x40 NO_EXCEPT
+//   optional bbt_flags (uint)
+//   optional unwind_map (rva)  -> data starts with encoded count, then entries
+//   optional tryblock_map (rva)-> data starts with encoded count, then entries
+//   ip_map (rva)               -> [separated: count, (func_rva, ipmap_rva)*]
+//                                 then encoded count + (ip_delta, state)*
+//   optional frame offset (uint, IS_CATCH only)
+//
+// The trylevel lives in an FLS slot on Windows; we keep it in a thread-local.
+
+thread_local! {
+    static FH4_TRYLEVEL: std::cell::Cell<i32> = const { std::cell::Cell::new(-2) };
+}
+
+const FH4_IS_CATCH: u8 = 0x01;
+const FH4_IS_SEPARATED: u8 = 0x02;
+const FH4_BBT: u8 = 0x04;
+const FH4_UNWIND_MAP: u8 = 0x08;
+const FH4_TRYBLOCK_MAP: u8 = 0x10;
+const FH4_EHS: u8 = 0x20;
+const FH4_NO_EXCEPT: u8 = 0x40;
+
+#[derive(Clone, Copy, Default)]
+struct Fh4Descr {
+    header: u8,
+    unwind_map: u64,   // absolute pointer to first entry (after encoded count)
+    unwind_count: u32,
+    try_map: u64,      // absolute pointer to first entry
+    try_count: u32,
+    ip_map: u64,       // absolute pointer to first (ip_delta, state) pair
+    ip_count: u32,
+    frame: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Fh4Unwind { typ: u32, prev: u64, handler: u32, object: u32 }
+
+#[derive(Clone, Copy, Default)]
+struct Fh4Catch { flags: u32, ty_info: u32, offset: u32, handler: u32, ret_addr: [u32; 2] }
+
+unsafe fn fh4_decode_uint(p: &mut *const u8) -> u32 {
+    let b = *p;
+    let b0 = *b;
+    let (v, n) = if b0 & 1 == 0 {
+        ((b0 >> 1) as u32, 1)
+    } else if b0 & 3 == 1 {
+        (((b0 >> 2) as u32) + ((*b.add(1) as u32) << 6), 2)
+    } else if b0 & 7 == 3 {
+        (((b0 >> 3) as u32) + ((*b.add(1) as u32) << 5) + ((*b.add(2) as u32) << 13), 3)
+    } else if b0 & 15 == 7 {
+        (((b0 >> 4) as u32) + ((*b.add(1) as u32) << 4) + ((*b.add(2) as u32) << 12) + ((*b.add(3) as u32) << 20), 4)
+    } else {
+        (0, 5)
+    };
+    *p = b.add(n);
+    v
+}
+unsafe fn fh4_read_rva(p: &mut *const u8) -> u32 {
+    let v = *(*p as *const u32);
+    *p = (*p).add(4);
+    v
+}
+
+unsafe fn fh4_parse(handler_data: *const u8, base: u64, func_rva: u32) -> Option<Fh4Descr> {
+    if handler_data.is_null() { return None; }
+    let field = *(handler_data as *const u32) as u64;
+    if field == 0 { return None; }
+    let mut p = (base + field) as *const u8;
+    let header = *p;
+    if header & !0x7f != 0 { return None; }
+    p = p.add(1);
+    let mut d = Fh4Descr { header, frame: 0, ..Default::default() };
+    if header & FH4_BBT != 0 { let _ = fh4_decode_uint(&mut p); }
+    if header & FH4_UNWIND_MAP != 0 {
+        let um = fh4_read_rva(&mut p) as u64;
+        let mut q = (base + um) as *const u8;
+        d.unwind_count = fh4_decode_uint(&mut q);
+        d.unwind_map = q as u64;
+    }
+    if header & FH4_TRYBLOCK_MAP != 0 {
+        let tm = fh4_read_rva(&mut p) as u64;
+        let mut q = (base + tm) as *const u8;
+        d.try_count = fh4_decode_uint(&mut q);
+        d.try_map = q as u64;
+    }
+    let mut ip_rva = fh4_read_rva(&mut p) as u64;
+    if header & FH4_IS_SEPARATED != 0 {
+        let mut m = (base + ip_rva) as *const u8;
+        let num = fh4_decode_uint(&mut m);
+        let mut found = 0u32;
+        for _ in 0..num {
+            let f = fh4_read_rva(&mut m);
+            let im = fh4_read_rva(&mut m);
+            if f == func_rva { found = im; break; }
+        }
+        if found == 0 { return None; }
+        ip_rva = found as u64;
+    }
+    let mut q = (base + ip_rva) as *const u8;
+    d.ip_count = fh4_decode_uint(&mut q);
+    d.ip_map = q as u64;
+    if header & FH4_IS_CATCH != 0 { d.frame = fh4_decode_uint(&mut p) as i32; }
+    Some(d)
+}
+
+unsafe fn fh4_ip_to_state(d: &Fh4Descr, base: u64, func_rva: u32, ip: u64) -> i32 {
+    let mut p = d.ip_map as *const u8;
+    let mut state_ip = base + func_rva as u64;
+    let mut ret = -1i32;
+    for _ in 0..d.ip_count {
+        let delta = fh4_decode_uint(&mut p) as u64;
+        let st = fh4_decode_uint(&mut p) as i32 - 1;
+        state_ip += delta;
+        if ip < state_ip { break; }
+        ret = st;
+    }
+    ret
+}
+
+unsafe fn fh4_read_unwind(p: &mut *const u8) -> Fh4Unwind {
+    let entry = *p as u64;
+    let t = fh4_decode_uint(p);
+    let mut ui = Fh4Unwind { typ: t & 3, prev: entry.wrapping_sub((t >> 2) as u64), handler: 0, object: 0 };
+    match ui.typ {
+        1 | 2 => { ui.handler = fh4_read_rva(p); ui.object = fh4_decode_uint(p); }
+        3 => { ui.handler = fh4_read_rva(p); }
+        _ => {}
+    }
+    ui
+}
+
+/// Run destructors for scopes deeper than `last_level` (FH4).
+unsafe fn fh4_local_unwind(frame: u64, base: u64, d: &Fh4Descr, func_rva: u32, control_pc: u64,
+                           mut trylevel: i32, last_level: i32) {
+    if trylevel == -2 { trylevel = fh4_ip_to_state(d, base, func_rva, control_pc); }
+    let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    if debug { eprintln!("[fh4] local unwind frame={frame:#x} trylevel={trylevel} last={last_level} count={}", d.unwind_count); }
+    if trylevel <= last_level { return; }
+    if trylevel < 0 || trylevel as u32 >= d.unwind_count.max(1) + 1000 { return; }
+    let mut p = d.unwind_map as *const u8;
+    let mut last = (d.unwind_map as i64 - 1) as u64;
+    for i in 0..trylevel {
+        let addr = p as u64;
+        let _ = fh4_read_unwind(&mut p);
+        if i == last_level { last = addr; }
+    }
+    let mut data = p;
+    while (data as u64) > last {
+        let ui = fh4_read_unwind(&mut data);
+        data = ui.prev as *const u8;
+        if ui.handler != 0 {
+            let handler = base + ui.handler as u64;
+            let mut obj = (frame as i64 + ui.object as i32 as i64) as u64;
+            if ui.typ == 2 { obj = *(obj as *const u64); }
+            if debug { eprintln!("[fh4] dtor type={} handler={handler:#x} obj={obj:#x}", ui.typ); }
+            let f: extern "win64" fn(u64, u64) = core::mem::transmute(handler as usize);
+            f(obj, frame);
+        }
+    }
+}
+
+/// Parse one FH4 catch block starting at *p.
+unsafe fn fh4_read_catchblock(p: &mut *const u8, func_rva: u32) -> Option<Fh4Catch> {
+    let header = **p; *p = (*p).add(1);
+    if header & !0x3f != 0 { return None; }
+    let mut ci = Fh4Catch::default();
+    if header & 0x01 != 0 { ci.flags = fh4_decode_uint(p); }
+    if header & 0x02 != 0 { ci.ty_info = fh4_read_rva(p); }
+    if header & 0x04 != 0 { ci.offset = fh4_decode_uint(p); }
+    ci.handler = fh4_read_rva(p);
+    let rat = header & 0x30;
+    if header & 0x08 != 0 { // SEPARATED: ret addrs are RVAs
+        if rat == 0x10 || rat == 0x20 { ci.ret_addr[0] = fh4_read_rva(p); }
+        if rat == 0x20 { ci.ret_addr[1] = fh4_read_rva(p); }
+    } else {
+        if rat == 0x10 || rat == 0x20 { ci.ret_addr[0] = fh4_decode_uint(p) + func_rva; }
+        if rat == 0x20 { ci.ret_addr[1] = fh4_decode_uint(p) + func_rva; }
+    }
+    Some(ci)
+}
+
+/// STATUS_UNWIND_CONSOLIDATE callback for FH4 catch blocks.
+unsafe extern "win64" fn cxx_call_catch_block4(rec: *mut ExceptionRecord, _frame_arg: u64) -> u64 {
+    let er = &*rec;
+    let frame = er.info[1];
+    let handler = er.info[5];
+    let orig_rec = er.info[6] as *const ExceptionRecord;
+    if !orig_rec.is_null() {
+        let r = *orig_rec;
+        CURRENT_CXX.with(|c| *c.borrow_mut() = Some((r, r.info[1], r.info[2])));
+    }
+    let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    if debug { eprintln!("[fh4] calling catch funclet {handler:#x} frame={frame:#x}"); }
+    let cont = call_funclet(handler, frame);
+    CURRENT_CXX.with(|c| *c.borrow_mut() = None);
+    FH4_TRYLEVEL.with(|t| t.set(-2));
+    if er.info[9] != 0 {
+        if cont > 1 { windulator_sys::process::abort(); }
+        return er.info[8 + cont as usize];
+    }
+    if er.info[8] != 0 { return er.info[8]; }
+    cont
+}
+
+unsafe fn fh4_find_catch_block(rec: &ExceptionRecord, context: *mut Context, frame: u64, base: u64,
+                               control_pc: u64, history_table: u64, func_rva: u32, d: &Fh4Descr,
+                               exc_type: u64, exc_base: u64, orig_frame: u64, mut trylevel: i32) {
+    if trylevel == -2 { trylevel = fh4_ip_to_state(d, base, func_rva, control_pc); }
+    let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    let skip_handler = RETHROW_FROM.with(|r| *r.borrow());
+    let object = rec.info[1];
+    let mut tryp = d.try_map as *const u8;
+    for _ in 0..d.try_count {
+        let start_level = fh4_decode_uint(&mut tryp) as i32;
+        let end_level = fh4_decode_uint(&mut tryp) as i32;
+        let catch_level = fh4_decode_uint(&mut tryp) as i32;
+        let cb_rva = fh4_read_rva(&mut tryp);
+        if trylevel < start_level || trylevel > end_level { continue; }
+        if cb_rva == 0 { continue; }
+        let mut cbp = (base + cb_rva as u64) as *const u8;
+        let count = fh4_decode_uint(&mut cbp);
+        for _ in 0..count.min(64) {
+            let Some(ci) = fh4_read_catchblock(&mut cbp, func_rva) else { break; };
+            if skip_handler != 0 && base + ci.handler as u64 == skip_handler { continue; }
+            if exc_type != 0 {
+                let catch_td = if ci.ty_info != 0 { base + ci.ty_info as u64 } else { 0 };
+                let Some(mt) = find_caught_type(exc_type, exc_base, catch_td, ci.flags) else { continue; };
+                if debug { eprintln!("[fh4] matched type catch_td={catch_td:#x} handler={:#x} offset={} trylevel={trylevel}", base + ci.handler as u64, ci.offset); }
+                if catch_td != 0 && ci.offset != 0 {
+                    copy_exception(object, orig_frame + ci.offset as u64, ci.flags, &mt, exc_base);
+                }
+            } else {
+                if ci.ty_info != 0 { continue; }
+                if debug { eprintln!("[fh4] matched catch(...)"); }
+            }
+            RETHROW_CATCH.with(|c| *c.borrow_mut() = base + ci.handler as u64);
+            RETHROW_FROM.with(|r| *r.borrow_mut() = 0);
+            RETHROW_REC.with(|r| *r.borrow_mut() = Some(*rec));
+            CURRENT_CXX.with(|c| *c.borrow_mut() = Some((*rec, rec.info[1], rec.info[2])));
+            let mut catch_rec = ExceptionRecord {
+                code: STATUS_UNWIND_CONSOLIDATE,
+                flags: 1,
+                record: core::ptr::null_mut(),
+                address: rec.address,
+                num_params: 10,
+                _pad: 0,
+                info: [0; 15],
+            };
+            catch_rec.info[0] = cxx_call_catch_block4 as usize as u64;
+            catch_rec.info[1] = orig_frame;
+            catch_rec.info[2] = catch_level as u64;
+            catch_rec.info[3] = start_level as u64;
+            catch_rec.info[4] = 0;
+            catch_rec.info[5] = base + ci.handler as u64;
+            catch_rec.info[6] = rec as *const ExceptionRecord as u64;
+            catch_rec.info[7] = context as u64;
+            if ci.ret_addr[0] != 0 { catch_rec.info[8] = base + ci.ret_addr[0] as u64; }
+            if ci.ret_addr[1] != 0 { catch_rec.info[9] = base + ci.ret_addr[1] as u64; }
+            if debug { eprintln!("[fh4] unwind to catch frame={orig_frame:#x} trylevel={trylevel} start={start_level} catchlevel={catch_level}"); }
+            crt_rtl_unwind_ex(frame as *mut c_void, control_pc as *mut c_void,
+                &mut catch_rec as *mut ExceptionRecord as *mut c_void, 0,
+                context, history_table as *mut c_void);
+        }
+    }
+}
+
+/// __CxxFrameHandler4 (VS2017+ compact FuncInfo format).
+pub unsafe extern "win64" fn crt_cxx_frame_handler4(
+    exception_record: *mut ExceptionRecord,
+    establisher_frame: u64,
+    context_record: *mut Context,
+    dispatcher_context: *mut u64,
+) -> i32 {
+    if exception_record.is_null() || dispatcher_context.is_null() { return 1; }
+    let rec = &mut *exception_record;
+    let dc = dispatcher_context as *const u64;
+    let control_pc = *dc.add(0);
+    let history_table = *dc.add(8);
+    let handler_data = *dc.add(7) as *const u8;
+    if handler_data.is_null() { return 1; }
+    let (base, fe) = match find_function_entry(control_pc) { Some(x) => x, None => return 1 };
+    let func_rva = fe.begin;
+    let trylevel = FH4_TRYLEVEL.with(|t| { let v = t.get(); t.set(-2); v });
+    let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
+    let d = match fh4_parse(handler_data, base, func_rva) {
+        Some(d) => d,
+        None => { if debug { eprintln!("[fh4] parse failed src={:#x}", control_pc.wrapping_sub(base)); } return 1; }
+    };
+    if debug { eprintln!("[fh4] entry src={:#x} header={:#x} unwind={} try={} ip={} flags={:#x} code={:#x}", control_pc.wrapping_sub(base), d.header, d.unwind_count, d.try_count, d.ip_count, rec.flags, rec.code); }
+    // EHS frames only handle C++ exceptions (and unwind/consolidate phases).
+    let is_consolidate = rec.code == STATUS_UNWIND_CONSOLIDATE && rec.num_params == 10
+        && rec.info[0] == cxx_call_catch_block4 as usize as u64;
+    if (d.header & FH4_EHS) != 0 && rec.code != CXX_EXCEPTION_CODE && !is_consolidate && rec.code != 0xE06D_7363 {
+        // Wine: exceptions with a SEH translator are still handled; we only
+        // have catch(...) and no translator, so continue searching.
+        if (rec.flags & 6) == 0 { return 1; }
+    }
+    let mut orig_frame = establisher_frame;
+    if (d.header & FH4_IS_CATCH) != 0 {
+        orig_frame = *((establisher_frame as i64 + d.frame as i64) as *const u64);
+    }
+    // Unwind phase: run destructors for scopes being left.
+    if (rec.flags & 6) != 0 {
+        let mut last_level = -1i32;
+        if (rec.flags & 0x20) != 0 && is_consolidate {
+            last_level = rec.info[3] as i32;
+        }
+        fh4_local_unwind(orig_frame, base, &d, func_rva, control_pc, trylevel, last_level);
+        return 1;
+    }
+    if d.try_map == 0 { return 1; }
+    // Rethrow (`throw;`) raises with null object and throw info.
+    if rec.code == CXX_EXCEPTION_CODE && rec.info[1] == 0 && rec.info[2] == 0 {
+        if debug { eprintln!("[fh4] rethrow at frame={establisher_frame:#x} pc={control_pc:#x}"); }
+        RETHROW_REC.with(|r| { if let Some(prev) = *r.borrow() { *rec = prev; } });
+        RETHROW_FROM.with(|r| *r.borrow_mut() = RETHROW_CATCH.with(|c| *c.borrow()));
+    }
+    let mut exc_type: u64 = 0;
+    let mut exc_base: u64 = 0;
+    if rec.code == CXX_EXCEPTION_CODE {
+        exc_type = rec.info[2];
+        exc_base = if rec.num_params == 4 { rec.info[3] } else { 0 };
+    } else if rec.code != 0xE06D_7363 {
+        // Non-C++ exception: only catch(...) blocks apply (exc_type = 0).
+        if (d.header & FH4_EHS) != 0 { return 1; }
+    }
+    fh4_find_catch_block(rec, context_record, establisher_frame, base, control_pc, history_table,
+        func_rva, &d, exc_type, exc_base, orig_frame, trylevel);
+    1
+}
+
+#[export_name = "crt_cxx_frame_handler4_impl"]
+pub extern "win64" fn crt_cxx_frame_handler4_impl_wrapper(a: *mut c_void, b: u64, c: *mut c_void, d: *mut c_void) -> i32 {
+    unsafe { crt_cxx_frame_handler4(a as *mut ExceptionRecord, b, c as *mut Context, d as *mut u64) }
+}
+
 /// _CxxThrowException(object, throw_info): raises CXX_EXCEPTION with
 /// {magic, object, throw_info, image_base}.
 #[no_mangle]
@@ -2477,7 +2820,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("FlsFree", crt_tls_free as usize),
         ("__CxxFrameHandler", crt_cxx_frame_handler3_impl_wrapper as usize),
         ("__CxxFrameHandler3", crt_cxx_frame_handler3_impl_wrapper as usize),
-        ("__CxxFrameHandler4", crt_cxx_frame_handler3_impl_wrapper as usize),
+        ("__CxxFrameHandler4", crt_cxx_frame_handler4_impl_wrapper as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }

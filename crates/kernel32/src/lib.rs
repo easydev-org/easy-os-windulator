@@ -3557,6 +3557,54 @@ extern "win64" fn k32_global_get_atom_name_a(a: u16, buf: LPSTR, n: i32) -> u32 
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), buf, b.len()); *buf.add(b.len()) = 0; }
     b.len() as u32
 }
+/// P1: SearchPathW(lpPath, lpFileName, lpExtension, nBufferLength, lpBuffer, lpFilePart)
+/// Search the given path list (or the exe dir + cwd + PATH) for a file,
+/// trying the name as-is and with lpExtension appended (MSVC cl.exe uses
+/// SearchPathW(NULL, L"c1", L".dll", ...) to locate c1.dll).
+extern "win64" fn k32_search_path_w(path: LPCWSTR, file: LPCWSTR, ext: LPCWSTR, buflen: DWORD, buf: LPWSTR, filepart: *mut *mut u16) -> DWORD {
+    let f = if file.is_null() { String::new() } else { unsafe { wstr_to_string(file) } };
+    if f.is_empty() { set_last_error(87); return 0; }
+    let e = if ext.is_null() { String::new() } else { unsafe { wstr_to_string(ext) } };
+    let mut dirs: Vec<String> = Vec::new();
+    if !path.is_null() {
+        let p = unsafe { wstr_to_string(path) };
+        for d in p.split(';') { if !d.is_empty() { dirs.push(d.to_string()); } }
+    } else {
+        // exe directory
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(d) = exe.parent() { dirs.push(windows_presented_path(&d.to_string_lossy()).unwrap_or_else(|| d.to_string_lossy().into_owned())); }
+        }
+        if let Ok(cwd) = std::env::current_dir() { dirs.push(windows_presented_path(&cwd.to_string_lossy()).unwrap_or_else(|| cwd.to_string_lossy().into_owned())); }
+        if let Ok(p) = std::env::var("PATH") { for d in p.split(':') { if !d.is_empty() { dirs.push(d.to_string()); } } }
+    }
+    // Windows semantics: try the name as-is, then append lpExtension.  When
+    // lpExtension is NULL only the default ".exe" is appended (never ".dll"),
+    // which is how cl.exe distinguishes a compiler pass executable from the
+    // c1.dll back-end it loads with LoadLibrary.
+    let mut cands: Vec<String> = vec![f.clone()];
+    let mut e = e;
+    if e.is_empty() { e = ".exe".to_string(); }
+    if !f.to_ascii_lowercase().ends_with(&e.to_ascii_lowercase()) { cands.push(format!("{f}{e}")); }
+    for d in &dirs {
+        let d = d.trim_end_matches(['\\', '/']);
+        for c in &cands {
+            let full = format!("{d}\\{c}");
+            let hp = windulator_msvcrt::win_path(&full);
+            if std::path::Path::new(&hp).is_file() {
+                let w: Vec<u16> = full.encode_utf16().collect();
+                if buf.is_null() || (buflen as usize) <= w.len() { return (w.len() + 1) as DWORD; }
+                unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+                if !filepart.is_null() {
+                    let base = full.rfind(['\\', '/']).map(|i| i + 1).unwrap_or(0);
+                    unsafe { *filepart = buf.add(base); }
+                }
+                return w.len() as DWORD;
+            }
+        }
+    }
+    set_last_error(2);
+    0
+}
 extern "win64" fn k32_get_temp_path_w(size: DWORD, buf: LPWSTR) -> DWORD {
     let p = std::env::temp_dir().to_string_lossy().into_owned() + "/";
     let w: Vec<u16> = p.encode_utf16().collect();
@@ -4079,6 +4127,23 @@ fn create_process_common(
         Some(p) => p,
         None => { set_last_error(2); return FALSE; }
     };
+    // Windows refuses to CreateProcess a DLL image (ERROR_BAD_EXE_FORMAT,
+    // 193).  MSVC's cl.exe probes for the compiler back-end with
+    // CreateProcessW("...\\c1.dll", "c1") and relies on that failure to fall
+    // back to LoadLibrary("c1.dll") + GetProcAddress("InvokeCompilerPassW");
+    // actually "running" the DLL made the probe look like a failed compiler.
+    if let Ok(f) = windulator_sys::fs::read(&exe_host) {
+        if f.len() > 0x40 {
+            let e_lfanew = u32::from_le_bytes([f[0x3c], f[0x3d], f[0x3e], f[0x3f]]) as usize;
+            if e_lfanew + 24 <= f.len() && &f[e_lfanew..e_lfanew + 4] == b"PE\0\0" {
+                let chars = u16::from_le_bytes([f[e_lfanew + 22], f[e_lfanew + 23]]);
+                if chars & 0x2000 != 0 {
+                    set_last_error(193 /* ERROR_BAD_EXE_FORMAT */);
+                    return FALSE;
+                }
+            }
+        }
+    }
     let child_args: Vec<String> = argv.iter().skip(1).cloned().collect();
     let rt = runner_exe();
     let mut cmd = windulator_sys::process::Command::new(&rt);
@@ -4204,6 +4269,20 @@ extern "win64" fn k32_get_environ_w(name: LPCWSTR, buf: LPWSTR, size: DWORD) -> 
             return w.len() as DWORD;
         }
         set_last_error(203); return 0;
+    }
+    // P1: MSVC tools look up sibling compiler DLLs (c1.dll/c1xx.dll) via
+    // SearchPathW(NULL, L"c1", ...) using PATH; present a Windows-style PATH
+    // that includes the executable's directory first.
+    if n.eq_ignore_ascii_case("PATH") {
+        let exe_dir = module_path_for(core::ptr::null_mut()).rsplit('\\').next().map(|_| {
+            let m = module_path_for(core::ptr::null_mut());
+            match m.rfind('\\') { Some(i) => m[..i].to_string(), None => String::new() }
+        }).unwrap_or_default();
+        let val = format!("{};C:\\Windows\\System32;C:\\Windows", exe_dir);
+        let w: Vec<u16> = val.encode_utf16().collect();
+        if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; }
+        unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; }
+        return w.len() as DWORD;
     }
     match std::env::var(&n).ok().or_else(|| windulator_win32::win_env_default(&n)) {
         Some(v) => { let w: Vec<u16> = v.encode_utf16().collect(); if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; } unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; } w.len() as DWORD }
@@ -4476,6 +4555,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("GetStartupInfoW", k32_get_startup_info_w as usize),
         ("GetTempPathA", k32_get_temp_path_a as usize),
         ("GetTempPathW", k32_get_temp_path_w as usize),
+        ("SearchPathW", k32_search_path_w as usize),
         ("GetTempFileNameA", k32_get_temp_file_name_a as usize),
         ("GlobalAddAtomA", k32_global_add_atom_a as usize),
         ("GlobalAddAtomW", k32_global_add_atom_w as usize),
