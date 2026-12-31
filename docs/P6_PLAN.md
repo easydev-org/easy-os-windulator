@@ -429,6 +429,21 @@ Order (cheapest / most informative first):
   (`res hr=00000000 ok=1`, `accent=0078d7`, `btn=336699` after
   `Set("CustomFill", 0x336699)`, `xaml-theme-done ok=1`) wired into
   `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).
+- **P3 WPF (WXE finding, 2026-12-31) — new lead**: setting
+  `DOTNET_EnableWriteXorExecute=0` (or `COMPlus_EnableWriteXorExecute=0`)
+  changes CoreCLR's stub allocation behaviour: the minimal WPF probe
+  (`wpf_min`: SolidColorBrush → TextBlock → Window → Border content) now runs
+  to completion (`brush ok / tb ok / window ok / content ok`) instead of
+  dying in `TextElement..cctor` → `KnownColors.SolidColorBrushFromUint`
+  (AccessViolation).  The full `wpf_hello` probe then no longer crashes but
+  **hangs** in `Application.Run`: WPF creates its windows (`hwndwrapper[..]`,
+  `SystemResourceNotifyWindow`, `"WPF Hello"`), `GetMessage` spins with no
+  messages, and `Loaded`/`ContentRendered` never fire (timeout 124).  This
+  links the earlier zero-page precode failure to the write-xor-execute
+  (W^X) stub path and gives a concrete next target: either implement/emit
+  W^X-compatible stubs or make the WPF app's message loop / redraw sequence
+  complete (`InvalidateRect`/`ShowWindow` never reach the window; no
+  `ShowWindow`/`UpdateWindow`/`WM_PAINT` in the GUI trace).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
