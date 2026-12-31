@@ -964,6 +964,10 @@ struct XamlElementData {
     // P5.24: DataTemplate (ItemsControl.ItemTemplate) and the item's data fields
     content_template: Option<String>,
     item_fields: Vec<(String, String)>,
+    // P5.25: Padding (all sides), Margin (layout offset), CornerRadius
+    padding: f64,
+    margin: f64,
+    corner: f64,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1227,8 +1231,9 @@ impl XamlLayout {
                 for k in kids {
                     XamlLayout::measure(k, avail_w, avail_h);
                     if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } {
-                        if d.horizontal { w += kd.desired.0; h = h.max(kd.desired.1); }
-                        else { w = w.max(kd.desired.0); h += kd.desired.1; }
+                        let m = kd.margin * 2.0;
+                        if d.horizontal { w += kd.desired.0 + m; h = h.max(kd.desired.1 + m); }
+                        else { w = w.max(kd.desired.0 + m); h += kd.desired.1 + m; }
                     }
                 }
                 let w = if d.width.is_nan() { w } else { d.width };
@@ -1323,7 +1328,7 @@ impl XamlLayout {
                 let mut w = 0.0f64; let mut h = 0.0f64;
                 let kids = d.children.clone();
                 for k in kids { XamlLayout::measure(k, avail_w, avail_h); if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } { w = w.max(kd.desired.0); h = h.max(kd.desired.1); } }
-                let pad = 8.0; // default padding for the probe
+                let pad = d.padding; // Padding attribute (default 8 for the probe)
                 let w = if d.width.is_nan() { w + pad * 2.0 } else { d.width };
                 let h = if d.height.is_nan() { h + pad * 2.0 } else { d.height };
                 d.desired = (w, h);
@@ -1342,14 +1347,15 @@ impl XamlLayout {
                 let kids = d.children.clone();
                 let mut cy = y; let mut cx = x;
                 for k in kids {
-                    let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired;
-                    if d.horizontal { XamlLayout::arrange(k, cx, y, kw, kh); cx += kw; }
-                    else { XamlLayout::arrange(k, x, cy, kw, kh); cy += kh; }
+                    let (kw, kh, m) = { let kd = unsafe { &*((*k).ptr as *const XamlElementData) }; (kd.desired.0, kd.desired.1, kd.margin) };
+                    if d.horizontal { XamlLayout::arrange(k, cx + m, y + m, kw, kh); cx += kw + m * 2.0; }
+                    else { XamlLayout::arrange(k, x + m, cy + m, kw, kh); cy += kh + m * 2.0; }
                 }
             }
             K_XAML_BORDER => {
                 let kids = d.children.clone();
-                for k in kids { let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired; XamlLayout::arrange(k, x + 8.0, y + 8.0, kw, kh); }
+                let pad = d.padding;
+                for k in kids { let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired; XamlLayout::arrange(k, x + pad, y + pad, kw, kh); }
             }
             K_XAML_ITEMS => {
                 let kids = d.children.clone();
@@ -1568,7 +1574,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "ItemsControl" | "ListBox" | "ListView" => (vt_xaml_items(), K_XAML_ITEMS),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new() };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0 };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1602,10 +1608,17 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "IsChecked" => d.checked = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1",
             "Template" => d.template = Some(v.clone()),
             "ItemTemplate" | "ContentTemplate" => d.content_template = Some(v.clone()),
+            "Padding" => d.padding = v.trim().parse().unwrap_or(8.0),
+            "Margin" => d.margin = v.trim().parse().unwrap_or(0.0),
+            "CornerRadius" => d.corner = v.trim().parse().unwrap_or(0.0),
             "Foreground" | "Background" | "Fill" => {
-                if let Some(rest) = v.trim().strip_prefix("{ThemeResource ") {
+                let t = v.trim();
+                if let Some(rest) = t.strip_prefix("{ThemeResource ") {
                     let key = rest.trim_end_matches('}').trim().to_string();
                     if let Some(val) = xaml_theme_lookup(&key) { d.fields.push((format!("__theme_{}", k), val)); }
+                } else if let Some(hex) = t.strip_prefix('#') {
+                    let hex = if hex.len() == 8 { &hex[2..] } else { hex };
+                    if u32::from_str_radix(hex, 16).is_ok() { d.fields.push((format!("__{}", k.to_lowercase()), hex.to_string())); }
                 }
             }
             "BindingContext" | "DataContext" => {
@@ -1972,8 +1985,22 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
             }
         }
         K_XAML_BORDER => {
-            // Border: stroke a 1px rectangle in gray, then children
-            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
+            // Border: optional Background fill (incl. ThemeResource), corner
+            // radius (rounded corners via per-pixel masking), 1px gray stroke.
+            let fill = d.fields.iter().find(|(k, _)| k == "__theme_Fill" || k == "__theme_Background" || k == "__fill")
+                .and_then(|(_, v)| u32::from_str_radix(v, 16).ok());
+            if let Some(col) = fill {
+                if d.corner > 0.0 {
+                    crate::win32k::d2d::xaml_fill_round_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, d.corner as f32, col);
+                } else {
+                    crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, col);
+                }
+            }
+            if d.corner > 0.0 {
+                crate::win32k::d2d::xaml_draw_round_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, d.corner as f32, 0x00808080);
+            } else {
+                crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
+            }
         }
         K_XAML_PANEL => {
             // StackPanel: nothing special, children drawn below
@@ -2228,7 +2255,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new() })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0 })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).

@@ -732,6 +732,17 @@ Order (cheapest / most informative first):
   blur-4 offset-4 shadow → `pixel inside=00ff00 shadow=7f7f7f far=ffffff`
   (`dcomp-shadow-probe-done ok=1`); wired into `tests/dcomp/run.sh`
   (`P4_DCOMP_PASS`).
+- **P5 (XAML Border Padding/Margin/CornerRadius + Background hex, 2026-12-31)**:
+  `Border` now parses `Padding` (all sides, default 8), `CornerRadius` and
+  `Background="#RRGGBB"` (or `{ThemeResource key}`); layout honours `Margin`
+  on children (StackPanel adds 2*margin per child); the renderer fills the
+  border background (rounded corners via `xaml_fill_round_rect`, 1px rounded
+  outline via `xaml_draw_round_rect`).  Probe
+  `tests/modern/winrt/xaml_border_probe.c`:
+  `<Border Padding="4" CornerRadius="6" Background="#336699"><TextBlock
+  Text="Hi" Width="20" Height="10"/></Border>` → `desired=28x18 child_at=4,4`,
+  `render hr=00000000` → `xaml-border-done ok=1` (wired into
+  `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

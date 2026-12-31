@@ -152,6 +152,13 @@ echo "$dtout"
 echo "$dtout" | grep -qx 'children=2 item0=Alpha item1=Beta border_kids=1' || { echo "XAML DataTemplate instantiation wrong"; ok=0; }
 echo "$dtout" | grep -qx 'desired=59x64' || { echo "XAML DataTemplate layout wrong"; ok=0; }
 echo "$dtout" | grep -qx 'xaml-datatemplate-done ok=1' || { echo "XAML DataTemplate probe did not finish"; ok=0; }
+# P5.25 XAML Border Padding/Margin/CornerRadius + Background hex.
+"$CC" -O1 "$HERE/xaml_border_probe.c" -o "$OUT/xaml_border_probe.exe" -lole32 2>/dev/null
+bdout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_border_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$bdout"
+echo "$bdout" | grep -qx 'desired=28x18 child_at=4,4' || { echo "XAML Border padding/layout wrong"; ok=0; }
+echo "$bdout" | grep -qx 'render hr=00000000' || { echo "XAML Border render failed"; ok=0; }
+echo "$bdout" | grep -qx 'xaml-border-done ok=1' || { echo "XAML Border probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"

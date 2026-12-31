@@ -2397,6 +2397,74 @@ pub(crate) fn xaml_fill_rect(dc: *mut c_void, l: f32, t: f32, r: f32, b: f32, rg
     dc_fill_rect(d, rc.as_ptr() as *const u8, br);
     common_release(br);
 }
+/// Rounded-corner fill: pixels whose corner distance from the rounded-rect
+/// boundary exceeds the radius are skipped (4x4 sub-pixel sampling).
+pub(crate) fn xaml_fill_round_rect(dc: *mut c_void, l: f32, t: f32, r: f32, b: f32, radius: f32, rgb: u32) {
+    let d = dc as *mut D2dObj; if d.is_null() { return; }
+    let br = xaml_brush(d, rgb); if br.is_null() { return; }
+    let (xa, xb) = (l.floor() as i32, r.ceil() as i32);
+    let (ya, yb) = (t.floor() as i32, b.ceil() as i32);
+    let rad = radius.max(0.0);
+    let inside = |px: f32, py: f32| -> bool {
+        if px < l || px >= r || py < t || py >= b { return false; }
+        if rad <= 0.0 { return true; }
+        let cx = if px < l + rad { l + rad } else if px > r - rad { r - rad } else { px };
+        let cy = if py < t + rad { t + rad } else if py > b - rad { b - rad } else { py };
+        let dx = px - cx; let dy = py - cy;
+        dx * dx + dy * dy <= rad * rad
+    };
+    // Paint pixel rows as horizontal spans where the rounded shape covers the
+    // pixel centre; this stays on the D2D FillRectangle path.
+    for py in ya..yb {
+        let mut start: Option<i32> = None;
+        for px in xa..xb + 1 {
+            let on = px < xb && inside(px as f32 + 0.5, py as f32 + 0.5);
+            if on && start.is_none() { start = Some(px); }
+            if !on {
+                if let Some(s) = start {
+                    let rc = [s as f32, py as f32, px as f32, py as f32 + 1.0];
+                    dc_fill_rect(d, rc.as_ptr() as *const u8, br);
+                    start = None;
+                }
+            }
+        }
+    }
+    common_release(br);
+}
+/// Rounded-corner 1px outline (perimeter of xaml_fill_round_rect minus the
+/// inner 1px shape).
+pub(crate) fn xaml_draw_round_rect(dc: *mut c_void, l: f32, t: f32, r: f32, b: f32, radius: f32, rgb: u32) {
+    let d = dc as *mut D2dObj; if d.is_null() { return; }
+    let br = xaml_brush(d, rgb); if br.is_null() { return; }
+    let (xa, xb) = (l.floor() as i32, r.ceil() as i32);
+    let (ya, yb) = (t.floor() as i32, b.ceil() as i32);
+    let rad = radius.max(0.0);
+    let inside = |px: f32, py: f32, inset: f32| -> bool {
+        let (l2, t2, r2, b2) = (l + inset, t + inset, r - inset, b - inset);
+        if px < l2 || px >= r2 || py < t2 || py >= b2 { return false; }
+        if rad <= inset { return true; }
+        let rr = rad - inset;
+        let cx = if px < l2 + rr { l2 + rr } else if px > r2 - rr { r2 - rr } else { px };
+        let cy = if py < t2 + rr { t2 + rr } else if py > b2 - rr { b2 - rr } else { py };
+        let dx = px - cx; let dy = py - cy;
+        dx * dx + dy * dy <= rr * rr
+    };
+    for py in ya..yb {
+        let mut start: Option<i32> = None;
+        for px in xa..xb + 1 {
+            let on = px < xb && inside(px as f32 + 0.5, py as f32 + 0.5, 0.0) && !inside(px as f32 + 0.5, py as f32 + 0.5, 1.0);
+            if on && start.is_none() { start = Some(px); }
+            if !on {
+                if let Some(s) = start {
+                    let rc = [s as f32, py as f32, px as f32, py as f32 + 1.0];
+                    dc_fill_rect(d, rc.as_ptr() as *const u8, br);
+                    start = None;
+                }
+            }
+        }
+    }
+    common_release(br);
+}
 pub(crate) fn xaml_draw_rect(dc: *mut c_void, l: f32, t: f32, r: f32, b: f32, rgb: u32) {
     let d = dc as *mut D2dObj; if d.is_null() { return; }
     let br = xaml_brush(d, rgb); if br.is_null() { return; }
