@@ -1016,6 +1016,133 @@ unsafe fn write_ostream_bytes(this: *mut u8, data: &[u8]) {
         if sb_sputc(rdbuf, b) == -1 { w32(ios, 16, r32(ios, 16) | ST_BADBIT); break; }
     }
 }
+// ---- wide (wchar_t) ostream operators ---------------------------------------
+// P1: the @G@ stream operators were aliased to the char versions, which write
+// single bytes through the *char* sb_sputc into a wchar_t buffer.  cl.exe's
+// message formatter builds its output with std::basic_ostream<wchar_t> << int
+// and << const wchar_t*, so the wide operators must emit 2-byte code units.
+unsafe fn write_ostream_wbytes(this: *mut u8, data: &[u16]) {
+    let ios = ostream_ios(this);
+    let rdbuf = r64(ios, 72) as *mut u8;
+    if rdbuf.is_null() { w32(ios, 16, r32(ios, 16) | ST_BADBIT); return; }
+    for &c in data {
+        if sb_w_sputc(rdbuf, c) == -1 { w32(ios, 16, r32(ios, 16) | ST_BADBIT); break; }
+    }
+}
+unsafe fn format_wint_and_write(this: *mut u8, neg: bool, mag: u64, is_unsigned: bool) {
+    let ios = ostream_ios(this);
+    let flags = r32(ios, 24);
+    let width = r64(ios, 40) as i64;
+    let fill = *ios.add(88) as u16;
+    w64(ios, 40, 0);
+    let base = flags & FMT_BASEFIELD;
+    let digits = if base == FMT_HEX {
+        if flags & FMT_UPPERCASE != 0 { format!("{:X}", mag) } else { format!("{:x}", mag) }
+    } else if base == FMT_OCT { format!("{:o}", mag) } else { format!("{}", mag) };
+    let mut prefix = String::new();
+    if neg && !is_unsigned { prefix.push('-'); }
+    else if !is_unsigned && flags & FMT_SHOWPOS != 0 { prefix.push('+'); }
+    if flags & FMT_SHOWBASE != 0 {
+        if base == FMT_HEX { if flags & FMT_UPPERCASE != 0 { prefix.push_str("0X"); } else { prefix.push_str("0x"); } }
+        else if base == FMT_OCT && !digits.starts_with('0') { prefix.push('0'); }
+    }
+    let total = prefix.len() + digits.len();
+    let pad = if width > total as i64 { (width - total as i64) as usize } else { 0 };
+    let mut out: Vec<u16> = Vec::new();
+    let push = |out: &mut Vec<u16>, s: &str| { for c in s.encode_utf16() { out.push(c); } };
+    if flags & FMT_LEFT != 0 {
+        push(&mut out, &prefix); push(&mut out, &digits);
+        for _ in 0..pad { out.push(fill); }
+    } else if flags & FMT_INTERNAL != 0 {
+        push(&mut out, &prefix);
+        for _ in 0..pad { out.push(fill); }
+        push(&mut out, &digits);
+    } else {
+        for _ in 0..pad { out.push(fill); }
+        push(&mut out, &prefix); push(&mut out, &digits);
+    }
+    write_ostream_wbytes(this, &out);
+}
+extern "win64" fn ostream_w_operator_i64(this: *mut u8, v: i64) -> *mut u8 {
+    if this.is_null() { return this; }
+    unsafe {
+        let ios = ostream_ios(this);
+        let base = r32(ios, 24) & FMT_BASEFIELD;
+        let (neg, mag) = if base == FMT_HEX || base == FMT_OCT {
+            (false, (v as u64) & if base == FMT_HEX { u32::MAX as u64 } else { u64::MAX })
+        } else if v < 0 { (true, v.unsigned_abs()) } else { (false, v as u64) };
+        format_wint_and_write(this, neg, mag, false);
+    }
+    this
+}
+extern "win64" fn ostream_w_operator_i32(this: *mut u8, v: i32) -> *mut u8 { ostream_w_operator_i64(this, v as i64) }
+extern "win64" fn ostream_w_operator_u64(this: *mut u8, v: u64) -> *mut u8 {
+    if this.is_null() { return this; }
+    unsafe { format_wint_and_write(this, false, v, true); }
+    this
+}
+extern "win64" fn ostream_w_operator_u32(this: *mut u8, v: u32) -> *mut u8 { ostream_w_operator_u64(this, v as u64) }
+extern "win64" fn ostream_w_operator_i16(this: *mut u8, v: i16) -> *mut u8 { ostream_w_operator_i64(this, v as i64) }
+extern "win64" fn ostream_w_operator_u16(this: *mut u8, v: u16) -> *mut u8 { ostream_w_operator_u64(this, v as u64) }
+extern "win64" fn ostream_w_operator_bool(this: *mut u8, v: bool) -> *mut u8 {
+    if this.is_null() { return this; }
+    unsafe {
+        let ios = ostream_ios(this);
+        let s: &str = if r32(ios, 24) & FMT_BOOLALPHA != 0 { if v { "true" } else { "false" } } else { if v { "1" } else { "0" } };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        write_ostream_wbytes(this, &w);
+    }
+    this
+}
+extern "win64" fn ostream_w_operator_f64(this: *mut u8, v: f64) -> *mut u8 {
+    if this.is_null() { return this; }
+    let mut s = format!("{}", v);
+    if v.is_nan() { s = "nan".into(); }
+    if v.is_infinite() { s = if v > 0.0 { "inf".into() } else { "-inf".into() }; }
+    let w: Vec<u16> = s.encode_utf16().collect();
+    unsafe { write_ostream_wbytes(this, &w); }
+    this
+}
+extern "win64" fn ostream_w_operator_ptr(this: *mut u8, p: *const c_void) -> *mut u8 {
+    if this.is_null() { return this; }
+    let s = if p.is_null() { "0000000000000000".to_string() } else { format!("{:016X}", p as usize) };
+    let w: Vec<u16> = s.encode_utf16().collect();
+    unsafe { write_ostream_wbytes(this, &w); }
+    this
+}
+extern "win64" fn ostream_w_put(this: *mut u8, ch: u16) -> *mut u8 {
+    if this.is_null() { return this; }
+    unsafe {
+        let ios = ostream_ios(this);
+        let rdbuf = r64(ios, 72) as *mut u8;
+        if rdbuf.is_null() || sb_w_sputc(rdbuf, ch) == -1 { w32(ios, 16, r32(ios, 16) | ST_BADBIT); }
+    }
+    this
+}
+extern "win64" fn ostream_w_write(this: *mut u8, src: *const u16, n: i64) -> *mut u8 {
+    if this.is_null() || src.is_null() || n <= 0 { return this; }
+    unsafe {
+        let ios = ostream_ios(this);
+        let rdbuf = r64(ios, 72) as *mut u8;
+        if rdbuf.is_null() { w32(ios, 16, r32(ios, 16) | ST_BADBIT); return this; }
+        let got = sb_w_sputn(rdbuf, src, n);
+        if got != n { w32(ios, 16, r32(ios, 16) | ST_BADBIT); }
+    }
+    this
+}
+extern "win64" fn ostream_w_operator_sb(this: *mut u8, sb: *mut u8) -> *mut u8 {
+    if this.is_null() || sb.is_null() { return this; }
+    unsafe {
+        let ob = r64(ostream_ios(this), 72) as *mut u8;
+        loop {
+            let c = sb_w_sgetc(sb);
+            if c == -1 { break; }
+            if sb_w_sputc(ob, c as u16) == -1 { break; }
+        }
+    }
+    this
+}
+
 extern "win64" fn ostream_put(this: *mut u8, ch: u8) -> *mut u8 {
     if this.is_null() { return this; }
     unsafe {
@@ -2204,6 +2331,27 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
                 wide_fixed += 1;
             }
         }
+    }
+    // Wide ostream operator<< overloads (write 2-byte code units).
+    for (wide, f) in [
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@H@Z", ostream_w_operator_i32 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@J@Z", ostream_w_operator_i32 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@_J@Z", ostream_w_operator_i64 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@F@Z", ostream_w_operator_i16 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@I@Z", ostream_w_operator_u32 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@K@Z", ostream_w_operator_u32 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@G@Z", ostream_w_operator_u16 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@_K@Z", ostream_w_operator_u64 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@_N@Z", ostream_w_operator_bool as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@M@Z", ostream_w_operator_f64 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@N@Z", ostream_w_operator_f64 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@O@Z", ostream_w_operator_f64 as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@PEBX@Z", ostream_w_operator_ptr as usize),
+        ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@@Z", ostream_w_operator_sb as usize),
+        ("?put@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@G@Z", ostream_w_put as usize),
+        ("?write@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@PEBG_J@Z", ostream_w_write as usize),
+    ] {
+        t.insert(wide.to_string(), f as u64);
     }
     // Wide streambuf members must step by 2-byte code units.
     for (wide, f) in [
