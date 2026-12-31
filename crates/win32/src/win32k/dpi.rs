@@ -201,10 +201,43 @@ extern "win64" fn u_system_parameters_info_w(act: u32, _p: u32, pv: *mut c_void,
         let m = layout()[0];
         let rc = pv as *mut i32;
         unsafe { *rc = m.x; *rc.add(1) = m.y; *rc.add(2) = m.x + m.w; *rc.add(3) = m.y + m.h - 40; }
-    } else if act == 0x0062 /* SPI_GETNONCLIENTMETRICS */ || act == 0x0029 /* SPI_GETICONTITLELOGFONT */ || act == 0x0038 /* SPI_GETICONMETRICS */ {
-        // scaled metrics not modelled; success
+    } else if act == 0x001f /* SPI_GETICONTITLELOGFONT */ && !pv.is_null() {
+        fill_logfont(pv as *mut u8, -12, 400, "Segoe UI");
+    } else if act == 0x0029 /* SPI_GETNONCLIENTMETRICS */ && !pv.is_null() {
+        let p = pv as *mut u8;
+        let cb = unsafe { *(p as *const u32) } as usize;
+        if cb >= 500 {
+            unsafe {
+                *(p.add(4) as *mut i32) = 1;
+                *(p.add(8) as *mut i32) = 17; *(p.add(12) as *mut i32) = 17;
+                *(p.add(16) as *mut i32) = 23; *(p.add(20) as *mut i32) = 23;
+                fill_logfont(p.add(24), -12, 400, "Segoe UI");
+                *(p.add(116) as *mut i32) = 17; *(p.add(120) as *mut i32) = 17;
+                fill_logfont(p.add(124), -11, 400, "Segoe UI");
+                *(p.add(216) as *mut i32) = 17; *(p.add(220) as *mut i32) = 17;
+                fill_logfont(p.add(224), -12, 400, "Segoe UI");
+                fill_logfont(p.add(316), -12, 400, "Segoe UI");
+                fill_logfont(p.add(408), -12, 400, "Segoe UI");
+                if cb >= 504 { *(p.add(500) as *mut i32) = 4; }
+            }
+        }
+    } else if act == 0x002d /* SPI_GETICONMETRICS */ && !pv.is_null() {
+        let p = pv as *mut u8;
+        let cb = unsafe { *(p as *const u32) } as usize;
+        if cb >= 96 { unsafe { *(p.add(4) as *mut i32) = 32; *(p.add(8) as *mut i32) = 32; fill_logfont(p.add(12), -12, 400, "Segoe UI"); } }
     }
     1
+}
+/// Fill a Win64 LOGFONTW (92 bytes) with a sane default font.
+fn fill_logfont(p: *mut u8, height: i32, weight: i32, face: &str) {
+    unsafe {
+        core::ptr::write_bytes(p, 0, 92);
+        *(p as *mut i32) = height;
+        *(p.add(16) as *mut i32) = weight;
+        *p.add(23) = 1; // DEFAULT_CHARSET
+        let w: Vec<u16> = face.encode_utf16().take(31).collect();
+        core::ptr::copy_nonoverlapping(w.as_ptr(), p.add(28) as *mut u16, w.len());
+    }
 }
 
 pub(crate) fn dpi_exports() -> Vec<(&'static str, usize)> {

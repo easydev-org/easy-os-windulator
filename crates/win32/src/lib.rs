@@ -3588,7 +3588,30 @@ extern "win64" fn com_noop6(_a: usize, _b: usize, _c: usize, _d: usize, _e: usiz
 extern "win64" fn com_create_stream_on_hglobal(mem: *mut c_void, flags: u32, out: *mut *mut c_void) -> i32 {
     storage::create_stream_on_hglobal(mem, flags as i32, out)
 }
-extern "win64" fn com_co_wait_for_multiple_handles(_flags: u32, _count: u32, _handles: *const HANDLE, _ms: u32, _index: *mut u32) -> i32 { 0 }
+/// P3: CoreCLR's CoWaitForMultipleHandles wrapper (coreclr.dll 0x2445a8) calls
+/// this, then returns the out `index` value as the wait result.  It pre-fills
+/// `index` with 0x80 (WAIT_ABANDONED) as a sentinel: if the out parameter is
+/// not written, CoreCLR reports WAIT_ABANDONED and WaitHandle.WaitOne throws
+/// AbandonedMutexException (seen in WinForms SystemEvents.EnsureSystemEvents).
+extern "win64" fn com_co_wait_for_multiple_handles(flags: u32, _reserved: u32, count: u32, handles: *const HANDLE, index: *mut u32) -> i32 {
+    // CoWaitForMultipleHandles(dwFlags, dwReserved, cHandles, pHandles, lpdwIndex):
+    // index is the 5th argument.  COWAIT_WAITALL = 1, otherwise wait for any.
+    let wait_all: i32 = if flags & 1 != 0 { 1 } else { 0 };
+    let r = crate::win32k::WAIT_FN.get()
+        .and_then(|m| *m.lock().unwrap())
+        .map(|f| f(count, handles as *const crate::win32k::HWND, wait_all, 0xffff_ffff))
+        .unwrap_or(0x102);
+    if r < count {
+        if !index.is_null() { unsafe { *index = r; } }
+        return 0; // S_OK
+    }
+    if r == 0x102 {
+        // RPC_S_CALLPENDING: CoreCLR maps this to WAIT_TIMEOUT (0x102).
+        return 0x8001_0115u32 as i32;
+    }
+    if !index.is_null() { unsafe { *index = r; } }
+    0
+}
 
 // ---- M14: modern app breadth (ripgrep / Rust MSVC runtime) ----------------
 extern "win64" fn k32_is_debugger_present() -> BOOL { FALSE }

@@ -7,9 +7,7 @@ using System.Windows.Forms;
 static class Program {
     [STAThread]
     static void Main() {
-        Console.WriteLine("step0");
         var f = new Form { Text = "WinForms Hello", Width = 320, Height = 200, BackColor = Color.FromArgb(255, 0, 0) };
-        Console.WriteLine("step1 form");
         f.Paint += (s, e) => {
             using (var b = new SolidBrush(Color.FromArgb(0, 0, 255))) e.Graphics.FillRectangle(b, 10, 10, 100, 50);
             Console.WriteLine("winforms paint ok");

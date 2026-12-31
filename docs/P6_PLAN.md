@@ -141,26 +141,34 @@ Order (cheapest / most informative first):
   calling `vkCmdDraw`/`vkQueueSubmit2` all along — confirmed with per-stub
   call counters.  `msvcrt` also gained `wctype`/`fminf`/`fmaxf` that DXVK
   imports.)
-- **P3 (.NET desktop / WinForms / WPF) — IN PROGRESS**: `tests/p3/winforms_hello.csproj`
-  (`UseWindowsForms`, net8.0-windows) builds on the host .NET 8 SDK with the
-  WindowsDesktop targeting pack and runs under windulator-rt via the guest
-  `dotnet.exe`; the first WinForms run exposed 7 missing Win32 APIs
-  (`AdjustWindowRectEx`/`AdjustWindowRect`, `AreDpiAwarenessContextsEqual`,
-  `GetThreadDpiHostingBehavior`/`SetThreadDpiHostingBehavior`,
-  `GetProcessWindowStation`, `CreateIconFromResourceEx`, `GetDeviceCaps`),
-  now implemented in `win32k`.  A second pass added the next batch: `MapWindowPoints`,
-  `GetUserObjectInformationW`/`A`, `SHGetStockIconInfo`, `SHDefExtractIconW`,
-  `GdipCreateFontFromLogfontW`/`A`, `GdipGetFontHeight`/`GivenDPI`,
-  `GdipGetFontStyle`/`Unit`/`Family`/`EmHeight`/`LineSpacing`/`DpiY`,
-  `CreateDCW`/`CreateDCA`, `GetObjectType` (all with the metadata arity
-  checked by `symbol_gate`).  A third pass added the GDI+ paint-setup surface (`GdipCreateHalftonePalette`,
-  `GetPaletteEntries`, `GdipCreateMatrix`/`GdipCreateRegion`/`RegionRect`,
-  `GdipGetClip`/`WorldTransform`/`MatrixElements`,
-  `GdipSetClipRect(I)`/`ClipRegion`/`ClipPath`, `GdipIsInfiniteRegion`,
-  `GdipSaveGraphics`/`RestoreGraphics`).  The WinForms probe still aborts with
-  a managed exception 0xe0434352 (`P3_WINFORMS_FAIL`) after `new Form()`,
-  with no remaining auto-stub calls — the exception is raised by WinForms
-  itself while creating the form handle.  WPF hello not started.
+- **P3 (.NET desktop / WinForms / WPF) — WINFORMS PASS, WPF IN PROGRESS**:
+  `tests/p3/winforms_hello.csproj` (`UseWindowsForms`, net8.0-windows) builds
+  on the host .NET 8 SDK with the WindowsDesktop targeting pack and runs under
+  windulator-rt through the guest `dotnet.exe`.  Three batches of Win32/GDI+/
+  shell APIs were added for WinForms (`AdjustWindowRectEx`, DPI hosting
+  no-ops, `GetProcessWindowStation`, `CreateIconFromResourceEx`, `GetDeviceCaps`,
+  `MapWindowPoints`, `GetUserObjectInformationW`, `SHGetStockIconInfo`,
+  `SHDefExtractIconW`, `GdipCreateFontFromLogfontW`, `GdipGetFontHeight`/
+  `FontStyle`/`Unit`/`Family`/`EmHeight`/`LineSpacing`/`DpiY`,
+  `GdipCreateHalftonePalette`, `GdipCreateMatrix`/`Region`, clip getters/setters,
+  `GdipSaveGraphics`/`RestoreGraphics`, `CreateDCW`, `GetObjectType`,
+  `GetPaletteEntries`).  The remaining blocker was CoreCLR's
+  `CoWaitForMultipleHandles`: our stub returned 0 without writing `lpdwIndex`
+  (the 5th argument), while CoreCLR pre-fills it with 0x80 and maps an
+  untouched index to `WAIT_ABANDONED`, so `WaitHandle.WaitOne` in
+  `SystemEvents.EnsureSystemEvents` threw `AbandonedMutexException` during
+  Form handle creation.  The real implementation now waits on the handles and
+  writes the index → `tests/p3/run.sh` prints `P3_WINFORMS_PASS`
+  (`winforms handle ok` / `winforms paint ok` / `winforms shown ok` /
+  `winforms done`).
+  WPF: `tests/p3/wpf_hello.csproj` (`UseWPF`) builds; `SystemParametersInfo`
+  now fills `SPI_GETICONTITLELOGFONT` (0x1f), `SPI_GETNONCLIENTMETRICS` (0x29,
+  cb>=500) and `SPI_GETICONMETRICS` (0x2d) with a valid LOGFONTW, which gets
+  past `FontWeight.FromOpenTypeWeight(0)` in `TextElement..cctor`.  WPF now
+  fails in `KnownColors.SolidColorBrushFromUint` (AccessViolation inside the
+  managed WPF static initializers) — the native WPF stack (`wpfgfx_cor3.dll`/
+  `PresentationNative_cor3.dll`) still needs work; `tests/p3/run.sh` reports
+  `P3_WPF_FAIL` for now.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

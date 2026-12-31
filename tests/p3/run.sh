@@ -29,3 +29,23 @@ out="$( cd "$WORK" && env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$WINROO
 echo "$out" | head -8
 rm -rf "$BUILD" "$WORK"
 if echo "$out" | grep -q 'winforms shown ok'; then echo "P3_WINFORMS_PASS"; else echo "P3_WINFORMS_FAIL"; exit 1; fi
+
+# ---- WPF hello (informational until WPF's native stack is complete) -------
+WBUILD="$(mktemp -d "${TMPDIR:-/tmp}/windulator_p3wpf.XXXXXX")"
+cp "$HERE/wpf_hello.cs" "$HERE/wpf_hello.csproj" "$WBUILD/"
+( cd "$WBUILD" && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 timeout 240 "$HOSTDN" build -v:q -m:1 -nodeReuse:false \
+    -p:UseSharedCompilation=false -p:EnableWindowsTargeting=true >build.log 2>&1 )
+if [ -f "$WBUILD/bin/Debug/net8.0-windows/wpf_hello.dll" ]; then
+  WORK="$WINROOT/C:/work-wpf"; rm -rf "$WORK"; mkdir -p "$WORK"
+  cp -r "$WBUILD/bin/Debug/net8.0-windows/"* "$WORK/"
+  rm -f "$WORK"/core.*
+  wout="$( cd "$WORK" && env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$WINROOT" \
+      DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 timeout 60 "$RT" "$WINROOT/C:/tools/dotnet/dotnet.exe" \
+      'C:\work-wpf\wpf_hello.dll' 2>&1 | grep -v 'AUTO-STUB' | tr -d '\r' )"
+  echo "$wout" | head -6
+  rm -rf "$WORK"
+  if echo "$wout" | grep -q 'wpf rendered ok'; then echo "P3_WPF_PASS"; else echo "P3_WPF_FAIL"; fi
+else
+  echo "P3_WPF_GAP host dotnet WPF build failed"
+fi
+rm -rf "$WBUILD"
