@@ -656,6 +656,17 @@ Order (cheapest / most informative first):
   windows and pumps `GetMessage` but `Loaded`/`ContentRendered` do not fire
   yet (no `ShowWindow` reaches the window).  All dwrite/d2d/d2d11/winrt/
   dcomp/fuzz gates and both gates stay green.
+- **P3 WPF — PASS (2026-12-31)**: `tests/p3/run.sh` now prints `P3_WPF_PASS`
+  (`wpf loaded ok` / `wpf rendered ok` / `wpf done`).  The WPF message loop
+  was blocked by three user32 issues: (1) `RegisterWindowMessageW` returned the
+  same id `0xC000` for every name, so the WPF Dispatcher's queue-wake message
+  collided with its other registered messages — now a unique id per name;
+  (2) `GetMessage` returned 0 (interpreted as WM_QUIT) when the queue was
+  empty and no window was visible yet — `WINDULATOR_GETMESSAGE_BLOCK=1` keeps
+  it blocking; (3) `MsgWaitForMultipleObjectsEx` was an auto-stub returning 0
+  — now exported to the real `u32_msg_wait_for_multiple_objects`.  The WPF
+  branch of `tests/p3/run.sh` runs with `DOTNET_EnableWriteXorExecute=0`,
+  `WINDULATOR_WPF_SIGNAL_WAITS=1`, `WINDULATOR_GETMESSAGE_BLOCK=1`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

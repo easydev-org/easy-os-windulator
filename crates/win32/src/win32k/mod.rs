@@ -1307,6 +1307,7 @@ extern "win64" fn u32_get_message_w(msg: *mut WinMsg, _hwnd: HWND, _min: u32, _m
     if msg.is_null() { return 0; }
     loop {
         if let Some(m) = pump_next(true) {
+            if std::env::var_os("WINDULATOR_TRACE_GUI").is_some() { eprintln!("[gui] GetMessage ret hwnd={:#x} msg={:#x}", m.hwnd, m.message); }
             unsafe { *msg = m; }
             if m.message == 0x0012 { return 0; }
             return 1;
@@ -1317,7 +1318,9 @@ extern "win64" fn u32_get_message_w(msg: *mut WinMsg, _hwnd: HWND, _min: u32, _m
         let g = k().lock().unwrap();
         if g.queue.is_empty() && g.input_pos >= g.input_script.len() && !g.quit {
             // Keep blocking only when there is a visible window; otherwise stop.
-            if g.order.is_empty() { return 0; }
+            // WINDULATOR_GETMESSAGE_BLOCK=1 forces blocking (never a spurious 0)
+            // for frameworks like WPF that treat GetMessage()==0 as WM_QUIT.
+            if g.order.is_empty() && std::env::var_os("WINDULATOR_GETMESSAGE_BLOCK").is_none() { return 0; }
         }
     }
 }
@@ -1662,7 +1665,27 @@ extern "win64" fn u32_set_timer(hwnd: HWND, id: u64, elapse: u32, proc: u64) -> 
 extern "win64" fn u32_kill_timer(hwnd: HWND, id: u64) -> i32 {
     k().lock().unwrap().timers.retain(|t| !(t.0 == hwnd as u64 && t.1 == id)); 1
 }
-extern "win64" fn u32_register_window_message_w(_name: *const u16) -> u32 { 0xC000 }
+extern "win64" fn u32_register_window_message_w(name: *const u16) -> u32 {
+    // RegisterWindowMessageW: unique (0xC000..0xFFFF) id per distinct name.
+    // Returning the same id for every name makes unrelated framework messages
+    // (e.g. WPF Dispatcher's queue-wake message vs its other registered
+    // messages) collide.
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    static MAP: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+    let n = if name.is_null() { String::new() } else {
+        let mut v = Vec::new(); let mut i = 0isize;
+        loop { let c = unsafe { *name.offset(i) }; if c == 0 { break; } v.push(c); i += 1; }
+        String::from_utf16_lossy(&v)
+    };
+    let m = MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = m.lock().unwrap();
+    if let Some(&id) = g.get(&n) { return id; }
+    let id = 0xC000 + (g.len() as u32);
+    g.insert(n, id);
+    id
+}
 /// Draw the active message box into the composited frame (a real window:
 /// caption bar, text, OK button with focus ring).
 impl K {
@@ -3436,6 +3459,7 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("GetWindowDC", u32_get_dc as usize),
         ("IsIconic", u32_is_iconic as usize),
         ("MsgWaitForMultipleObjects", u32_msg_wait_for_multiple_objects as usize),
+        ("MsgWaitForMultipleObjectsEx", u32_msg_wait_for_multiple_objects as usize),
         ("GetParent", u32_get_parent as usize),
         ("SetParent", u32_set_parent as usize),
         ("ScreenToClient", u32_screen_to_client as usize),

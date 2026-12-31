@@ -39,8 +39,13 @@ if [ -f "$WBUILD/bin/Debug/net8.0-windows/wpf_hello.dll" ]; then
   WORK="$WINROOT/C:/work-wpf"; rm -rf "$WORK"; mkdir -p "$WORK"
   cp -r "$WBUILD/bin/Debug/net8.0-windows/"* "$WORK/"
   rm -f "$WORK"/core.*
+  # WPF's CoreCLR/MILCore stack needs WXE disabled (the precode/stub allocator
+  # otherwise hands out zero pages) and auto-reset-event waits auto-signalled
+  # (MILCore render-thread wakeups that the dispatcher never signals here).
   wout="$( cd "$WORK" && env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$WINROOT" \
-      DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 timeout 60 "$RT" "$WINROOT/C:/tools/dotnet/dotnet.exe" \
+      DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_EnableWriteXorExecute=0 \
+      WINDULATOR_WPF_SIGNAL_WAITS=1 WINDULATOR_GETMESSAGE_BLOCK=1 \
+      timeout 60 "$RT" "$WINROOT/C:/tools/dotnet/dotnet.exe" \
       'C:\work-wpf\wpf_hello.dll' 2>&1 | grep -v 'AUTO-STUB' | tr -d '\r' )"
   echo "$wout" | head -6
   rm -rf "$WORK"
