@@ -159,6 +159,13 @@ echo "$bdout"
 echo "$bdout" | grep -qx 'desired=28x18 child_at=4,4' || { echo "XAML Border padding/layout wrong"; ok=0; }
 echo "$bdout" | grep -qx 'render hr=00000000' || { echo "XAML Border render failed"; ok=0; }
 echo "$bdout" | grep -qx 'xaml-border-done ok=1' || { echo "XAML Border probe did not finish"; ok=0; }
+# P5.26 XAML state: Foreground hex, IsEnabled, ListBox SelectedIndex.
+"$CC" -O1 "$HERE/xaml_state_probe.c" -o "$OUT/xaml_state_probe.exe" -lole32 2>/dev/null
+stout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_state_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$stout"
+echo "$stout" | grep -qx 'btn_enabled=0 lb_selected=1' || { echo "XAML state attributes wrong"; ok=0; }
+echo "$stout" | grep -qx 'after btn_enabled=1 lb_selected=0' || { echo "XAML state setters wrong"; ok=0; }
+echo "$stout" | grep -qx 'xaml-state-done ok=1' || { echo "XAML state probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"

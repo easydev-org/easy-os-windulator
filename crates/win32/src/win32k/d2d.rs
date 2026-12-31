@@ -2474,7 +2474,7 @@ pub(crate) fn xaml_draw_rect(dc: *mut c_void, l: f32, t: f32, r: f32, b: f32, rg
 }
 /// Draw text at (x,y) in black: currently uses the built-in 8x8 bitmap font
 /// (the DC text path), rasterized into the D2D target DC.
-pub(crate) fn xaml_draw_text(dc: *mut c_void, x: f32, y: f32, hs: *const c_void, px: f32) {
+pub(crate) fn xaml_draw_text_color(dc: *mut c_void, x: f32, y: f32, hs: *const c_void, px: f32, rgb: u32) {
     let d = dc as *mut D2dObj; if d.is_null() { return; }
     // HSTRING layout matches winrt_modern::Hs { len: u32, buf: *mut u16 }
     if hs.is_null() { return; }
@@ -2489,8 +2489,11 @@ pub(crate) fn xaml_draw_text(dc: *mut c_void, x: f32, y: f32, hs: *const c_void,
         let mut cx = bx;
         for ch in text.chars() {
             let s = ch.to_string();
-            crate::win32k::draw_text(dc, cx, by, &s, 0x000000, None, 1);
+            crate::win32k::draw_text(dc, cx, by, &s, rgb, None, 1);
             cx += 7;
         }
     });
+}
+pub(crate) fn xaml_draw_text(dc: *mut c_void, x: f32, y: f32, hs: *const c_void, px: f32) {
+    xaml_draw_text_color(dc, x, y, hs, px, 0x000000);
 }

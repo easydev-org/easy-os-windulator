@@ -743,6 +743,15 @@ Order (cheapest / most informative first):
   Text="Hi" Width="20" Height="10"/></Border>` → `desired=28x18 child_at=4,4`,
   `render hr=00000000` → `xaml-border-done ok=1` (wired into
   `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P5 (XAML state properties: Foreground/IsEnabled/SelectedIndex, 2026-12-31)**:
+  `TextBlock`/controls parse `Foreground="#RRGGBB"` (or `{ThemeResource}`) and
+  the renderer draws text in that color; `IsEnabled="False"` dims controls and
+  text; `ListBox`/`ItemsControl` parse `SelectedIndex` and paint the selected
+  row with an accent highlight.  New UIElement vtable slots 30-33 expose
+  `put/get IsEnabled` and `put/get SelectedIndex`.  Probe
+  `tests/modern/winrt/xaml_state_probe.c`: `btn_enabled=0 lb_selected=1` →
+  setters → `after btn_enabled=1 lb_selected=0` → `xaml-state-done ok=1`
+  (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

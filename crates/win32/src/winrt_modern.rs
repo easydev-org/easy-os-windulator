@@ -968,6 +968,10 @@ struct XamlElementData {
     padding: f64,
     margin: f64,
     corner: f64,
+    // P5.26: Foreground hex, IsEnabled, selected index (ListBox)
+    foreground: u32,
+    enabled: bool,
+    selected: i32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1450,6 +1454,18 @@ extern "win64" fn xaml_el_add_child(this: *mut RtObj, child: *mut RtObj) -> i32 
     if let Some(d) = xaml_data(this) { if !child.is_null() { d.children.push(child); xaml_parents().lock().unwrap().push((child as usize, this as usize)); } }
     0
 }
+extern "win64" fn xaml_el_put_enabled(this: *mut RtObj, v: u8) -> i32 {
+    if let Some(d) = xaml_data(this) { d.enabled = v != 0; } 0
+}
+extern "win64" fn xaml_el_get_enabled(this: *mut RtObj, out: *mut u8) -> i32 {
+    if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *out = d.enabled as u8; } } } 0
+}
+extern "win64" fn xaml_el_put_selected(this: *mut RtObj, v: i32) -> i32 {
+    if let Some(d) = xaml_data(this) { d.selected = v; } 0
+}
+extern "win64" fn xaml_el_get_selected(this: *mut RtObj, out: *mut i32) -> i32 {
+    if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *out = d.selected; } } } 0
+}
 extern "win64" fn xaml_el_get_checked(this: *mut RtObj, out: *mut u8) -> i32 {
     if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *out = d.checked as u8; } } }
     0
@@ -1464,11 +1480,15 @@ extern "win64" fn xaml_el_toggle(this: *mut RtObj) -> i32 {
 }
 extern "win64" fn vt_xaml_layout_tail(vt: &mut Vec<usize>) {
     // Extend the UIElement vtable with layout slots (9..22).
-    while vt.len() < 30 { vt.push(xaml_noop as usize); }
+    while vt.len() < 34 { vt.push(xaml_noop as usize); }
     vt[26] = xaml_win_get_island as usize;
     vt[27] = xaml_win_put_island as usize;
     vt[28] = xaml_win_get_hwnd as usize;
     vt[29] = xaml_win_put_hwnd as usize;
+    vt[30] = xaml_el_put_enabled as usize;
+    vt[31] = xaml_el_get_enabled as usize;
+    vt[32] = xaml_el_put_selected as usize;
+    vt[33] = xaml_el_get_selected as usize;
     vt[23] = xaml_el_get_checked as usize;
     vt[24] = xaml_el_put_checked as usize;
     vt[25] = xaml_el_toggle as usize;
@@ -1574,7 +1594,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "ItemsControl" | "ListBox" | "ListView" => (vt_xaml_items(), K_XAML_ITEMS),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0 };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1 };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1611,6 +1631,18 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "Padding" => d.padding = v.trim().parse().unwrap_or(8.0),
             "Margin" => d.margin = v.trim().parse().unwrap_or(0.0),
             "CornerRadius" => d.corner = v.trim().parse().unwrap_or(0.0),
+            "Foreground" => {
+                let t = v.trim();
+                if let Some(hex) = t.strip_prefix('#') {
+                    let hex = if hex.len() == 8 { &hex[2..] } else { hex };
+                    if let Ok(c) = u32::from_str_radix(hex, 16) { d.foreground = c; }
+                } else if let Some(rest) = t.strip_prefix("{ThemeResource ") {
+                    let key = rest.trim_end_matches('}').trim().to_string();
+                    if let Some(val) = xaml_theme_lookup(&key) { if let Ok(c) = u32::from_str_radix(&val, 16) { d.foreground = c; } }
+                }
+            }
+            "IsEnabled" => d.enabled = !(v.trim().eq_ignore_ascii_case("false") || v.trim() == "0"),
+            "SelectedIndex" => d.selected = v.trim().parse().unwrap_or(-1),
             "Foreground" | "Background" | "Fill" => {
                 let t = v.trim();
                 if let Some(rest) = t.strip_prefix("{ThemeResource ") {
@@ -1975,10 +2007,12 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
     let w = d.desired.0; let h = d.desired.1;
     match kind {
         K_XAML_ELEMENT => {
-            // TextBlock: draw text at (x+2, y+2) in black if non-empty
+            // TextBlock: draw text at (x+2, y+2); Foreground hex respected,
+            // disabled elements use the secondary text color.
             if !d.text.is_empty() {
                 let s = hs_new(&d.text);
-                let r = crate::win32k::d2d::xaml_draw_text(dc, (x + 2.0) as f32, (y + 2.0) as f32, s as *const c_void, 12.0);
+                let col = if !d.enabled { 0x00808080 } else { d.foreground };
+                let r = crate::win32k::d2d::xaml_draw_text_color(dc, (x + 2.0) as f32, (y + 2.0) as f32, s as *const c_void, 12.0, col);
                 let _ = r;
                 /* release the HSTRING we created (Windows-string lifetime is
                    process-wide in our emulator; ignore) */
@@ -2015,18 +2049,22 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
             if !d.text.is_empty() { let s = hs_new(&d.text); crate::win32k::d2d::xaml_draw_text(dc, (x + 4.0) as f32, (y + 4.0) as f32, s as *const c_void, 12.0); }
         }
         K_XAML_ITEMS => {
-            // ItemsControl/ListBox: white background, gray border, 1px row separators.
+            // ItemsControl/ListBox: white background, gray border, 1px row
+            // separators; SelectedIndex paints an accent row highlight.
             crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00ffffff);
-            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
             let mut cy = y;
-            for k in &d.children {
+            for (idx, k) in d.children.iter().enumerate() {
                 let kp = *k;
                 if let kd = unsafe { &*((*kp).ptr as *const XamlElementData) } {
                     let kh = kd.desired.1.max(24.0);
+                    if d.selected == idx as i32 {
+                        crate::win32k::d2d::xaml_fill_rect(dc, (x + 1.0) as f32, cy as f32, (x + w - 1.0) as f32, (cy + kh) as f32, 0x00cce8ff);
+                    }
                     cy += kh;
                     if cy < y + h { crate::win32k::d2d::xaml_draw_rect(dc, x as f32, cy as f32, (x + w) as f32, cy as f32, 0x00d0d0d0); }
                 }
             }
+            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
         }
         K_XAML_SLIDER => {
             // Slider: track 0xC0C0C0 across the middle + thumb 10x14 at the left
@@ -2035,14 +2073,16 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
             crate::win32k::d2d::xaml_fill_rect(dc, x as f32, (y + 2.0) as f32, (x + 10.0) as f32, (y + h - 2.0) as f32, 0x000078d7);
         }
         K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => {
-            // Control: light gray fill (or ThemeResource fill) + border
+            // Control: light gray fill (or ThemeResource fill) + border;
+            // disabled controls use a dimmer fill and gray text.
             let fill = d.fields.iter().find(|(k, _)| k == "__theme_Fill" || k == "__theme_Background")
-                .and_then(|(_, v)| u32::from_str_radix(v, 16).ok()).unwrap_or(0x00e0e0e0);
+                .and_then(|(_, v)| u32::from_str_radix(v, 16).ok()).unwrap_or(if d.enabled { 0x00e0e0e0 } else { 0x00f0f0f0 });
             crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, fill);
-            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
+            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, if d.enabled { 0x00808080 } else { 0x00c0c0c0 });
             if !d.text.is_empty() {
                 let s = hs_new(&d.text);
-                crate::win32k::d2d::xaml_draw_text(dc, (x + 6.0) as f32, (y + 4.0) as f32, s as *const c_void, 12.0);
+                let col = if !d.enabled { 0x00808080 } else { d.foreground };
+                crate::win32k::d2d::xaml_draw_text_color(dc, (x + 6.0) as f32, (y + 4.0) as f32, s as *const c_void, 12.0, col);
             }
         }
         _ => {}
@@ -2255,7 +2295,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0 })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1 })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).
