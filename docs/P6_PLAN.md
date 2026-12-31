@@ -241,7 +241,15 @@ Order (cheapest / most informative first):
     The block was committed page by page
     (`VirtualAlloc(0x7ffff7404000, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READ)` is
     the last page call); no `VirtualQuery` on 0x7ffff7404000 happens before the
-    failure.  It also affects any R2R .NET assembly (Windows App
+    failure.  Tracing every split in `0xbe1d8` shows ~1089 splits of one
+    bookkeeping node whose `cur` walks `0x7ffff73f5548…` (rem=0x3e0…) and
+    `0x7ffff7403c98…0x7ffff7403fd0 → 0x7ffff7404000` (rem 0x290 → 0x280 →
+    0x260), so the node was initialized with a 64 KiB length that is larger
+    than the executable range actually backed by code pages; the allocator
+    keeps handing out slots after the range end.  A new bookkeeping block is
+    minted at `0xbe3ab` (`size = max(0x400, aligned)` via `0x115d88`) for
+    bookkeeping chunks (base `0x7ffff7403e60` etc., 0x400 each), not for the
+    code range itself.  It also affects any R2R .NET assembly (Windows App
     SDK .NET assemblies included), so fixing it is high-leverage.  WPF stays
     best-effort and never blocks WinUI 3.
   - `tests/apps_matrix` reports WinForms/WPF failures as explicit `GAP` lines
