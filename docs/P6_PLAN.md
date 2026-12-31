@@ -517,6 +517,16 @@ Order (cheapest / most informative first):
   FontStretch)` → `0x80131506` from `TextBlock.EnsureTextBlockCache()` /
   `TextProperties.InitCommon` (DWrite/FontFamily native calls).  This is now
   a normal managed/native WPF failure rather than a hang.
+- **P3 WPF (Typeface..ctor 0x80131506 traced, 2026-12-31)**: gdb on
+  `DWriteCreateFactory` shows wpfgfx calls it successfully (2 calls: return
+  address `0x7fffe2244ee6` and `0x7fffe7621906`), then the layout pass
+  (`TextBlock.EnsureTextBlockCache` → `TextProperties.InitCommon` →
+  `Typeface..ctor`) fails with `0x80131506`; the crash pc `0x7ffff6eb4b5d`
+  is inside coreclr's delay-load helper region (near `delayLoadHelper2` at
+  `0x7ffff6eb41d0`), i.e. a later P/Invoke/delay-load resolution from the
+  Typeface path fails (likely a missing `DWrite`/font API symbol or a bad
+  return from one of our DWrite exports).  Next: break on coreclr
+  `0x7ffff6eb4b5d` and print the import being resolved.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
