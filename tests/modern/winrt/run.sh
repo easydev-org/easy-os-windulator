@@ -185,6 +185,13 @@ rlout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_relative_probe.exe
 echo "$rlout"
 echo "$rlout" | grep -qx 'children=3 hdr=10,20 body=10,40 badge=70,20' || { echo "XAML RelativePanel layout wrong"; ok=0; }
 echo "$rlout" | grep -qx 'xaml-relative-done ok=1' || { echo "XAML RelativePanel probe did not finish"; ok=0; }
+# P5.30 XAML Flyout/MenuFlyout (IsOpen, 8px padding, 24px rows, slots 36/37).
+"$CC" -O1 "$HERE/xaml_flyout_probe.c" -o "$OUT/xaml_flyout_probe.exe" -lole32 2>/dev/null
+flout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_flyout_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$flout"
+echo "$flout" | grep -qx 'children=2 desired=65x64 item0=28,38 open=1' || { echo "XAML Flyout layout/open wrong"; ok=0; }
+echo "$flout" | grep -qx 'after open=0' || { echo "XAML Flyout put_IsOpen wrong"; ok=0; }
+echo "$flout" | grep -qx 'xaml-flyout-done ok=1' || { echo "XAML Flyout probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"

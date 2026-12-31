@@ -800,6 +800,16 @@ Order (cheapest / most informative first):
   `Below="hdr"` → (10,40), badge `RightOf="hdr"` → (70,20) →
   `children=3 hdr=10,20 body=10,40 badge=70,20` → `xaml-relative-done ok=1`
   (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P5 (XAML Flyout / MenuFlyout, 2026-12-31)**: `Flyout`/`MenuFlyout` parse
+  `IsOpen` and `Placement`, lay out items as 24px rows with 8px padding
+  (width = max item + 16, height = sum + 16), and render a light-dismiss
+  overlay (soft shadow + white surface + 1px border) when open.  UIElement
+  vtable slots 36/37 expose `put/get IsOpen`.  Probe
+  `tests/modern/winrt/xaml_flyout_probe.c`: `<Flyout IsOpen="True"><TextBlock
+  Text="Open"/><TextBlock Text="Save As"/></Flyout>` → `children=2
+  desired=65x64 item0=28,38 open=1` → `put_IsOpen(0)` → `after open=0` →
+  `xaml-flyout-done ok=1` (wired into `tests/modern/winrt/run.sh`,
+  `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
