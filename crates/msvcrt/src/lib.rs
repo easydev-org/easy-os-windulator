@@ -1689,6 +1689,7 @@ extern "win64" fn crt_fullpath(buf: *mut u8, path: *const u8, _max: usize) -> *m
         Ok(c) => c.to_string_lossy().into_owned(),
         Err(_) => if p.starts_with('/') { p } else { format!("{}/{}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| ".".into()), p) },
     };
+    let abs = present_windows_dir(&abs);
     unsafe {
         let b = abs.as_bytes();
         core::ptr::copy_nonoverlapping(b.as_ptr(), buf, b.len());
@@ -2776,6 +2777,10 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
         Ok(c) => c.to_string_lossy().into_owned(),
         Err(_) => if p.starts_with('/') { p } else { format!("{}/{}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| ".".into()), p) },
     };
+    // P1: _wfullpath must present a Windows path (C:\work\hello.c), not the
+    // host path under WINDULATOR_ROOT (c1.dll uses the result to locate the
+    // source file).
+    let abs = present_windows_dir(&abs);
     if buf.is_null() {
         let w: Vec<u16> = abs.encode_utf16().chain(Some(0)).collect();
         let mem = crt_malloc(w.len() * 2) as *mut u16;

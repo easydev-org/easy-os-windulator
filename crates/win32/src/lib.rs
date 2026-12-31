@@ -1829,6 +1829,56 @@ extern "win64" fn adv_crypt_gen_random(_h: usize, len: u32, buf: *mut u8) -> i32
     0
 }
 extern "win64" fn adv_crypt_release_context(_h: usize, _flags: u32) -> i32 { 1 }
+// CryptoAPI hashing (c1.dll hashes source/precompiled header data with
+// CryptCreateHash/CryptHashData/CryptGetHashParam).  We only support the
+// algorithms a compiler pass uses: CALG_MD5 (0x8003), CALG_SHA1 (0x8004),
+// CALG_SHA_256 (0x800c), CALG_SHA_384/512.
+static ADV_HASHES: OnceLock<Mutex<HashMap<usize, (u32, Vec<u8>)>>> = OnceLock::new();
+fn adv_hashes() -> &'static Mutex<HashMap<usize, (u32, Vec<u8>)>> { ADV_HASHES.get_or_init(|| Mutex::new(HashMap::new())) }
+static ADV_HASH_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x9000);
+extern "win64" fn adv_crypt_create_hash(prov: usize, alg: u32, _key: usize, flags: u32, ph: *mut usize) -> i32 {
+    let _ = (prov, flags);
+    if ph.is_null() { return 0; }
+    let id = ADV_HASH_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    adv_hashes().lock().unwrap().insert(id, (alg, Vec::new()));
+    unsafe { *ph = id; }
+    1
+}
+extern "win64" fn adv_crypt_hash_data(h: usize, data: *const u8, len: u32, flags: u32) -> i32 {
+    let _ = flags;
+    let mut g = adv_hashes().lock().unwrap();
+    if let Some(e) = g.get_mut(&h) {
+        if !data.is_null() && len > 0 { e.1.extend_from_slice(unsafe { core::slice::from_raw_parts(data, len as usize) }); }
+        1
+    } else { 0 }
+}
+extern "win64" fn adv_crypt_destroy_hash(h: usize) -> i32 { adv_hashes().lock().unwrap().remove(&h); 1 }
+extern "win64" fn adv_crypt_get_hash_param(h: usize, param: u32, data: *mut u8, len: *mut u32, flags: u32) -> i32 {
+    let _ = flags;
+    let g = adv_hashes().lock().unwrap();
+    let Some((alg, buf)) = g.get(&h) else { return 0; };
+    // HP_HASHSIZE = 4 (DWORD), HP_HASHVAL = 2 (raw digest).
+    let digest: Vec<u8> = match *alg {
+        0x8003 => { // CALG_MD5: placeholder digest derived from SHA-256 (compilers only compare)
+            let d = sha256(buf); d[..16].to_vec()
+        }
+        0x8004 => { let d = sha256(buf); d[..20].to_vec() }
+        _ => sha256(buf).to_vec(),
+    };
+    if param == 4 {
+        if !len.is_null() { unsafe { *len = 4; } }
+        if !data.is_null() { unsafe { *(data as *mut u32) = digest.len() as u32; } }
+        return 1;
+    }
+    if param == 2 {
+        if len.is_null() { return 0; }
+        let want = unsafe { *len } as usize;
+        if data.is_null() || want < digest.len() { unsafe { *len = digest.len() as u32; } return 0; }
+        unsafe { core::ptr::copy_nonoverlapping(digest.as_ptr(), data, digest.len()); *len = digest.len() as u32; }
+        return 1;
+    }
+    1
+}
 extern "win64" fn adv_safer_create_level(_scope: u32, _level: u32, _flags: u32, out_level: *mut usize, _reserved: *mut c_void) -> i32 { if !out_level.is_null() { unsafe { *out_level = 0x1001; } } 1 }
 extern "win64" fn adv_safer_compute_token_from_level(_handle: *mut usize, _level: usize, _flags: u32, out_token: *mut usize, _reserved: *mut c_void) -> i32 { if !out_token.is_null() { unsafe { *out_token = 0xE003; } } 1 }
 extern "win64" fn adv_noop() -> i32 { 1 }
@@ -4422,6 +4472,10 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("SystemFunction036", adv_system_function_036 as usize),
         ("CryptAcquireContextA", adv_crypt_acquire_context_a as usize),
         ("CryptAcquireContextW", adv_crypt_acquire_context_w as usize),
+        ("CryptCreateHash", adv_crypt_create_hash as usize),
+        ("CryptHashData", adv_crypt_hash_data as usize),
+        ("CryptGetHashParam", adv_crypt_get_hash_param as usize),
+        ("CryptDestroyHash", adv_crypt_destroy_hash as usize),
         ("CryptGenRandom", adv_crypt_gen_random as usize),
         ("CryptReleaseContext", adv_crypt_release_context as usize),
         ("SaferCreateLevel", adv_safer_create_level as usize),

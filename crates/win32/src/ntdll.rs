@@ -562,6 +562,64 @@ pub unsafe extern "win64" fn crt_nt_query_volume_information_file(
         }
     }
 }
+/// NtQueryFullAttributesFile(ObjectAttributes*, FileNetworkOpenInformation*):
+/// c1.dll uses this to probe the source file (hello.c) before opening it.
+/// Layout (x64, 56 bytes):
+///   LARGE_INTEGER CreationTime; LARGE_INTEGER LastAccessTime;
+///   LARGE_INTEGER LastWriteTime;  LARGE_INTEGER ChangeTime;
+///   LARGE_INTEGER AllocationSize; LARGE_INTEGER EndOfFile;
+///   ULONG FileAttributes;
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_query_full_attributes_file(
+    object_attributes: *mut ObjectAttributes, info: *mut c_void,
+) -> u32 {
+    if object_attributes.is_null() || info.is_null() { return STATUS_INVALID_PARAMETER; }
+    let oa = &*object_attributes;
+    let name = read_unicode(oa.object_name);
+    let path = win_to_host(&name);
+    let m = match windulator_sys::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(_) => return ntstatus_from_errno(2),
+    };
+    let p = info as *mut u8;
+    let ft = |secs: i64| ((secs + 11_644_473_600i64) as u64).wrapping_mul(10_000_000);
+    core::ptr::write_bytes(p, 0, 56);
+    let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let t = ft(mtime);
+    *(p.add(0) as *mut i64) = t as i64;
+    *(p.add(8) as *mut i64) = t as i64;
+    *(p.add(16) as *mut i64) = t as i64;
+    *(p.add(24) as *mut i64) = t as i64;
+    *(p.add(32) as *mut i64) = ((m.len() + 4095) & !4095) as i64;
+    *(p.add(40) as *mut i64) = m.len() as i64;
+    *(p.add(48) as *mut u32) = if m.is_dir() { 0x10 } else { 0x80 };
+    STATUS_SUCCESS
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_query_attributes_file(
+    object_attributes: *mut ObjectAttributes, info: *mut c_void,
+) -> u32 {
+    // FileBasicInformation (40 bytes): times + FileAttributes at +32.
+    if object_attributes.is_null() || info.is_null() { return STATUS_INVALID_PARAMETER; }
+    let oa = &*object_attributes;
+    let name = read_unicode(oa.object_name);
+    let path = win_to_host(&name);
+    let m = match windulator_sys::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(_) => return ntstatus_from_errno(2),
+    };
+    let p = info as *mut u8;
+    let ft = |secs: i64| ((secs + 11_644_473_600i64) as u64).wrapping_mul(10_000_000);
+    core::ptr::write_bytes(p, 0, 40);
+    let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let t = ft(mtime);
+    *(p.add(0) as *mut i64) = t as i64;
+    *(p.add(8) as *mut i64) = t as i64;
+    *(p.add(16) as *mut i64) = t as i64;
+    *(p.add(24) as *mut i64) = t as i64;
+    *(p.add(32) as *mut u32) = if m.is_dir() { 0x10 } else { 0x80 };
+    STATUS_SUCCESS
+}
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_set_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
@@ -1446,6 +1504,8 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtClose", crt_nt_close as usize),
         ("NtQueryInformationFile", crt_nt_query_information_file as usize),
         ("NtQueryVolumeInformationFile", crt_nt_query_volume_information_file as usize),
+        ("NtQueryFullAttributesFile", crt_nt_query_full_attributes_file as usize),
+        ("NtQueryAttributesFile", crt_nt_query_attributes_file as usize),
         ("NtSetInformationFile", crt_nt_set_information_file as usize),
         ("NtAllocateVirtualMemory", crt_nt_allocate_virtual_memory as usize),
         ("NtFreeVirtualMemory", crt_nt_free_virtual_memory as usize),
