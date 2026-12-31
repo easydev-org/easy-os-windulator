@@ -126,5 +126,11 @@ bout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_binding_probe.exe" 
 echo "$bout"
 echo "$bout" | grep -qx 'children=3 t0=Alice t1=Admin nested=Bob' || { echo "XAML binding resolution wrong"; ok=0; }
 echo "$bout" | grep -qx 'xaml-binding-done ok=1' || { echo "XAML binding probe did not finish"; ok=0; }
+# P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
+"$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
+cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$cout"
+echo "$cout" | grep -qx 'grid children=2 desired=200x54 btn desired=30x24 btn at 5,36 byname=1' || { echo "XAML Grid/Button layout wrong"; ok=0; }
+echo "$cout" | grep -qx 'xaml-controls-done ok=1' || { echo "XAML controls probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

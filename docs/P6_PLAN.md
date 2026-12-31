@@ -344,6 +344,14 @@ Order (cheapest / most informative first):
   into `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  No
   INotifyPropertyChanged/one-way runtime updates, no ControlTemplate — markup
   subset only.
+- **P5 (XAML Grid + Button) — added**: `XamlReader.Load` now builds
+  `Microsoft.UI.Xaml.Controls.Grid` and `.Button` (Content attribute; button
+  desired = text length × 7 + 16 padding, height 24; Grid stacks children
+  vertically with width = max child, height = sum), plus `x:Name` lookup for
+  Buttons.  Probe `tests/modern/winrt/xaml_controls_probe.c`
+  (`grid children=2 desired=200x54 btn desired=30x24 btn at 5,36 byname=1`,
+  `xaml-controls-done ok=1`) wired into `tests/modern/winrt/run.sh`
+  (`P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

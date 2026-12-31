@@ -121,6 +121,8 @@ const K_DISPATCHER_QUEUE_STATICS: u32 = 26;
 const K_XAML_READER_STATICS: u32 = 27;
 const K_XAML_PANEL: u32 = 28;
 const K_XAML_BORDER: u32 = 29;
+const K_XAML_GRID: u32 = 30;
+const K_XAML_CONTROL: u32 = 31; // Button-like Control with Template/Click
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -182,7 +184,7 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
         K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
-        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER => true,
+        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -209,7 +211,7 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_PACKAGE | K_PACKAGE_ID => drop(Box::from_raw(o.ptr as *mut PackageData)),
                     K_XAML_APP => drop(Box::from_raw(o.ptr as *mut XamlAppData)),
                     K_XAML_WINDOW => drop(Box::from_raw(o.ptr as *mut XamlWindowData)),
-                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
+                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
                     _ => {}
                 }
             }
@@ -247,6 +249,8 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_XAML_ELEMENT => "Microsoft.UI.Xaml.UIElement",
         K_XAML_PANEL => "Microsoft.UI.Xaml.Controls.StackPanel",
         K_XAML_BORDER => "Microsoft.UI.Xaml.Controls.Border",
+        K_XAML_GRID => "Microsoft.UI.Xaml.Controls.Grid",
+        K_XAML_CONTROL => "Microsoft.UI.Xaml.Controls.Button",
         K_XAML_READER_STATICS => "Microsoft.UI.Xaml.Markup.XamlReader",
         K_UI_DISPATCHER_QUEUE | K_DISPATCHER_QUEUE_STATICS => "Microsoft.UI.Dispatching.DispatcherQueue",
         K_UI_DISPATCHER => "Microsoft.UI.Dispatching.DispatcherQueueController",
@@ -1071,6 +1075,22 @@ extern "win64" fn vt_xaml_border() -> *const usize {
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
+extern "win64" fn vt_xaml_grid() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_xaml_control() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
 
 // ---- P5.9: layout + XAML markup (XamlReader.Load) --------------------------------
 // A tiny XAML parser over the headless element model:
@@ -1101,6 +1121,23 @@ impl XamlLayout {
                 for k in kids { XamlLayout::measure(k, avail_w, avail_h); if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } { w = w.max(kd.desired.0); h += kd.desired.1; } }
                 let w = if d.width.is_nan() { w } else { d.width };
                 let h = if d.height.is_nan() { h } else { d.height };
+                d.desired = (w, h);
+            }
+            K_XAML_GRID => {
+                // Grid: children stacked vertically by default (RowDefinitions
+                // not parsed yet); grid width = max child width, height = sum.
+                let mut w = 0.0f64; let mut h = 0.0f64;
+                let kids = d.children.clone();
+                for k in kids { XamlLayout::measure(k, avail_w, avail_h); if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } { w = w.max(kd.desired.0); h += kd.desired.1; } }
+                let w = if d.width.is_nan() { w } else { d.width };
+                let h = if d.height.is_nan() { h } else { d.height };
+                d.desired = (w, h);
+            }
+            K_XAML_CONTROL => {
+                // Button: content text width*7 + padding (16), height 24.
+                let tw = (d.text.chars().count() as f64) * 7.0 + 16.0;
+                let w = if d.width.is_nan() { tw } else { d.width };
+                let h = if d.height.is_nan() { 24.0 } else { d.height };
                 d.desired = (w, h);
             }
             K_XAML_BORDER => {
@@ -1134,6 +1171,15 @@ impl XamlLayout {
             K_XAML_BORDER => {
                 let kids = d.children.clone();
                 for k in kids { let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired; XamlLayout::arrange(k, x + 8.0, y + 8.0, kw, kh); }
+            }
+            K_XAML_GRID => {
+                let kids = d.children.clone();
+                let mut cy = y;
+                for k in kids {
+                    let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired;
+                    XamlLayout::arrange(k, x, cy, kw, kh);
+                    cy += kh;
+                }
             }
             _ => {}
         }
@@ -1275,6 +1321,8 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
     let (vtbl, kind) = match local {
         "StackPanel" => (vt_xaml_panel(), K_XAML_PANEL),
         "Border" => (vt_xaml_border(), K_XAML_BORDER),
+        "Grid" => (vt_xaml_grid(), K_XAML_GRID),
+        "Button" => (vt_xaml_control(), K_XAML_CONTROL),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
     let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new() };
@@ -1282,7 +1330,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
         match k.as_str() {
-            "Text" => {
+            "Text" | "Content" => {
                 let t = v.trim();
                 if let Some(rest) = t.strip_prefix("{Binding ") {
                     d.binding = Some(rest.trim_end_matches('}').trim().to_string());
@@ -1351,7 +1399,7 @@ fn xnode_new_with_style(n: &XNode) -> *mut RtObj {
     let o = xnode_new(n);
     // Apply type-targeted styles (no key required) to this element.
     let kind = unsafe { (*o).kind };
-    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", _ => "TextBlock" };
+    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", _ => "TextBlock" };
     let sets: Vec<(String, String)> = { let g = xaml_styles().lock().unwrap(); g.iter().filter(|(_, st)| st.target == kind_name).flat_map(|(_, st)| st.setters.clone()).collect() };
     if !sets.is_empty() { xaml_apply_setters(o, &sets); }
     o
@@ -1539,6 +1587,8 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.UIElement" => Some((K_XAML_ELEMENT, vt_xaml_element())),
         "Microsoft.UI.Xaml.Controls.StackPanel" => Some((K_XAML_PANEL, vt_xaml_panel())),
         "Microsoft.UI.Xaml.Controls.Border" => Some((K_XAML_BORDER, vt_xaml_border())),
+        "Microsoft.UI.Xaml.Controls.Grid" => Some((K_XAML_GRID, vt_xaml_grid())),
+        "Microsoft.UI.Xaml.Controls.Button" => Some((K_XAML_CONTROL, vt_xaml_control())),
         "Microsoft.UI.Xaml.Markup.XamlReader" => Some((K_XAML_READER_STATICS, vt_xaml_reader_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueue" => Some((K_DISPATCHER_QUEUE_STATICS, vt_dq_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueueController" => Some((K_UI_DISPATCHER, vt_dqc())),
@@ -1584,13 +1634,13 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
         K_FILEIO_STATICS => guid_eq(iid, &IID_IFILEIO_STATICS),
         K_APP_STATICS => guid_eq(iid, &IID_IAPPLICATION_STATICS),
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS | K_UI_DISPATCHER => true,
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_READER_STATICS => true,
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_READER_STATICS => true,
         _ => false,
     };
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new() })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new() })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).
