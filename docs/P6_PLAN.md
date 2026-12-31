@@ -680,6 +680,15 @@ Order (cheapest / most informative first):
   New probes `tests/dcomp/layered_probe.c` and `dcomp_anim_probe.c` are wired
   into `tests/dcomp/run.sh` (`P4_DCOMP_PASS`; animated 50%-opacity green
   bitmap composed at the animated offset → pixel `80ff80`).
+- **P5 (XAML TwoWay binding, 2026-12-31)**: `{Binding Path, Mode=TwoWay}`
+  support: elements now keep parent links, `DataContext`/`BindingContext`
+  fields are inherited through the tree, and `UIElement::put_Text` on a
+  TwoWay-bound element (e.g. `TextBox Text="{Binding Name, Mode=TwoWay}"`)
+  pushes the value into the nearest ancestor DataContext and re-resolves all
+  bindings in that subtree.  Probe `tests/modern/winrt/xaml_twoway_probe.c`:
+  initial `textbox=Alice textblock=Alice` → after `put_Text("Bob")`
+  `textbox=Bob textblock=Bob` → `xaml-twoway-done ok=1` (wired into
+  `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

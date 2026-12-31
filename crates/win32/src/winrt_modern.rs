@@ -953,7 +953,7 @@ struct XamlWindowData { title: String, width: f64, height: f64, content: *mut Rt
 struct XamlElementData {
     kind: String, text: String, width: f64, height: f64,
     children: Vec<*mut RtObj>, desired: (f64, f64), arranged: (f64, f64),
-    binding: Option<String>, fields: Vec<(String, String)>,
+    binding: Option<String>, binding_mode: String, binding_prop: String, fields: Vec<(String, String)>,
     // P5.13: Grid attached properties + definitions, StackPanel orientation
     row: u32, col: u32, cols: Vec<f64>, rows: Vec<f64>,
     cell_w: Vec<f64>, cell_h: Vec<f64>, horizontal: bool,
@@ -1393,14 +1393,17 @@ extern "win64" fn xaml_el_get_actual_h(this: *mut RtObj, out: *mut u8) -> i32 {
     0
 }
 extern "win64" fn xaml_el_put_text(this: *mut RtObj, v: *mut Hs) -> i32 {
-    if let Some(d) = xaml_data(this) { d.text = hs_read(v); } 0
+    let t = hs_read(v);
+    if let Some(d) = xaml_data(this) { d.text = t.clone(); }
+    xaml_two_way_update(this, &t);
+    0
 }
 extern "win64" fn xaml_el_children_size(this: *mut RtObj) -> u32 { xaml_data(this).map(|d| d.children.len() as u32).unwrap_or(0) }
 extern "win64" fn xaml_el_child_at(this: *mut RtObj, idx: u32) -> *mut RtObj {
     xaml_data(this).and_then(|d| d.children.get(idx as usize).copied()).unwrap_or(core::ptr::null_mut())
 }
 extern "win64" fn xaml_el_add_child(this: *mut RtObj, child: *mut RtObj) -> i32 {
-    if let Some(d) = xaml_data(this) { if !child.is_null() { d.children.push(child); } }
+    if let Some(d) = xaml_data(this) { if !child.is_null() { d.children.push(child); xaml_parents().lock().unwrap().push((child as usize, this as usize)); } }
     0
 }
 extern "win64" fn xaml_el_get_checked(this: *mut RtObj, out: *mut u8) -> i32 {
@@ -1526,7 +1529,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "Slider" => (vt_xaml_slider(), K_XAML_SLIDER),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1534,7 +1537,18 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "Text" | "Content" => {
                 let t = v.trim();
                 if let Some(rest) = t.strip_prefix("{Binding ") {
-                    d.binding = Some(rest.trim_end_matches('}').trim().to_string());
+                    // {Binding Path} or {Binding Path, Mode=TwoWay} / OneTime
+                    let inner = rest.trim_end_matches('}').trim();
+                    let mut path = inner.to_string();
+                    let mut mode = "OneWay".to_string();
+                    for part in inner.split(',') {
+                        let p = part.trim();
+                        if let Some(m) = p.strip_prefix("Mode=") { mode = m.trim().to_string(); }
+                        else if !p.contains('=') && !p.is_empty() { path = p.to_string(); }
+                    }
+                    d.binding = Some(path);
+                    d.binding_mode = mode;
+                    d.binding_prop = k.clone();
                 } else { d.text = v.clone(); }
             }
             "Width" => d.width = v.parse().unwrap_or(f64::NAN),
@@ -1574,7 +1588,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         let set = { let g = xaml_styles().lock().unwrap(); g.iter().find(|(_, st)| st.key == style_key).map(|(_, st)| st.setters.clone()) };
         if let Some(set) = set { xaml_apply_setters(o, &set); }
     }
-    for c in &n.children { let co = xnode_new(c); if let Some(pd) = xaml_data(o) { pd.children.push(co); } }
+    for c in &n.children { let co = xnode_new(c); if let Some(pd) = xaml_data(o) { pd.children.push(co); } if !co.is_null() { xaml_parents().lock().unwrap().push((co as usize, o as usize)); } }
     o
 }
 
@@ -1621,6 +1635,54 @@ fn xnode_new_with_style(n: &XNode) -> *mut RtObj {
 
 /// Resolve {Binding name}: walk the tree inheriting DataContext fields from
 /// ancestors; a child's BindingContext/DataContext adds/overrides fields.
+/// Parent links (child object -> parent object) so a TwoWay binding can push a
+/// TextBox value back into its DataContext and re-resolve dependent bindings.
+fn xaml_parents() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+fn xaml_parent_of(child: *mut RtObj) -> Option<*mut RtObj> {
+    let g = xaml_parents().lock().unwrap();
+    g.iter().rev().find(|(c, _)| *c == child as usize).map(|(_, p)| *p as *mut RtObj)
+}
+/// Collect the DataContext field map for a node by walking up the parent chain
+/// (outermost first, inner overrides).
+fn xaml_context_of(el: *mut RtObj) -> Vec<(String, String)> {
+    let mut chain: Vec<*mut RtObj> = Vec::new();
+    let mut cur = el;
+    while !cur.is_null() { chain.push(cur); cur = xaml_parent_of(cur).unwrap_or(core::ptr::null_mut()); }
+    chain.reverse();
+    let mut ctx: Vec<(String, String)> = Vec::new();
+    for n in chain {
+        if let Some(d) = xaml_data(n) {
+            for (k, v) in &d.fields { ctx.push((k.clone(), v.clone())); }
+        }
+    }
+    ctx
+}
+/// TwoWay binding update: when a TextBox with `{Binding Name, Mode=TwoWay}`
+/// changes (put_Text), push the new value into the nearest ancestor's
+/// DataContext field and re-resolve all bindings in that subtree.
+fn xaml_two_way_update(el: *mut RtObj, new_text: &str) {
+    let Some(d) = xaml_data(el) else { return; };
+    if d.binding_mode != "TwoWay" { return; }
+    let Some(path) = d.binding.clone() else { return; };
+    // Walk up to the nearest ancestor that declares the field.
+    let mut cur = xaml_parent_of(el).unwrap_or(core::ptr::null_mut());
+    let mut owner: *mut RtObj = core::ptr::null_mut();
+    while !cur.is_null() {
+        if let Some(pd) = xaml_data(cur) { if pd.fields.iter().any(|(k, _)| *k == path) { owner = cur; break; } }
+        cur = xaml_parent_of(cur).unwrap_or(core::ptr::null_mut());
+    }
+    if owner.is_null() { return; }
+    if let Some(pd) = xaml_data(owner) {
+        if let Some(e) = pd.fields.iter_mut().find(|(k, _)| *k == path) { e.1 = new_text.to_string(); }
+    }
+    // Re-resolve bindings below the owner using its updated context.
+    let ctx = xaml_context_of(owner);
+    let kids = xaml_data(owner).map(|pd| pd.children.clone()).unwrap_or_default();
+    for k in kids { xaml_resolve_bindings(k, &ctx); }
+}
 fn xaml_resolve_bindings(el: *mut RtObj, ctx: &[(String, String)]) {
     if el.is_null() { return; }
     let Some(d) = xaml_data(el) else { return; };
@@ -1647,6 +1709,7 @@ fn xaml_apply_template(o: *mut RtObj) {
         let child = xaml_build(&node);
         if !child.is_null() {
             if let Some(pd) = xaml_data(o) { pd.children.clear(); pd.children.push(child); }
+            xaml_parents().lock().unwrap().push((child as usize, o as usize));
         }
     }
 }
@@ -1664,7 +1727,7 @@ fn xaml_build(n: &XNode) -> *mut RtObj {
             let cl = c.tag.rsplit('.').next().unwrap_or(&c.tag);
             if cl == "Style" { continue; }
             let co = xaml_build(c);
-            if !co.is_null() { pd.children.push(co); }
+            if !co.is_null() { pd.children.push(co); xaml_parents().lock().unwrap().push((co as usize, o as usize)); }
         }
     }
     xaml_apply_template(o);
@@ -2035,7 +2098,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).
