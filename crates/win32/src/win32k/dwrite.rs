@@ -589,17 +589,20 @@ extern "win64" fn gdi_create_font_face(_this: *mut DwObj, _font: *mut DwObj, out
 /// Analyze(5).  WPF passes the font file object to CreateFontFace; the
 /// software implementation does not read the file.
 struct DwFontFile { path: String }
-extern "win64" fn ff_analyze(_this: *mut DwObj, _is_supported: *mut i32, _file_type: *mut u32, _face_type: *mut u32, _n: *mut u32) -> i32 {
+extern "win64" fn ff_analyze(_this: *mut DwObj, is_supported: *mut i32, file_type: *mut u32, face_type: *mut u32, _n: *mut u32) -> i32 {
     if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] ff_analyze"); }
-    if !_is_supported.is_null() { unsafe { *_is_supported = 0; } }
-    if !_file_type.is_null() { unsafe { *_file_type = 0; } }
-    if !_face_type.is_null() { unsafe { *_face_type = 0; } }
+    // Report a valid TrueType font file with one face (WPF checks is_supported).
+    if !is_supported.is_null() { unsafe { *is_supported = 1; } }
+    if !file_type.is_null() { unsafe { *file_type = 0 /* DWRITE_FONT_FILE_TYPE_UNKNOWN? use TRUETYPE=1 */; *file_type = 1; } }
+    if !face_type.is_null() { unsafe { *face_type = 0 /* DWRITE_FONT_FACE_TYPE_CFF=0; TRUETYPE=2 */; *face_type = 2; } }
     if !_n.is_null() { unsafe { *_n = 1; } }
     0
 }
-extern "win64" fn ff_get_key(_this: *mut DwObj, _key: *mut *mut c_void, _size: *mut u32) -> i32 {
-    if !_size.is_null() { unsafe { *_size = 0; } }
-    if !_key.is_null() { unsafe { *_key = core::ptr::null_mut(); } }
+extern "win64" fn ff_get_key(_this: *mut DwObj, key: *mut *mut c_void, size: *mut u32) -> i32 {
+    // GetReferenceKey(const void **fontFileReferenceKey, UINT32 *fontFileReferenceKeySize)
+    static KEY: [u8; 16] = [0x44,0x65,0x6a,0x61,0x56,0x75,0x53,0x61,0x6e,0x73,0x00,0x00,0x00,0x00,0x00,0x01];
+    if !key.is_null() { unsafe { *key = KEY.as_ptr() as *mut c_void; } }
+    if !size.is_null() { unsafe { *size = 16; } }
     0
 }
 extern "win64" fn ff_get_loader(_this: *mut DwObj, out: *mut *mut c_void) -> i32 {

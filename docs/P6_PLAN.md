@@ -587,6 +587,16 @@ Order (cheapest / most informative first):
   `MS.Internal.Text.TextInterface.FontFace.GetFileZero()` (glyph typeface file
   access, inside wpfgfx's font-face wrapper) before failing — next target.
   All dwrite/d2d/d2d11/winrt/dcomp/fuzz gates stay green.
+- **P3 WPF (FontFace.GetFileZero, 2026-12-31)**: with the font lookup fixes,
+  `MS.Internal.Text.TextInterface.FontFace.GetFileZero()` is the next failure
+  (in `DirectWriteForwarder.dll`; it calls the `IDWriteFontFace::GetFiles`
+  slot and wraps the returned `IDWriteFontFile`).  Improved
+  `IDWriteFontFile::Analyze` (supported=1, TRUETYPE, face count 1) and
+  `GetReferenceKey` (returns a 16-byte key) but the failure persists; the
+  DWrite face/file tracing shows our `IDWriteFontFace` functions are not
+  reached before the failure, so either the `IDWriteFont::CreateFontFace`
+  object handed to `DirectWriteForwarder` is not ours or the wrapper rejects
+  the returned file.  Still a normal managed/native WPF failure (no hang).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
