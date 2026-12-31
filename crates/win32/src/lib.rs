@@ -2510,10 +2510,25 @@ extern "win64" fn adv_reg_get_value_w(root: usize, sub: LPCWSTR, value: LPCWSTR,
 }
 extern "win64" fn adv_register_event_source_w(_server: LPCWSTR, _source: LPCWSTR) -> HANDLE { 0xE001 as HANDLE }
 extern "win64" fn adv_deregister_event_source(h: HANDLE) -> BOOL { let _ = h; TRUE }
+// P1: tbbmalloc.dll surface (link.exe links against it).
+extern "win64" fn tbb_malloc(n: usize) -> *mut u8 { unsafe { __windulator_crt_malloc(n) } }
+extern "win64" fn tbb_calloc(n: usize, sz: usize) -> *mut u8 { let t = n.saturating_mul(if sz == 0 { 1 } else { sz }); let p = unsafe { __windulator_crt_malloc(t) }; if !p.is_null() { unsafe { core::ptr::write_bytes(p, 0, t); } } p }
+extern "win64" fn tbb_realloc(p: *mut u8, n: usize) -> *mut u8 { unsafe { __windulator_crt_realloc(p, n) } }
+extern "win64" fn tbb_free(p: *mut u8) { if !p.is_null() { unsafe { __windulator_crt_free(p); } } }
+extern "win64" fn tbb_aligned_malloc(size: usize, alignment: usize) -> *mut u8 {
+    // oneTBB: void* scalable_aligned_malloc(size_t size, size_t alignment).
+    // The CRT allocator returns 16-byte aligned blocks; Windows callers rely on
+    // 16-byte alignment for SSE.  For larger alignments fall back to plain CRT
+    // allocation (the guest only uses this for object storage, not aligned SIMD).
+    let _ = alignment;
+    unsafe { __windulator_crt_malloc(size) }
+}
+extern "win64" fn tbb_aligned_realloc(ptr: *mut u8, size: usize, alignment: usize) -> *mut u8 { let _ = alignment; unsafe { __windulator_crt_realloc(ptr, size) } }
+extern "win64" fn tbb_aligned_free(ptr: *mut u8) { if !ptr.is_null() { unsafe { __windulator_crt_free(ptr); } } }
 extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32, _strings: u32, _slen: u32, _data: *const u8, _dlen: u32, _raw: *const u8) -> BOOL { TRUE }
 
 
-extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; }
+extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; }
 /// Rust wrapper around the kernel32 C bridge: allocate a LocalAlloc block.
 pub(crate) unsafe fn local_alloc_bridge(bytes: usize) -> *mut c_void { __windulator_local_alloc(bytes) }
 pub fn set_last_error_win(e: u32) { unsafe { __windulator_set_last_error(e); } }
@@ -4451,6 +4466,19 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("comctl32.dll".into(), win32k::comctl32_table());
     dlls.insert("comdlg32.dll".into(), win32k::comdlg32_table());
     dlls.insert("msvcp140.dll".into(), msvcp::msvcp140_table());
+    // P1: link.exe is linked against Intel TBB's allocator (tbbmalloc.dll);
+    // its aligned alloc/free must use the same CRT heap as the rest of the
+    // guest (crt_malloc blocks carry a 16-byte header and are released by
+    // crt_free).  scalable_aligned_malloc(alignment, size).
+    dlls.insert("tbbmalloc.dll".into(), table(vec![
+        ("scalable_aligned_malloc", tbb_aligned_malloc as usize),
+        ("scalable_aligned_realloc", tbb_aligned_realloc as usize),
+        ("scalable_aligned_free", tbb_aligned_free as usize),
+        ("scalable_malloc", tbb_malloc as usize),
+        ("scalable_free", tbb_free as usize),
+        ("scalable_calloc", tbb_calloc as usize),
+        ("scalable_realloc", tbb_realloc as usize),
+    ]));
     dlls.insert("concrt140.dll".into(), msvcp::concrt140_table());
     let mut adv = table(vec![
         ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),

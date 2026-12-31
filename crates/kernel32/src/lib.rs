@@ -2362,7 +2362,38 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
         _ => 3,
     } };
     // Anonymous mapping: pages shared between all views of the same fmap.
-    let base = if let Some(fd) = fd {
+    // P1: a mapping over a character device (e.g. link.exe's CreateFileMapping
+    // of /dev/urandom to seed its hash table) cannot be mmap'd file-backed
+    // (SIGBUS on an empty device) — use an anonymous page and fill it with
+    // data read from the handle.
+    let is_dev = if let Some(fd) = fd {
+        let mut st = [0u8; 144];
+        unsafe { fstat(fd, st.as_mut_ptr()) == 0 && ((u32::from_le_bytes([st[24], st[25], st[26], st[27]]) & 0o170000) == 0o020000) }
+    } else { false };
+    // P1: CreateFileMapping with a maximum size larger than the file must
+    // extend the file (Windows semantics); link.exe maps its temp lnk{...}
+    // file 1 MB wide and writes into it.  Without the extension the mapping
+    // faults with SIGBUS on the first page past EOF.
+    if !is_dev {
+        if let Some(fd) = fd {
+            let mut st = [0u8; 144];
+            if unsafe { fstat(fd, st.as_mut_ptr()) } == 0 {
+                let fsize = i64::from_le_bytes([st[48],st[49],st[50],st[51],st[52],st[53],st[54],st[55]]) as usize;
+                if off + map_len > fsize { let _ = unsafe { ftruncate(fd, (off + map_len) as i64) }; }
+            }
+        }
+    }
+    let base = if is_dev {
+        let q = unsafe { mmap(core::ptr::null_mut(), map_len, 3, 0x22, -1, 0) };
+        if q == !0usize as *mut u8 || q.is_null() { set_last_error(8); return core::ptr::null_mut(); }
+        let mut done = 0usize;
+        while done < len {
+            let r = unsafe { pread(fd.unwrap(), q.add(done), len - done, (off + done) as i64) };
+            if r <= 0 { break; }
+            done += r as usize;
+        }
+        q
+    } else if let Some(fd) = fd {
         // File-backed: map the host file's pages with MAP_SHARED so writes
         // through the view are visible to the file and other views; a
         // FILE_MAP_COPY view is MAP_PRIVATE (writes stay process-local).

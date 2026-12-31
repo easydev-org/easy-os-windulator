@@ -3675,14 +3675,18 @@ core::arch::global_asm!(
     ".intel_syntax noprefix",
     ".globl win_stdio_vsscanf",
     "win_stdio_vsscanf:",
+    // __stdio_common_vsscanf(options, buffer, count, format, locale, arglist)
+    // (rcx, rdx, r8, r9, [rsp+8], [rsp+0x10] on entry).  The home-space
+    // stores must happen after allocating the frame, otherwise they clobber
+    // the caller's stack arguments.
+    "sub rsp, 0x28",
     "mov [rsp+8], rcx",
     "mov [rsp+16], rdx",
     "mov [rsp+24], r8",
     "mov [rsp+32], r9",
-    "sub rsp, 0x28",
-    "mov rcx, [rsp+0x38]",   // input (arg 1)
-    "mov rdx, [rsp+0x40]",   // format (arg 3)
-    "mov r8, [rsp+0x50]",    // va_list (arg 5)
+    "mov rcx, rdx",          // buffer = arg 2
+    "mov rdx, r9",           // format = arg 4
+    "mov r8, [rsp+0x58]",    // va_list = arg 6 (entry [rsp+0x30] + 0x28)
     "call rt_vsscanf",
     "add rsp, 0x28",
     "ret",
