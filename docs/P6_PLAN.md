@@ -702,6 +702,16 @@ Order (cheapest / most informative first):
   scale 2x → 16x16 at (10,10), rectangle clip local x<5 → `in=00ff00
   clipped=ffffff below=ffffff`; wired into `tests/dcomp/run.sh`
   (`P4_DCOMP_PASS`).
+- **P5 (XAML ItemsControl / ListBox / ListView, 2026-12-31)**: `ItemsControl`,
+  `ListBox` and `ListView` are parsed from XAML with their child elements as
+  items; `Measure` stacks items in 24px rows (width = max item width + 8
+  padding), `Arrange` places each item at x+4 with 24px row height, and
+  `XamlRender::RenderTree` draws the white background, gray border and 1px row
+  separators.  Probe `tests/modern/winrt/xaml_items_probe.c`:
+  `<ListBox><TextBlock Text="Alpha"/><TextBlock Text="Beta"/><TextBlock
+  Text="Gamma"/></ListBox>` → `children=3 desired=43x72`, `item1 text=Beta
+  at=4,24 desired=28x16`, `render hr=00000000` → `xaml-items-done ok=1`
+  (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

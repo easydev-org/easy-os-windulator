@@ -129,6 +129,7 @@ const K_XAML_RENDER_STATICS: u32 = 34;
 const K_XAML_TEXTBOX: u32 = 35; // TextBox
 const K_XAML_SLIDER: u32 = 36;  // Slider
 const K_XAML_RESOURCE_STATICS: u32 = 37; // ResourceDictionary / ThemeResource
+const K_XAML_ITEMS: u32 = 38; // ItemsControl / ListBox / ListView (items parsed from XAML children)
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -190,7 +191,7 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
         K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
-        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_RESOURCE_STATICS => true,
+        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_RESOURCE_STATICS | K_XAML_ITEMS => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -217,7 +218,7 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_PACKAGE | K_PACKAGE_ID => drop(Box::from_raw(o.ptr as *mut PackageData)),
                     K_XAML_APP => drop(Box::from_raw(o.ptr as *mut XamlAppData)),
                     K_XAML_WINDOW => drop(Box::from_raw(o.ptr as *mut XamlWindowData)),
-                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
+                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
                     _ => {}
                 }
             }
@@ -261,6 +262,7 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_XAML_TOGGLE => "Microsoft.UI.Xaml.Controls.ToggleSwitch",
         K_XAML_TEXTBOX => "Microsoft.UI.Xaml.Controls.TextBox",
         K_XAML_SLIDER => "Microsoft.UI.Xaml.Controls.Slider",
+        K_XAML_ITEMS => "Microsoft.UI.Xaml.Controls.ItemsControl",
         K_XAML_READER_STATICS => "Microsoft.UI.Xaml.Markup.XamlReader",
         K_XAML_RENDER_STATICS => "Microsoft.UI.Xaml.Markup.XamlRender",
         K_XAML_RESOURCE_STATICS => "Microsoft.UI.Xaml.ResourceDictionary",
@@ -1176,6 +1178,14 @@ extern "win64" fn vt_xaml_textbox() -> *const usize {
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
+extern "win64" fn vt_xaml_items() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
 extern "win64" fn vt_xaml_slider() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -1291,6 +1301,21 @@ impl XamlLayout {
                 let h = if d.height.is_nan() { 20.0 } else { d.height };
                 d.desired = (w, h);
             }
+            K_XAML_ITEMS => {
+                // ItemsControl/ListBox: items are the child elements (TextBlock/
+                // Button/...), each row 24px high; width = max item width + 8 padding.
+                let kids = d.children.clone();
+                let mut w = 0.0f64; let mut h = 0.0f64;
+                for k in kids {
+                    XamlLayout::measure(k, avail_w, 24.0);
+                    if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } {
+                        w = w.max(kd.desired.0); h += kd.desired.1.max(24.0);
+                    }
+                }
+                let w = if d.width.is_nan() { w + 8.0 } else { d.width };
+                let h = if d.height.is_nan() { h } else { d.height };
+                d.desired = (w, h);
+            }
             K_XAML_BORDER => {
                 let mut w = 0.0f64; let mut h = 0.0f64;
                 let kids = d.children.clone();
@@ -1322,6 +1347,16 @@ impl XamlLayout {
             K_XAML_BORDER => {
                 let kids = d.children.clone();
                 for k in kids { let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired; XamlLayout::arrange(k, x + 8.0, y + 8.0, kw, kh); }
+            }
+            K_XAML_ITEMS => {
+                let kids = d.children.clone();
+                let mut cy = y;
+                for k in kids {
+                    let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired;
+                    let kh = kh.max(24.0);
+                    XamlLayout::arrange(k, x + 4.0, cy, kw, kh);
+                    cy += kh;
+                }
             }
             K_XAML_GRID => {
                 let kids = d.children.clone();
@@ -1527,6 +1562,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "ToggleSwitch" => (vt_xaml_toggle(), K_XAML_TOGGLE),
         "TextBox" => (vt_xaml_textbox(), K_XAML_TEXTBOX),
         "Slider" => (vt_xaml_slider(), K_XAML_SLIDER),
+        "ItemsControl" | "ListBox" | "ListView" => (vt_xaml_items(), K_XAML_ITEMS),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
     let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None };
@@ -1627,7 +1663,7 @@ fn xnode_new_with_style(n: &XNode) -> *mut RtObj {
     let o = xnode_new(n);
     // Apply type-targeted styles (no key required) to this element.
     let kind = unsafe { (*o).kind };
-    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", K_XAML_CHECK => "CheckBox", K_XAML_TOGGLE => "ToggleSwitch", K_XAML_TEXTBOX => "TextBox", K_XAML_SLIDER => "Slider", _ => "TextBlock" };
+    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", K_XAML_CHECK => "CheckBox", K_XAML_TOGGLE => "ToggleSwitch", K_XAML_TEXTBOX => "TextBox", K_XAML_SLIDER => "Slider", K_XAML_ITEMS => "ItemsControl", _ => "TextBlock" };
     let sets: Vec<(String, String)> = { let g = xaml_styles().lock().unwrap(); g.iter().filter(|(_, st)| st.target == kind_name).flat_map(|(_, st)| st.setters.clone()).collect() };
     if !sets.is_empty() { xaml_apply_setters(o, &sets); }
     o
@@ -1874,6 +1910,20 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
             crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
             if !d.text.is_empty() { let s = hs_new(&d.text); crate::win32k::d2d::xaml_draw_text(dc, (x + 4.0) as f32, (y + 4.0) as f32, s as *const c_void, 12.0); }
         }
+        K_XAML_ITEMS => {
+            // ItemsControl/ListBox: white background, gray border, 1px row separators.
+            crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00ffffff);
+            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
+            let mut cy = y;
+            for k in &d.children {
+                let kp = *k;
+                if let kd = unsafe { &*((*kp).ptr as *const XamlElementData) } {
+                    let kh = kd.desired.1.max(24.0);
+                    cy += kh;
+                    if cy < y + h { crate::win32k::d2d::xaml_draw_rect(dc, x as f32, cy as f32, (x + w) as f32, cy as f32, 0x00d0d0d0); }
+                }
+            }
+        }
         K_XAML_SLIDER => {
             // Slider: track 0xC0C0C0 across the middle + thumb 10x14 at the left
             let cy = (y + h / 2.0) as f32;
@@ -2043,6 +2093,9 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.Controls.ToggleSwitch" => Some((K_XAML_TOGGLE, vt_xaml_toggle())),
         "Microsoft.UI.Xaml.Controls.TextBox" => Some((K_XAML_TEXTBOX, vt_xaml_textbox())),
         "Microsoft.UI.Xaml.Controls.Slider" => Some((K_XAML_SLIDER, vt_xaml_slider())),
+        "Microsoft.UI.Xaml.Controls.ItemsControl" => Some((K_XAML_ITEMS, vt_xaml_items())),
+        "Microsoft.UI.Xaml.Controls.ListBox" => Some((K_XAML_ITEMS, vt_xaml_items())),
+        "Microsoft.UI.Xaml.Controls.ListView" => Some((K_XAML_ITEMS, vt_xaml_items())),
         "Microsoft.UI.Xaml.Markup.XamlReader" => Some((K_XAML_READER_STATICS, vt_xaml_reader_statics())),
         "Microsoft.UI.Xaml.Markup.XamlRender" => Some((K_XAML_RENDER_STATICS, vt_xaml_render_statics())),
         "Microsoft.UI.Xaml.ResourceDictionary" => Some((K_XAML_RESOURCE_STATICS, vt_xaml_resource_statics())),
@@ -2098,7 +2151,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).

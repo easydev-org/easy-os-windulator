@@ -134,6 +134,15 @@ echo "$twout"
 echo "$twout" | grep -qx 'children=2 init textbox=Alice textblock=Alice' || { echo "XAML TwoWay initial resolution wrong"; ok=0; }
 echo "$twout" | grep -qx 'after textbox=Bob textblock=Bob' || { echo "XAML TwoWay update failed"; ok=0; }
 echo "$twout" | grep -qx 'xaml-twoway-done ok=1' || { echo "XAML TwoWay probe did not finish"; ok=0; }
+# P5.23 XAML ItemsControl / ListBox: items are child elements, 24px rows,
+# Measure/Arrange + RenderTree.
+"$CC" -O1 "$HERE/xaml_items_probe.c" -o "$OUT/xaml_items_probe.exe" -lole32 2>/dev/null
+itout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_items_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$itout"
+echo "$itout" | grep -qx 'children=3 desired=43x72' || { echo "XAML ItemsControl layout wrong"; ok=0; }
+echo "$itout" | grep -qx 'item1 text=Beta at=4,24 desired=28x16' || { echo "XAML ItemsControl item placement wrong"; ok=0; }
+echo "$itout" | grep -qx 'render hr=00000000' || { echo "XAML ItemsControl render failed"; ok=0; }
+echo "$itout" | grep -qx 'xaml-items-done ok=1' || { echo "XAML ItemsControl probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"
