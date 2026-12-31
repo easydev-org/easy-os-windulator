@@ -514,16 +514,11 @@ pub extern "win64" fn shell_shgetknownfolderidlist(id: *const u8, _flags: u32, _
     0
 }
 pub extern "win64" fn shell_shgetknownfolderpath(id: *const u8, _flags: u32, _tok: usize, path: *mut *mut u16) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_FOLDER").is_some() {
-        let d0 = if id.is_null() { 0 } else { unsafe { u32::from_le_bytes([*id, *id.add(1), *id.add(2), *id.add(3)]) } };
-        eprintln!("[folder] SHGetKnownFolderPath d0={:#x}", d0);
-    }
     if path.is_null() { return 0x8007_0057u32 as i32; }
     let name = known_folder_name(id);
     let dir = windulator_desktop::known_folder(name);
     let _ = windulator_sys::fs::create_dir_all(&dir);
     let s = windows_dir_for_known(name, &dir);
-    if std::env::var_os("WINDULATOR_TRACE_FOLDER").is_some() { eprintln!("[folder] -> name={} s={:?}", name, s); }
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let p = unsafe { crate::seh_bridge::crt_malloc(w.len() * 2) } as *mut u16;
     if p.is_null() { return 0x8007_000Eu32 as i32; }

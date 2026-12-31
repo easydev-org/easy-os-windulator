@@ -370,36 +370,39 @@ fn dump_exports(filter: Option<&str>) {
 /// DllPath@0x50, ImagePathName@0x60, CommandLine@0x70, Environment@0x80.
 fn build_process_parameters(_image_base: u64, args: &[String]) -> u64 {
     unsafe {
-        let total = 0x4000usize;
-        let base = std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(total, 16).unwrap());
-        let p = base as *mut u8;
-        *(p as *mut u32) = total as u32;       // MaximumLength
-        *(p.add(4) as *mut u32) = 0x3000;      // Length
-        *(p.add(0x08) as *mut u32) = 0x1;      // Flags (normalized)
-        let mut w = p.add(0x100) as *mut u16;
-        let mut write_unicode = |w: &mut *mut u16, s: &str| -> (u16, u16, u64) {
-            let enc: Vec<u16> = s.encode_utf16().collect();
-            for ch in &enc { **w = *ch; *w = w.add(1); }
-            **w = 0; *w = w.add(1);
-            (enc.len() as u16 * 2, (enc.len() + 1) as u16 * 2, *w as u64 - ((enc.len() + 1) * 2) as u64)
-        };
-        // ImagePathName @0x60
+        // P6.1: the parameter block must hold ImagePathName + CommandLine as
+        // UTF-16.  A fixed 16 KB block overflowed once the command line got
+        // long (Roslyn's csc command line is >30k chars = ~61 KB UTF-16),
+        // corrupting the heap in the child process.
         let img = args.first().cloned().unwrap_or_else(|| "app.exe".into());
-        let mut wp = w;
-        let bufstart = wp as u64;
-        let (len, max, _) = write_unicode(&mut wp, &img);
-        *(p.add(0x60) as *mut u16) = len; *(p.add(0x62) as *mut u16) = max;
-        *(p.add(0x68) as *mut u64) = bufstart;
-        // CommandLine @0x70: quote args with spaces
         let cmd = args.iter().map(|a| {
             if a.contains(' ') || a.contains('\t') { format!("\"{a}\"") } else { a.clone() }
         }).collect::<Vec<_>>().join(" ");
-        let mut wp2 = wp;
-        let cmdstart = wp2 as u64;
-        let (clen, cmax, _) = write_unicode(&mut wp2, &cmd);
-        *(p.add(0x70) as *mut u16) = clen; *(p.add(0x72) as *mut u16) = cmax;
-        *(p.add(0x78) as *mut u64) = cmdstart;
-        let _ = write_unicode;
+        let img_w: Vec<u16> = img.encode_utf16().collect();
+        let cmd_w: Vec<u16> = cmd.encode_utf16().collect();
+        let head = 0x100usize;
+        let body = (img_w.len() + 1 + cmd_w.len() + 1) * 2;
+        let total = (head + body + 0xfff) & !0xfff;
+        let base = std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(total.max(0x4000), 16).unwrap());
+        let p = base as *mut u8;
+        let total = total.max(0x4000);
+        let used = (head + body) as u32;
+        *(p as *mut u32) = total as u32;       // MaximumLength
+        *(p.add(4) as *mut u32) = used;        // Length
+        *(p.add(0x08) as *mut u32) = 0x1;      // Flags (normalized)
+        let mut w = p.add(head) as *mut u16;
+        let img_start = w as u64;
+        for ch in &img_w { *w = *ch; w = w.add(1); }
+        *w = 0; w = w.add(1);
+        let cmd_start = w as u64;
+        for ch in &cmd_w { *w = *ch; w = w.add(1); }
+        *w = 0;
+        *(p.add(0x60) as *mut u16) = (img_w.len() * 2) as u16;
+        *(p.add(0x62) as *mut u16) = ((img_w.len() + 1) * 2) as u16;
+        *(p.add(0x68) as *mut u64) = img_start;
+        *(p.add(0x70) as *mut u16) = (cmd_w.len() * 2) as u16;
+        *(p.add(0x72) as *mut u16) = ((cmd_w.len() + 1) * 2) as u16;
+        *(p.add(0x78) as *mut u64) = cmd_start;
         p as u64
     }
 }

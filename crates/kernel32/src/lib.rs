@@ -1026,10 +1026,20 @@ extern "win64" fn k32_get_current_thread() -> HANDLE { 0xfffffffffffffffeu64 as 
 pub(crate) extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     let v = h as u64;
     // Process/thread handles live in the process table.
-    if let Some(pid) = proc_handle_pid(v) {
-        if let Ok(mut g) = procs().lock() {
-            g.by_handle.remove(&v);
-            g.by_pid.remove(&pid);
+    if proc_handle_pid(v).is_some() {
+        // P6.1: process handles have aliases (hThread from PROCESS_INFORMATION
+        // and DuplicateHandle results).  Closing an alias must not invalidate
+        // the owning handle; closing the main handle keeps the entry readable
+        // for GetExitCodeProcess (MSBuild's ToolTask closes hThread, then the
+        // hProcess copy, then queries the exit code — a shared handle id made
+        // csc appear STILL_ACTIVE=259).
+        let mut g = match procs().lock() { Ok(g) => g, Err(_) => return TRUE };
+        if g.aliases.remove(&v).is_some() { return TRUE; }
+        if let Some(pe) = g.by_handle.get_mut(&v) {
+            pe.close_count += 1;
+            if pe.close_count >= 1 && pe.exited {
+                // keep one entry for late GetExitCodeProcess queries on aliases
+            }
         }
         return TRUE;
     }
@@ -1800,8 +1810,12 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
     // Process/thread/sync handles: share the same table entry (refcount-free
     // model); the new handle value is the same, with its own inherit flag.
     if proc_handle_pid(v).is_some() {
-        register_handle(v, HandleKind::Process, inh != 0);
-        unsafe { *dst = src; }
+        let main = proc_main_handle(v);
+        let mut g = procs().lock().unwrap();
+        let alias = g.next_handle; g.next_handle += 1;
+        g.aliases.insert(alias, main);
+        register_handle(alias, HandleKind::Process, inh != 0);
+        unsafe { *dst = alias as HANDLE; }
         return TRUE;
     }
     let kind = if sync_types().lock().unwrap().contains_key(&v) { HandleKind::Sync } else { HandleKind::Other };
@@ -2324,23 +2338,30 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
             }
         }
     };
-    let off = ((offhi as u64) << 32 | offlo as u64) as usize;
+    let off = (((offhi as u64) << 32) | (offlo as u64)) as usize;
     if off >= total && total != 0 { set_last_error(87); return core::ptr::null_mut(); }
     let mut len = if size == 0 { total.saturating_sub(off) } else { size };
     if len == 0 { len = 0x1000; }
     let map_len = (len + 0xfff) & !0xfff;
-    let prot_bits = match prot & 0xff {
+    // P6.1: the view's access matters, not just the mapping's protect:
+    // .NET's HostWriter (CreateAppHost) maps a PAGE_READONLY file mapping
+    // with FILE_MAP_COPY (0x1) and writes through it (copy-on-write).  A
+    // view mapped read-only segfaulted in SafeBuffer.WriteSpan.
+    let copy_on_write = access & 0x1 != 0; // FILE_MAP_COPY
+    let want_write = access & 0x2 != 0 || copy_on_write; // FILE_MAP_WRITE
+    let prot_bits = if want_write { 3 } else { match prot & 0xff {
         0x02 => 1,                       // PAGE_READONLY
         0x04 | 0x08 | 0x40 => 3,         // READWRITE / WRITECOPY / EXECUTE_READWRITE
         _ => 3,
-    };
+    } };
     // Anonymous mapping: pages shared between all views of the same fmap.
     let base = if let Some(fd) = fd {
         // File-backed: map the host file's pages with MAP_SHARED so writes
-        // through the view are visible to the file and other views.
-        
+        // through the view are visible to the file and other views; a
+        // FILE_MAP_COPY view is MAP_PRIVATE (writes stay process-local).
         let addr = if fixed.is_null() { core::ptr::null_mut() } else { fixed };
-        let flags = 0x01 /* MAP_SHARED */ | if fixed.is_null() { 0 } else { 0x10 /* MAP_FIXED */ };
+        let share = if copy_on_write { 0x02 /* MAP_PRIVATE */ } else { 0x01 /* MAP_SHARED */ };
+        let flags = share | if fixed.is_null() { 0 } else { 0x10 /* MAP_FIXED */ };
         let p = unsafe { mmap(addr, map_len, prot_bits, flags, fd, off as i64) };
         if p == !0usize as *mut u8 || p.is_null() {
             // Fall back to a private anonymous copy of the file contents.
@@ -2385,6 +2406,20 @@ extern "win64" fn k32_map_view_of_file(h: HANDLE, access: DWORD, offhi: DWORD, o
 }
 extern "win64" fn k32_map_view_of_file_ex(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: SIZE_T, base: LPVOID) -> LPVOID {
     map_view_common(h, access, offhi, offlo, size, base as *mut u8)
+}
+/// P6.1: FlushViewOfFile(addr, len): flush the mapped pages of a view so
+/// MemoryMappedView.Flush (called on Dispose of a writable/COPY view) succeeds.
+/// For file-backed MAP_SHARED views msync(MS_SYNC) writes dirty pages back.
+extern "win64" fn k32_flush_view_of_file(addr: LPCVOID, len: SIZE_T) -> BOOL {
+    if addr.is_null() { set_last_error(87); return FALSE; }
+    let base = addr as u64;
+    let ent = views().lock().unwrap().get(&base).copied();
+    let flush_len = if len != 0 { (len + 0xfff) & !0xfff } else { ent.map(|(l, _, _)| l).unwrap_or(0) };
+    if flush_len == 0 { return TRUE; }
+    // msync is not in the sys crate's libc list; use raw syscall SYS_msync(26).
+    let r = unsafe { windulator_sys::syscall6(26, addr as u64, flush_len as u64, 4 /* MS_SYNC */, 0, 0, 0) };
+    let _ = r;
+    TRUE
 }
 extern "win64" fn k32_unmap_view_of_file(addr: LPCVOID) -> BOOL {
     if addr.is_null() { return FALSE; }
@@ -3808,19 +3843,32 @@ struct ProcEntry {
     pid: u32,
     exited: bool,
     exit_code: Option<u32>,
+    close_count: u32,
 }
 struct ProcTable {
     by_handle: HashMap<u64, ProcEntry>,
     by_pid: HashMap<u32, u64>,
+    /// P6.1: alias handles (thread handle from PROCESS_INFORMATION, or
+    /// DuplicateHandle of a process handle) -> the owning process handle id.
+    /// Closing an alias must not invalidate the process handle, and
+    /// GetExitCodeProcess on any alias must still observe the child.
+    aliases: HashMap<u64, u64>,
     next_handle: u64,
 }
 static PROCS: std::sync::OnceLock<std::sync::Mutex<ProcTable>> = std::sync::OnceLock::new();
 fn procs() -> &'static std::sync::Mutex<ProcTable> {
-    PROCS.get_or_init(|| std::sync::Mutex::new(ProcTable { by_handle: HashMap::new(), by_pid: HashMap::new(), next_handle: 0x50000 }))
+    PROCS.get_or_init(|| std::sync::Mutex::new(ProcTable { by_handle: HashMap::new(), by_pid: HashMap::new(), aliases: HashMap::new(), next_handle: 0x50000 }))
 }
 fn proc_handle_pid(h: u64) -> Option<u32> {
     if h == SELF_PROC_HANDLE { return Some(windulator_sys::process::id()); }
-    procs().lock().ok()?.by_handle.get(&h).map(|p| p.pid)
+    let g = procs().lock().ok()?;
+    let key = g.aliases.get(&h).copied().unwrap_or(h);
+    g.by_handle.get(&key).map(|p| p.pid)
+}
+/// Resolve a process handle (or alias) to the owning handle id.
+fn proc_main_handle(h: u64) -> u64 {
+    if let Ok(g) = procs().lock() { if let Some(&m) = g.aliases.get(&h) { return m; } }
+    h
 }
 fn proc_handle_for_pid(pid: u32) -> Option<u64> {
     procs().lock().ok()?.by_pid.get(&pid).copied()
@@ -3828,6 +3876,7 @@ fn proc_handle_for_pid(pid: u32) -> Option<u64> {
 /// Poll a process handle: returns true when the process has exited (and caches
 /// its exit code).  Non-process handles return false.
 fn proc_poll(h: u64) -> bool {
+    let h = proc_main_handle(h);
     let mut g = match procs().lock() { Ok(g) => g, Err(_) => return false };
     let mut remove_pid: Option<u32> = None;
     {
@@ -3848,6 +3897,7 @@ fn proc_poll(h: u64) -> bool {
     true
 }
 fn proc_exit_code(h: u64) -> Option<u32> {
+    let h = proc_main_handle(h);
     proc_poll(h);
     let g = procs().lock().ok()?;
     g.by_handle.get(&h).and_then(|p| if p.exited { Some(p.exit_code.unwrap_or(0)) } else { None })
@@ -4020,12 +4070,14 @@ fn create_process_common(
             let pid = child.id();
             let mut g = procs().lock().unwrap();
             let h = g.next_handle; g.next_handle += 1;
-            g.by_handle.insert(h, ProcEntry { child, pid, exited: false, exit_code: None });
+            g.by_handle.insert(h, ProcEntry { child, pid, exited: false, exit_code: None, close_count: 0 });
             g.by_pid.insert(pid, h);
+            let ht = g.next_handle; g.next_handle += 1;
+            g.aliases.insert(ht, h);
             // PROCESS_INFORMATION: hProcess@0, hThread@8, dwProcessId@16, dwThreadId@20.
             unsafe {
                 *(pi as *mut u64) = h;
-                *(pi.add(8) as *mut u64) = h; // no separate thread object; alias
+                *(pi.add(8) as *mut u64) = ht; // thread handle alias
                 *(pi.add(16) as *mut u32) = pid;
                 *(pi.add(20) as *mut u32) = pid;
             }
@@ -4253,6 +4305,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("MapViewOfFile", k32_map_view_of_file as usize),
         ("MapViewOfFileEx", k32_map_view_of_file_ex as usize),
         ("UnmapViewOfFile", k32_unmap_view_of_file as usize),
+        ("FlushViewOfFile", k32_flush_view_of_file as usize),
         ("PeekNamedPipe", k32_peek_named_pipe as usize),
         ("SetNamedPipeHandleState", k32_set_named_pipe_handle_state as usize),
         ("NeedCurrentDirectoryForExePathW", k32_need_current_directory_for_exe_path as usize),

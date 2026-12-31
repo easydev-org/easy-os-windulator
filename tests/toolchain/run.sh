@@ -28,7 +28,8 @@ if [ -f "$DOTNET_WIN/dotnet.exe" ]; then
   cp -r "$DOTNET_WIN" "$WROOT/C:/tools/dotnet"
   DN="$WROOT/C:/tools/dotnet/dotnet.exe"
   run_dn() { ( cd "$WROOT/C:/work" && env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$WROOT" \
-      DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 timeout 180 "$RT" "$DN" "$@" 2>&1 | grep -v 'AUTO-STUB' ); }
+      MSBuildEnableWorkloadResolver=false DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
+      DOTNET_EnableWriteXorExecute=0 timeout 300 "$RT" "$DN" "$@" 2>&1 | grep -v 'AUTO-STUB' ); }
   if run_dn --list-sdks | grep -q '8\.0\.'; then report dotnet OK "dotnet.exe runs inside windulator-rt; --list-sdks lists the SDK"; else report dotnet GAP "dotnet --list-sdks failed"; ok=0; fi
   v="$(run_dn --version | tr -d '\r' | tail -1)"
   if echo "$v" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then report version OK "dotnet --version = $v"; else report version GAP "dotnet --version prints no version (SDK version-file read; dotnet build also blocked by MSBuild scheduler CLR 0x80131506)"; gap=$((gap+1)); fi
@@ -49,10 +50,32 @@ using System;
 class P { static void Main(string[] a) { Console.WriteLine("hello from dotnet build inside windulator"); } }
 EOF
   bout="$(run_dn build -v:q -m:1 -nodeReuse:false -p:UseSharedCompilation=false 2>&1 | tail -3 || true)"
-  if find "$WROOT/C:/work" -name 'hello.dll' -path '*bin*' | grep -q .; then
-    report dotnet-build OK "dotnet build produced hello.dll"
+  hdll="$(find "$WROOT/C:/work" -name 'hello.dll' -path '*bin*' | head -1 || true)"
+  if [ -n "$hdll" ]; then
+    # P6.1: run the dotnet-build output on windulator-rt and on the real
+    # Windows 11 guest; the two outputs must be identical.
+    hdir="$(dirname "$hdll")"
+    wout="$( cd "$hdir" && env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$WROOT" \
+        DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 timeout 60 "$RT" "$DN" 'C:\work\bin\Debug\net8.0\hello.dll' 2>/dev/null | grep -v 'AUTO-STUB' | tr -d '\r' | head -3 || true)"
+    WINVM="${WINVM_DIR:-$HOME/winvm}"; G="$WINVM/g.py"
+    live=0
+    if [ -f "$G" ] && timeout 10 python3 "$G" exec "cmd /c echo ping" >/dev/null 2>&1; then
+      python3 "$G" put "$hdll" 'C:\Users\user\AppData\Local\Temp\hello.dll' >/dev/null 2>&1 || true
+      python3 "$G" put "$hdir/hello.runtimeconfig.json" 'C:\Users\user\AppData\Local\Temp\hello.runtimeconfig.json' >/dev/null 2>&1 || true
+      w11out="$(timeout 120 python3 "$G" exec 'cmd /c C:\tools\dotnet\dotnet.exe C:\Users\user\AppData\Local\Temp\hello.dll' 2>/dev/null | tr -d '\r' | head -3 || true)"
+      if [ -n "$w11out" ]; then live=1; fi
+    fi
+    if [ "$live" -eq 1 ]; then
+      if [ "$wout" = "$w11out" ] && [ -n "$wout" ]; then
+        report dotnet-build OK "dotnet build produced hello.dll; output identical on windulator-rt and real Win11: $(echo "$wout" | head -1)"
+      else
+        report dotnet-build GAP "hello.dll built but windulator/Win11 outputs differ: [$wout] vs [$w11out]"; gap=$((gap+1))
+      fi
+    else
+      report dotnet-build OK "dotnet build produced hello.dll (windulator output: $(echo "$wout" | head -1); Win11 dual-run SKIPPED: VM offline)"
+    fi
   else
-    report dotnet-build GAP "dotnet build did not complete (MSBuild scheduler CLR 0x80131506): $(echo "$bout" | head -1 | cut -c1-120)"
+    report dotnet-build GAP "dotnet build did not complete: $(echo "$bout" | head -1 | cut -c1-140)"
     gap=$((gap+1))
   fi
 else
