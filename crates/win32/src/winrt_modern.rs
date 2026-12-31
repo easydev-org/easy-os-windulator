@@ -131,6 +131,7 @@ const K_XAML_SLIDER: u32 = 36;  // Slider
 const K_XAML_RESOURCE_STATICS: u32 = 37; // ResourceDictionary / ThemeResource
 const K_XAML_ITEMS: u32 = 38; // ItemsControl / ListBox / ListView (items parsed from XAML children)
 const K_XAML_PROGRESS: u32 = 39; // ProgressBar / ProgressRing
+const K_XAML_RELATIVE: u32 = 40; // RelativePanel (attached constraints)
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -192,7 +193,7 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
         K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
-        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_RESOURCE_STATICS | K_XAML_ITEMS | K_XAML_PROGRESS => true,
+        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_RESOURCE_STATICS | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -219,7 +220,7 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_PACKAGE | K_PACKAGE_ID => drop(Box::from_raw(o.ptr as *mut PackageData)),
                     K_XAML_APP => drop(Box::from_raw(o.ptr as *mut XamlAppData)),
                     K_XAML_WINDOW => drop(Box::from_raw(o.ptr as *mut XamlWindowData)),
-                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
+                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
                     _ => {}
                 }
             }
@@ -265,6 +266,7 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_XAML_SLIDER => "Microsoft.UI.Xaml.Controls.Slider",
         K_XAML_ITEMS => "Microsoft.UI.Xaml.Controls.ItemsControl",
         K_XAML_PROGRESS => "Microsoft.UI.Xaml.Controls.ProgressBar",
+        K_XAML_RELATIVE => "Microsoft.UI.Xaml.Controls.RelativePanel",
         K_XAML_READER_STATICS => "Microsoft.UI.Xaml.Markup.XamlReader",
         K_XAML_RENDER_STATICS => "Microsoft.UI.Xaml.Markup.XamlRender",
         K_XAML_RESOURCE_STATICS => "Microsoft.UI.Xaml.ResourceDictionary",
@@ -978,6 +980,13 @@ struct XamlElementData {
     placeholder: String,
     multiline: bool,
     wrap: bool,
+    // P5.29: RelativePanel attached constraints
+    rel_above: String,
+    rel_below: String,
+    rel_left: String,
+    rel_right: String,
+    rel_align_h: String,
+    rel_align_v: String,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1195,6 +1204,14 @@ extern "win64" fn vt_xaml_textbox() -> *const usize {
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
+extern "win64" fn vt_xaml_relative() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
 extern "win64" fn vt_xaml_progress() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -1329,6 +1346,22 @@ impl XamlLayout {
                 let h = if d.height.is_nan() { 20.0 } else { d.height };
                 d.desired = (w, h);
             }
+            K_XAML_RELATIVE => {
+                // RelativePanel: measure all children; width = max, height = sum
+                // (the arrange pass positions them by attached constraints).
+                let kids = d.children.clone();
+                let mut w = 0.0f64; let mut h = 0.0f64;
+                for k in kids {
+                    XamlLayout::measure(k, avail_w, avail_h);
+                    if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } {
+                        let m = kd.margin * 2.0;
+                        w = w.max(kd.desired.0 + m); h += kd.desired.1 + m;
+                    }
+                }
+                let w = if d.width.is_nan() { w } else { d.width };
+                let h = if d.height.is_nan() { h } else { d.height };
+                d.desired = (w, h);
+            }
             K_XAML_PROGRESS => {
                 // ProgressBar: 120x8 track (or explicit)
                 let w = if d.width.is_nan() { 120.0 } else { d.width };
@@ -1369,6 +1402,30 @@ impl XamlLayout {
         let d = unsafe { &mut *p };
         d.arranged = (x, y);
         match kind {
+            K_XAML_RELATIVE => {
+                // RelativePanel: resolve attached constraints in child order.
+                // Name lookup uses the x:Name registry (per element names).
+                let kids = d.children.clone();
+                let mut placed: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+                for k in kids {
+                    let (kw, kh, m, above, below, left, right, ah, av) = {
+                        let kd = unsafe { &*((*k).ptr as *const XamlElementData) };
+                        (kd.desired.0, kd.desired.1, kd.margin, kd.rel_above.clone(), kd.rel_below.clone(),
+                         kd.rel_left.clone(), kd.rel_right.clone(), kd.rel_align_h.clone(), kd.rel_align_v.clone())
+                    };
+                    let name = { let g = xaml_named().lock().unwrap(); g.iter().rev().find(|(o, _, _)| *o == k as usize).map(|(_, n, _)| n.clone()).unwrap_or_default() };
+                    let find = |nm: &str, placed: &Vec<(String, f64, f64, f64, f64)>| placed.iter().find(|p| p.0 == nm).cloned();
+                    let mut cx = x + m; let mut cy = y + m;
+                    if let Some(p) = find(&above, &placed) { cy = p.2 - kh - m; }
+                    if let Some(p) = find(&below, &placed) { cy = p.2 + p.4 + m; }
+                    if let Some(p) = find(&left, &placed) { cx = p.1 - kw - m; }
+                    if let Some(p) = find(&right, &placed) { cx = p.1 + p.3 + m; }
+                    if let Some(p) = find(&ah, &placed) { cx = p.1 + (p.3 - kw) / 2.0; }
+                    if let Some(p) = find(&av, &placed) { cy = p.2 + (p.4 - kh) / 2.0; }
+                    XamlLayout::arrange(k, cx, cy, kw, kh);
+                    placed.push((name, cx, cy, kw, kh));
+                }
+            }
             K_XAML_PANEL => {
                 let kids = d.children.clone();
                 let mut cy = y; let mut cx = x;
@@ -1624,9 +1681,10 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "Slider" => (vt_xaml_slider(), K_XAML_SLIDER),
         "ItemsControl" | "ListBox" | "ListView" => (vt_xaml_items(), K_XAML_ITEMS),
         "ProgressBar" | "ProgressRing" => (vt_xaml_progress(), K_XAML_PROGRESS),
+        "RelativePanel" => (vt_xaml_relative(), K_XAML_RELATIVE),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false, rel_above: String::new(), rel_below: String::new(), rel_left: String::new(), rel_right: String::new(), rel_align_h: String::new(), rel_align_v: String::new() };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1679,6 +1737,12 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "PlaceholderText" => d.placeholder = v.clone(),
             "AcceptsReturn" => d.multiline = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1",
             "TextWrapping" => d.wrap = !v.trim().eq_ignore_ascii_case("NoWrap") && !v.trim().is_empty(),
+            "RelativePanel.Above" => d.rel_above = v.trim().to_string(),
+            "RelativePanel.Below" => d.rel_below = v.trim().to_string(),
+            "RelativePanel.LeftOf" => d.rel_left = v.trim().to_string(),
+            "RelativePanel.RightOf" => d.rel_right = v.trim().to_string(),
+            "RelativePanel.AlignHorizontalCenterWith" => d.rel_align_h = v.trim().to_string(),
+            "RelativePanel.AlignVerticalCenterWith" => d.rel_align_v = v.trim().to_string(),
             "Foreground" | "Background" | "Fill" => {
                 let t = v.trim();
                 if let Some(rest) = t.strip_prefix("{ThemeResource ") {
@@ -1749,7 +1813,7 @@ fn xnode_new_with_style(n: &XNode) -> *mut RtObj {
     let o = xnode_new(n);
     // Apply type-targeted styles (no key required) to this element.
     let kind = unsafe { (*o).kind };
-    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", K_XAML_CHECK => "CheckBox", K_XAML_TOGGLE => "ToggleSwitch", K_XAML_TEXTBOX => "TextBox", K_XAML_SLIDER => "Slider", K_XAML_ITEMS => "ItemsControl", K_XAML_PROGRESS => "ProgressBar", _ => "TextBlock" };
+    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", K_XAML_CHECK => "CheckBox", K_XAML_TOGGLE => "ToggleSwitch", K_XAML_TEXTBOX => "TextBox", K_XAML_SLIDER => "Slider", K_XAML_ITEMS => "ItemsControl", K_XAML_PROGRESS => "ProgressBar", K_XAML_RELATIVE => "RelativePanel", _ => "TextBlock" };
     let sets: Vec<(String, String)> = { let g = xaml_styles().lock().unwrap(); g.iter().filter(|(_, st)| st.target == kind_name).flat_map(|(_, st)| st.setters.clone()).collect() };
     if !sets.is_empty() { xaml_apply_setters(o, &sets); }
     o
@@ -2072,8 +2136,8 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
                 crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
             }
         }
-        K_XAML_PANEL => {
-            // StackPanel: nothing special, children drawn below
+        K_XAML_PANEL | K_XAML_RELATIVE => {
+            // StackPanel / RelativePanel: nothing special, children drawn below
         }
         K_XAML_GRID => {
             // Grid: nothing special
@@ -2301,6 +2365,7 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.Controls.ListView" => Some((K_XAML_ITEMS, vt_xaml_items())),
         "Microsoft.UI.Xaml.Controls.ProgressBar" => Some((K_XAML_PROGRESS, vt_xaml_progress())),
         "Microsoft.UI.Xaml.Controls.ProgressRing" => Some((K_XAML_PROGRESS, vt_xaml_progress())),
+        "Microsoft.UI.Xaml.Controls.RelativePanel" => Some((K_XAML_RELATIVE, vt_xaml_relative())),
         "Microsoft.UI.Xaml.Markup.XamlReader" => Some((K_XAML_READER_STATICS, vt_xaml_reader_statics())),
         "Microsoft.UI.Xaml.Markup.XamlRender" => Some((K_XAML_RENDER_STATICS, vt_xaml_render_statics())),
         "Microsoft.UI.Xaml.ResourceDictionary" => Some((K_XAML_RESOURCE_STATICS, vt_xaml_resource_statics())),
@@ -2356,7 +2421,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false, rel_above: String::new(), rel_below: String::new(), rel_left: String::new(), rel_right: String::new(), rel_align_h: String::new(), rel_align_v: String::new() })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).

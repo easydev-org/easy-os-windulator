@@ -179,6 +179,12 @@ i2out="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_inputs2_probe.exe"
 echo "$i2out"
 echo "$i2out" | grep -qx 'children=3 tb0=80x24 radio_checked=1' || { echo "XAML TextBox/RadioButton layout wrong"; ok=0; }
 echo "$i2out" | grep -qx 'xaml-inputs2-done ok=1' || { echo "XAML inputs2 probe did not finish"; ok=0; }
+# P5.29 XAML RelativePanel attached constraints (Below / RightOf / Align*CenterWith).
+"$CC" -O1 "$HERE/xaml_relative_probe.c" -o "$OUT/xaml_relative_probe.exe" -lole32 2>/dev/null
+rlout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_relative_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$rlout"
+echo "$rlout" | grep -qx 'children=3 hdr=10,20 body=10,40 badge=70,20' || { echo "XAML RelativePanel layout wrong"; ok=0; }
+echo "$rlout" | grep -qx 'xaml-relative-done ok=1' || { echo "XAML RelativePanel probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"
