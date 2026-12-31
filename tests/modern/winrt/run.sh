@@ -179,5 +179,12 @@ echo "$wrout"
 echo "$wrout" | grep -qx 'render-window hr=00000000' || { echo "XAML RenderWindow failed"; ok=0; }
 echo "$wrout" | grep -qx 'client=220x160 btn=e0e0e0 bg=ffffff' || { echo "XAML window render pixels wrong"; ok=0; }
 echo "$wrout" | grep -qx 'xaml-window-render-done ok=1' || { echo "XAML window render probe did not finish"; ok=0; }
+# P5.20 XAML TextBox/Slider layout + render
+"$CC" -O1 "$HERE/xaml_inputs_probe.c" -o "$OUT/xaml_inputs_probe.exe" -lole32 2>/dev/null
+inout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_inputs_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$inout"
+echo "$inout" | grep -qx 'children=2 desired=120x44 tb=120x24 slider=120x20' || { echo "XAML TextBox/Slider layout wrong"; ok=0; }
+echo "$inout" | grep -qx 'tb_in=ffffff tb_bd=808080 sl_track=c0c0c0 sl_thumb=0078d7' || { echo "XAML TextBox/Slider pixels wrong"; ok=0; }
+echo "$inout" | grep -qx 'xaml-inputs-done ok=1' || { echo "XAML inputs probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

@@ -410,6 +410,13 @@ Order (cheapest / most informative first):
   `render-window hr=00000000` → window DC `client=220x160 btn=e0e0e0
   bg=ffffff` → `xaml-window-render-done ok=1`; wired into
   `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).
+- **P5 (XAML TextBox / Slider) — added**: `Microsoft.UI.Xaml.Controls.TextBox`
+  (text width × 7 + 12, min 80, height 24; renders white fill + gray border
+  + text) and `.Slider` (120x20; renders 0xC0C0C0 track + 0x0078D7 thumb).
+  Probe `tests/modern/winrt/xaml_inputs_probe.c` (`children=2 desired=120x44
+  tb=120x24 slider=120x20`, `tb_in=ffffff tb_bd=808080 sl_track=c0c0c0
+  sl_thumb=0078d7`, `xaml-inputs-done ok=1`) wired into
+  `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
