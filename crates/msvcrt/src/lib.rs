@@ -1080,6 +1080,13 @@ extern "win64" fn crt_isatty(fd: i32) -> i32 { unsafe { windulator_sys::libc::is
 
 #[no_mangle]
 extern "win64" fn crt_setmode(fd: i32, _mode: i32) -> i32 { let _ = fd; 0x4000 /* _O_BINARY */ }
+/// P6.1: mapping for descriptors created by `_open_osfhandle` whose HANDLE
+/// does not already correspond to a kernel32 file handle (0x10000 + host fd).
+static OSF_MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i32, isize>>> = std::sync::OnceLock::new();
+fn osf_map() -> &'static std::sync::Mutex<std::collections::HashMap<i32, isize>> {
+    OSF_MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+static OSF_NEXT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0x4000);
 #[no_mangle]
 extern "win64" fn crt_get_osfhandle(fd: i32) -> isize {
     // P6.1: the CRT's stdout/stdin/stderr OS handles must match what
@@ -1088,7 +1095,12 @@ extern "win64" fn crt_get_osfhandle(fd: i32) -> isize {
     // later writes through GetStdHandle; returning fd+1 made every later
     // WriteFile fail (std::cout bad -> cmDocumentation retry loop).
     if (0..=2).contains(&fd) { return (0x100 + fd) as isize; }
-    (fd + 1) as isize
+    // Descriptors handed out by _open_osfhandle map back to the very HANDLE
+    // the caller passed in (libuv's uv_pipe_open relies on this round-trip).
+    if let Some(&h) = osf_map().lock().unwrap().get(&fd) { return h; }
+    // Otherwise the fd is a host descriptor (from _open/_fopen/CreatePipe):
+    // kernel32 registers those as handle 0x10000 + fd.
+    (0x10000 + fd) as isize
 }
 #[no_mangle]
 extern "win64" fn crt_chsize_s(fd: i32, size: i64) -> i32 {
@@ -3003,7 +3015,16 @@ static mut WPGM_PTR: *mut u16 = core::ptr::null_mut();
     unsafe { wcopy_out(&s, buf, size); }
     0
 }
-#[no_mangle] pub extern "win64" fn crt_open_osfhandle(osf: isize, _flags: i32) -> i32 { osf as i32 }
+#[no_mangle] pub extern "win64" fn crt_open_osfhandle(osf: isize, _flags: i32) -> i32 {
+    // P6.1: a kernel32 file/pipe handle is 0x10000 + host fd; _get_osfhandle
+    // maps that fd back to the same handle.  Any other HANDLE gets a fresh
+    // descriptor in the OSF_MAP table so the round-trip stays consistent.
+    if (0x10000..0x20000).contains(&osf) { return (osf - 0x10000) as i32; }
+    if (0..=2).contains(&osf) { return osf as i32; }
+    let fd = OSF_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    osf_map().lock().unwrap().insert(fd, osf);
+    fd
+}
 
 // locale helpers
 #[no_mangle] pub extern "win64" fn crt_create_locale(_name: *const u8) -> *mut c_void { 1usize as *mut c_void }

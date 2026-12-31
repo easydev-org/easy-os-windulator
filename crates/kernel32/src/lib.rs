@@ -2015,6 +2015,18 @@ fn open_win_file(p: &str, access: DWORD, disp: DWORD) -> HANDLE {
         let h = if low == "conout$" { 0x101u64 } else { 0x100u64 } as HANDLE;
         return h;
     }
+    // P6.1: the NUL device (libuv's uv_spawn opens it for ignored stdio fds;
+    // CMake's process chain relies on it).  Map to the host null device.
+    if low == "nul" || low == "nul:" {
+        let want_read = access & 0x80000000 != 0 || access & 0x1 != 0;
+        let want_write = access & 0x40000000 != 0 || access & 0x2 != 0 || access & 0x4 != 0;
+        let of = windulator_sys::OpenFlags { read: want_read, write: want_write, create: false, truncate: false, append: false, exclusive: false };
+        let fd = match windulator_sys::file_open("/dev/null", of, 0) { Ok(f) => f, Err(e) => { set_last_error(e as u32); return INVALID_HANDLE_VALUE; } };
+        let h = fd as u64 + 0x10000;
+        files_m().lock().unwrap().insert(h, fd);
+        register_handle(h, HandleKind::File, false);
+        return h as HANDLE;
+    }
     let p = windulator_msvcrt::win_path(p);
     if std::env::var_os("WINDULATOR_TRACE_FILE").is_some() { eprintln!("[file] open {:?} -> {:?}", p0, p); }
     // DELETE (0x00010000) and FILE_READ_ATTRIBUTES need at least a readable handle.
@@ -2060,6 +2072,17 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
         unsafe { overlapped_complete_h(h as u64, ov, if ok { r as u32 } else { 0 }, ok); }
         if !read.is_null() { unsafe { *read = if ok { r as u32 } else { 0 }; } }
         if !ok { set_last_error(2); return FALSE; }
+        return TRUE;
+    }
+    if n == 0 {
+        // P6.1: Windows ReadFile(pipe, buf, 0) blocks until data is available
+        // or the pipe is closed (libuv's zero-read thread relies on it).
+        #[repr(C)] struct PollFd { fd: i32, events: i16, revents: i16 }
+        let mut pf = PollFd { fd, events: 1 /* POLLIN */, revents: 0 };
+        let pr = unsafe { windulator_sys::libc::poll(&mut pf as *mut PollFd as *mut core::ffi::c_void, 1, -1) };
+        if pr < 0 { set_last_error(2); return FALSE; }
+        if pf.revents & 0x18 != 0 { set_last_error(109); return FALSE; }
+        if !read.is_null() { unsafe { *read = 0; } }
         return TRUE;
     }
     let r = unsafe { windulator_sys::libc::read(fd, buf as *mut u8, n as usize) };
@@ -2371,6 +2394,18 @@ extern "win64" fn k32_unmap_view_of_file(addr: LPCVOID) -> BOOL {
         }
     }
     TRUE
+}
+/// P6.1: libuv's search_path calls NeedCurrentDirectoryForExePathW(name) to
+/// decide whether to look in the cwd first; Windows returns TRUE unless the
+/// NoDefaultCurrentDirectoryInExePath env var is set.
+extern "win64" fn k32_need_current_directory_for_exe_path(_name: LPCWSTR) -> BOOL {
+    if std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some() { FALSE } else { TRUE }
+}
+/// P6.1: libuv's uv_pipe_open -> uv__set_pipe_handle calls
+/// SetNamedPipeHandleState(pipe, &mode=PIPE_READMODE_BYTE|PIPE_WAIT, NULL, NULL)
+/// on pipe handles; accept it for host pipe fds.
+extern "win64" fn k32_set_named_pipe_handle_state(h: HANDLE, _mode: *mut DWORD, _max: *mut DWORD, _timeout: *mut DWORD) -> BOOL {
+    if file_fd(h).is_some() { TRUE } else { set_last_error(6); FALSE }
 }
 extern "win64" fn k32_peek_named_pipe(h: HANDLE, buf: *mut c_void, bufsize: DWORD, read: *mut DWORD, avail: *mut DWORD, left: *mut DWORD) -> BOOL {
     let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
@@ -4199,6 +4234,9 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("MapViewOfFileEx", k32_map_view_of_file_ex as usize),
         ("UnmapViewOfFile", k32_unmap_view_of_file as usize),
         ("PeekNamedPipe", k32_peek_named_pipe as usize),
+        ("SetNamedPipeHandleState", k32_set_named_pipe_handle_state as usize),
+        ("NeedCurrentDirectoryForExePathW", k32_need_current_directory_for_exe_path as usize),
+        ("NeedCurrentDirectoryForExePathA", k32_need_current_directory_for_exe_path as usize),
         ("WaitNamedPipeA", k32_wait_named_pipe_a as usize),
         ("GetFileTime", k32_get_file_time as usize),
         ("SetFileTime", k32_set_file_time as usize),

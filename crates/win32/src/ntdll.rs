@@ -430,14 +430,37 @@ pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
 }
 
 #[no_mangle]
+/// P6.1: kernel32 CreatePipe/CreateFile handles are 0x10000 + host fd; accept
+/// them here too so libuv's NtQueryInformationFile(FileAccessInformation /
+/// FileModeInformation) on pipe handles works (cmGetPipes -> uv_pipe_open).
+fn host_fd_of(handle: *mut c_void) -> Option<i32> {
+    let h = handle as usize;
+    if let Some(&fd) = files().lock().unwrap().get(&h) { return Some(fd); }
+    if (0x10000..0x20000).contains(&h) { return Some((h - 0x10000) as i32); }
+    None
+}
 pub unsafe extern "win64" fn crt_nt_query_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
 ) -> u32 {
-    let g = files().lock().unwrap();
-    let Some(&fd) = g.get(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
+    let Some(fd) = host_fd_of(handle) else { return STATUS_INVALID_HANDLE; };
     let cur = sys::file_seek(fd, 0, sys::SEEK_CUR);
     let end = sys::file_seek(fd, 0, sys::SEEK_END);
     let _ = sys::file_seek(fd, cur, sys::SEEK_SET);
+    if class == 8 /* FileAccessInformation: ULONG AccessFlags */ {
+        if length < 4 { return STATUS_INFO_LENGTH_MISMATCH; }
+        let p = info as *mut u8;
+        // FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | SYNCHRONIZE
+        *(p as *mut u32) = 0x0012_0001 | 0x0010_0000;
+        if !iosb.is_null() { (*iosb).status = 0; (*iosb).information = 4; }
+        return STATUS_SUCCESS;
+    }
+    if class == 16 /* FileModeInformation: ULONG Mode */ {
+        if length < 4 { return STATUS_INFO_LENGTH_MISMATCH; }
+        let p = info as *mut u8;
+        *(p as *mut u32) = 0x0000_0020; // FILE_SYNCHRONOUS_IO_NONALERT
+        if !iosb.is_null() { (*iosb).status = 0; (*iosb).information = 4; }
+        return STATUS_SUCCESS;
+    }
     if class == 5 /* FileStandardInformation */ {
         if length < 24 { return STATUS_INFO_LENGTH_MISMATCH; }
         let p = info as *mut u8;
@@ -461,8 +484,7 @@ pub unsafe extern "win64" fn crt_nt_query_information_file(
 pub unsafe extern "win64" fn crt_nt_set_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
 ) -> u32 {
-    let g = files().lock().unwrap();
-    let Some(&fd) = g.get(&(handle as usize)) else { return STATUS_INVALID_HANDLE; };
+    let Some(fd) = host_fd_of(handle) else { return STATUS_INVALID_HANDLE; };
     if class == 14 && length >= 8 {
         let _ = sys::file_seek(fd, *(info as *const i64), sys::SEEK_SET);
         if !iosb.is_null() { (*iosb).status = 0; (*iosb).information = 0; }
