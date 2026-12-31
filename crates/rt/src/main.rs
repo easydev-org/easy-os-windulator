@@ -475,40 +475,6 @@ fn main() {
         }
     }
 
-    let tables = build_symbol_tables();
-    let mut unresolved: Vec<String> = Vec::new();
-    let mut bound = 0usize;
-    let img = match loader::map_image(&file, &pe, |dll, name, ord, by_ord| {
-        match resolve_import(&tables, dll, name, ord, by_ord) {
-            Some(a) => { bound += 1; Some(a) }
-            None => {
-                let label = format!("{}!{}", dll, name.map(|s| s.to_string()).unwrap_or_else(|| format!("#{ord}")));
-                unresolved.push(label.clone());
-                let stub = unsafe { alloc_missing_stub(label) };
-                if stub != 0 { Some(stub) } else { None }
-            }
-        }
-    }) {
-        Ok(img) => img,
-        Err(e) => { eprintln!("windulator: map {path}: {e}"); windulator_sys::process::exit(1); }
-    };
-    if verbose {
-        eprintln!("[windulator] mapped base={:#x} entry={:#x} bound_imports={} unresolved={}",
-            img.base, img.entry, bound, unresolved.len());
-        for u in unresolved.iter().take(40) {
-            eprintln!("[windulator] UNRESOLVED import: {u}");
-        }
-    }
-
-    // Install GS/TEB before entering Windows code. Stack limits: use the
-    // current process's stack bounds (best-effort; placeholders are sufficient
-    // for phase 0).
-    windulator_win32::seh::register_pe_tables(img.base, img.size as u64);
-    let tls_slot = windulator_win32::tls::register_image(img.base, img.size as u64);
-    if verbose {
-        eprintln!("[windulator] TLS directory slot={:?}", tls_slot);
-    }
-
     // Report the main thread's real stack bounds in the TEB (NT_TIB
     // StackBase/StackLimit); CoreCLR uses them for stack-overflow and GC
     // stack scanning bounds.
@@ -536,6 +502,46 @@ fn main() {
     windulator_win32::dllmgr::set_peb(teb.peb_addr);
     windulator_win32::tls::install_thread_tls(teb.teb_addr);
     install_hw_exception_handlers();
+    let tables = build_symbol_tables();
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut bound = 0usize;
+    let img = match loader::map_image(&file, &pe, |dll, name, ord, by_ord| {
+        match resolve_import(&tables, dll, name, ord, by_ord) {
+            Some(a) => { bound += 1; Some(a) }
+            None => {
+                // P1: the guest may ship the real DLL (e.g. link.exe's
+                // tbbmalloc.dll); bind its exports instead of a missing stub.
+                if let Some(a) = windulator_win32::dllmgr::resolve_disk_export(dll, name.unwrap_or(""), ord, by_ord) {
+                    bound += 1;
+                    return Some(a);
+                }
+                let label = format!("{}!{}", dll, name.map(|s| s.to_string()).unwrap_or_else(|| format!("#{ord}")));
+                unresolved.push(label.clone());
+                let stub = unsafe { alloc_missing_stub(label) };
+                if stub != 0 { Some(stub) } else { None }
+            }
+        }
+    }) {
+        Ok(img) => img,
+        Err(e) => { eprintln!("windulator: map {path}: {e}"); windulator_sys::process::exit(1); }
+    };
+    if verbose {
+        eprintln!("[windulator] mapped base={:#x} entry={:#x} bound_imports={} unresolved={}",
+            img.base, img.entry, bound, unresolved.len());
+        for u in unresolved.iter().take(40) {
+            eprintln!("[windulator] UNRESOLVED import: {u}");
+        }
+    }
+
+    // Install GS/TEB before entering Windows code. Stack limits: use the
+    // current process's stack bounds (best-effort; placeholders are sufficient
+    // for phase 0).
+    windulator_win32::seh::register_pe_tables(img.base, img.size as u64);
+    let tls_slot = windulator_win32::tls::register_image(img.base, img.size as u64);
+    if verbose {
+        eprintln!("[windulator] TLS directory slot={:?}", tls_slot);
+    }
+
     if verbose {
         eprintln!("[windulator] TEB gs base={:#x} PEB={:#x}", teb.teb_addr, teb.peb_addr);
     }

@@ -111,6 +111,21 @@ else
   for tool in cl link rc midl; do report "$tool" GAP "msvc gate script missing"; gap=$((gap+1)); done
 fi
 
+# --- real MSVC cl.exe + link.exe inside windulator ---------------------------
+if [ -x "$HERE/msvc_real/run.sh" ]; then
+  if out="$(timeout 300 "$HERE/msvc_real/run.sh" 2>&1)"; then
+    case "$(echo "$out" | tail -1)" in
+      MSVC_REAL_PASS) report msvc-real OK "$(echo "$out" | head -3 | tr '\n' ';' | sed 's/msvc-real OK //g')" ;;
+      MSVC_REAL_GAP*) report msvc-real GAP "$(echo "$out" | head -1)"; gap=$((gap+1)) ;;
+      *) report msvc-real GAP "$(echo "$out" | tail -1)"; gap=$((gap+1)) ;;
+    esac
+  else
+    report msvc-real GAP "$(echo "$out" | tail -1 | cut -c1-140)"; gap=$((gap+1))
+  fi
+else
+  report msvc-real GAP "msvc_real gate script missing"; gap=$((gap+1))
+fi
+
 # --- Roslyn inside windulator ------------------------------------------------
 if [ -x "$HERE/roslyn/run.sh" ]; then
   if out="$(timeout 240 "$HERE/roslyn/run.sh" 2>&1)"; then

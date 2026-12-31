@@ -4466,19 +4466,6 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("comctl32.dll".into(), win32k::comctl32_table());
     dlls.insert("comdlg32.dll".into(), win32k::comdlg32_table());
     dlls.insert("msvcp140.dll".into(), msvcp::msvcp140_table());
-    // P1: link.exe is linked against Intel TBB's allocator (tbbmalloc.dll);
-    // its aligned alloc/free must use the same CRT heap as the rest of the
-    // guest (crt_malloc blocks carry a 16-byte header and are released by
-    // crt_free).  scalable_aligned_malloc(alignment, size).
-    dlls.insert("tbbmalloc.dll".into(), table(vec![
-        ("scalable_aligned_malloc", tbb_aligned_malloc as usize),
-        ("scalable_aligned_realloc", tbb_aligned_realloc as usize),
-        ("scalable_aligned_free", tbb_aligned_free as usize),
-        ("scalable_malloc", tbb_malloc as usize),
-        ("scalable_free", tbb_free as usize),
-        ("scalable_calloc", tbb_calloc as usize),
-        ("scalable_realloc", tbb_realloc as usize),
-    ]));
     dlls.insert("concrt140.dll".into(), msvcp::concrt140_table());
     let mut adv = table(vec![
         ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),

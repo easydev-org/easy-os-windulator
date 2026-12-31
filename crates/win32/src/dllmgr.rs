@@ -280,7 +280,14 @@ fn rva_string(file: &[u8], pe: &windulator_loader::Pe, rva: u32) -> Option<Strin
 /// Resolve (dll, symbol) from loaded modules first, then the built-in tables.
 fn resolve_from_dll(dll: &str, name: &str, ordinal: u16, by_ord: bool, resolver: SymbolResolver) -> Option<u64> {
     let lower = dll.to_ascii_lowercase();
-    // First: a real DLL already loaded with this name.
+    // P1: if the guest ships a real DLL for this name (e.g. link.exe's
+    // tbbmalloc.dll), prefer its exports over the generic built-in stubs.
+    // Otherwise a Rust stub would be mixed with the real DLL's internal
+    // allocator state.
+    if let Some(a) = resolve_disk_export(&lower, name, ordinal, by_ord) {
+        return Some(a);
+    }
+    // A real DLL already loaded with this name.
     {
         let m = manager().lock().unwrap();
         if let Some(mi) = m.modules.iter().find(|x| x.name == lower || x.name == format!("{lower}.dll")) {
@@ -394,6 +401,15 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
         let _ = f(img.base, 1, core::ptr::null_mut());
     }
     Some(info)
+}
+
+/// Resolve a symbol from a real PE DLL on disk (used by the runner when the
+/// built-in table has no implementation and the guest ships the real DLL, e.g.
+/// link.exe's tbbmalloc.dll).  Does NOT consult the built-in table again.
+pub fn resolve_disk_export(dll: &str, name: &str, ordinal: u16, by_ord: bool) -> Option<u64> {
+    let mi = load_library(dll)?;
+    if by_ord { mi.ordinal_exports.get(&ordinal).copied() }
+    else { mi.exports.get(name).copied().or_else(|| mi.exports.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v)) }
 }
 
 /// Free a loaded module (we keep the mapping until process exit, like

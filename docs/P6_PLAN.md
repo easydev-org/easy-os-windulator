@@ -15,7 +15,7 @@
 
 | Goal | Today | Gap |
 |---|---|---|
-| Develop/compile inside windulator | only host-side `clang-cl + lld-link + xwin` headers (`tests/cpp_msvc`); windulator-rt runs the product | `dotnet.exe`/MSBuild, `cl.exe`/`link.exe`/`rc.exe`/`midl.exe`/`lib.exe`, CMake/Ninja not yet run inside windulator-rt |
+| Develop/compile inside windulator | official VS 2022 `cl.exe` (c1.dll) + `link.exe` run inside windulator-rt: `cl /c hello.c` -> COFF `hello.obj`, `link hello.obj /out:hello.exe` -> PE32+ `hello.exe` which runs and prints `hello from real MSVC` (`tests/toolchain/msvc_real`); host-side `clang-cl + lld-link + xwin` headers (`tests/cpp_msvc`) | `rc.exe`/`midl.exe`/`lib.exe`/`nmake.exe`, `dotnet.exe`/MSBuild, CMake/Ninja not yet run inside windulator-rt |
 | windulator-built binaries behave identically on native Windows | standard PE64; `tests/oracle` = 5 probes + live Win11 VM (`tests/oracle/run_real.sh`) | parity coverage is 95 lines; no systematic gate for "windulator accepts what real Windows rejects" (fake DXBC, WinRT HRESULT, registry `RegCloseKey`, …); no app-level "same exe diff on Win11 vs windulator" gate |
 | Native non-legacy apps run on windulator | window manager/controls, software D3D11 (no real DXBC), placeholder D2D1/DWrite, WIC, WinHTTP, CoreCLR console hello, COM/RPC/NDR subset | real D3D11/D3D12/DXGI swapchain, real HLSL→DXBC (`d3dcompiler_47`), HarfBuzz/FreeType text shaping, DirectComposition/DWM, XAML/WinUI 3, MSIX/AppContainer/restricted tokens, ALPC, WinForms/WPF, WebView2/Chromium |
 
