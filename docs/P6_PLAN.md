@@ -231,10 +231,13 @@ Order (cheapest / most informative first):
     page `0x7fffe584e000` for the stub while `0xbd3a8` still returns `r15`
     (the requested precode address `0x7ffff7404000`) to the import cell.  The
     allocator node backing that slot is `{cur=0x7ffff7404000, remaining=0x260,
-    size=0x31}` inside a 64 KiB executable block `[0x7ffff73f4000,
+    size=0x41, elem=0x20}` inside a 64 KiB executable block `[0x7ffff73f4000,
     0x7ffff7404000)` — i.e. `cur` already equals the block end while the
     allocator still reports 0x260 bytes remaining, so it hands out a slot one
-    byte past the block.  It also affects any R2R .NET assembly (Windows App
+    byte past the block.  The block was committed page by page
+    (`VirtualAlloc(0x7ffff7404000, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READ)` is
+    the last page call); no `VirtualQuery` on 0x7ffff7404000 happens before the
+    failure.  It also affects any R2R .NET assembly (Windows App
     SDK .NET assemblies included), so fixing it is high-leverage.  WPF stays
     best-effort and never blocks WinUI 3.
   - `tests/apps_matrix` reports WinForms/WPF failures as explicit `GAP` lines
