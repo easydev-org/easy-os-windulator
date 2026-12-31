@@ -123,6 +123,8 @@ const K_XAML_PANEL: u32 = 28;
 const K_XAML_BORDER: u32 = 29;
 const K_XAML_GRID: u32 = 30;
 const K_XAML_CONTROL: u32 = 31; // Button-like Control with Template/Click
+const K_XAML_CHECK: u32 = 32;  // CheckBox
+const K_XAML_TOGGLE: u32 = 33; // ToggleSwitch
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -184,7 +186,7 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
         K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
-        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL => true,
+        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -211,7 +213,7 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_PACKAGE | K_PACKAGE_ID => drop(Box::from_raw(o.ptr as *mut PackageData)),
                     K_XAML_APP => drop(Box::from_raw(o.ptr as *mut XamlAppData)),
                     K_XAML_WINDOW => drop(Box::from_raw(o.ptr as *mut XamlWindowData)),
-                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
+                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
                     _ => {}
                 }
             }
@@ -251,6 +253,8 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_XAML_BORDER => "Microsoft.UI.Xaml.Controls.Border",
         K_XAML_GRID => "Microsoft.UI.Xaml.Controls.Grid",
         K_XAML_CONTROL => "Microsoft.UI.Xaml.Controls.Button",
+        K_XAML_CHECK => "Microsoft.UI.Xaml.Controls.CheckBox",
+        K_XAML_TOGGLE => "Microsoft.UI.Xaml.Controls.ToggleSwitch",
         K_XAML_READER_STATICS => "Microsoft.UI.Xaml.Markup.XamlReader",
         K_UI_DISPATCHER_QUEUE | K_DISPATCHER_QUEUE_STATICS => "Microsoft.UI.Dispatching.DispatcherQueue",
         K_UI_DISPATCHER => "Microsoft.UI.Dispatching.DispatcherQueueController",
@@ -945,6 +949,7 @@ struct XamlElementData {
     // P5.13: Grid attached properties + definitions, StackPanel orientation
     row: u32, col: u32, cols: Vec<f64>, rows: Vec<f64>,
     cell_w: Vec<f64>, cell_h: Vec<f64>, horizontal: bool,
+    checked: bool,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1098,6 +1103,22 @@ extern "win64" fn vt_xaml_control() -> *const usize {
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
+extern "win64" fn vt_xaml_check() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_xaml_toggle() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
 
 // ---- P5.9: layout + XAML markup (XamlReader.Load) --------------------------------
 // A tiny XAML parser over the headless element model:
@@ -1185,8 +1206,8 @@ impl XamlLayout {
                     d.cell_w = cw; d.cell_h = ch;
                 }
             }
-            K_XAML_CONTROL => {
-                // Button: content text width*7 + padding (16), height 24.
+            K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => {
+                // Button/CheckBox/ToggleSwitch: content text width*7 + padding, height 24.
                 let tw = (d.text.chars().count() as f64) * 7.0 + 16.0;
                 let w = if d.width.is_nan() { tw } else { d.width };
                 let h = if d.height.is_nan() { 24.0 } else { d.height };
@@ -1304,9 +1325,24 @@ extern "win64" fn xaml_el_add_child(this: *mut RtObj, child: *mut RtObj) -> i32 
     if let Some(d) = xaml_data(this) { if !child.is_null() { d.children.push(child); } }
     0
 }
+extern "win64" fn xaml_el_get_checked(this: *mut RtObj, out: *mut u8) -> i32 {
+    if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *out = d.checked as u8; } } }
+    0
+}
+extern "win64" fn xaml_el_put_checked(this: *mut RtObj, v: u8) -> i32 {
+    if let Some(d) = xaml_data(this) { d.checked = v != 0; }
+    0
+}
+extern "win64" fn xaml_el_toggle(this: *mut RtObj) -> i32 {
+    if let Some(d) = xaml_data(this) { d.checked = !d.checked; }
+    0
+}
 extern "win64" fn vt_xaml_layout_tail(vt: &mut Vec<usize>) {
     // Extend the UIElement vtable with layout slots (9..22).
-    while vt.len() < 23 { vt.push(xaml_noop as usize); }
+    while vt.len() < 26 { vt.push(xaml_noop as usize); }
+    vt[23] = xaml_el_get_checked as usize;
+    vt[24] = xaml_el_put_checked as usize;
+    vt[25] = xaml_el_toggle as usize;
     vt[9] = xaml_el_measure as usize;
     vt[10] = xaml_el_arrange as usize;
     vt[11] = xaml_el_get_desired as usize;
@@ -1402,9 +1438,11 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "Border" => (vt_xaml_border(), K_XAML_BORDER),
         "Grid" => (vt_xaml_grid(), K_XAML_GRID),
         "Button" => (vt_xaml_control(), K_XAML_CONTROL),
+        "CheckBox" => (vt_xaml_check(), K_XAML_CHECK),
+        "ToggleSwitch" => (vt_xaml_toggle(), K_XAML_TOGGLE),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1423,6 +1461,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "ColumnDefinitions" => d.cols = xaml_parse_defs(v),
             "RowDefinitions" => d.rows = xaml_parse_defs(v),
             "Orientation" => d.horizontal = v.trim().eq_ignore_ascii_case("Horizontal"),
+            "IsChecked" => d.checked = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1",
             "BindingContext" | "DataContext" => {
                 // "Name=Value;Other=..." data context
                 for kv in v.split(';') {
@@ -1483,7 +1522,7 @@ fn xnode_new_with_style(n: &XNode) -> *mut RtObj {
     let o = xnode_new(n);
     // Apply type-targeted styles (no key required) to this element.
     let kind = unsafe { (*o).kind };
-    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", _ => "TextBlock" };
+    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", K_XAML_CHECK => "CheckBox", K_XAML_TOGGLE => "ToggleSwitch", _ => "TextBlock" };
     let sets: Vec<(String, String)> = { let g = xaml_styles().lock().unwrap(); g.iter().filter(|(_, st)| st.target == kind_name).flat_map(|(_, st)| st.setters.clone()).collect() };
     if !sets.is_empty() { xaml_apply_setters(o, &sets); }
     o
@@ -1673,6 +1712,8 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.Controls.Border" => Some((K_XAML_BORDER, vt_xaml_border())),
         "Microsoft.UI.Xaml.Controls.Grid" => Some((K_XAML_GRID, vt_xaml_grid())),
         "Microsoft.UI.Xaml.Controls.Button" => Some((K_XAML_CONTROL, vt_xaml_control())),
+        "Microsoft.UI.Xaml.Controls.CheckBox" => Some((K_XAML_CHECK, vt_xaml_check())),
+        "Microsoft.UI.Xaml.Controls.ToggleSwitch" => Some((K_XAML_TOGGLE, vt_xaml_toggle())),
         "Microsoft.UI.Xaml.Markup.XamlReader" => Some((K_XAML_READER_STATICS, vt_xaml_reader_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueue" => Some((K_DISPATCHER_QUEUE_STATICS, vt_dq_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueueController" => Some((K_UI_DISPATCHER, vt_dqc())),
@@ -1724,7 +1765,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).

@@ -360,6 +360,12 @@ Order (cheapest / most informative first):
   cells=(10,20)(110,20)(10,50) hstack=50x12 at 10,68`, `xaml-grid-done ok=1`)
   wired into `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  No
   ControlTemplate/ThemeResource yet.
+- **P5 (XAML CheckBox / ToggleSwitch) — added**: `CheckBox` and `ToggleSwitch`
+  markup (Content, `IsChecked`), vtable slots 23 `get_IsChecked`, 24
+  `put_IsChecked`, 25 `Toggle()`; desired size = content length × 7 + 16,
+  height 24.  Probe `tests/modern/winrt/xaml_toggle_probe.c` (`children=3
+  init=1/0/0 after=0/1/1 c1_desired=58x24`, `xaml-toggle-done ok=1`) wired
+  into `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
