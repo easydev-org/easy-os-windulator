@@ -1877,8 +1877,8 @@ extern "win64" fn adv_get_appcontainer_named_object_sid(_token: usize, _cap: *mu
     unsafe { *out = Box::into_raw(b) as *mut c_void; }
     0
 }
-extern "win64" fn adv_get_appcontainer_named_object_path(_token: usize, _cap: *mut c_void, _n: u32, _flags: u32, _buf: *mut u16, _len: *mut u32) -> i32 {
-    let _ = (_token, _cap, _n, _flags, _buf, _len);
+extern "win64" fn adv_get_appcontainer_named_object_path(_token: usize, _cap: *mut c_void, _n: u32, _flags: u32, _buf: *mut u16) -> i32 {
+    let _ = (_token, _cap, _n, _flags, _buf);
     0
 }
 extern "win64" fn adv_get_appcontainer_token(_tok: usize, out: *mut usize) -> i32 {
