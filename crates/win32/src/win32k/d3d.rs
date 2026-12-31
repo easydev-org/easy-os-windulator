@@ -76,6 +76,8 @@ const IID_ID3D11_DEVICE: [u8; 16] = [0xdb,0x6d,0x6f,0xdb, 0x77,0xac, 0x88,0x4e, 
 const IID_ID3D11_DEVICE_CONTEXT: [u8; 16] = [0xd0,0xfc,0x86,0xcc, 0x0f,0x25, 0x99,0x4f, 0x95,0xec,0x7f,0x1b,0x1b,0x1b,0x4a,0x9c];
 // IID_IDXGISwapChain {310d36a0-d2e7-4c0a-aa04-6a9d23b8886a}
 const IID_IDXGI_SWAP_CHAIN: [u8; 16] = [0xa0,0x36,0x0d,0x31, 0xe7,0xd2, 0x0a,0x4c, 0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a];
+// IID_IDXGISurface {cafcb56c-6ac3-4889-bf47-9e23bbd260ec}
+const IID_IDXGI_SURFACE: [u8; 16] = [0x6c,0xb5,0xfc,0xca, 0xc3,0x6a, 0x89,0x48, 0xbf,0x47,0x9e,0x23,0xbb,0xd2,0x60,0xec];
 // IID_ID3D11Texture2D {6f15aaf2-d208-4e89-9ab4-489535d34f9c}
 const IID_ID3D11_TEXTURE2D: [u8; 16] = [0xf2,0xaa,0x15,0x6f, 0x08,0xd2, 0x89,0x4e, 0x9a,0xb4,0x48,0x95,0x35,0xd3,0x4f,0x9c];
 // IID_ID3D11RenderTargetView {dfdba067-0b8d-4865-875b-d7b4516cc164}
@@ -173,7 +175,7 @@ extern "win64" fn d3d_qi(this: *mut Obj, riid: *const u8, out: *mut *mut c_void)
             K_ADAPTER => guid_eq_d3d(riid, &IID_IDXGI_ADAPTER) || guid_eq_d3d(riid, &IID_IDXGI_ADAPTER1),
             K_DEVICE => guid_eq_d3d(riid, &IID_ID3D11_DEVICE) || guid_eq_d3d(riid, &IID_IDXGI_DEVICE),
             K_CONTEXT => guid_eq_d3d(riid, &IID_ID3D11_DEVICE_CONTEXT),
-            K_TEXTURE => guid_eq_d3d(riid, &IID_ID3D11_TEXTURE2D),
+            K_TEXTURE => guid_eq_d3d(riid, &IID_ID3D11_TEXTURE2D) || guid_eq_d3d(riid, &IID_IDXGI_SURFACE),
             K_RTV => guid_eq_d3d(riid, &IID_ID3D11_RTV),
             K_DSV => guid_eq_d3d(riid, &IID_ID3D11_DSV),
             K_BUFFER => guid_eq_d3d(riid, &IID_ID3D11_BUFFER),
@@ -1449,4 +1451,19 @@ pub(crate) fn dxgi_table() -> Vec<(&'static str, usize)> {
         ("CreateDXGIFactory1", dxgi_create_factory1 as usize),
         ("CreateDXGIFactory2", dxgi_create_factory2 as usize),
     ]
+}
+
+// ---- P4: D2D1-on-D3D11 interop helpers (used by win32k::d2d) ---------------
+/// Return (w, h, data ptr, len) for a D3D11 texture object (or None when the
+/// pointer is not a texture).  Used by ID2D1DeviceContext::
+/// CreateBitmapFromDxgiSurface to wrap the surface as an ID2D1Bitmap1 and to
+/// keep the pixels in sync when the bitmap is a render target.
+pub(crate) fn texture_view(obj: *mut c_void) -> Option<(u32, u32, *mut u8, usize)> {
+    if obj.is_null() { return None; }
+    let o = obj as *mut Obj;
+    unsafe {
+        if (*o).kind != K_TEXTURE || (*o).ptr.is_null() { return None; }
+        let t = &mut *((*o).ptr as *mut Texture);
+        Some((t.w, t.h, t.data.as_mut_ptr(), t.data.len()))
+    }
 }

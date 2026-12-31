@@ -204,8 +204,12 @@ extern "win64" fn with_target_dc<R>(t: &D2dTarget, f: impl FnOnce(&mut Dc) -> R)
                 let mut dc = Dc { w: w as i32, h: h as i32, px: core::mem::take(&mut px),
                     sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0, bk_color: 0, bk_mode: 1,
                     window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() };
+                if kind == K_BITMAP1 { b1_sync_from_tex(payload as *mut u8, &mut dc.px); }
                 let r = f(&mut dc);
-                if kind == K_BITMAP1 { unsafe { (*(payload as *mut D2dBitmap1)).bmp.px = core::mem::take(&mut dc.px); } }
+                if kind == K_BITMAP1 {
+                    b1_sync_to_tex(payload as *mut u8, &dc.px);
+                    unsafe { (*(payload as *mut D2dBitmap1)).bmp.px = core::mem::take(&mut dc.px); }
+                }
                 else { unsafe { (*(payload as *mut D2dBitmap)).px = core::mem::take(&mut dc.px); } }
                 return Some(r);
             }
@@ -1671,7 +1675,7 @@ pub(crate) struct D2dEffect {
 }
 /// Bitmap1 is a D2dBitmap + options + buffer id; its pixels live in the
 /// D2dBitmap; rendering into it from a DC uses a DC backed by its buffer.
-pub(crate) struct D2dBitmap1 { pub bmp: D2dBitmap, pub options: u32, pub buf_id: u64 }
+pub(crate) struct D2dBitmap1 { pub bmp: D2dBitmap, pub options: u32, pub buf_id: u64, pub dxgi_tex: *mut c_void }
 
 extern "win64" fn guid16_eq(a: *const u8, b: [u8; 16]) -> bool {
     if a.is_null() { return false; }
@@ -1843,7 +1847,7 @@ extern "win64" fn dc_create_bitmap1(this: *mut D2dObj, size_w: u32, size_h: u32,
             px[y * size_w as usize + x] = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
         } }
     }
-    let b = D2dBitmap1 { bmp: D2dBitmap { w: size_w, h: size_h, px, dpi: 96.0 }, options: 0, buf_id: 0 };
+    let b = D2dBitmap1 { bmp: D2dBitmap { w: size_w, h: size_h, px, dpi: 96.0 }, options: 0, buf_id: 0, dxgi_tex: core::ptr::null_mut() };
     unsafe { *out = new_obj(vt_bitmap1(), K_BITMAP1, fac, Box::into_raw(Box::new(b)) as *mut u8); }
     0
 }
@@ -1863,7 +1867,62 @@ extern "win64" fn dc_create_bitmap_from_wic(this: *mut D2dObj, wic: *mut c_void,
     // BGRA -> premultiplied BGR (our bitmap pixel format ignores alpha premult here).
     let mut px = vec![0u32; (w * h) as usize];
     for i in 0..(w * h) as usize { px[i] = ((buf[i*4+2] as u32) << 16) | ((buf[i*4+1] as u32) << 8) | buf[i*4] as u32; }
-    let b = D2dBitmap1 { bmp: D2dBitmap { w, h, px, dpi: 96.0 }, options: 0, buf_id: 0 };
+    let b = D2dBitmap1 { bmp: D2dBitmap { w, h, px, dpi: 96.0 }, options: 0, buf_id: 0, dxgi_tex: core::ptr::null_mut() };
+    unsafe { *out = new_obj(vt_bitmap1(), K_BITMAP1, fac, Box::into_raw(Box::new(b)) as *mut u8); }
+    0
+}
+/// P4: sync pixels of a Bitmap1 wrapped around a D3D11 texture (dxgi_tex)
+/// from the texture into the D2D bitmap buffer / back after rendering.
+fn b1_sync_from_tex(payload: *mut u8, px: &mut [u32]) {
+    let b = unsafe { &*(payload as *const D2dBitmap1) };
+    let tex = b.dxgi_tex;
+    if tex.is_null() { return; }
+    if let Some((w, h, ptr, len)) = super::d3d::texture_view(tex) {
+        if w as usize * h as usize != px.len() { return; }
+        let data = unsafe { core::slice::from_raw_parts(ptr, len) };
+        for i in 0..px.len() {
+            let o = i * 4;
+            if o + 4 <= data.len() {
+                px[i] = ((data[o] as u32) << 16) | ((data[o + 1] as u32) << 8) | data[o + 2] as u32;
+            }
+        }
+    }
+}
+fn b1_sync_to_tex(payload: *mut u8, px: &[u32]) {
+    let b = unsafe { &*(payload as *const D2dBitmap1) };
+    let tex = b.dxgi_tex;
+    if tex.is_null() { return; }
+    if let Some((w, h, ptr, len)) = super::d3d::texture_view(tex) {
+        if w as usize * h as usize != px.len() { return; }
+        let data = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+        for i in 0..px.len() {
+            let o = i * 4;
+            if o + 4 <= data.len() {
+                let c = px[i];
+                data[o] = ((c >> 16) & 0xff) as u8;
+                data[o + 1] = ((c >> 8) & 0xff) as u8;
+                data[o + 2] = (c & 0xff) as u8;
+                data[o + 3] = 0xff;
+            }
+        }
+    }
+}
+/// ID2D1DeviceContext::CreateBitmapFromDxgiSurface(slot 62): wrap an IDXGISurface
+/// (our D3D11 texture) as an ID2D1Bitmap1.  Rendering into the bitmap through
+/// SetTarget writes the pixels back into the D3D11 texture, so a D3D11
+/// staging texture / Map (or Present) sees the D2D output.
+extern "win64" fn dc_create_bitmap_from_dxgi_surface(this: *mut D2dObj, surface: *mut c_void, _props: *const u8, out: *mut *mut D2dObj) -> i32 {
+    if out.is_null() || surface.is_null() { return e_invalidarg(); }
+    let Some((w, h, _, _)) = super::d3d::texture_view(surface) else { return e_invalidarg(); };
+    if w == 0 || h == 0 { return e_invalidarg(); }
+    let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+    let mut px = vec![0u32; (w * h) as usize];
+    {
+        let mut b = D2dBitmap1 { bmp: D2dBitmap { w, h, px: Vec::new(), dpi: 96.0 }, options: 0, buf_id: 0, dxgi_tex: surface };
+        let p = &mut b as *mut D2dBitmap1 as *mut u8;
+        b1_sync_from_tex(p, &mut px);
+    }
+    let b = D2dBitmap1 { bmp: D2dBitmap { w, h, px, dpi: 96.0 }, options: 0, buf_id: 0, dxgi_tex: surface };
     unsafe { *out = new_obj(vt_bitmap1(), K_BITMAP1, fac, Box::into_raw(Box::new(b)) as *mut u8); }
     0
 }
@@ -2249,6 +2308,7 @@ extern "win64" fn vt_device_ctx() -> *const usize {
         // 1.1 extras
         b[57] = dc_create_bitmap1 as usize;
         b[58] = dc_create_bitmap_from_wic as usize;
+        b[62] = dc_create_bitmap_from_dxgi_surface as usize;
         b[63] = dc_create_effect as usize;
         b[75] = dc_fill_rect as usize; // FillOpacityMask analog placeholder
         b[76] = dc_noop_out as usize; // GetFactory
@@ -2297,7 +2357,7 @@ pub(crate) fn dcomp_snapshot(content: *mut D2dObj) -> Option<(i32, i32, Vec<u32>
 }
 /// Create an ID2D1Bitmap1 of the given size (for IDCompositionSurface backing).
 pub(crate) fn dcomp_make_bitmap1(w: u32, h: u32) -> *mut D2dObj {
-    let b = D2dBitmap1 { bmp: D2dBitmap { w, h, px: vec![0u32; (w * h) as usize], dpi: 96.0 }, options: 0, buf_id: 0 };
+    let b = D2dBitmap1 { bmp: D2dBitmap { w, h, px: vec![0u32; (w * h) as usize], dpi: 96.0 }, options: 0, buf_id: 0, dxgi_tex: core::ptr::null_mut() };
     unsafe { new_obj(vt_bitmap1(), K_BITMAP1, core::ptr::null(), Box::into_raw(Box::new(b)) as *mut u8) }
 }
 /// Create an ID2D1DeviceContext not attached to any factory.
