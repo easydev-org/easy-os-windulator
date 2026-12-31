@@ -328,3 +328,58 @@ pub(crate) fn dcomp_table() -> Vec<(&'static str, usize)> {
         ("DCompositionCreateSurfaceHandle", dcomp_create_surface_handle as usize),
     ]
 }
+
+
+// ---- P5.16: XAML Composition island bridge -------------------------------------
+// The WinRT layer (winrt_modern.rs) exposes a tiny COM-visible "island"
+// object (CompIsland: IUnknown + slot 3 get_CompositorCompDevice, slot 4
+// get_Inset, slot 5 get_RootVisual) that XAML Window::get_Compositor /
+// get_ContentIsland-like probes activate.  It is implemented as a plain COM
+// object whose vtable follows the IDCompositionVisual/IDCompositionDevice
+// methods so the regular dcomp table can create/use it.  The bridge here
+// provides the object factory + vtable factory so winrt_modern does not
+// need to duplicate the dcomp object layout.
+pub fn island_new() -> *mut CompObj {
+    new_obj(vt_island(), K_ISLAND, Box::into_raw(Box::new(IslandData { device: core::ptr::null_mut(), visual: core::ptr::null_mut() })) as *mut u8)
+}
+pub fn island_set_visual(this: *mut CompObj, v: *mut CompObj) {
+    if let Some(d) = payload::<IslandData>(this) { d.visual = v; }
+}
+pub fn island_root_visual(this: *mut CompObj) -> *mut CompObj {
+    payload::<IslandData>(this).map(|d| d.visual).unwrap_or(core::ptr::null_mut())
+}
+const K_ISLAND: u32 = 5;
+struct IslandData { device: *mut CompObj, visual: *mut CompObj }
+extern "win64" fn island_get_visual(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = match payload::<IslandData>(_this) { Some(d) => d, None => return 0x8007_0057u32 as i32 };
+    if d.visual.is_null() {
+        d.visual = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual {
+            offset_x: 0.0, offset_y: 0.0, clip: None, content: core::ptr::null_mut(), children: Vec::new(),
+        })) as *mut u8);
+    }
+    let v = d.visual;
+    unsafe { *out = v; }
+    c_addref(v);
+    0
+}
+extern "win64" fn island_get_device(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = match payload::<IslandData>(_this) { Some(d) => d, None => return 0x8007_0057u32 as i32 };
+    if d.device.is_null() {
+        d.device = new_obj(vt_device(), K_DEVICE, Box::into_raw(Box::new(Device { targets: Vec::new() })) as *mut u8);
+    }
+    let dev = d.device;
+    unsafe { *out = dev; }
+    c_addref(dev);
+    0
+}
+extern "win64" fn vt_island() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IUnknown(0-2) + CompositorDevice(3) + RootVisual(4)
+        let v: Vec<usize> = vec![c_qi as usize, c_addref as usize, c_release as usize,
+            island_get_device as usize, island_get_visual as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}

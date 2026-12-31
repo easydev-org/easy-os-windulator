@@ -26,7 +26,7 @@ mod wic;
 mod theme;
 mod dpi;
 mod d3d;
-mod dcomp;
+pub mod dcomp;
 mod ipc;
 mod ndr;
 mod input;

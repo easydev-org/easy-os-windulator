@@ -374,6 +374,16 @@ Order (cheapest / most informative first):
   `tests/modern/winrt/xaml_template_probe.c` (`button children=1 tmpl=1 tb=1
   text=Save`, `xaml-template-done ok=1`) wired into `tests/modern/winrt/run.sh`
   (`P4_MODERN_WINRT_PASS`).
+- **P5 (XAML Composition island) — added**: `Microsoft.UI.Xaml.Window` exposes
+  a compositor island through extra vtable slots 26 `get_Island`, 27
+  `put_Island`, 28 `get_Hwnd`, 29 `put_Hwnd`; the island object (dcomp
+  `island_new`) lazily creates a real IDCompositionDevice (slot 3) and root
+  IDCompositionVisual (slot 4), which feed the regular dcomp vtable
+  (`CreateTargetForHwnd`, target `SetRoot`, device `Commit`).  Probe
+  `tests/modern/winrt/xaml_island_probe.c`: Window → `island hr=00000000 ok=1
+  same=1` → `device=1 (hr=00000000) root=1 (hr=00000000)` → target/set-root/
+  commit → `xaml-island-done ok=1`; wired into `tests/modern/winrt/run.sh`
+  (`P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

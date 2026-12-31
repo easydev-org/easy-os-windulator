@@ -150,5 +150,13 @@ tmout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_template_probe.exe
 echo "$tmout"
 echo "$tmout" | grep -qx 'button children=1 tmpl=1 tb=1 text=Save' || { echo "XAML ControlTemplate wrong"; ok=0; }
 echo "$tmout" | grep -qx 'xaml-template-done ok=1' || { echo "XAML template probe did not finish"; ok=0; }
+# P5.16 XAML Composition island: Window get_Island -> DComp device/root visual
+"$CC" -O1 "$HERE/xaml_island_probe.c" -o "$OUT/xaml_island_probe.exe" -lole32 -luser32 2>/dev/null
+iout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_island_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$iout"
+echo "$iout" | grep -qx 'island hr=00000000 ok=1 same=1' || { echo "XAML island association failed"; ok=0; }
+echo "$iout" | grep -qx 'device=1 (hr=00000000) root=1 (hr=00000000)' || { echo "XAML island device/root visual failed"; ok=0; }
+echo "$iout" | grep -qx 'target=1 set-root=00000000 commit=00000000' || { echo "XAML island target/root/commit failed"; ok=0; }
+echo "$iout" | grep -qx 'xaml-island-done ok=1' || { echo "XAML island probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

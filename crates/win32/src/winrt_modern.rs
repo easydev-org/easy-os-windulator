@@ -941,7 +941,7 @@ extern "win64" fn vt_app_statics() -> *const usize {
 // Application/Window are activated by RoGetActivationFactory with their
 // statics IID; the probe passes a custom IID (accepted for these classes).
 struct XamlAppData { start: usize, started: bool }
-struct XamlWindowData { title: String, width: f64, height: f64, content: *mut RtObj, activated: bool, closed: bool }
+struct XamlWindowData { title: String, width: f64, height: f64, content: *mut RtObj, activated: bool, closed: bool, island: *mut c_void, dcomp_device: *mut c_void, hwnd: u64 }
 struct XamlElementData {
     kind: String, text: String, width: f64, height: f64,
     children: Vec<*mut RtObj>, desired: (f64, f64), arranged: (f64, f64),
@@ -1046,6 +1046,10 @@ extern "win64" fn vt_xaml_window() -> *const usize {
         v[14] = xaml_window_activate as usize;
         v[15] = xaml_window_close as usize;
         v[16] = xaml_window_get_closed as usize;
+        v[26] = xaml_win_get_island as usize;
+        v[27] = xaml_win_put_island as usize;
+        v[28] = xaml_win_get_hwnd as usize;
+        v[29] = xaml_win_put_hwnd as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -1059,6 +1063,42 @@ extern "win64" fn xaml_el_get_kind(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
 extern "win64" fn xaml_el_get_text(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
     let t = unsafe { &*((*this).ptr as *const XamlElementData) }.text.clone();
     unsafe { hs_out(out, &t); } 0
+}
+/// P5.16: Window <-> Composition island (ContentIsland) association.
+/// get_Island creates (lazily) a compositor island object that holds a
+/// DComp visual; the probe can then SetContent on it through the regular
+/// dcomp IDCompositionVisual vtable and Commit via the device.
+extern "win64" fn xaml_win_get_island(this: *mut RtObj, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = unsafe { &mut *((*this).ptr as *mut XamlWindowData) };
+    if d.island.is_null() {
+        let isl = crate::win32k::dcomp::island_new() as *mut c_void;
+        d.island = isl;
+    }
+    unsafe { *out = d.island; }
+    /* addref via vtable slot 1 */
+    unsafe {
+        let vt = *(d.island as *const *const usize);
+        let add: extern "win64" fn(*mut c_void) -> u32 = core::mem::transmute(*(vt.add(1)));
+        add(d.island);
+    }
+    0
+}
+extern "win64" fn xaml_win_put_island(this: *mut RtObj, v: *mut c_void) -> i32 {
+    let d = unsafe { &mut *((*this).ptr as *mut XamlWindowData) };
+    d.island = v;
+    0
+}
+extern "win64" fn xaml_win_get_hwnd(this: *mut RtObj, out: *mut u64) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let d = unsafe { &*((*this).ptr as *const XamlWindowData) };
+    unsafe { *out = d.hwnd; }
+    0
+}
+extern "win64" fn xaml_win_put_hwnd(this: *mut RtObj, h: u64) -> i32 {
+    let d = unsafe { &mut *((*this).ptr as *mut XamlWindowData) };
+    d.hwnd = h;
+    0
 }
 fn vt_xaml_base() -> Vec<usize> {
     vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
@@ -1340,7 +1380,11 @@ extern "win64" fn xaml_el_toggle(this: *mut RtObj) -> i32 {
 }
 extern "win64" fn vt_xaml_layout_tail(vt: &mut Vec<usize>) {
     // Extend the UIElement vtable with layout slots (9..22).
-    while vt.len() < 26 { vt.push(xaml_noop as usize); }
+    while vt.len() < 30 { vt.push(xaml_noop as usize); }
+    vt[26] = xaml_win_get_island as usize;
+    vt[27] = xaml_win_put_island as usize;
+    vt[28] = xaml_win_get_hwnd as usize;
+    vt[29] = xaml_win_put_hwnd as usize;
     vt[23] = xaml_el_get_checked as usize;
     vt[24] = xaml_el_put_checked as usize;
     vt[25] = xaml_el_toggle as usize;
@@ -1699,7 +1743,7 @@ extern "win64" fn vt_xaml_window_statics() -> *const usize {
 }
 extern "win64" fn xaml_window_current(_this: *mut RtObj, out: *mut *mut RtObj) -> i32 {
     if out.is_null() { return 0x8007_0057u32 as i32; }
-    unsafe { *out = rt_new(vt_xaml_window(), K_XAML_WINDOW, Box::into_raw(Box::new(XamlWindowData { title: String::new(), width: 800.0, height: 600.0, content: core::ptr::null_mut(), activated: false, closed: false })) as *mut u8); } 0
+    unsafe { *out = rt_new(vt_xaml_window(), K_XAML_WINDOW, Box::into_raw(Box::new(XamlWindowData { title: String::new(), width: 800.0, height: 600.0, content: core::ptr::null_mut(), activated: false, closed: false, island: core::ptr::null_mut(), dcomp_device: core::ptr::null_mut(), hwnd: 0 })) as *mut u8); } 0
 }
 extern "win64" fn vt_dqc() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -1800,7 +1844,7 @@ pub(crate) extern "win64" fn ro_activate_instance(class: *mut c_void, out: *mut 
     let name = hs_read(class as *mut Hs);
     match name.as_str() {
         "Windows.Foundation.Collections.ValueSet" | "Windows.Foundation.Collections.PropertySet" => { unsafe { *out = make_map() as *mut c_void; } 0 }
-        "Microsoft.UI.Xaml.Window" => { unsafe { *out = rt_new(vt_xaml_window(), K_XAML_WINDOW, Box::into_raw(Box::new(XamlWindowData { title: String::new(), width: 800.0, height: 600.0, content: core::ptr::null_mut(), activated: false, closed: false })) as *mut u8) as *mut c_void; } 0 }
+        "Microsoft.UI.Xaml.Window" => { unsafe { *out = rt_new(vt_xaml_window(), K_XAML_WINDOW, Box::into_raw(Box::new(XamlWindowData { title: String::new(), width: 800.0, height: 600.0, content: core::ptr::null_mut(), activated: false, closed: false, island: core::ptr::null_mut(), dcomp_device: core::ptr::null_mut(), hwnd: 0 })) as *mut u8) as *mut c_void; } 0 }
         "Microsoft.UI.Xaml.Application" => { unsafe { *out = rt_new(vt_xaml_app(), K_XAML_APP, Box::into_raw(Box::new(XamlAppData { start: 0, started: false })) as *mut u8) as *mut c_void; } 0 }
         "Microsoft.UI.Dispatching.DispatcherQueueController" => { unsafe { *out = rt_new(vt_dqc(), K_UI_DISPATCHER, core::ptr::null_mut()) as *mut c_void; } 0 }
         "Windows.Foundation.Uri" => { unsafe { *out = core::ptr::null_mut(); } E_NOINTERFACE } // needs a URI: use the factory
