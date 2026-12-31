@@ -471,6 +471,17 @@ Order (cheapest / most informative first):
   windows are created; no `ShowWindow`/`WM_PAINT`/`ContentRendered` yet).
   Next: find the wait object / dispatcher initialization that blocks
   `Window.Show()` so `Loaded`/`ContentRendered` fire.
+- **P3 WPF (hang diagnosis, 2026-12-31)**: with `DOTNET_EnableWriteXorExecute=0`
+  and the minimal `d3d9.dll`, the WPF probe no longer crashes or warns about
+  Direct3DCreate9, but hangs.  gdb `thread apply all bt` shows **all four
+  threads** blocked in `WaitForSingleObject` (thread 1 main + thread 5 in
+  wpfgfx/MILCore, thread 3 in coreclr, thread 2 in coreclr), i.e. the WPF
+  dispatcher/render threads are waiting on a synchronization object that is
+  never signalled.  No `ShowWindow`/`UpdateWindow`/`WM_PAINT` reaches the
+  window before the wait.  Next: identify the waited-on handle (a WPF
+  DispatcherFrame/event or a render-thread start event) and signal it (or
+  handle its creation) so `Window.Show()` completes and `Loaded` /
+  `ContentRendered` fire.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
