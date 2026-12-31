@@ -165,4 +165,17 @@ echo "$eout" | grep -qx 'set-opacity=00000000 compose-shadow=00000000' || { echo
 echo "$eout" | grep -qx 'pixel inside=80ff80 shadow=bfbfbf far=ffffff' || { echo "effect-compose pixel mismatch"; ok=0; }
 echo "$eout" | grep -qx 'dcomp-effect-compose-done ok=1' || { echo "effect-compose probe did not finish"; ok=0; }
 rm -rf "$WROOT7"
+# P4.10: DirectComposition SetCompositeMode(DESTINATION_INVERT): opaque black
+# bitmap inverts white destination to black (in=000000 far=ffffff).
+"$CC" -O1 "$HERE/dcomp_composite_probe.c" -o "$OUT/dcomp_composite_probe.exe" -lgdi32 -luser32 2>/dev/null
+WROOT8="$(mktemp -d "$WTMP/windulator_dcompcm.XXXXXX")"
+set +e
+cmout="$(WINDULATOR_ROOT="$WROOT8" timeout 20 "$RT" "$OUT/dcomp_composite_probe.exe" 2>/dev/null | tr -d '\r')"; cmrc=$?
+set -e
+echo "$cmout"
+[ "$cmrc" -eq 0 ] || { echo "dcomp composite probe exit $cmrc"; ok=0; }
+echo "$cmout" | grep -qx 'set-composite-mode hr=00000000' || { echo "SetCompositeMode failed"; ok=0; }
+echo "$cmout" | grep -qx 'pixel in=000000 far=ffffff' || { echo "composite mode pixel mismatch"; ok=0; }
+echo "$cmout" | grep -qx 'dcomp-composite-done ok=1' || { echo "composite probe did not finish"; ok=0; }
+rm -rf "$WROOT8"
 if [ "$ok" -eq 1 ]; then echo "P4_DCOMP_PASS"; else echo "P4_DCOMP_FAIL"; exit 1; fi

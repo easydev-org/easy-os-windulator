@@ -65,6 +65,8 @@ struct Visual {
     effect: *mut CompObj,
     transform: *mut CompObj,
     clip_obj: *mut CompObj,
+    /// DCOMPOSITION_COMPOSITE_MODE: 0 = source over (default), 1 = destination invert.
+    composite_mode: u32,
 }
 /// IDCompositionTransform family: translate / scale / rotate / matrix / group.
 struct Transform {
@@ -333,6 +335,22 @@ fn composite_visual(v: &Visual, base_x: i32, base_y: i32, out: &mut Vec<u32>, ow
                     let s = px[(yi * cw + xi) as usize];
                     let a = ((((s >> 24) & 0xff) as f32) * opacity) as u32;
                     let d = out[(ty * ow + tx) as usize];
+                    if v.composite_mode == 1 {
+                        // DCOMPOSITION_COMPOSITE_MODE_DESTINATION_INVERT:
+                        // out = dst*(1 - srcA) + (1 - dst)*srcA (per channel)
+                        let sa = a as f32 / 255.0;
+                        let inv = 1.0 - sa;
+                        let chan = |sc: u32, dc: u32| -> u32 {
+                            let f = (dc as f32 * inv + (255.0 - dc as f32) * sa).round();
+                            let _ = sc;
+                            f.clamp(0.0, 255.0) as u32
+                        };
+                        let r = chan((s >> 16) & 0xff, (d >> 16) & 0xff);
+                        let g = chan((s >> 8) & 0xff, (d >> 8) & 0xff);
+                        let b = chan(s & 0xff, d & 0xff);
+                        out[(ty * ow + tx) as usize] = (r << 16) | (g << 8) | b;
+                        continue;
+                    }
                     let blend = |sc: u32, dc: u32| -> u32 {
                         if a >= 255 { return sc; }
                         if a == 0 { return dc; }
@@ -395,7 +413,7 @@ extern "win64" fn dev_create_visual(this: *mut CompObj, out: *mut *mut CompObj) 
     let v = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual {
         offset_x: 0.0, offset_y: 0.0, offset_x_anim: core::ptr::null_mut(), offset_y_anim: core::ptr::null_mut(),
         clip: None, content: core::ptr::null_mut(), children: Vec::new(), effect: core::ptr::null_mut(),
-        transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut(),
+        transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut(), composite_mode: 0,
     })) as *mut u8);
     unsafe { *out = v; }
     0
@@ -680,6 +698,10 @@ extern "win64" fn vis_set_offset_y(this: *mut CompObj, y: f32, rdx: u64) -> i32 
     } else if let Some(v) = payload::<Visual>(this) { v.offset_y = y; v.offset_y_anim = core::ptr::null_mut(); }
     0
 }
+extern "win64" fn vis_set_composite_mode(this: *mut CompObj, mode: u32) -> i32 {
+    if let Some(v) = payload::<Visual>(this) { v.composite_mode = mode; }
+    0
+}
 extern "win64" fn vis_set_effect(this: *mut CompObj, eff: *mut CompObj) -> i32 {
     if let Some(v) = payload::<Visual>(this) { v.effect = eff; if !eff.is_null() { c_addref(eff); } }
     0
@@ -786,6 +808,7 @@ extern "win64" fn vt_visual() -> *const usize {
         v[10] = vis_set_clip_impl as usize;
         v[11] = vis_set_content as usize; v[12] = vis_add_visual as usize;
         v[13] = vis_remove_visual as usize; v[14] = vis_remove_all as usize;
+        v[15] = vis_set_composite_mode as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -861,7 +884,7 @@ extern "win64" fn island_get_visual(_this: *mut CompObj, out: *mut *mut CompObj)
         d.visual = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual {
             offset_x: 0.0, offset_y: 0.0, offset_x_anim: core::ptr::null_mut(), offset_y_anim: core::ptr::null_mut(),
             clip: None, content: core::ptr::null_mut(), children: Vec::new(), effect: core::ptr::null_mut(),
-            transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut(),
+            transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut(), composite_mode: 0,
         })) as *mut u8);
     }
     let v = d.visual;
@@ -900,7 +923,7 @@ pub fn island_present(island: *mut CompObj, hwnd: u64, bmp: *mut D2dObj) -> i32 
     let (dev, root) = {
         let Some(d) = payload::<IslandData>(island) else { return 0x8007_0057u32 as i32; };
         if d.device.is_null() { d.device = new_obj(vt_device(), K_DEVICE, Box::into_raw(Box::new(Device { targets: Vec::new() })) as *mut u8); }
-        if d.visual.is_null() { d.visual = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual { offset_x: 0.0, offset_y: 0.0, offset_x_anim: core::ptr::null_mut(), offset_y_anim: core::ptr::null_mut(), clip: None, content: core::ptr::null_mut(), children: Vec::new(), effect: core::ptr::null_mut(), transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut() })) as *mut u8); }
+        if d.visual.is_null() { d.visual = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual { offset_x: 0.0, offset_y: 0.0, offset_x_anim: core::ptr::null_mut(), offset_y_anim: core::ptr::null_mut(), clip: None, content: core::ptr::null_mut(), children: Vec::new(), effect: core::ptr::null_mut(), transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut(), composite_mode: 0 })) as *mut u8); }
         (d.device, d.visual)
     };
     vis_set_content(root, bmp);

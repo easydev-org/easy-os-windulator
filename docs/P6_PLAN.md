@@ -810,6 +810,13 @@ Order (cheapest / most informative first):
   desired=65x64 item0=28,38 open=1` → `put_IsOpen(0)` → `after open=0` →
   `xaml-flyout-done ok=1` (wired into `tests/modern/winrt/run.sh`,
   `P4_MODERN_WINRT_PASS`).
+- **P4 (DirectComposition composite mode, 2026-12-31)**: `IDCompositionVisual::
+  SetCompositeMode` (vtable slot 15) is implemented; `Commit` honours
+  `DCOMPOSITION_COMPOSITE_MODE_DESTINATION_INVERT` (1) by computing
+  `dst*(1-a) + (1-dst)*a` per channel where content alpha is present.  Probe
+  `tests/dcomp/dcomp_composite_probe.c`: opaque black 8x8 bitmap on white →
+  `pixel in=000000 far=ffffff` (`dcomp-composite-done ok=1`); wired into
+  `tests/dcomp/run.sh` (`P4_DCOMP_PASS`, 4/4 consecutive).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
