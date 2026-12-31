@@ -94,5 +94,14 @@ echo "$wout" | grep -qx 'controller fac=1 ok=1' || { echo "WinUI3 DispatcherQueu
 echo "$wout" | grep -qx 'window title=WinUI 3 Hello hr=00000000 textblock=1' || { echo "WinUI3 Window/TextBlock failed"; ok=0; }
 echo "$wout" | grep -qx 'window activated=1 closed=1' || { echo "WinUI3 Window Activate/Close failed"; ok=0; }
 echo "$wout" | grep -qx 'winui3-probe-done' || { echo "WinUI3 probe did not finish"; ok=0; }
+# P7.1 WebView2 bootstrap: when WebView2Loader.dll is present, probe
+# CreateCoreWebView2EnvironmentWithOptions; no Edge WebView2 runtime is
+# installed in this pod, so the probe must fail cleanly (no crash) and is
+# reported as an explicit GAP (never silent).
+"$CC" -O1 "$HERE/webview2_probe.c" -o "$OUT/webview2_probe.exe" 2>/dev/null
+wvout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/webview2_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$wvout"
+echo "$wvout" | grep -q 'webview2-probe-done' || { echo "WebView2 probe crashed"; ok=0; }
+echo "$wvout" | grep -q 'gap=no-loader' || echo "WebView2: GAP no Edge WebView2 runtime (loader present, no runtime)"
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

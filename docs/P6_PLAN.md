@@ -231,6 +231,23 @@ Order (cheapest / most informative first):
   `tests/modern/winrt/winui3_probe.c` (application Start callback, dispatcher
   enqueue, Window title/content/activate/close).  Still open: real Windows App
   SDK XAML parser/layout, Composition islands, WinUI 3 app packaging.
+- **P7 (WebView2 / Chromium) — bootstrap probe, runtime absent**: no Edge
+  WebView2 runtime or WebView2Loader.dll with exports exists in this pod;
+  `tests/modern/winrt/webview2_probe.c` (run from `run.sh`) loads
+  `WebView2Loader.dll`, resolves `CreateCoreWebView2EnvironmentWithOptions`
+  and reports a clean `GAP` (`gap=no-entry`) without crashing.  Full WebView2
+  (Chromium) support needs the Edge WebView2 runtime binaries and is not
+  implemented; the probe is the documented placeholder.
+- **P9 (stability / performance / strictness) — existing gates green**:
+  `tests/fuzz` (FUZZ_PE_PASS, D2D_FUZZ_PASS, D2D_LEAK_PASS), `tests/stress`
+  (STRESS_GATE_PASS, 8 threads × 3 runs), `tests/perf` (PERF_GATE_PASS,
+  hello startup ~31 ms, budget < 1500 ms), `tests/leak` (LEAK_GATE_PASS,
+  3×400 create/destroy loops), `tools/abi/host_gate.py` (HOST_GATE_PASS) and
+  `tools/abi/symbol_gate.py` (SYMBOL_GATE_PASS, 1539 API arity checks,
+  auto-stub hits 0).  `tests/run_all.sh` runs all of them.
+- **P10 (low priority / non-goals) — documented**: 32-bit/WOW64, ARM64, kernel
+  drivers, MSI engine, legacy .NET Framework 4.x/UWP, easyos backend (P8) are
+  explicitly out of scope; see the scope decision above.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
