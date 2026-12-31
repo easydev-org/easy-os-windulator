@@ -606,6 +606,130 @@ extern "win64" fn sb_setbuf_stub(this: *mut u8, _buf: *mut u8, _n: i64) -> *mut 
 extern "win64" fn sb_sync_stub(_this: *mut u8) -> i32 { 0 }
 extern "win64" fn sb_imbue_stub(_this: *mut u8, _loc: *const u8) {}
 
+// ---- wide (wchar_t) streambuf helpers --------------------------------------
+// P1: `basic_streambuf<wchar_t>` shares the layout with the char version but
+// elements are 2-byte code units: pointers advance by 2 and each count is in
+// elements.  The exported `@G@` functions must therefore not alias the char
+// implementations (cl.exe wrote 0x00 high bytes as '?').
+extern "win64" fn sb_w_sputc(this: *mut u8, ch: u16) -> i32 {
+    if this.is_null() { return -1; }
+    unsafe {
+        if sb_pnavail(this) > 0 { let p = sb_pninc(this); if !p.is_null() { *(p as *mut u16) = ch; return ch as i32; } }
+        call_overflow(this, ch as i32)
+    }
+}
+extern "win64" fn sb_w_sputn(this: *mut u8, src: *const u16, n: i64) -> i64 {
+    if this.is_null() { return 0; }
+    unsafe { call_xsputn(this, src as *const u8, n) }
+}
+extern "win64" fn sb_w_xsputn(this: *mut u8, src: *const u16, n: i64) -> i64 {
+    if this.is_null() || src.is_null() || n <= 0 { return 0; }
+    unsafe {
+        let mut put = 0i64;
+        while put < n {
+            let ipnext = r64(this, 64); let ipcount = r64(this, 88);
+            let avail = if ipnext != 0 && ipcount != 0 { *(ipcount as *const i32) } else { 0 };
+            if avail > 0 {
+                let take = (avail as i64).min(n - put) as usize;
+                let p = *(ipnext as *const *mut u8) as *mut u16;
+                core::ptr::copy_nonoverlapping(src.add(put as usize), p, take);
+                *(ipnext as *mut *mut u8) = (p as *mut u8).add(take * 2);
+                *(ipcount as *mut i32) -= take as i32;
+                put += take as i64;
+            } else {
+                let c = *src.add(put as usize) as i32;
+                if call_overflow(this, c) == -1 { break; }
+                put += 1;
+            }
+        }
+        put
+    }
+}
+extern "win64" fn sb_w_sgetc(this: *mut u8) -> i32 {
+    if this.is_null() { return -1; }
+    unsafe {
+        if sb_gnavail(this) > 0 { let p = sb_gptr(this); if !p.is_null() { return *(p as *const u16) as i32; } }
+        call_underflow(this)
+    }
+}
+extern "win64" fn sb_w_sbumpc(this: *mut u8) -> i32 {
+    if this.is_null() { return -1; }
+    unsafe {
+        if sb_gnavail(this) > 0 { let p = sb_gninc(this); if !p.is_null() { return *(p as *const u16) as i32; } }
+        call_uflow(this)
+    }
+}
+extern "win64" fn sb_w_snextc(this: *mut u8) -> i32 { let _ = sb_w_sbumpc(this); sb_w_sgetc(this) }
+extern "win64" fn sb_w_xsgetn(this: *mut u8, dst: *mut u16, n: i64) -> i64 {
+    if this.is_null() || dst.is_null() || n <= 0 { return 0; }
+    unsafe {
+        let mut got = 0i64;
+        while got < n {
+            let ignext = r64(this, 56); let igcount = r64(this, 80);
+            let avail = if ignext != 0 && igcount != 0 { *(igcount as *const i32) } else { 0 };
+            if avail > 0 {
+                let take = (avail as i64).min(n - got) as usize;
+                let p = *(ignext as *const *mut u8) as *const u16;
+                core::ptr::copy_nonoverlapping(p, dst.add(got as usize), take);
+                *(ignext as *mut *mut u8) = (p as *mut u8).add(take * 2);
+                *(igcount as *mut i32) -= take as i32;
+                got += take as i64;
+            } else {
+                let c = sb_w_uflow(this);
+                if c == -1 { break; }
+                *dst.add(got as usize) = c as u16;
+                got += 1;
+            }
+        }
+        got
+    }
+}
+extern "win64" fn sb_w_uflow(this: *mut u8) -> i32 {
+    let r = sb_underflow(this);
+    if r == -1 { return -1; }
+    unsafe {
+        let ign = r64(this, 56); let igc = r64(this, 80);
+        if ign != 0 && igc != 0 {
+            let p = *(ign as *const *mut u8) as *const u16;
+            *(igc as *mut i32) -= 1;
+            *(ign as *mut *mut u8) = (p as *mut u8).add(2);
+            return *p as i32;
+        }
+    }
+    r
+}
+extern "win64" fn sb_w_gbump(this: *mut u8, off: i32) {
+    unsafe { let (g, c) = (r64(this, 56), r64(this, 80)); if g != 0 && c != 0 { *(c as *mut i32) -= off; *(g as *mut *mut u8) = (*(g as *const *mut u8)).offset(off as isize * 2); } }
+}
+extern "win64" fn sb_w_pbump(this: *mut u8, off: i32) {
+    unsafe { let (g, c) = (r64(this, 64), r64(this, 88)); if g != 0 && c != 0 { *(c as *mut i32) -= off; *(g as *mut *mut u8) = (*(g as *const *mut u8)).offset(off as isize * 2); } }
+}
+extern "win64" fn sb_w_gninc(this: *mut u8) -> *mut u8 {
+    unsafe { let (g, c) = (r64(this, 56), r64(this, 80)); if g == 0 || c == 0 { return core::ptr::null_mut(); } *(c as *mut i32) -= 1; let p = *(g as *const *mut u8); *(g as *mut *mut u8) = p.add(2); p }
+}
+extern "win64" fn sb_w_pninc(this: *mut u8) -> *mut u8 {
+    unsafe { let (g, c) = (r64(this, 64), r64(this, 88)); if g == 0 || c == 0 { return core::ptr::null_mut(); } *(c as *mut i32) -= 1; let p = *(g as *const *mut u8); *(g as *mut *mut u8) = p.add(2); p }
+}
+extern "win64" fn sb_w_egptr(this: *mut u8) -> *mut u8 { unsafe { let g = r64(this, 56); let c = r64(this, 80); if g == 0 || c == 0 { core::ptr::null_mut() } else { (*(g as *const *mut u8)).add((*(c as *const i32)).max(0) as usize * 2) } } }
+extern "win64" fn sb_w_epptr(this: *mut u8) -> *mut u8 { unsafe { let g = r64(this, 64); let c = r64(this, 88); if g == 0 || c == 0 { core::ptr::null_mut() } else { (*(g as *const *mut u8)).add((*(c as *const i32)).max(0) as usize * 2) } } }
+extern "win64" fn sb_w_setg(this: *mut u8, first: *mut u8, next: *mut u8, last: *mut u8) {
+    unsafe {
+        let (gf, gn, gc) = (r64(this, 24), r64(this, 56), r64(this, 80));
+        if gf != 0 { *(gf as *mut *mut u8) = first; }
+        if gn != 0 { *(gn as *mut *mut u8) = next; }
+        if gc != 0 { *(gc as *mut i32) = ((last as isize - next as isize) / 2) as i32; }
+    }
+}
+extern "win64" fn sb_w_setp3(this: *mut u8, first: *mut u8, next: *mut u8, last: *mut u8) {
+    unsafe {
+        let (pf, pn, pc) = (r64(this, 32), r64(this, 64), r64(this, 88));
+        if pf != 0 { *(pf as *mut *mut u8) = first; }
+        if pn != 0 { *(pn as *mut *mut u8) = next; }
+        if pc != 0 { *(pc as *mut i32) = ((last as isize - next as isize) / 2) as i32; }
+    }
+}
+extern "win64" fn sb_w_setp2(this: *mut u8, first: *mut u8, last: *mut u8) { sb_w_setp3(this, first, first, last); }
+
 static mut SB_VTABLE: [usize; 15] = [0; 15];
 fn init_vtables() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2012,7 +2136,18 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
             let p = unsafe { calloc(1, 16) };
             t.insert(name.to_string(), p as usize as u64);
         }
-        if name.starts_with("??_7") || name.starts_with("??_8") || name.starts_with("??_S") || name.starts_with("??_R") || name.contains("@@3") || name.contains("@@2") || name.contains("@@0") || name.contains("@@1") {
+        // P1: `@@1` is not a data-symbol encoding — function names such as
+        // `??0?$basic_iostream@GU?$char_traits@G@std@@@std@@QEAA@...` contain
+        // `@@@1@@` (the template arg list) and were misclassified as data,
+        // getting a calloc block instead of a function pointer (cl.exe called
+        // it -> SIGSEGV).
+        // P1: only *actual* data symbols get calloc storage.  Function names
+        // ending in `Z` contain `@@2`/`@@1`/`@@0` as part of template
+        // arguments (e.g. `...@std@@@2@XZ` = `std::`), so the old substring
+        // test turned e.g. basic_ios<wchar_t>::rdbuf() into a data block.
+        let is_data = name.starts_with("??_7") || name.starts_with("??_8") || name.starts_with("??_S") || name.starts_with("??_R")
+            || (!name.ends_with('Z') && (name.contains("@@3") || name.contains("@@2") || name.contains("@@0") || name.contains("@@1")));
+        if is_data {
             // Remaining data symbols (vtables/vbtables/locale facet statics):
             // give distinct writable storage instead of mapping to code.
             t.entry(name.to_string()).or_insert_with(|| unsafe { calloc(1, 64) } as usize as u64);
@@ -2034,6 +2169,60 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
         }
     }
     for (n, a) in crate::seh::exception_ptr_symbols() { t.insert(n.to_string(), a as u64); }
+    // P1: wchar_t (`@G@`) stream/ios exports have the same ABI layout as the
+    // char (`@D@`) implementations; alias them so real MSVC tools (cl.exe
+    // constructs std::basic_iostream<wchar_t>) run instead of hitting the
+    // uninitialised-object auto-stub.  Export names encode the character type
+    // in several places (`@GU?$char_traits@G@std@@@std@@`, and parameter types
+    // such as `PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@`).
+    let all_keys: Vec<(String, u64)> = t.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    let mut wide_fixed = 0usize;
+    for (wide, v) in &all_keys {
+        if !crate::autostub::is_autostub(*v as usize) { continue; }
+        if !wide.contains("@GU?$char_traits@G@std@@@") { continue; }
+        let mut narrow = wide.replace("@GU?$char_traits@G@std@@@", "@DU?$char_traits@D@std@@@");
+        // char vs wchar_t argument/return types: narrow (char) variants use
+        // `PEAD`/`D`/`HD` where wide uses `PEAG`/`G`/`HG`.
+        narrow = narrow.replace("PEAG", "PEAD")
+            .replace("QEAAGG@Z", "QEAAHD@Z")
+            .replace("QEBAGXZ", "QEBADXZ")
+            .replace("QEBAGD@Z", "QEBADD@Z")
+            .replace("QEBADGD@Z", "QEBADDD@Z")
+            .replace("QEAAGXZ", "QEAADXZ")
+            .replace("QEAAGH@Z", "QEAAHH@Z")
+            .replace("QEBAGH@Z", "QEBADH@Z")
+            .replace("QEAAG_J@Z", "QEAAH_J@Z")
+            .replace("QEBAG_J@Z", "QEBAD_J@Z")
+            .replace("PEAG_J@Z", "PEAD_J@Z");
+        if let Some(nv) = t.get(&narrow).copied() {
+            if !crate::autostub::is_autostub(nv as usize) {
+                t.insert(wide.clone(), nv);
+                wide_fixed += 1;
+            }
+        }
+    }
+    // Wide streambuf members must step by 2-byte code units.
+    for (wide, f) in [
+        ("?sputc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGG@Z", sb_w_sputc as usize),
+        ("?sputn@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA_JPEBG_J@Z", sb_w_sputn as usize),
+        ("?xsputn@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAA_JPEBG_J@Z", sb_w_xsputn as usize),
+        ("?xsgetn@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAA_JPEAG_J@Z", sb_w_xsgetn as usize),
+        ("?sgetc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGXZ", sb_w_sgetc as usize),
+        ("?sbumpc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGXZ", sb_w_sbumpc as usize),
+        ("?snextc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGXZ", sb_w_snextc as usize),
+        ("?uflow@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAAGXZ", sb_w_uflow as usize),
+        ("?gbump@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXH@Z", sb_w_gbump as usize),
+        ("?pbump@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXH@Z", sb_w_pbump as usize),
+        ("?gninc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAPEAGXZ", sb_w_gninc as usize),
+        ("?pninc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAPEAGXZ", sb_w_pninc as usize),
+        ("?egptr@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBAPEAGXZ", sb_w_egptr as usize),
+        ("?epptr@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBAPEAGXZ", sb_w_epptr as usize),
+        ("?setg@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXPEAG00@Z", sb_w_setg as usize),
+        ("?setp@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXPEAG00@Z", sb_w_setp3 as usize),
+        ("?setp@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXPEAG0@Z", sb_w_setp2 as usize),
+    ] {
+        t.insert(wide.to_string(), f as u64);
+    }
     t
 }
 
