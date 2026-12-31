@@ -934,7 +934,7 @@ extern "win64" fn vt_app_statics() -> *const usize {
 // statics IID; the probe passes a custom IID (accepted for these classes).
 struct XamlAppData { start: usize, started: bool }
 struct XamlWindowData { title: String, width: f64, height: f64, content: *mut RtObj, activated: bool, closed: bool }
-struct XamlElementData { kind: String, text: String, width: f64, height: f64, children: Vec<*mut RtObj>, desired: (f64, f64), arranged: (f64, f64) }
+struct XamlElementData { kind: String, text: String, width: f64, height: f64, children: Vec<*mut RtObj>, desired: (f64, f64), arranged: (f64, f64), binding: Option<String>, fields: Vec<(String, String)> }
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct XamlPoint { x: f32, y: f32 }
@@ -1277,15 +1277,26 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "Border" => (vt_xaml_border(), K_XAML_BORDER),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0) };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new() };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
         match k.as_str() {
-            "Text" => d.text = v.clone(),
+            "Text" => {
+                let t = v.trim();
+                if let Some(rest) = t.strip_prefix("{Binding ") {
+                    d.binding = Some(rest.trim_end_matches('}').trim().to_string());
+                } else { d.text = v.clone(); }
+            }
             "Width" => d.width = v.parse().unwrap_or(f64::NAN),
             "Height" => d.height = v.parse().unwrap_or(f64::NAN),
             "x:Name" | "Name" => name = v.clone(),
+            "BindingContext" | "DataContext" => {
+                // "Name=Value;Other=..." data context
+                for kv in v.split(';') {
+                    if let Some((k2, v2)) = kv.split_once('=') { d.fields.push((k2.trim().to_string(), v2.trim().to_string())); }
+                }
+            }
             "Style" => {
                 // "{StaticResource key}"
                 let t = v.trim();
@@ -1346,7 +1357,21 @@ fn xnode_new_with_style(n: &XNode) -> *mut RtObj {
     o
 }
 
-/// Load styles+r of a tree via xnode_new_with_style (used by XamlReader.Load).
+/// Resolve {Binding name}: walk the tree inheriting DataContext fields from
+/// ancestors; a child's BindingContext/DataContext adds/overrides fields.
+fn xaml_resolve_bindings(el: *mut RtObj, ctx: &[(String, String)]) {
+    if el.is_null() { return; }
+    let Some(d) = xaml_data(el) else { return; };
+    let mut merged: Vec<(String, String)> = ctx.to_vec();
+    for (k, v) in &d.fields { merged.push((k.clone(), v.clone())); }
+    if let Some(b) = d.binding.clone() {
+        if let Some((_, v)) = merged.iter().rev().find(|(k, _)| *k == b) { d.text = v.clone(); }
+    }
+    let kids = d.children.clone();
+    for k in kids { xaml_resolve_bindings(k, &merged); }
+}
+
+/// Load styles+r of a tree via xnode_new_with_style (used by XamlReader.Load)./// Load styles+r of a tree via xnode_new_with_style (used by XamlReader.Load).
 fn xaml_build(n: &XNode) -> *mut RtObj {
     let local = n.tag.rsplit('.').next().unwrap_or(&n.tag);
     if local == "Style" { return core::ptr::null_mut(); }
@@ -1401,7 +1426,7 @@ extern "win64" fn xaml_reader_load(_this: *mut RtObj, xaml: *mut Hs, out: *mut *
     if out.is_null() { return 0x8007_0057u32 as i32; }
     let src = hs_read(xaml);
     if std::env::var_os("WINDULATOR_TRACE_XAML").is_some() { eprintln!("[xaml] len={} src={:?}", src.len(), src); }
-    match xml_parse(&src).map(|n| { xaml_collect_styles(&n); xaml_build(&n) }) {
+    match xml_parse(&src).map(|n| { xaml_collect_styles(&n); let r = xaml_build(&n); xaml_resolve_bindings(r, &[]); r }) {
         Some(o) => { unsafe { *out = o; } 0 }
         None => { unsafe { *out = core::ptr::null_mut(); } 0x8007_0057u32 as i32 } // E_INVALIDARG
     }
@@ -1565,7 +1590,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0) })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new() })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).

@@ -120,5 +120,11 @@ sout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_style_probe.exe" 2>
 echo "$sout"
 echo "$sout" | grep -qx 'children=2 a=1 b=1 desired_a=100x20 desired_b=100x20 text_b=Styled' || { echo "XAML style/FindName wrong"; ok=0; }
 echo "$sout" | grep -qx 'xaml-style-done ok=1' || { echo "XAML style probe did not finish"; ok=0; }
+# P5.11 XAML {Binding}: DataContext/BindingContext inheritance
+"$CC" -O1 "$HERE/xaml_binding_probe.c" -o "$OUT/xaml_binding_probe.exe" -lole32 2>/dev/null
+bout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_binding_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$bout"
+echo "$bout" | grep -qx 'children=3 t0=Alice t1=Admin nested=Bob' || { echo "XAML binding resolution wrong"; ok=0; }
+echo "$bout" | grep -qx 'xaml-binding-done ok=1' || { echo "XAML binding probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

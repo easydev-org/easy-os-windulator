@@ -336,6 +336,14 @@ Order (cheapest / most informative first):
   desired_b=100x20 text_b=Styled`, `xaml-style-done ok=1`) wired into
   `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  Bindings/templates
   and real Windows App SDK XAML are still out of scope.
+- **P5 (XAML {Binding}) — added**: `DataContext`/`BindingContext` attributes on
+  any element (`Name=Alice;Role=Admin`) are inherited down the tree (a child
+  context overrides); `Text="{Binding Name}"` resolves to the nearest matching
+  field at load time.  Probe `tests/modern/winrt/xaml_binding_probe.c`
+  (`children=3 t0=Alice t1=Admin nested=Bob`, `xaml-binding-done ok=1`) wired
+  into `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  No
+  INotifyPropertyChanged/one-way runtime updates, no ControlTemplate — markup
+  subset only.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
