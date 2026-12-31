@@ -70,7 +70,9 @@ int main(void) {
     dev->lpVtbl->CreateVertexShader(dev, vsb2->lpVtbl->GetBufferPointer(vsb2), vsb2->lpVtbl->GetBufferSize(vsb2), NULL, &vs2);
     if (!vs2) return 1;
     vs = vs2;
-    struct { float x, y, z; } verts[3] = { { -1.0f, -1.0f, 0 }, { 3.0f, -1.0f, 0 }, { -1.0f, 3.0f, 0 } };
+    /* clockwise in D3D clip space: the default rasterizer culls back faces and
+       treats clockwise as front-facing (FrontCounterClockwise = FALSE). */
+    struct { float x, y, z; } verts[3] = { { -1.0f, -1.0f, 0 }, { -1.0f, 3.0f, 0 }, { 3.0f, -1.0f, 0 } };
     D3D11_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
     bd.ByteWidth = sizeof verts; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     D3D11_SUBRESOURCE_DATA srd; memset(&srd, 0, sizeof srd); srd.pSysMem = verts;

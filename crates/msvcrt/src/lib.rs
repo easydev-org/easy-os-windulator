@@ -3483,6 +3483,18 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
 #[no_mangle] pub extern "win64" fn crt_srand(seed: u32) { RAND_STATE.store(seed, std::sync::atomic::Ordering::Relaxed); }
 // P6.2: msvcrt exports imported by the real d3dcompiler_47.dll that the
 // GPU stack needs (D3DCompile -> DXBC).
+// P6.2: C99/C11 CRT functions imported by DXVK / vkd3d-proton.
+#[no_mangle] pub extern "win64" fn crt_wctype(c: u16) -> u16 {
+    match c {
+        0x30..=0x39 => 0x0100 | 0x0080, // digit | xdigit
+        0x41..=0x46 | 0x61..=0x66 => 0x0002 | 0x0080 | 0x0001, // alpha | xdigit | upper? keep simple
+        0x47..=0x5a | 0x61..=0x7a => 0x0002,
+        0x20 | 0x09..=0x0d => 0x0008,
+        _ => 0,
+    }
+}
+#[no_mangle] pub extern "win64" fn crt_fminf(a: f32, b: f32) -> f32 { if a.is_nan() { b } else if b.is_nan() { a } else if a < b { a } else { b } }
+#[no_mangle] pub extern "win64" fn crt_fmaxf(a: f32, b: f32) -> f32 { if a.is_nan() { b } else if b.is_nan() { a } else if a > b { a } else { b } }
 #[no_mangle] pub extern "win64" fn crt_isascii(c: i32) -> i32 { if c >= 0 && c <= 0x7f { 1 } else { 0 } }
 #[no_mangle] pub extern "win64" fn crt_clearfp() -> u32 { 0 }
 #[no_mangle] pub extern "win64" fn crt_controlfp(_new: u32, _mask: u32) -> u32 { 0 }
@@ -4300,6 +4312,7 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("clock", crt_clock as usize), ("setbuf", crt_setbuf as usize),
         ("srand", crt_srand as usize), ("sscanf", crt_sscanf as usize),
         ("__isascii", crt_isascii as usize), ("_clearfp", crt_clearfp as usize),
+        ("wctype", crt_wctype as usize), ("fminf", crt_fminf as usize), ("fmaxf", crt_fmaxf as usize),
         ("_controlfp", crt_controlfp as usize), ("_filelengthi64", crt_filelengthi64 as usize),
         ("_fpclass", crt_fpclass as usize), ("_mbscmp", crt_mbscmp as usize),
         ("_mbstrlen", crt_mbstrlen as usize), ("floorf", crt_floorf as usize),

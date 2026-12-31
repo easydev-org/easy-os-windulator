@@ -98,7 +98,7 @@ static STUB_PAGE: OnceLock<usize> = OnceLock::new();
 static STUB_INDEX: Mutex<Vec<String>> = Mutex::new(Vec::new());
 fn stub_page() -> usize {
     *STUB_PAGE.get_or_init(|| {
-        let p = unsafe { windulator_sys::libc::mmap(core::ptr::null_mut(), 0x20000, 7, 0x22, -1, 0) };
+        let p = unsafe { windulator_sys::libc::mmap(core::ptr::null_mut(), 0x80000, 7, 0x22, -1, 0) };
         if p as usize == usize::MAX { 0 } else { p as usize }
     })
 }
@@ -107,20 +107,45 @@ fn make_stub(target: usize) -> usize {
     let page = stub_page();
     if page == 0 || target == 0 { return 0; }
     let mut idx = STUB_INDEX.lock().unwrap();
-    // 32 bytes per stub: mov r11, imm64; jmp rel32 (to windulator_vk_tramp)
+    // 64 bytes per stub (only ~35 used).  The first 13 bytes bump a per-stub
+    // call counter in page+0x10000 without touching rsp or any Win64 argument
+    // register (r10 is volatile and unused by the trampoline).
     let i = idx.len();
-    let code = (page + i * 32) as *mut u8;
+    let code = (page + i * 64) as *mut u8;
+    let counter = (page + 0x10000 + i * 8) as *mut u64;
     let tramp = crate::vk_tramp_addr();
     unsafe {
-        // mov r11, target ; mov rax, windulator_vk_tramp ; jmp rax
-        *code.add(0) = 0x49; *code.add(1) = 0xbb;
-        core::ptr::write_unaligned(code.add(2) as *mut u64, target as u64);
-        *code.add(10) = 0x48; *code.add(11) = 0xb8;
-        core::ptr::write_unaligned(code.add(12) as *mut u64, tramp as u64);
-        *code.add(20) = 0xff; *code.add(21) = 0xe0;
+        // mov r10, counter ; inc qword [r10]
+        *code.add(0) = 0x49; *code.add(1) = 0xba;
+        core::ptr::write_unaligned(code.add(2) as *mut u64, counter as u64);
+        *code.add(10) = 0x49; *code.add(11) = 0xff; *code.add(12) = 0x02;
+        // mov r11, target ; mov rax, tramp ; jmp rax
+        *code.add(13) = 0x49; *code.add(14) = 0xbb;
+        core::ptr::write_unaligned(code.add(15) as *mut u64, target as u64);
+        *code.add(23) = 0x48; *code.add(24) = 0xb8;
+        core::ptr::write_unaligned(code.add(25) as *mut u64, tramp as u64);
+        *code.add(33) = 0xff; *code.add(34) = 0xe0;
     }
     idx.push(format!("{target:x}"));
     code as usize
+}
+static STUB_NAMES: OnceLock<Mutex<std::collections::HashMap<usize, String>>> = OnceLock::new();
+fn stub_names() -> &'static Mutex<std::collections::HashMap<usize, String>> { STUB_NAMES.get_or_init(|| Mutex::new(std::collections::HashMap::new())) }
+fn note_stub(p: usize, name: &str) { if p != 0 { stub_names().lock().unwrap().insert(p, name.to_string()); } }
+/// Dump per-entry-point call counters when WINDULATOR_VK_TRACE is set.
+pub fn dump_trace() {
+    if std::env::var_os("WINDULATOR_VK_TRACE").is_none() { return; }
+    let page = *STUB_PAGE.get().unwrap_or(&0);
+    if page == 0 { return; }
+    let names = stub_names().lock().unwrap().clone();
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for (&addr, n) in names.iter() {
+        let i = (addr - page) / 64;
+        let c = unsafe { *((page + 0x10000 + i * 8) as *const u64) };
+        if c > 0 { out.push((n.clone(), c)); }
+    }
+    out.sort();
+    for (n, c) in out { eprintln!("[vk] {n} {c}"); }
 }
 static CACHE: OnceLock<Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
 fn cache() -> &'static Mutex<std::collections::HashMap<String, usize>> { CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new())) }
@@ -129,6 +154,7 @@ fn proc_for(name: &str) -> usize {
     if let Some(&p) = cache().lock().unwrap().get(&key) { return p; }
     let host = host_sym(name).unwrap_or(0);
     let p = if host != 0 { make_stub(host) } else { 0 };
+    note_stub(p, &key);
     cache().lock().unwrap().insert(key, p);
     p
 }
@@ -1161,6 +1187,7 @@ extern "win64" fn vk_get_instance_proc_addr(instance: usize, name: *const i8) ->
     let addr = f(instance, name);
     if addr == 0 { return 0; }
     let p = make_stub(addr);
+    note_stub(p, s.as_ref());
     cache().lock().unwrap().insert(s.to_string(), p);
     p
 }
@@ -1178,10 +1205,12 @@ extern "win64" fn vk_get_device_proc_addr(device: usize, name: *const i8) -> usi
     if addr == 0 {
         // Fall back to the loader's exported entry point for core device
         // commands (it dispatches on the handle).
-        if let Some(a) = host_sym(s.as_ref()) { return make_stub(a); }
+        if let Some(a) = host_sym(s.as_ref()) { let p = make_stub(a); note_stub(p, s.as_ref()); return p; }
         return 0;
     }
-    make_stub(addr)
+    let p = make_stub(addr);
+    note_stub(p, s.as_ref());
+    p
 }
 // P6.2: the host loader cannot look up device-level functions before the
 // device exists.  Intercept vkCreateDevice so that vkGetDeviceProcAddr can

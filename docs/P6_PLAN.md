@@ -132,11 +132,15 @@ Order (cheapest / most informative first):
   that DXVK's `D3D11CreateDevice` succeeds (`hr=0`, feature level 0xb000) on
   the llvmpipe adapter, the real `d3dcompiler_47.dll` produces DXBC
   (vs 696 B / ps 496 B), and DXVK creates the texture/RTV/shaders/input
-  layout/vertex buffer (`tests/gpu/d3d11_dxvk_probe.c`).  Still open: after
-  `Draw` the read-back is still the clear colour (0,0,64) — the draw is not
-  rasterised yet (DXVK's vkCmdDraw/vkQueueSubmit never reach the host loader,
-  so it is likely a DXVK-side dependency on an unimplemented Win32 API or an
-  internal thread/submission path).
+  layout/vertex buffer (`tests/gpu/d3d11_dxvk_probe.c`).  **Step 5 — real D3D11 rendering through DXVK**: `tests/gpu/d3d11_dxvk_probe`
+  compiles HLSL to DXBC with the real `d3dcompiler_47.dll`, renders a red
+  triangle on the llvmpipe adapter through DXVK and reads the pixel back
+  (`center=255,0,0`, `reds=4096`, `clears=0`) → `GPU_DXVK_D3D11_PASS`.  (The
+  earlier "Draw does not rasterise" was a winding-order bug in the probe: the
+  triangle was counter-clockwise, which D3D culls as a back face; DXVK was
+  calling `vkCmdDraw`/`vkQueueSubmit2` all along — confirmed with per-stub
+  call counters.  `msvcrt` also gained `wctype`/`fminf`/`fmaxf` that DXVK
+  imports.)
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

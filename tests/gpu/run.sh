@@ -59,3 +59,30 @@ PYE
 [ $? -eq 0 ] || { echo "Present to window frame failed"; ok2=0; }
 rm -rf "$WROOT"
 if [ "$ok2" -eq 1 ]; then echo "GPU_VK_SURFACE_PASS"; else echo "GPU_VK_SURFACE_FAIL"; exit 1; fi
+
+# ---- DXVK real D3D11 + real d3dcompiler_47 DXBC ---------------------------
+# The guest toolset (C:\tools\msvc\bin) carries DXVK's d3d11.dll/dxgi.dll and
+# the real d3dcompiler_47.dll; prefer_disk_gpu_dll makes them override the
+# built-in software D3D11.  The probe compiles HLSL to DXBC, renders a red
+# triangle on the llvmpipe adapter through DXVK and reads the pixel back.
+DX="${MSVC_REAL_ROOT:-$HOME/tmp/w.q7Zh}"
+if [ -f "$DX/C:/tools/msvc/bin/d3d11.dll" ] && [ -f "$DX/C:/tools/msvc/bin/d3dcompiler_47.dll" ] \
+   && strings "$DX/C:/tools/msvc/bin/d3d11.dll" 2>/dev/null | grep -q 'DXVK'; then
+  "$CC" -O1 "$HERE/d3d11_dxvk_probe.c" -o "$OUT/d3d11_dxvk_probe.exe" -ld3d11 -ldxgi -ldxguid 2>/dev/null
+  cp "$OUT/d3d11_dxvk_probe.exe" "$DX/C:/tools/msvc/bin/"
+  WROOT="$(mktemp -d "${TMPDIR:-/tmp}/windulator_gpu_dxvk.XXXXXX")"
+  do_out="$( cd "$WROOT" && env -u WINDULATOR_AUTOSTUB_STRICT WINDULATOR_ROOT="$DX" \
+      VK_ICD_FILENAMES="$ICD" timeout 120 "$RT" "$DX/C:/tools/msvc/bin/d3d11_dxvk_probe.exe" 2>/dev/null | tr -d '\r' )"
+  echo "$do_out"
+  ok3=1
+  echo "$do_out" | grep -q '^compile vs=00000000 ps=00000000' || { echo "D3DCompile failed"; ok3=0; }
+  echo "$do_out" | grep -qE '^dxbc vs=[0-9]+ ps=[0-9]+ magic=DXBC' || { echo "real DXBC missing"; ok3=0; }
+  echo "$do_out" | grep -q '^device hr=00000000 dev=1 ctx=1' || { echo "DXVK D3D11CreateDevice failed"; ok3=0; }
+  echo "$do_out" | grep -q '^shaders vs=00000000 ps=00000000' || { echo "DXVK shader creation failed"; ok3=0; }
+  echo "$do_out" | grep -qE '^map hr=00000000 .* center=255,0,0 reds=4096 clears=0' || { echo "DXVK draw did not rasterise"; ok3=0; }
+  echo "$do_out" | grep -q '^dxvk-d3d11-done ok=1' || { echo "DXVK probe did not finish"; ok3=0; }
+  rm -rf "$WROOT"
+  if [ "$ok3" -eq 1 ]; then echo "GPU_DXVK_D3D11_PASS"; else echo "GPU_DXVK_D3D11_FAIL"; exit 1; fi
+else
+  echo "GPU_DXVK_D3D11_GAP no DXVK d3d11.dll/dxgi.dll/d3dcompiler_47.dll in $DX/C:/tools/msvc/bin"
+fi
