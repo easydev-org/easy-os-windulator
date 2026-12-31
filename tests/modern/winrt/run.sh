@@ -132,5 +132,11 @@ cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe"
 echo "$cout"
 echo "$cout" | grep -qx 'grid children=2 desired=200x54 btn desired=30x24 btn at 5,36 byname=1' || { echo "XAML Grid/Button layout wrong"; ok=0; }
 echo "$cout" | grep -qx 'xaml-controls-done ok=1' || { echo "XAML controls probe did not finish"; ok=0; }
+# P5.13 XAML Grid definitions + attached props + horizontal StackPanel
+"$CC" -O1 "$HERE/xaml_grid_probe.c" -o "$OUT/xaml_grid_probe.exe" -lole32 2>/dev/null
+gout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_grid_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$gout"
+echo "$gout" | grep -qx 'grid desired=300x48 at 10,20 cells=(10,20)(110,20)(10,50) hstack=50x12 at 10,68' || { echo "XAML Grid definitions/horizontal StackPanel wrong"; ok=0; }
+echo "$gout" | grep -qx 'xaml-grid-done ok=1' || { echo "XAML grid probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

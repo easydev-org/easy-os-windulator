@@ -352,6 +352,14 @@ Order (cheapest / most informative first):
   (`grid children=2 desired=200x54 btn desired=30x24 btn at 5,36 byname=1`,
   `xaml-controls-done ok=1`) wired into `tests/modern/winrt/run.sh`
   (`P4_MODERN_WINRT_PASS`).
+- **P5 (XAML Grid definitions / attached props / horizontal StackPanel) — added**:
+  `Grid` now parses `ColumnDefinitions`/`RowDefinitions` (`100,*`, `Auto`,
+  `*` shares the remaining width/height), `Grid.Row`/`Grid.Column` attached
+  properties and `StackPanel Orientation="Horizontal"`.  Probe
+  `tests/modern/winrt/xaml_grid_probe.c` (`grid desired=300x48 at 10,20
+  cells=(10,20)(110,20)(10,50) hstack=50x12 at 10,68`, `xaml-grid-done ok=1`)
+  wired into `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  No
+  ControlTemplate/ThemeResource yet.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -938,7 +938,14 @@ extern "win64" fn vt_app_statics() -> *const usize {
 // statics IID; the probe passes a custom IID (accepted for these classes).
 struct XamlAppData { start: usize, started: bool }
 struct XamlWindowData { title: String, width: f64, height: f64, content: *mut RtObj, activated: bool, closed: bool }
-struct XamlElementData { kind: String, text: String, width: f64, height: f64, children: Vec<*mut RtObj>, desired: (f64, f64), arranged: (f64, f64), binding: Option<String>, fields: Vec<(String, String)> }
+struct XamlElementData {
+    kind: String, text: String, width: f64, height: f64,
+    children: Vec<*mut RtObj>, desired: (f64, f64), arranged: (f64, f64),
+    binding: Option<String>, fields: Vec<(String, String)>,
+    // P5.13: Grid attached properties + definitions, StackPanel orientation
+    row: u32, col: u32, cols: Vec<f64>, rows: Vec<f64>,
+    cell_w: Vec<f64>, cell_h: Vec<f64>, horizontal: bool,
+}
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct XamlPoint { x: f32, y: f32 }
@@ -1115,23 +1122,68 @@ impl XamlLayout {
                 let h = if d.height.is_nan() { th } else { d.height };
                 d.desired = (w, h);
             }
-            K_XAML_PANEL => { // StackPanel: vertical children
+            K_XAML_PANEL => { // StackPanel: vertical (default) or horizontal children
                 let mut w = 0.0f64; let mut h = 0.0f64;
                 let kids = d.children.clone();
-                for k in kids { XamlLayout::measure(k, avail_w, avail_h); if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } { w = w.max(kd.desired.0); h += kd.desired.1; } }
+                for k in kids {
+                    XamlLayout::measure(k, avail_w, avail_h);
+                    if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } {
+                        if d.horizontal { w += kd.desired.0; h = h.max(kd.desired.1); }
+                        else { w = w.max(kd.desired.0); h += kd.desired.1; }
+                    }
+                }
                 let w = if d.width.is_nan() { w } else { d.width };
                 let h = if d.height.is_nan() { h } else { d.height };
                 d.desired = (w, h);
             }
             K_XAML_GRID => {
-                // Grid: children stacked vertically by default (RowDefinitions
-                // not parsed yet); grid width = max child width, height = sum.
-                let mut w = 0.0f64; let mut h = 0.0f64;
+                // Grid: children placed by Grid.Row/Grid.Column; Columns/Rows
+                // definitions: number (px), * (share of remaining), Auto (max
+                // child desired in that column/row).  No definitions => 1x1
+                // cell stack (vertical, width = max child, height = sum).
                 let kids = d.children.clone();
-                for k in kids { XamlLayout::measure(k, avail_w, avail_h); if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } { w = w.max(kd.desired.0); h += kd.desired.1; } }
-                let w = if d.width.is_nan() { w } else { d.width };
-                let h = if d.height.is_nan() { h } else { d.height };
-                d.desired = (w, h);
+                if d.cols.is_empty() && d.rows.is_empty() {
+                    let mut w = 0.0f64; let mut h = 0.0f64;
+                    for k in &kids { XamlLayout::measure(*k, avail_w, avail_h); if let kd = unsafe { &*((**k).ptr as *const XamlElementData) } { w = w.max(kd.desired.0); h += kd.desired.1; } }
+                    let w = if d.width.is_nan() { w } else { d.width };
+                    let h = if d.height.is_nan() { h } else { d.height };
+                    d.desired = (w, h);
+                    d.cell_w = vec![w]; d.cell_h = vec![h];
+                } else {
+                    let ncol = d.cols.len().max(1);
+                    let nrow = d.rows.len().max(1);
+                    let mut autow = vec![0.0f64; ncol];
+                    let mut autoh = vec![0.0f64; nrow];
+                    for k in &kids {
+                        XamlLayout::measure(*k, avail_w, avail_h);
+                        let kd = unsafe { &*((**k).ptr as *const XamlElementData) };
+                        let (c, r) = ((kd.col as usize).min(ncol - 1), (kd.row as usize).min(nrow - 1));
+                        if d.cols.get(c).map(|v: &f64| v.is_nan()).unwrap_or(true) { autow[c] = autow[c].max(kd.desired.0); }
+                        if d.rows.get(r).map(|v: &f64| v.is_nan()).unwrap_or(true) { autoh[r] = autoh[r].max(kd.desired.1); }
+                    }
+                    let resolve = |defs: &Vec<f64>, autos: &Vec<f64>, avail: f64| -> Vec<f64> {
+                        let mut out = vec![0.0f64; defs.len().max(1)];
+                        if defs.is_empty() { out[0] = autos.get(0).copied().unwrap_or(0.0); return out; }
+                        let mut fixed = 0.0; let mut stars = 0usize;
+                        for (i, def) in defs.iter().enumerate() {
+                            if def.is_nan() { out[i] = autos.get(i).copied().unwrap_or(0.0); fixed += out[i]; }
+                            else if def.is_infinite() { stars += 1; }
+                            else { out[i] = *def; fixed += *def; }
+                        }
+                        if stars > 0 {
+                            let rem = (avail - fixed).max(0.0) / stars as f64;
+                            for i in 0..defs.len() { if defs[i].is_infinite() { out[i] = rem; } }
+                        }
+                        out
+                    };
+                    let cw = resolve(&d.cols, &autow, avail_w);
+                    let ch = resolve(&d.rows, &autoh, avail_h);
+                    let tw: f64 = cw.iter().sum(); let th: f64 = ch.iter().sum();
+                    let w = if d.width.is_nan() { tw } else { d.width };
+                    let h = if d.height.is_nan() { th } else { d.height };
+                    d.desired = (w, h);
+                    d.cell_w = cw; d.cell_h = ch;
+                }
             }
             K_XAML_CONTROL => {
                 // Button: content text width*7 + padding (16), height 24.
@@ -1161,11 +1213,11 @@ impl XamlLayout {
         match kind {
             K_XAML_PANEL => {
                 let kids = d.children.clone();
-                let mut cy = y;
+                let mut cy = y; let mut cx = x;
                 for k in kids {
                     let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired;
-                    XamlLayout::arrange(k, x, cy, kw, kh);
-                    cy += kh;
+                    if d.horizontal { XamlLayout::arrange(k, cx, y, kw, kh); cx += kw; }
+                    else { XamlLayout::arrange(k, x, cy, kw, kh); cy += kh; }
                 }
             }
             K_XAML_BORDER => {
@@ -1174,11 +1226,25 @@ impl XamlLayout {
             }
             K_XAML_GRID => {
                 let kids = d.children.clone();
-                let mut cy = y;
-                for k in kids {
-                    let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired;
-                    XamlLayout::arrange(k, x, cy, kw, kh);
-                    cy += kh;
+                let (cw, ch) = (d.cell_w.clone(), d.cell_h.clone());
+                if cw.len() <= 1 && ch.len() <= 1 && cw.get(0).copied().unwrap_or(0.0) == d.desired.0 && ch.get(0).copied().unwrap_or(0.0) == d.desired.1 {
+                    // fallback layout for grids without definitions: vertical stack
+                    let mut cy = y;
+                    for k in kids {
+                        let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired;
+                        XamlLayout::arrange(k, x, cy, kw, kh);
+                        cy += kh;
+                    }
+                } else {
+                    for k in kids {
+                        let kd = unsafe { &*((*k).ptr as *const XamlElementData) };
+                        let c = (kd.col as usize).min(cw.len().saturating_sub(1));
+                        let r = (kd.row as usize).min(ch.len().saturating_sub(1));
+                        let cx: f64 = cw.iter().take(c).sum();
+                        let cy: f64 = ch.iter().take(r).sum();
+                        let (kw, kh) = kd.desired;
+                        XamlLayout::arrange(k, x + cx, y + cy, kw, kh);
+                    }
                 }
             }
             _ => {}
@@ -1316,6 +1382,19 @@ fn xml_parse(src: &str) -> Option<XNode> {
     parse_node(&b, &mut i)
 }
 
+/// Parse Grid definitions like "100,150", "*,Auto" into widths:
+/// number -> pixels, "*" -> INFINITY (star), "Auto" -> NAN.
+fn xaml_parse_defs(v: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    for part in v.split(',') {
+        let t = part.trim();
+        if t.is_empty() { continue; }
+        if t == "*" { out.push(f64::INFINITY); }
+        else if t.eq_ignore_ascii_case("Auto") { out.push(f64::NAN); }
+        else { out.push(t.parse().unwrap_or(0.0)); }
+    }
+    out
+}
 fn xnode_new(n: &XNode) -> *mut RtObj {
     let local = n.tag.rsplit('.').next().unwrap_or(&n.tag);
     let (vtbl, kind) = match local {
@@ -1325,7 +1404,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "Button" => (vt_xaml_control(), K_XAML_CONTROL),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new() };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1339,6 +1418,11 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "Width" => d.width = v.parse().unwrap_or(f64::NAN),
             "Height" => d.height = v.parse().unwrap_or(f64::NAN),
             "x:Name" | "Name" => name = v.clone(),
+            "Grid.Row" => d.row = v.trim().parse().unwrap_or(0),
+            "Grid.Column" => d.col = v.trim().parse().unwrap_or(0),
+            "ColumnDefinitions" => d.cols = xaml_parse_defs(v),
+            "RowDefinitions" => d.rows = xaml_parse_defs(v),
+            "Orientation" => d.horizontal = v.trim().eq_ignore_ascii_case("Horizontal"),
             "BindingContext" | "DataContext" => {
                 // "Name=Value;Other=..." data context
                 for kv in v.split(';') {
@@ -1640,7 +1724,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new() })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).
