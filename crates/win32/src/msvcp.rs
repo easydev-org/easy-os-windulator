@@ -1984,6 +1984,7 @@ pub fn msvcp140_table() -> HashMap<String, u64> {
         ("?_Gnpreinc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", sb_gnpreinc as usize),
         ("?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", sb_gndec as usize),
         ("?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", sb_pninc as usize),
+        ("?_Pninc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAPEAGXZ", sb_w_pninc as usize),
         ("?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", sb_sputc as usize),
         ("?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", sb_sputn as usize),
         ("?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", sb_sgetc as usize),
