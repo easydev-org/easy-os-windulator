@@ -975,6 +975,9 @@ struct XamlElementData {
     enabled: bool,
     selected: i32,
     progress: f64, // ProgressBar Value / Maximum (0..1)
+    placeholder: String,
+    multiline: bool,
+    wrap: bool,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1312,10 +1315,12 @@ impl XamlLayout {
                 d.desired = (w, h);
             }
             K_XAML_TEXTBOX => {
-                // TextBox: text width*7 + 12 padding, height 24 (or explicit)
+                // TextBox: text width*7 + 12 padding, height 24 (or explicit).
+                // Multiline (AcceptsReturn): height grows with explicit newlines.
                 let tw = (d.text.chars().count() as f64) * 7.0 + 12.0;
-                let w = if d.width.is_nan() { tw.max(80.0) } else { d.width };
-                let h = if d.height.is_nan() { 24.0 } else { d.height };
+                let w = if d.width.is_nan() { if d.wrap { tw.max(160.0) } else { tw.max(80.0) } } else { d.width };
+                let lines = if d.multiline { d.text.split('\n').count().max(1) } else { 1 };
+                let h = if d.height.is_nan() { if d.multiline { (lines as f64) * 16.0 + 8.0 } else { 24.0 } } else { d.height };
                 d.desired = (w, h);
             }
             K_XAML_SLIDER => {
@@ -1613,6 +1618,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "Grid" => (vt_xaml_grid(), K_XAML_GRID),
         "Button" => (vt_xaml_control(), K_XAML_CONTROL),
         "CheckBox" => (vt_xaml_check(), K_XAML_CHECK),
+        "RadioButton" => (vt_xaml_check(), K_XAML_CHECK),
         "ToggleSwitch" => (vt_xaml_toggle(), K_XAML_TOGGLE),
         "TextBox" => (vt_xaml_textbox(), K_XAML_TEXTBOX),
         "Slider" => (vt_xaml_slider(), K_XAML_SLIDER),
@@ -1620,7 +1626,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "ProgressBar" | "ProgressRing" => (vt_xaml_progress(), K_XAML_PROGRESS),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0 };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1670,6 +1676,9 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "IsEnabled" => d.enabled = !(v.trim().eq_ignore_ascii_case("false") || v.trim() == "0"),
             "SelectedIndex" => d.selected = v.trim().parse().unwrap_or(-1),
             "Value" => d.progress = v.trim().parse().unwrap_or(0.0),
+            "PlaceholderText" => d.placeholder = v.clone(),
+            "AcceptsReturn" => d.multiline = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1",
+            "TextWrapping" => d.wrap = !v.trim().eq_ignore_ascii_case("NoWrap") && !v.trim().is_empty(),
             "Foreground" | "Background" | "Fill" => {
                 let t = v.trim();
                 if let Some(rest) = t.strip_prefix("{ThemeResource ") {
@@ -2070,10 +2079,24 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
             // Grid: nothing special
         }
         K_XAML_TEXTBOX => {
-            // TextBox: white fill + gray border + text
+            // TextBox: white fill + gray border + text; empty TextBox shows
+            // PlaceholderText in secondary gray; multiline draws each line.
             crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00ffffff);
-            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
-            if !d.text.is_empty() { let s = hs_new(&d.text); crate::win32k::d2d::xaml_draw_text(dc, (x + 4.0) as f32, (y + 4.0) as f32, s as *const c_void, 12.0); }
+            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, if d.enabled { 0x00808080 } else { 0x00c0c0c0 });
+            if d.text.is_empty() {
+                if !d.placeholder.is_empty() {
+                    let s = hs_new(&d.placeholder);
+                    crate::win32k::d2d::xaml_draw_text_color(dc, (x + 4.0) as f32, (y + 4.0) as f32, s as *const c_void, 12.0, 0x00808080);
+                }
+            } else if d.multiline {
+                for (i, line) in d.text.split('\n').enumerate() {
+                    let s = hs_new(line);
+                    crate::win32k::d2d::xaml_draw_text_color(dc, (x + 4.0) as f32, (y + 4.0 + i as f64 * 16.0) as f32, s as *const c_void, 12.0, d.foreground);
+                }
+            } else {
+                let s = hs_new(&d.text);
+                crate::win32k::d2d::xaml_draw_text_color(dc, (x + 4.0) as f32, (y + 4.0) as f32, s as *const c_void, 12.0, d.foreground);
+            }
         }
         K_XAML_ITEMS => {
             // ItemsControl/ListBox: white background, gray border, 1px row
@@ -2269,6 +2292,7 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.Controls.Grid" => Some((K_XAML_GRID, vt_xaml_grid())),
         "Microsoft.UI.Xaml.Controls.Button" => Some((K_XAML_CONTROL, vt_xaml_control())),
         "Microsoft.UI.Xaml.Controls.CheckBox" => Some((K_XAML_CHECK, vt_xaml_check())),
+        "Microsoft.UI.Xaml.Controls.RadioButton" => Some((K_XAML_CHECK, vt_xaml_check())),
         "Microsoft.UI.Xaml.Controls.ToggleSwitch" => Some((K_XAML_TOGGLE, vt_xaml_toggle())),
         "Microsoft.UI.Xaml.Controls.TextBox" => Some((K_XAML_TEXTBOX, vt_xaml_textbox())),
         "Microsoft.UI.Xaml.Controls.Slider" => Some((K_XAML_SLIDER, vt_xaml_slider())),
@@ -2332,7 +2356,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0 })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).

@@ -173,6 +173,12 @@ echo "$prout"
 echo "$prout" | grep -qx 'desired=120x8 value=0.50' || { echo "XAML ProgressBar layout/value wrong"; ok=0; }
 echo "$prout" | grep -qx 'after value=0.75' || { echo "XAML ProgressBar put_Value wrong"; ok=0; }
 echo "$prout" | grep -qx 'xaml-progress-done ok=1' || { echo "XAML ProgressBar probe did not finish"; ok=0; }
+# P5.28 XAML TextBox PlaceholderText / AcceptsReturn multiline / RadioButton.
+"$CC" -O1 "$HERE/xaml_inputs2_probe.c" -o "$OUT/xaml_inputs2_probe.exe" -lole32 2>/dev/null
+i2out="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_inputs2_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$i2out"
+echo "$i2out" | grep -qx 'children=3 tb0=80x24 radio_checked=1' || { echo "XAML TextBox/RadioButton layout wrong"; ok=0; }
+echo "$i2out" | grep -qx 'xaml-inputs2-done ok=1' || { echo "XAML inputs2 probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"

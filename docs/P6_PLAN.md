@@ -784,6 +784,14 @@ Order (cheapest / most informative first):
   overloaded slots only inspect pointers that are actually registered CompObj
   instances (also applied to SetTransform/SetClip/SetOpacity).  `tests/dcomp`
   now passes 8/8 consecutive runs and the effect-compose probe 25/25.
+- **P5 (XAML TextBox PlaceholderText/AcceptsReturn + RadioButton, 2026-12-31)**:
+  `TextBox` parses `PlaceholderText` (drawn in secondary gray when empty),
+  `AcceptsReturn` (multiline height = lines×16+8, lines rendered separately),
+  `TextWrapping` and `Foreground`; `RadioButton` maps to the check control
+  (`IsChecked`).  Probe `tests/modern/winrt/xaml_inputs2_probe.c`:
+  `PlaceholderText` TextBox → `80x24`, `RadioButton IsChecked="True"` →
+  `children=3 tb0=80x24 radio_checked=1` → `xaml-inputs2-done ok=1` (wired into
+  `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
