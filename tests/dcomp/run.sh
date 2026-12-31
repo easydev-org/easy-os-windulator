@@ -150,4 +150,19 @@ else
   echo "backdrop framebuffer missing"; ok=0
 fi
 rm -rf "$WROOT6"
+# P4.9: DirectComposition effect-group composition (opacity 0.5 + drop shadow
+# in one EffectGroup via SetEffect): inside 80ff80, shadow darkened, far white.
+"$CC" -O1 "$HERE/dcomp_effect_compose_probe.c" -o "$OUT/dcomp_effect_compose_probe.exe" -lgdi32 -luser32 2>/dev/null
+WROOT7="$(mktemp -d "$WTMP/windulator_dcompec.XXXXXX")"
+set +e
+eout="$(WINDULATOR_ROOT="$WROOT7" timeout 20 "$RT" "$OUT/dcomp_effect_compose_probe.exe" 2>/dev/null | tr -d '\r')"; erc=$?
+set -e
+echo "$eout"
+[ "$erc" -eq 0 ] || { echo "dcomp effect-compose probe exit $erc"; ok=0; }
+echo "$eout" | grep -qx 'create-effect hr=00000000 ok=1' || { echo "CreateEffectGroup failed"; ok=0; }
+echo "$eout" | grep -qx 'create-shadow hr=00000000 ok=1' || { echo "CreateShadow failed"; ok=0; }
+echo "$eout" | grep -qx 'set-opacity=00000000 compose-shadow=00000000' || { echo "effect composition failed"; ok=0; }
+echo "$eout" | grep -qx 'pixel inside=80ff80 shadow=bfbfbf far=ffffff' || { echo "effect-compose pixel mismatch"; ok=0; }
+echo "$eout" | grep -qx 'dcomp-effect-compose-done ok=1' || { echo "effect-compose probe did not finish"; ok=0; }
+rm -rf "$WROOT7"
 if [ "$ok" -eq 1 ]; then echo "P4_DCOMP_PASS"; else echo "P4_DCOMP_FAIL"; exit 1; fi

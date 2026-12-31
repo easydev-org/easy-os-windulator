@@ -768,6 +768,14 @@ Order (cheapest / most informative first):
   `tests/dcomp/dwm_backdrop_probe.c` (framebuffer PPM):
   `backdrop normal=(255,255,255) mica=(243,243,243) blur=(224,224,224)`;
   wired into `tests/dcomp/run.sh` (`P4_DCOMP_PASS`).
+- **P4 (DirectComposition effect-group composition, 2026-12-31)**: an
+  `IDCompositionEffectGroup` can now carry both opacity and a drop shadow
+  (`eff_set_shadow`, effect vtable slot 5) so one visual effect composes
+  opacity + shadow.  Probe `tests/dcomp/dcomp_effect_compose_probe.c`:
+  EffectGroup(opacity 0.5) + Shadow(blur 4, black, offset 4,4) via
+  `SetEffect` → `pixel inside=80ff80 shadow=bfbfbf far=ffffff`
+  (`dcomp-effect-compose-done ok=1`); wired into `tests/dcomp/run.sh`
+  (`P4_DCOMP_PASS`, verified 12/12 consecutive runs).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

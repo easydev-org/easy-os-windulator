@@ -463,6 +463,16 @@ extern "win64" fn eff_set_opacity(this: *mut CompObj, val: f32, rdx: u64) -> i32
     0
 }
 extern "win64" fn eff_set_transform(_this: *mut CompObj, _t: *mut CompObj) -> i32 { 0 }
+/// EffectGroup composition: attach an IDCompositionShadow to an effect group
+/// (extension slot 5) so opacity and drop shadow compose on one visual effect.
+extern "win64" fn eff_set_shadow(this: *mut CompObj, sh: *mut CompObj) -> i32 {
+    if let Some(e) = payload::<Effect>(this) {
+        if !sh.is_null() {
+            if let Some(se) = payload::<Effect>(sh) { e.shadow = se.shadow; }
+        } else { e.shadow = None; }
+    }
+    0
+}
 extern "win64" fn vt_effect() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -470,7 +480,7 @@ extern "win64" fn vt_effect() -> *const usize {
         // same vtable slot: dispatch by inspecting the argument (a CompObj with
         // the animation vtable is an animation, otherwise it's the f32 bits).
         let v: Vec<usize> = vec![c_qi as usize, c_addref as usize, c_release as usize,
-            eff_set_opacity as usize, eff_set_transform as usize];
+            eff_set_opacity as usize, eff_set_transform as usize, eff_set_shadow as usize];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
