@@ -3828,24 +3828,25 @@ extern "win64" fn k32_compare_string_ordinal(a: *const u16, alen: i32, b: *const
 }
 fn lcmap_string_impl(flags: u32, src: *const u16, srclen: i32, dst: *mut u16, dstlen: i32) -> i32 {
     if src.is_null() { crate::set_last_error_win(87); return 0; }
-    let s = if srclen < 0 { unsafe { wstr(src) } } else { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(src, srclen as usize) }) };
-    // P1: c1.dll lowercases file names with LCMapStringW(LOCALE_INVARIANT,
-    // LCMAP_LOWERCASE, name, -1, buf, 0x104) and hashes the buffer to look up
-    // its directory cache.  We must write the NUL terminator too (the caller
-    // relies on a NUL-terminated string), and return the number of chars
-    // including the NUL (Windows semantics).
+    let implicit_nul = srclen < 0;
+    let s = if implicit_nul { unsafe { wstr(src) } } else { String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(src, srclen as usize) }) };
+    // Windows semantics: with an explicit cchSrc (>= 0) the return value is the
+    // number of characters mapped (no NUL); with cchSrc = -1 the source is
+    // NUL-terminated and the return includes the terminating NUL.  c1.dll
+    // lowercases file names with LCMapStringW(LOCALE_INVARIANT, LCMAP_LOWERCASE,
+    // name, -1, buf, 0x104) and hashes the buffer, so the NUL must be written.
     let out: String = match flags & 0xffff {
         0x100 => s.to_lowercase(), // LCMAP_LOWERCASE
         _ => s.to_uppercase(),     // LCMAP_UPPERCASE
     };
+    let mapped = out.encode_utf16().count();
     let mut w: Vec<u16> = out.encode_utf16().collect();
-    w.push(0);
+    if implicit_nul { w.push(0); }
     if dst.is_null() || dstlen == 0 { return w.len() as i32; }
     let n = w.len().min(dstlen as usize);
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), dst, n); }
-    // always NUL-terminate within dstlen
-    if n > 0 { unsafe { *dst.add(n - 1) = 0; } }
-    n as i32
+    if implicit_nul && n > 0 { unsafe { *dst.add(n - 1) = 0; } }
+    if implicit_nul { n as i32 } else { mapped as i32 }
 }
 // LCMapStringW(Locale, dwMapFlags, lpSrcStr, cchSrc, lpDestStr, cchDest)
 extern "win64" fn k32_lcmap_string_w(_locale: u32, flags: u32, src: *const u16, srclen: i32, dst: *mut u16, dstlen: i32) -> i32 {
