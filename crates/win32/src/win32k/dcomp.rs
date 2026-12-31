@@ -106,8 +106,21 @@ struct Effect {
     shadow: Option<(f32, u32, f32, f32)>,
 }
 
+/// Registry of live CompObj pointers.  Overloaded vtable slots (SetOffsetX,
+/// SetTransform, SetClip, SetOpacity) receive either a float/pointer or an
+/// IDComposition* in the same register; dereferencing a float bit pattern as
+/// a pointer segfaults, so only known live objects are inspected.
+fn live_objs() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static L: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
 fn new_obj(vtbl: *const usize, kind: u32, payload: *mut u8) -> *mut CompObj {
-    Box::into_raw(Box::new(CompObj { vtbl, refs: AtomicU32::new(1), kind, payload }))
+    let p = Box::into_raw(Box::new(CompObj { vtbl, refs: AtomicU32::new(1), kind, payload }));
+    live_objs().lock().unwrap().insert(p as usize);
+    p
+}
+fn is_live(p: *mut CompObj) -> bool {
+    !p.is_null() && live_objs().lock().unwrap().contains(&(p as usize))
 }
 fn payload<T>(o: *mut CompObj) -> Option<&'static mut T> {
     if o.is_null() { return None; }
@@ -142,6 +155,7 @@ extern "win64" fn c_release(this: *mut CompObj) -> u32 {
     if this.is_null() { return 0; }
     let n = unsafe { (*this).refs.fetch_sub(1, Ordering::SeqCst) };
     if n <= 1 {
+        live_objs().lock().unwrap().remove(&(this as usize));
         unsafe {
             let o = Box::from_raw(this);
             if !o.payload.is_null() {
@@ -168,7 +182,7 @@ fn visual_pixels(content: *mut D2dObj) -> Option<(i32, i32, Vec<u32>)> {
     super::d2d::dcomp_snapshot(content)
 }
 fn anim_owned(o: *mut CompObj) -> bool {
-    !o.is_null() && unsafe { (*o).kind == K_ANIMATION }
+    is_live(o) && unsafe { (*o).kind == K_ANIMATION }
 }
 fn now_ms() -> u64 {
     static T0: std::sync::OnceLock<windulator_sys::time::Instant> = std::sync::OnceLock::new();
@@ -683,7 +697,7 @@ extern "win64" fn vis_set_transform_impl(this: *mut CompObj, rdx: u64) -> i32 {
         if let Some(v) = payload::<Visual>(this) { v.transform = core::ptr::null_mut(); }
         return 0;
     }
-    let is_obj = unsafe { (*(rdx as *const CompObj)).kind == K_TRANSFORM };
+    let is_obj = is_live(rdx as *mut CompObj) && unsafe { (*(rdx as *const CompObj)).kind == K_TRANSFORM };
     if is_obj {
         if let Some(v) = payload::<Visual>(this) { v.transform = rdx as *mut CompObj; c_addref(rdx as *mut CompObj); }
     } else {
@@ -700,7 +714,7 @@ extern "win64" fn vis_set_clip_impl(this: *mut CompObj, rdx: u64) -> i32 {
         if let Some(v) = payload::<Visual>(this) { v.clip = None; v.clip_obj = core::ptr::null_mut(); }
         return 0;
     }
-    let is_obj = unsafe { (*(rdx as *const CompObj)).kind == K_CLIP };
+    let is_obj = is_live(rdx as *mut CompObj) && unsafe { (*(rdx as *const CompObj)).kind == K_CLIP };
     if is_obj {
         if let Some(v) = payload::<Visual>(this) { v.clip_obj = rdx as *mut CompObj; c_addref(rdx as *mut CompObj); }
     } else {

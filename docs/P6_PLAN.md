@@ -776,6 +776,14 @@ Order (cheapest / most informative first):
   `SetEffect` → `pixel inside=80ff80 shadow=bfbfbf far=ffffff`
   (`dcomp-effect-compose-done ok=1`); wired into `tests/dcomp/run.sh`
   (`P4_DCOMP_PASS`, verified 12/12 consecutive runs).
+- **P4 (DComp stability fix: overloaded-slot dispatch crash, 2026-12-31)**: the
+  occasional `dcomp_effect_compose_probe` crash (`SIGSEGV` inside
+  `vis_set_offset_x`) was an overloaded-vtable-slot bug: `SetOffsetX(float)`
+  passes a float in XMM0 and garbage in RDX, and `anim_owned()` dereferenced
+  that garbage as a pointer.  Added a live-object registry (`is_live`) so
+  overloaded slots only inspect pointers that are actually registered CompObj
+  instances (also applied to SetTransform/SetClip/SetOpacity).  `tests/dcomp`
+  now passes 8/8 consecutive runs and the effect-compose probe 25/25.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
