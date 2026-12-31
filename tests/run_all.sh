@@ -28,7 +28,7 @@ for t in assets/run.sh hello/run.sh thin/run.sh abi/run.sh crt/run.sh cpp/run.sh
   out="$("$HERE/$t" 2>/dev/null | tail -1)"
   printf '%-24s %s\n' "$t" "$out"
   case "$out" in
-    *_PASS) pass=$((pass+1));;
+    *_PASS|*_PASS\ *) pass=$((pass+1));;
     SKIP*)  skip=$((skip+1));;
     *)      fail=$((fail+1));;
   esac

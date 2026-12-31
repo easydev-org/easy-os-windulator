@@ -95,6 +95,28 @@ Order (cheapest / most informative first):
    `P6_TOOLCHAIN_PASS` only when every part either passes or has an explicit
    documented `GAP` (so progress is visible, never hidden).
 
+## Status (2026-12-31)
+
+- **P6.0 — DONE** (`0fa79a1`): `tests/oracle/run_real.sh` → `REAL_WINDOWS_ORACLE_PASS`
+  (12 golden probes), `tests/oracle/diff_real.sh` → `ORACLE_DIFF_REAL_PASS`
+  (7 comparable probes MATCH on live Win11 vs windulator).
+- **P6.1 — DONE** (`6b8d745`, gaps=0): `tests/toolchain/run.sh` →
+  `P6_TOOLCHAIN_PASS (gaps=0)` — `dotnet.exe` (`--list-sdks`, `--version`,
+  `msbuild -version`, **`dotnet build` produces `hello.dll` and its output is
+  identical on windulator-rt and real Win11**), CMake 3.30.5, Ninja 1.12.1,
+  MSVC-compatible `cl/rc/link/midl` (clang-cl + lld-link + llvm-rc + widl;
+  builds & runs `hello.exe` inside windulator-rt), Roslyn `csc.dll` and
+  cross-toolchain dual-run gates. Real MSVC `cl.exe/link.exe/lib.exe` binaries
+  are not downloadable in this environment — see P1 below.
+- **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
+  `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
+  output-buffer check (framework gate); `tests/run_all.sh` green.
+- Priorities P1–P10 (see `docs/P6_PLAN.md` "Priority order" section): P1 real
+  MSVC toolchain, P2 real GPU stack, P3 .NET desktop (WinForms/WPF), P4
+  text/2D/composition, P5 WinRT/WinUI 3 + MSIX, P6 application matrix, P7
+  WebView2, P8 easyos backend (not now), P9 stability/strictness breadth,
+  P10 low priority.
+
 ## Gate summary (what "P6.0 + P6.1 done" means)
 
 - `tests/oracle/run_real.sh` → `REAL_WINDOWS_ORACLE_PASS` on the live VM
