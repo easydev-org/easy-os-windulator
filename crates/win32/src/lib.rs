@@ -4621,6 +4621,9 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         let mut dx = dlls.get("dxgi.dll").cloned().unwrap_or_default();
         for (n, a) in win32k::dxgi_exports() { dx.insert(n.to_string(), a as u64); }
         dlls.insert("dxgi.dll".into(), dx);
+        let mut dc = dlls.get("dcomp.dll").cloned().unwrap_or_default();
+        for (n, a) in win32k::dcomp_exports() { dc.insert(n.to_string(), a as u64); }
+        dlls.insert("dcomp.dll".into(), dc);
     }
     {
         let mut ole32 = com::table();

@@ -2261,3 +2261,49 @@ extern "win64" fn vt_device_ctx() -> *const usize {
         Box::leak(b.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
+
+// ---- P4.3: helpers for DirectComposition (dcomp.rs) ---------------------------
+/// Snapshot a D2D object's pixels as premultiplied BGRA u32 (0xAARRGGBB) for
+/// composition.  Works for ID2D1Bitmap1 and render targets.
+pub(crate) fn dcomp_snapshot(content: *mut D2dObj) -> Option<(i32, i32, Vec<u32>)> {
+    if content.is_null() { return None; }
+    let (k, p) = obj_kind_payload(content);
+    if p.is_null() { return None; }
+    match k {
+        K_BITMAP1 => {
+            let b = unsafe { &*(p as *const D2dBitmap1) };
+            Some((b.bmp.w as i32, b.bmp.h as i32, b.bmp.px.iter().map(|&c| 0xFF00_0000 | (c & 0x00ff_ffff)).collect()))
+        }
+        K_BITMAP => {
+            let b = unsafe { &*(p as *const D2dBitmap) };
+            Some((b.w as i32, b.h as i32, b.px.iter().map(|&c| 0xFF00_0000 | (c & 0x00ff_ffff)).collect()))
+        }
+        K_DEVICE_CTX | K_DC_RT | K_HWND_RT => {
+            let st = rt_target(content);
+            let (w, h) = (st.w.max(0) as u32, st.h.max(0) as u32);
+            if w == 0 || h == 0 { return None; }
+            let mut px = vec![0u32; (w * h) as usize];
+            with_target_dc(&st, |dc| {
+                for y in 0..h.min(dc.h as u32) as usize {
+                    for x in 0..w.min(dc.w as u32) as usize {
+                        px[y * w as usize + x] = 0xFF00_0000 | (dc.px[y * dc.w as usize + x] & 0x00ff_ffff);
+                    }
+                }
+            });
+            Some((w as i32, h as i32, px))
+        }
+        _ => None,
+    }
+}
+/// Create an ID2D1Bitmap1 of the given size (for IDCompositionSurface backing).
+pub(crate) fn dcomp_make_bitmap1(w: u32, h: u32) -> *mut D2dObj {
+    let b = D2dBitmap1 { bmp: D2dBitmap { w, h, px: vec![0u32; (w * h) as usize], dpi: 96.0 }, options: 0, buf_id: 0 };
+    unsafe { new_obj(vt_bitmap1(), K_BITMAP1, core::ptr::null(), Box::into_raw(Box::new(b)) as *mut u8) }
+}
+/// Create an ID2D1DeviceContext not attached to any factory.
+pub(crate) fn dcomp_make_dc() -> *mut D2dObj {
+    let t = D2dTarget { surface: TargetSurface::Dc(0), w: 0, h: 0, dpi_x: 96.0, dpi_y: 96.0, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], clip: None, clip_stack: Vec::new(), antialias: 0, pixel_format: 87, tag1: 0, tag2: 0, factory: core::ptr::null() };
+    unsafe { new_obj(vt_device_ctx(), K_DEVICE_CTX, core::ptr::null(), Box::into_raw(Box::new(t)) as *mut u8) }
+}
+pub(crate) fn dcomp_set_dc_target(dc: *mut D2dObj, target: *mut D2dObj) { dc_set_target(dc, target); }
+pub(crate) fn dcomp_addref(o: *mut D2dObj) { if !o.is_null() { unsafe { (*o).refs.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } } }

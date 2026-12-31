@@ -169,6 +169,21 @@ Order (cheapest / most informative first):
   managed WPF static initializers) — the native WPF stack (`wpfgfx_cor3.dll`/
   `PresentationNative_cor3.dll`) still needs work; `tests/p3/run.sh` reports
   `P3_WPF_FAIL` for now.
+- **P4 (text / 2D / composition) — DirectComposition added**: existing gates
+  `tests/dwrite` (P2B_DWRITE_PASS), `tests/d2d` (P2_DIRECT2D_GDI_PASS),
+  `tests/modern/d2d11` (P3_MODERN_D2D11_PASS) cover DWrite shaping/layout,
+  D2D1 on GDI and D2D1.1 (Device/DeviceContext/Bitmap1/effects).  New:
+  `crates/win32/src/win32k/dcomp.rs` implements `dcomp.dll` —
+  `DCompositionCreateDevice/2/3`, `DCompositionCreateSurfaceHandle`,
+  `IDCompositionDevice` (`Commit`, `WaitForCommitCompletion`,
+  `CheckDeviceState`, `CreateTargetForHwnd`, `CreateVisual`, `CreateSurface`),
+  `IDCompositionTarget::SetRoot`, `IDCompositionVisual` (`SetContent` with an
+  `ID2D1Bitmap1`/render target, `SetOffsetX/Y`, `SetClip`, `AddVisual`,
+  `RemoveVisual`, `SetCompositeMode`, ...) and `IDCompositionSurface`
+  (`BeginDraw` -> `ID2D1DeviceContext`, `EndDraw`).  `Commit` alpha-blends the
+  visual tree into the target window's DC and composites the frame.
+  `tests/dcomp` → `P4_DCOMP_PASS` (composed green bitmap appears at the visual
+  offset in the window DC; outside stays white).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

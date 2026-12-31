@@ -26,6 +26,7 @@ mod wic;
 mod theme;
 mod dpi;
 mod d3d;
+mod dcomp;
 mod ipc;
 mod ndr;
 mod input;
@@ -3501,6 +3502,7 @@ pub fn gdiplus_table() -> HashMap<String, u64> { gdiplus::table() }
 pub fn dwm_table() -> HashMap<String, u64> { theme::dwm_table() }
 pub fn dpi_exports() -> Vec<(&'static str, usize)> { dpi::dpi_exports() }
 pub fn d3d11_exports() -> Vec<(&'static str, usize)> { d3d::d3d11_table() }
+pub fn dcomp_exports() -> Vec<(&'static str, usize)> { dcomp::dcomp_table() }
 pub fn ipc_exports() -> Vec<(&'static str, usize)> { ipc::ipc_exports() }
 pub fn rpc_exports() -> Vec<(&'static str, usize)> { let mut v = ipc::rpc_exports(); v.extend(ndr::ndr_exports()); v }
 /// Connect to a named pipe (bare name after \\.\pipe\); returns a host fd.
