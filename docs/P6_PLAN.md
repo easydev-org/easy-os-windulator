@@ -752,6 +752,14 @@ Order (cheapest / most informative first):
   `tests/modern/winrt/xaml_state_probe.c`: `btn_enabled=0 lb_selected=1` →
   setters → `after btn_enabled=1 lb_selected=0` → `xaml-state-done ok=1`
   (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P5 (XAML ProgressBar / ProgressRing, 2026-12-31)**: `ProgressBar` and
+  `ProgressRing` parse `Value` (0..1) and expose UIElement vtable slots 34/35
+  (`put_Value`/`get_Value`); layout is 120x8 (or explicit); the renderer draws
+  a `0xC0C0C0` track with an accent (`0x0078D7`) fill proportional to the
+  value.  Probe `tests/modern/winrt/xaml_progress_probe.c`:
+  `<ProgressBar Value="0.5"/>` → `desired=120x8 value=0.50` → `put_Value(0.75)`
+  → `after value=0.75` → `xaml-progress-done ok=1` (wired into
+  `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

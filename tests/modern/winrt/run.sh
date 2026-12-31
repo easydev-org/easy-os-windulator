@@ -166,6 +166,13 @@ echo "$stout"
 echo "$stout" | grep -qx 'btn_enabled=0 lb_selected=1' || { echo "XAML state attributes wrong"; ok=0; }
 echo "$stout" | grep -qx 'after btn_enabled=1 lb_selected=0' || { echo "XAML state setters wrong"; ok=0; }
 echo "$stout" | grep -qx 'xaml-state-done ok=1' || { echo "XAML state probe did not finish"; ok=0; }
+# P5.27 XAML ProgressBar: Value attribute + put_Value, layout 120x8.
+"$CC" -O1 "$HERE/xaml_progress_probe.c" -o "$OUT/xaml_progress_probe.exe" -lole32 2>/dev/null
+prout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_progress_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$prout"
+echo "$prout" | grep -qx 'desired=120x8 value=0.50' || { echo "XAML ProgressBar layout/value wrong"; ok=0; }
+echo "$prout" | grep -qx 'after value=0.75' || { echo "XAML ProgressBar put_Value wrong"; ok=0; }
+echo "$prout" | grep -qx 'xaml-progress-done ok=1' || { echo "XAML ProgressBar probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"
