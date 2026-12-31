@@ -23,6 +23,10 @@ core::arch::global_asm!(
     // r11 = target host function (set by the per-export stub).
     // Win64: arg1..4 = rcx,rdx,r8,r9 ; arg5.. at [rsp+0x28] (entry) = [rbp+0x30].
     // SysV:  arg1..6 = rdi,rsi,rdx,rcx,r8,r9 ; arg7.. at [rsp+0].
+    // Win64 callee-saved registers that SysV uses as argument registers
+    // (rdi, rsi) must be preserved across the host call.
+    "push rdi",
+    "push rsi",
     "push rbp",
     "mov rbp, rsp",
     "sub rsp, 0x90",
@@ -58,6 +62,8 @@ core::arch::global_asm!(
     "call r11",
     "mov rsp, rbp",
     "pop rbp",
+    "pop rsi",
+    "pop rdi",
     "ret",
 );
 
@@ -841,6 +847,8 @@ pub fn table() -> Vec<(&'static str, usize)> {
     }
     v.push(("vkGetInstanceProcAddr", vk_get_instance_proc_addr as usize));
     v.push(("vkGetDeviceProcAddr", vk_get_device_proc_addr as usize));
+    v.push(("vkEnumerateInstanceExtensionProperties", vk_enumerate_instance_ext_props as usize));
+    v.push(("vkCreateInstance", vk_create_instance as usize));
     // P6.2 software WSI for VK_KHR_win32_surface.
     v.push(("vkCreateWin32SurfaceKHR", vk_create_win32_surface_khr as usize));
     v.push(("vkGetPhysicalDeviceWin32PresentationSupportKHR", vk_pd_win32_present_support as usize));
@@ -1022,6 +1030,69 @@ extern "win64" fn vk_device_wait_idle(_device: usize) -> i32 { VK_SUCCESS }
 
 /// Our own vkGetInstanceProcAddr: asks the host loader for the real function
 /// address (all handles are host handles) and returns a Win64 trampoline stub.
+/// P6.2: the host lavapipe has no VK_KHR_win32_surface (we implement it in
+/// software).  Advertise it to the guest and strip it from the extension list
+/// before forwarding vkCreateInstance to the host loader.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkExtensionProperties { name: [u8; 256], spec_version: u32 }
+#[repr(C)]
+struct VkInstanceCreateInfoHost { s_type: u32, _pad: u32, p_next: u64, flags: u32, _pad2: u32, p_app: u64,
+    enabled_layer_count: u32, _pad3: u32, pp_enabled_layers: u64,
+    enabled_extension_count: u32, _pad4: u32, pp_enabled_extensions: *const *const i8 }
+extern "win64" fn vk_enumerate_instance_ext_props(layer: *const i8, count: *mut u32, out: *mut VkExtensionProperties) -> i32 {
+    let _ = layer;
+    if count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    // Host count via the real loader entry.
+    let host_fn = host_sym("vkEnumerateInstanceExtensionProperties").unwrap_or(0);
+    let f: extern "C" fn(*const i8, *mut u32, *mut VkExtensionProperties) -> i32 = unsafe { core::mem::transmute(host_fn) };
+    let mut host_n: u32 = 0;
+    if host_fn != 0 { let _ = f(core::ptr::null(), &mut host_n, core::ptr::null_mut()); }
+    let total = host_n + 1;
+    if out.is_null() { unsafe { *count = total; } return VK_SUCCESS; }
+    let cap = unsafe { *count };
+    let mut written = 0u32;
+    if host_fn != 0 && cap > 0 {
+        let mut tmp = vec![VkExtensionProperties { name: [0u8; 256], spec_version: 0 }; host_n as usize];
+        let mut n2 = host_n;
+        let _ = f(core::ptr::null(), &mut n2, tmp.as_mut_ptr());
+        let take = n2.min(cap.saturating_sub(1));
+        for i in 0..take as usize { unsafe { core::ptr::write(out.add(i), tmp[i]); } }
+        written = take;
+    }
+    if written < cap {
+        let name = b"VK_KHR_win32_surface";
+        let mut e = VkExtensionProperties { name: [0u8; 256], spec_version: 6 };
+        e.name[..name.len()].copy_from_slice(name);
+        unsafe { core::ptr::write(out.add(written as usize), e); }
+        written += 1;
+    }
+    unsafe { *count = written; }
+    VK_SUCCESS
+}
+extern "win64" fn vk_create_instance(info: *const VkInstanceCreateInfoHost, alloc: usize, out: *mut usize) -> i32 {
+    if info.is_null() || out.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
+    let ci = unsafe { &*info };
+    // Strip VK_KHR_win32_surface from the enabled extension list.
+    let mut keep: Vec<*const i8> = Vec::new();
+    if !ci.pp_enabled_extensions.is_null() {
+        for i in 0..ci.enabled_extension_count as usize {
+            let p = unsafe { *ci.pp_enabled_extensions.add(i) };
+            if p.is_null() { continue; }
+            let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy();
+            if s == "VK_KHR_win32_surface" { continue; }
+            keep.push(p);
+        }
+    }
+    let mut ci2 = unsafe { core::ptr::read(info) };
+    ci2.enabled_extension_count = keep.len() as u32;
+    ci2.pp_enabled_extensions = if keep.is_empty() { core::ptr::null() } else { keep.as_ptr() };
+    let host_fn = host_sym("vkCreateInstance").unwrap_or(0);
+    if host_fn == 0 { return VK_ERROR_INITIALIZATION_FAILED; }
+    let f: extern "C" fn(*const VkInstanceCreateInfoHost, usize, *mut usize) -> i32 = unsafe { core::mem::transmute(host_fn) };
+    let r = f(&ci2, alloc, out);
+    r
+}
 fn wsi_proc(s: &str) -> usize {
     match s {
         "vkCreateWin32SurfaceKHR" => vk_create_win32_surface_khr as usize,
@@ -1040,6 +1111,8 @@ fn wsi_proc(s: &str) -> usize {
         "vkQueueSubmit" => vk_queue_submit as usize,
         "vkQueueWaitIdle" => vk_queue_wait_idle as usize,
         "vkDeviceWaitIdle" => vk_device_wait_idle as usize,
+        "vkEnumerateInstanceExtensionProperties" => vk_enumerate_instance_ext_props as usize,
+        "vkCreateInstance" => vk_create_instance as usize,
         _ => 0,
     }
 }
