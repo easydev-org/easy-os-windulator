@@ -212,10 +212,19 @@ Order (cheapest / most informative first):
     (`0x7ffff73f4000..0x7ffff7405000`), which is all zeros; jumping there runs
     into the non-executable `0x7ffff7405000` page (SIGSEGV).  Watchpoint trace:
     the write happens in coreclr at `0x7ffff6d897c2` (after
-    `call 0x7ffff6d8801c` -> table lookup -> `call 0xbd3a8`, a stub allocator
-    that returns 0x7ffff7404000).  Root cause of the zero stub is not yet
-    identified; it also affects any R2R .NET assembly (Windows App SDK .NET
-    assemblies included), so fixing it is high-leverage.  WPF stays
+    `call 0x7ffff6d8801c` -> table lookup -> `call 0xbd3a8`).  Deeper trace of
+    `0xbd3a8`: it asks `0xbe1d8` for a 16-byte precode block (returned block
+    base is the precode address), then asks the stub-code allocator `0xbde90`
+    for 0x10 bytes and writes `movabs rcx, target; jmp rel32; int3` there.
+    Normally both addresses coincide (`rdi == r15`, e.g. `0x7ffff7403e80`,
+    `0x7ffff7403fd0`), but on the failing call the precode block is
+    `0x7ffff7404000` while the stub is written at `0x7fffe584e000` — a
+    different code-heap page.  The precode page `0x7ffff7404000` was committed
+    (VirtualAlloc 0x1000 PAGE_EXECUTE_READ) but never written, so the import
+    cell receives the zero page and the first call jumps into it.  Root cause
+    (why the precode block and the stub allocation diverge on this call) is
+    still not identified; it also affects any R2R .NET assembly (Windows App
+    SDK .NET assemblies included), so fixing it is high-leverage.  WPF stays
     best-effort and never blocks WinUI 3.
   - `tests/apps_matrix` reports WinForms/WPF failures as explicit `GAP` lines
     (`compat`), not as hard failures of the modern matrix.
