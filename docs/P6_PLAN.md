@@ -444,6 +444,19 @@ Order (cheapest / most informative first):
   W^X-compatible stubs or make the WPF app's message loop / redraw sequence
   complete (`InvalidateRect`/`ShowWindow` never reach the window; no
   `ShowWindow`/`UpdateWindow`/`WM_PAINT` in the GUI trace).
+- **P3 WPF (progress after WXE=0, 2026-12-31)**: real implementations added
+  for `user32!SetProcessDPIAware`, `GetWindowThreadProcessId`, `GetMessageTime`,
+  `uxtheme!GetCurrentThemeName` (E_FAIL) and `kernel32!ProcessIdToSessionId`
+  (`df5b3a5`).  With `DOTNET_EnableWriteXorExecute=0`, `wpf_min2`
+  (`RenderOptions.ProcessRenderMode = SoftwareOnly` + `Window.Show()`) no
+  longer throws `0x80131506` in `HwndTarget.AttachToHwnd` — WPF creates its
+  full window set (`hwndwrapper[..]`, `SystemResourceNotifyWindow`,
+  `"WPF Hello"`, `MediaContextNotificationWindow`) and reaches MILCore
+  rendering, where it warns `MILCore: Unable to locate Direct3DCreate9` and
+  crashes in MILCore (`pc` in wpfgfx_cor3 `0x7fffe223f7e0`, a vtable call on
+  a D3D object).  Next: provide `d3d9.dll`/`Direct3DCreate9` (or a WPF
+  software-only renderer path) so MILCore can initialize; `tests/p3/run.sh`
+  still reports `P3_WPF_FAIL`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
