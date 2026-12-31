@@ -392,6 +392,9 @@ impl K {
         if !is_child {
             let _ = theme::paint_window_chrome(&mut self.frame, hwnd, rect, &title);
         }
+        // P4: DWM backdrop (Mica/Acrylic/BlurBehind): the window's default
+        // background pixels (white) show the backdrop tint instead of white.
+        let backdrop_tint = if !is_child { theme::window_backdrop_tint(hwnd) } else { None };
         if let Some(dc_h) = dc_h {
             if is_child {
                 if let Some(dc) = self.dcs.get_mut(&dc_h) {
@@ -560,7 +563,11 @@ impl K {
                         if sx >= r.0 && sx < r.2 && sy >= r.1 && sy < r.3 { skip = true; break; }
                     }
                     if skip { continue; }
-                    self.frame[(sy * SCREEN_W + sx) as usize] = px[(y * w + x) as usize];
+                    let mut c = px[(y * w + x) as usize];
+                    if let Some(tint) = backdrop_tint {
+                        if c & 0x00ff_ffff == 0x00ff_ffff { c = tint; }
+                    }
+                    self.frame[(sy * SCREEN_W + sx) as usize] = c;
                 }
             }
         }

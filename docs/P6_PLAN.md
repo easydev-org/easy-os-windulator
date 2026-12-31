@@ -760,6 +760,14 @@ Order (cheapest / most informative first):
   `<ProgressBar Value="0.5"/>` → `desired=120x8 value=0.50` → `put_Value(0.75)`
   → `after value=0.75` → `xaml-progress-done ok=1` (wired into
   `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P4 (DWM backdrop: Mica/Acrylic/BlurBehind, 2026-12-31)**: the compositor
+  now tints a top-level window's default white client pixels according to its
+  DWM backdrop attribute (`DWMWA_SYSTEMBACKDROP_TYPE`: 2 Mica → `0xF3F3F3`,
+  3/4 Acrylic/Tabbed → `0xE6E6E6`; `DwmEnableBlurBehindWindow` with
+  `DWM_BB_ENABLE`/`fEnable` → `0xE0E0E0`, clearing on disable).  Probe
+  `tests/dcomp/dwm_backdrop_probe.c` (framebuffer PPM):
+  `backdrop normal=(255,255,255) mica=(243,243,243) blur=(224,224,224)`;
+  wired into `tests/dcomp/run.sh` (`P4_DCOMP_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -119,4 +119,35 @@ echo "$shout" | grep -qx 'set-effect hr=00000000' || { echo "SetEffect(shadow) f
 echo "$shout" | grep -qx 'pixel inside=00ff00 shadow=7f7f7f far=ffffff' || { echo "shadow pixel mismatch"; ok=0; }
 echo "$shout" | grep -qx 'dcomp-shadow-probe-done ok=1' || { echo "dcomp shadow probe did not finish"; ok=0; }
 rm -rf "$WROOT5"
+# P4.8: DWM backdrop (Mica DWMWA_SYSTEMBACKDROP_TYPE=2 -> 0xF3F3F3,
+# DwmEnableBlurBehindWindow -> 0xE0E0E0) tints white client pixels; a normal
+# window stays white.
+"$CC" -O1 "$HERE/dwm_backdrop_probe.c" -o "$OUT/dwm_backdrop_probe.exe" -lgdi32 -luser32 -ldwmapi 2>/dev/null
+WROOT6="$(mktemp -d "$WTMP/windulator_dwm.XXXXXX")"
+PPM2="$WROOT6/backdrop.ppm"
+set +e
+dout="$(WINDULATOR_ROOT="$WROOT6" WINDULATOR_FRAMEBUFFER="$PPM2" timeout 20 "$RT" "$OUT/dwm_backdrop_probe.exe" 2>/dev/null | tr -d '\r')"; drc=$?
+set -e
+echo "$dout"
+[ "$drc" -eq 0 ] || { echo "dwm backdrop probe exit $drc"; ok=0; }
+echo "$dout" | grep -qx 'set-mica hr=00000000 set-blur hr=00000000 mica_type=2 blur_type=1' || { echo "DWM backdrop attributes wrong"; ok=0; }
+echo "$dout" | grep -qx 'dwm-backdrop-done' || { echo "DWM backdrop probe did not finish"; ok=0; }
+if [ -f "$PPM2" ]; then
+  python3 - "$PPM2" <<'PYE' || ok=0
+import sys
+d = open(sys.argv[1], 'rb').read()
+i = d.index(b'255\n') + 4
+W = 1024
+def px(x, y):
+    o = i + (y * W + x) * 3
+    return d[o], d[o+1], d[o+2]
+n = px(50, 50); m = px(170, 50); b = px(290, 50)
+print(f"backdrop normal={n} mica={m} blur={b}")
+ok = n == (255, 255, 255) and m == (243, 243, 243) and b == (224, 224, 224)
+sys.exit(0 if ok else 1)
+PYE
+else
+  echo "backdrop framebuffer missing"; ok=0
+fi
+rm -rf "$WROOT6"
 if [ "$ok" -eq 1 ]; then echo "P4_DCOMP_PASS"; else echo "P4_DCOMP_FAIL"; exit 1; fi

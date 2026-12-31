@@ -71,9 +71,15 @@ extern "win64" fn dwm_extend_frame_into_client_area(hwnd: HWND, margins: *const 
     0
 }
 extern "win64" fn dwm_enable_blur_behind_window(hwnd: HWND, data: *const u8) -> i32 {
-    if !data.is_null() && unsafe { *(data as *const u32) } & 1 != 0 {
-        dwm_map().lock().unwrap().entry(hwnd as u64).or_default().backdrop = 1;
+    if !data.is_null() {
+        // DWM_BLURBEHIND { dwFlags, fEnable, hRgnBlur, fTransitionOnMaximized }
+        let flags = unsafe { *(data as *const u32) };
+        let enable = unsafe { *((data as *const u32).add(1)) };
+        let mut m = dwm_map().lock().unwrap();
+        let st = m.entry(hwnd as u64).or_default();
+        if flags & 1 != 0 && enable != 0 { st.backdrop = 1; } else if flags & 1 != 0 { st.backdrop = 0; }
     }
+    k().lock().unwrap().composite();
     0
 }
 extern "win64" fn dwm_is_composition_enabled(enabled: *mut i32) -> i32 {
@@ -121,6 +127,21 @@ pub(crate) fn paint_window_chrome(frame: &mut Vec<u32>, hwnd: u64, rect: RECT, t
     }
     *frame = dc.px;
     true
+}
+
+/// P4: DWM backdrop tint for a window.  DWMWA_SYSTEMBACKDROP_TYPE:
+/// 2 = Mica (0xF3F3F3), 3/4 = Acrylic/Tabbed (0xE6E6E6); DwmEnableBlurBehindWindow
+/// (backdrop=1) uses 0xE0E0E0.  Returns None when no backdrop is set.
+/// In the compositor, pixels equal to the window's default background (white)
+/// show the backdrop tint, simulating Mica/acrylic transparency.
+pub(crate) fn window_backdrop_tint(hwnd: u64) -> Option<u32> {
+    let st = dwm_map().lock().unwrap().get(&hwnd).cloned()?;
+    match st.backdrop {
+        2 => Some(0x00f3f3f3),
+        3 | 4 => Some(0x00e6e6e6),
+        1 => Some(0x00e0e0e0),
+        _ => None,
+    }
 }
 pub(crate) fn dwm_title_color(hwnd: u64) -> Option<(bool, u32)> {
     dwm_map().lock().unwrap().get(&hwnd).map(|s| (s.dark, if s.caption_color != 0 { s.caption_color & 0x00ff_ffff } else if s.dark { 0x00202020 } else { 0x00309ce6 }))
