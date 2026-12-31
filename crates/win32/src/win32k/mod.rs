@@ -571,6 +571,48 @@ impl K {
                 }
             }
         }
+        // P4: DWM thumbnails targeting this window: draw the source window's
+        // DC pixels scaled into rcDestination with opacity.
+        if !is_child {
+            let thumbs = theme::thumbnails_for(hwnd);
+            if std::env::var_os("WINDULATOR_TRACE_DCOMP").is_some() && !thumbs.is_empty() {
+                eprintln!("[dwm] composite hwnd={:#x} thumbs={} rect={:?} frame={}x{}", hwnd, thumbs.len(), rect, SCREEN_W, SCREEN_H);
+            }
+            for th in thumbs {
+                let (dx0, dy0, dx1, dy1) = th.dest_rect;
+                let (dw, dh) = (dx1 - dx0, dy1 - dy0);
+                if dw <= 0 || dh <= 0 { continue; }
+                let src = self.windows.get(&th.src).and_then(|w| w.dc).and_then(|h| self.dcs.get(&h));
+                let Some(src) = src else { continue; };
+                let (sw, sh, spx) = (src.w, src.h, src.px.clone());
+                let (sx0, sy0, sx1, sy1) = th.src_rect.unwrap_or((0, 0, sw, sh));
+                let (ssw, ssh) = ((sx1 - sx0).max(1), (sy1 - sy0).max(1));
+                let a = th.opacity as u32;
+                for y in 0..dh {
+                    let ty = dy0 + y;
+                    if ty < 0 || ty >= SCREEN_H { continue; }
+                    let sy = sy0 + (y as i64 * ssh as i64 / dh as i64) as i32;
+                    if sy < 0 || sy >= sh { continue; }
+                    for x in 0..dw {
+                        let tx = dx0 + x;
+                        if tx < 0 || tx >= SCREEN_W { continue; }
+                        let sx = sx0 + (x as i64 * ssw as i64 / dw as i64) as i32;
+                        if sx < 0 || sx >= sw { continue; }
+                        let c = spx[(sy * sw + sx) as usize];
+                        let di = (ty * SCREEN_W + tx) as usize;
+                        let d = self.frame[di];
+                        if a >= 255 { self.frame[di] = c; }
+                        else {
+                            let bl = |sc: u32, dc: u32| -> u32 { (sc * a + dc * (255 - a) + 127) / 255 };
+                            let r = bl((c >> 16) & 0xff, (d >> 16) & 0xff);
+                            let g = bl((c >> 8) & 0xff, (d >> 8) & 0xff);
+                            let b = bl(c & 0xff, d & 0xff);
+                            self.frame[di] = (r << 16) | (g << 8) | b;
+                        }
+                    }
+                }
+            }
+        }
         // Children paint above the parent; each child inherits this window's
         // clip (so a child never draws outside its parent's clipped region).
         for c in children { self.composite_window(c, ox, oy, &my_clip); }

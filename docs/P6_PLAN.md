@@ -842,6 +842,15 @@ Order (cheapest / most informative first):
   expanded `108x56 exp=1` → `put_IsExpanded(1)` → `after exp=1` →
   `xaml-expander-done ok=1` (wired into `tests/modern/winrt/run.sh`,
   `P4_MODERN_WINRT_PASS`).
+- **P4 (DWM thumbnails, 2026-12-31)**: `DwmRegisterThumbnail`,
+  `DwmUpdateThumbnailProperties` (`DWM_TNP_VISIBLE`/`RECTDESTINATION`/
+  `RECTSOURCE`/`OPACITY`/`SOURCE_CLIENT_AREA_ONLY`; note the mingw struct packs
+  `opacity` at 36 and `fVisible` at 37) and `DwmUnregisterThumbnail` are
+  implemented; the compositor draws each visible thumbnail's source-window DC
+  scaled into `rcDestination` with opacity.  Probe
+  `tests/dcomp/dwm_thumb_probe.c` (framebuffer PPM): red 100x100 source at 50%
+  into dst (100,0)-(200,100) → `thumb left=(255,255,255)
+  thumb=(255,127,127)`; wired into `tests/dcomp/run.sh` (`P4_DCOMP_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -408,6 +408,69 @@ extern "win64" fn comctl_task_dialog_indirect(cfg: *const u8, pbtn: *mut i32, _p
     0
 }
 
+// ---- P4: DWM thumbnails (DwmRegisterThumbnail / DwmUpdateThumbnailProperties) ----
+#[derive(Clone)]
+pub(crate) struct Thumb {
+    pub dest: u64, pub src: u64,
+    pub dest_rect: (i32, i32, i32, i32),
+    pub src_rect: Option<(i32, i32, i32, i32)>,
+    pub opacity: u8,
+    pub visible: bool,
+    pub client_only: bool,
+}
+static THUMBS: std::sync::OnceLock<Mutex<HashMap<u64, Thumb>>> = std::sync::OnceLock::new();
+fn thumbs() -> &'static Mutex<HashMap<u64, Thumb>> { THUMBS.get_or_init(|| Mutex::new(HashMap::new())) }
+static NEXT_THUMB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7001);
+
+/// DWM_THUMBNAIL_PROPERTIES { dwFlags, rcDestination, rcSource, opacity, fVisible,
+/// fSourceClientAreaOnly } (48 bytes with alignment padding).
+fn read_thumb_props(props: *const u8, t: &mut Thumb) {
+    if props.is_null() { return; }
+    let flags = unsafe { *(props as *const u32) };
+    if std::env::var_os("WINDULATOR_TRACE_DCOMP").is_some() {
+        let b = unsafe { core::slice::from_raw_parts(props, 48) };
+        eprintln!("[dwm] thumb props flags={:#x} bytes={:02x?}", flags, b);
+    }
+    let rc = |off: usize| -> (i32, i32, i32, i32) {
+        unsafe { (*(props.add(off) as *const i32), *(props.add(off + 4) as *const i32), *(props.add(off + 8) as *const i32), *(props.add(off + 12) as *const i32)) }
+    };
+    if flags & 0x1 != 0 { t.dest_rect = rc(4); }
+    if flags & 0x2 != 0 { t.src_rect = Some(rc(20)); }
+    if flags & 0x4 != 0 { t.opacity = unsafe { *props.add(36) }; }
+    // ABI observed from mingw-built callers: opacity @36 (BYTE), fVisible @37,
+    // fSourceClientAreaOnly @41 (WINBOOL each, unaligned).
+    if flags & 0x8 != 0 { t.visible = unsafe { *(props.add(37) as *const i32) } != 0; }
+    if flags & 0x10 != 0 { t.client_only = unsafe { *(props.add(41) as *const i32) } != 0; }
+}
+extern "win64" fn dwm_register_thumbnail(dest: HWND, src: HWND, out: *mut u64) -> i32 {
+    if out.is_null() || dest.is_null() || src.is_null() { return 0x8007_0057u32 as i32; }
+    let h = NEXT_THUMB.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    thumbs().lock().unwrap().insert(h, Thumb { dest: dest as u64, src: src as u64, dest_rect: (0, 0, 100, 100), src_rect: None, opacity: 255, visible: false, client_only: true });
+    unsafe { *out = h; }
+    0
+}
+extern "win64" fn dwm_update_thumbnail_properties(h: u64, props: *const u8) -> i32 {
+    let mut g = thumbs().lock().unwrap();
+    let Some(t) = g.get_mut(&h) else { return 0x8007_0057u32 as i32; };
+    read_thumb_props(props, t);
+    drop(g);
+    k().lock().unwrap().composite();
+    0
+}
+extern "win64" fn dwm_unregister_thumbnail(h: u64) -> i32 {
+    thumbs().lock().unwrap().remove(&h);
+    k().lock().unwrap().composite();
+    0
+}
+/// Thumbnails targeting `dest`, for the compositor.
+pub(crate) fn thumbnails_for(dest: u64) -> Vec<Thumb> {
+    let g = thumbs().lock().unwrap();
+    if std::env::var_os("WINDULATOR_TRACE_DCOMP").is_some() {
+        eprintln!("[dwm] thumbs_for dest={:#x} all={:?}", dest, g.iter().map(|(k, t)| (*k, t.dest, t.src, t.visible, t.dest_rect, t.opacity)).collect::<Vec<_>>());
+    }
+    g.values().filter(|t| t.dest == dest && t.visible).cloned().collect()
+}
+
 pub(crate) fn dwm_table() -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = HashMap::new();
     let mut add = |n: &str, f: usize| { m.insert(n.to_string(), f as u64); };
@@ -423,6 +486,9 @@ pub(crate) fn dwm_table() -> HashMap<String, u64> {
     add("DwmGetColorizationColor", dwm_noop2 as usize);
     add("DwmSetIconicThumbnail", dwm_noop3 as usize);
     add("DwmSetWindowIconicThumbnail", dwm_noop3 as usize);
+    add("DwmRegisterThumbnail", dwm_register_thumbnail as usize);
+    add("DwmUpdateThumbnailProperties", dwm_update_thumbnail_properties as usize);
+    add("DwmUnregisterThumbnail", dwm_unregister_thumbnail as usize);
     m
 }
 extern "win64" fn ux_get_current_theme_name(_theme: *mut u16, _theme_len: u32, _color: *mut u16, _color_len: u32, _size: *mut u16, _size_len: u32) -> i32 { 0x80004005u32 as i32 }

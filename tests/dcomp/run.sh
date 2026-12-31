@@ -178,4 +178,36 @@ echo "$cmout" | grep -qx 'set-composite-mode hr=00000000' || { echo "SetComposit
 echo "$cmout" | grep -qx 'pixel in=000000 far=ffffff' || { echo "composite mode pixel mismatch"; ok=0; }
 echo "$cmout" | grep -qx 'dcomp-composite-done ok=1' || { echo "composite probe did not finish"; ok=0; }
 rm -rf "$WROOT8"
+# P4.11: DWM thumbnail (DwmRegisterThumbnail + DwmUpdateThumbnailProperties):
+# red 100x100 source drawn at 50% opacity into dst rect (100,0)-(200,100) on
+# white -> thumb pixel (255,127,127), dst left stays white.
+"$CC" -O1 "$HERE/dwm_thumb_probe.c" -o "$OUT/dwm_thumb_probe.exe" -lgdi32 -luser32 -ldwmapi 2>/dev/null
+WROOT9="$(mktemp -d "$WTMP/windulator_dwmth.XXXXXX")"
+PPM3="$WROOT9/thumb.ppm"
+set +e
+thout="$(WINDULATOR_ROOT="$WROOT9" WINDULATOR_FRAMEBUFFER="$PPM3" timeout 20 "$RT" "$OUT/dwm_thumb_probe.exe" 2>/dev/null | tr -d '\r')"; thrc=$?
+set -e
+echo "$thout"
+[ "$thrc" -eq 0 ] || { echo "dwm thumb probe exit $thrc"; ok=0; }
+echo "$thout" | grep -qx 'register hr=00000000 ok=1' || { echo "DwmRegisterThumbnail failed"; ok=0; }
+echo "$thout" | grep -qx 'update hr=00000000' || { echo "DwmUpdateThumbnailProperties failed"; ok=0; }
+echo "$thout" | grep -qx 'dwm-thumb-done' || { echo "dwm thumb probe did not finish"; ok=0; }
+if [ -f "$PPM3" ]; then
+  python3 - "$PPM3" <<'PYE' || ok=0
+import sys
+d = open(sys.argv[1], 'rb').read()
+i = d.index(b'255\n') + 4
+W = 1024
+def px(x, y):
+    o = i + (y * W + x) * 3
+    return d[o], d[o+1], d[o+2]
+left = px(50, 50); thumb = px(150, 50)
+print(f"thumb left={left} thumb={thumb}")
+ok = left == (255, 255, 255) and thumb[0] > 240 and 100 <= thumb[1] <= 150 and 100 <= thumb[2] <= 150
+sys.exit(0 if ok else 1)
+PYE
+else
+  echo "thumb framebuffer missing"; ok=0
+fi
+rm -rf "$WROOT9"
 if [ "$ok" -eq 1 ]; then echo "P4_DCOMP_PASS"; else echo "P4_DCOMP_FAIL"; exit 1; fi
