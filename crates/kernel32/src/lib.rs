@@ -3577,14 +3577,14 @@ extern "win64" fn k32_search_path_w(path: LPCWSTR, file: LPCWSTR, ext: LPCWSTR, 
         if let Ok(cwd) = std::env::current_dir() { dirs.push(windows_presented_path(&cwd.to_string_lossy()).unwrap_or_else(|| cwd.to_string_lossy().into_owned())); }
         if let Ok(p) = std::env::var("PATH") { for d in p.split(':') { if !d.is_empty() { dirs.push(d.to_string()); } } }
     }
-    // Windows semantics: try the name as-is, then append lpExtension.  When
-    // lpExtension is NULL only the default ".exe" is appended (never ".dll"),
-    // which is how cl.exe distinguishes a compiler pass executable from the
-    // c1.dll back-end it loads with LoadLibrary.
+    // Windows semantics (Wine file.c): try the name as-is, then append
+    // lpExtension when it is non-NULL.  A NULL lpExtension appends nothing
+    // (cl.exe calls SearchPathW(NULL, L"c1", NULL) to probe for a plain "c1"
+    // file and relies on it not being found before loading c1.dll).
     let mut cands: Vec<String> = vec![f.clone()];
-    let mut e = e;
-    if e.is_empty() { e = ".exe".to_string(); }
-    if !f.to_ascii_lowercase().ends_with(&e.to_ascii_lowercase()) { cands.push(format!("{f}{e}")); }
+    if !e.is_empty() && !f.to_ascii_lowercase().ends_with(&e.to_ascii_lowercase()) {
+        cands.push(format!("{f}{e}"));
+    }
     for d in &dirs {
         let d = d.trim_end_matches(['\\', '/']);
         for c in &cands {
