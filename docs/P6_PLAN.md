@@ -223,9 +223,16 @@ Order (cheapest / most informative first):
     (VirtualAlloc 0x1000 PAGE_EXECUTE_READ) but never written, so the import
     cell receives the zero page and the first call jumps into it.  Root cause
     (why the precode block and the stub allocation diverge on this call) is
-    still not identified; it also affects any R2R .NET assembly (Windows App
-    SDK .NET assemblies included), so fixing it is high-leverage.  WPF stays
-    best-effort and never blocks WinUI 3.
+    still not identified.  Further trace: the failing precode node is the last
+    slot of a 64 KiB executable block `[0x7ffff73f4000, 0x7ffff7404000)` (the
+    block was reserved/committed page by page via `VirtualAlloc(..., MEM_COMMIT,
+    PAGE_EXECUTE_READ)`), i.e. the precode bump pointer lands exactly one byte
+    past the block end; the code allocator `0xbde90` then allocates a fresh
+    page `0x7fffe584e000` for the stub while `0xbd3a8` still returns `r15`
+    (the requested precode address `0x7ffff7404000`) to the import cell.  It
+    also affects any R2R .NET assembly (Windows App SDK .NET assemblies
+    included), so fixing it is high-leverage.  WPF stays best-effort and never
+    blocks WinUI 3.
   - `tests/apps_matrix` reports WinForms/WPF failures as explicit `GAP` lines
     (`compat`), not as hard failures of the modern matrix.
 - **P5 (WinRT / WinUI 3 / MSIX / AppContainer) — expanded**: `tests/modern/winrt`
