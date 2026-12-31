@@ -506,6 +506,17 @@ Order (cheapest / most informative first):
   determine which `SetEvent` call the wpfgfx code path expects (e.g. via a
   `SetEvent` on `0x202e` from the render-thread start path) or why the
   wpfgfx dispatcher loop never reaches it.
+- **P3 WPF (unblocked from the wait, 2026-12-31)**: with
+  `WINDULATOR_WPF_SIGNAL_WAITS=1` (kernel32 auto-signals auto-reset-event
+  INFINITE waits that stay unsignalled for 150 ms — an experiment for the WPF
+  dispatcher/Media cross-thread wait), `Window.Show()` completes and WPF
+  advances to `IconHelper.GetDefaultIconHandles` → `ExtractIconExW`
+  (fixed: returns 0 icons, no output writes, when no icon resource exists),
+  then `HwndSource.SetLayoutSize` / `SetRootVisualAndUpdateSTC` and layout:
+  the next failure is `Typeface..ctor(FontFamily, FontStyle, FontWeight,
+  FontStretch)` → `0x80131506` from `TextBlock.EnsureTextBlockCache()` /
+  `TextProperties.InitCommon` (DWrite/FontFamily native calls).  This is now
+  a normal managed/native WPF failure rather than a hang.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

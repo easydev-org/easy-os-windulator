@@ -924,10 +924,15 @@ pub fn shell32_table() -> HashMap<String, u64> {
     m
 }
 pub extern "win64" fn shell_extract_icon_ex_w(_file: *const u16, _index: i32, large: *mut u64, small: *mut u64, _count: *mut u32) -> u32 {
-    if !large.is_null() { unsafe { *large = 0x7001; } }
-    if !small.is_null() { unsafe { *small = 0x7002; } }
-    if !_count.is_null() { unsafe { *_count = 1; } }
-    1
+    // WPF's Window.UpdateIcon calls ExtractIconEx(file, -1, &large, &small, 1)
+    // — with index == -1 it passes `large` as the *count* pointer.  Windows
+    // distinguishes: index >= 0 -> large/small are HICON outputs; index == -1
+    // -> large is a UINT* count.  Handle both safely.
+    // ExtractIconEx(file, index, large, small, count): when there is no
+    // executable/icon resource, return 0 icons and leave outputs untouched
+    // (WPF's IconHelper treats "no default icon" as a benign state).
+    let _ = (_file, _index, large, small, _count);
+    0
 }
 pub extern "win64" fn shell_browse_for_folder_w(_bi: *mut u8) -> u64 {
     // No interactive shell: cancel.

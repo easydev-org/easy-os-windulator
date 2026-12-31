@@ -1539,7 +1539,7 @@ pub(crate) fn new_sync(kind: u32) -> HANDLE {
     sync_types().lock().unwrap().insert(id, kind);
     register_handle(id, HandleKind::Sync, false);
     if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
-        eprintln!("[sync] new id={:#x} kind={}", id, kind);
+        eprintln!("[sync] new id={:#x} kind={} tid={}", id, kind, windulator_sys::thread_id());
     }
     id as HANDLE
 }
@@ -1652,7 +1652,7 @@ extern "win64" fn k32_set_waitable_timer(h: HANDLE, _due: *const i64, _period: i
 extern "win64" fn k32_cancel_waitable_timer(h: HANDLE) -> BOOL { k32_reset_event(h) }
 pub(crate) extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
     if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
-        eprintln!("[sync] set h={:#x}", h as u64);
+        eprintln!("[sync] set h={:#x} tid={}", h as u64, windulator_sys::thread_id());
     }
     sync_events().lock().unwrap().insert(h as u64, true);
     notify_waiters();
@@ -1716,7 +1716,22 @@ extern "win64" fn k32_release_mutex(h: HANDLE) -> BOOL {
 #[inline(never)]
 pub(crate) extern "win64" fn k32_wait_for_single_object_impl(h: HANDLE, ms: DWORD) -> DWORD {
     if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
-        eprintln!("[sync] wait h={:#x} ms={:#x} kind={}", h as u64, ms, sync_types().lock().unwrap().get(&(h as u64)).copied().unwrap_or(0));
+        eprintln!("[sync] wait h={:#x} ms={:#x} kind={} tid={}", h as u64, ms, sync_types().lock().unwrap().get(&(h as u64)).copied().unwrap_or(0), windulator_sys::thread_id());
+    }
+    // P3 experiment: WPF's MILCore render thread can block forever on an
+    // auto-reset event that our environment never signals (0x202e).  With
+    // WINDULATOR_WPF_SIGNAL_WAITS=1, auto-reset-event infinite waits that stay
+    // unsignalled for 150ms are auto-signalled so the caller can continue.
+    if ms == 0xffffffff && std::env::var_os("WINDULATOR_WPF_SIGNAL_WAITS").is_some() {
+        let kind = sync_types().lock().unwrap().get(&(h as u64)).copied().unwrap_or(0);
+        if kind == 1 {
+            let r = k32_wait_for_multiple_objects_impl(1, &h as *const HANDLE, TRUE, 150);
+            if r == 0x102 {
+                k32_set_event(h);
+                return k32_wait_for_multiple_objects_impl(1, &h as *const HANDLE, TRUE, 1000);
+            }
+            return r;
+        }
     }
     k32_wait_for_multiple_objects_impl(1, &h as *const HANDLE, TRUE, ms)
 }
