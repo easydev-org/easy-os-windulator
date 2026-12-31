@@ -521,12 +521,14 @@ Order (cheapest / most informative first):
   `DWriteCreateFactory` shows wpfgfx calls it successfully (2 calls: return
   address `0x7fffe2244ee6` and `0x7fffe7621906`), then the layout pass
   (`TextBlock.EnsureTextBlockCache` → `TextProperties.InitCommon` →
-  `Typeface..ctor`) fails with `0x80131506`; the crash pc `0x7ffff6eb4b5d`
-  is inside coreclr's delay-load helper region (near `delayLoadHelper2` at
-  `0x7ffff6eb41d0`), i.e. a later P/Invoke/delay-load resolution from the
-  Typeface path fails (likely a missing `DWrite`/font API symbol or a bad
-  return from one of our DWrite exports).  Next: break on coreclr
-  `0x7ffff6eb4b5d` and print the import being resolved.
+  `Typeface..ctor`) fails with `0x80131506` (COR_E_EXECUTIONENGINE).  The crash
+  pc `0x7ffff6eb4b5d` disassembles to `int 0x29` (coreclr RVA 0x15fb5d) inside
+  a coreclr fail-fast routine (RVA 0x15fb40: checks a global flag, then
+  `int 0x29` with `ecx=2`), i.e. CoreCLR's fatal-error fast-fail after the
+  managed `Typeface..ctor` hit an execution-engine error — not a delay-load
+  helper.  Next: find which native call inside `Typeface..ctor` /
+  `TextProperties.InitCommon` triggers the fail-fast (DWrite font-family /
+  font-collection exports beyond `DWriteCreateFactory`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
