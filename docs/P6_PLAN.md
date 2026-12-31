@@ -234,7 +234,11 @@ Order (cheapest / most informative first):
     size=0x41, elem=0x20}` inside a 64 KiB executable block `[0x7ffff73f4000,
     0x7ffff7404000)` — i.e. `cur` already equals the block end while the
     allocator still reports 0x260 bytes remaining, so it hands out a slot one
-    byte past the block.  The block was committed page by page
+    byte past the block.  The stub code allocator `0xbde90` does not find
+    0x7ffff7404000 in any of its code ranges (the precode block ends at
+    0x7ffff7404000) and therefore allocates a fresh page `0x7fffe584e000`,
+    writes the stub there, while `0xbd3a8` still returns `r15=0x7ffff7404000`.
+    The block was committed page by page
     (`VirtualAlloc(0x7ffff7404000, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READ)` is
     the last page call); no `VirtualQuery` on 0x7ffff7404000 happens before the
     failure.  It also affects any R2R .NET assembly (Windows App
