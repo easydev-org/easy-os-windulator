@@ -529,6 +529,22 @@ Order (cheapest / most informative first):
   helper.  Next: find which native call inside `Typeface..ctor` /
   `TextProperties.InitCommon` triggers the fail-fast (DWrite font-family /
   font-collection exports beyond `DWriteCreateFactory`).
+- **P3 WPF (SEH trace before fail-fast, 2026-12-31)**: running the WPF probe
+  with `WINDULATOR_SEH_DEBUG=1` (WXE=0 + `WINDULATOR_WPF_SIGNAL_WAITS=1` +
+  minimal d3d9) shows the last phase before the crash: several managed
+  exceptions (`0xe0434352`) are raised from coreclr code (`0x7be604825c31`
+  etc.) and every frame handler returns `1` (continue search), then the
+  hardware exception `0xc0000005` fires at `0x7be6048d6b5d` (the coreclr
+  fail-fast `int 0x29`, RVA 0x15fb5d) — i.e. a managed exception thrown
+  during `Typeface..ctor` is not caught and endpoints in CoreCLR fail-fast
+  `0x80131506`.  Also confirmed: wpfgfx calls `DWriteCreateFactory` twice and
+  then the managed `Typeface..ctor` fails before any of our other DWrite
+  factory exports (`GetSystemFontCollection`/`CreateFontFace`/
+  `CreateTextFormat`) are reached — so the failing call is either a DWrite
+  vtable slot we return `E_NOTIMPL` for (factory slots 4,5,6,8,12,13,14,
+  20,21,22,24,26,27 via `fac_stub24`) or a managed check before it.
+  Next: instrument `fac_stub24` to log the slot index, or walk
+  `PresentationCore` IL (`Typeface..ctor`) to see the first DWrite vtable call.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
