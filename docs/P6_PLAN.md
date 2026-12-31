@@ -366,6 +366,14 @@ Order (cheapest / most informative first):
   height 24.  Probe `tests/modern/winrt/xaml_toggle_probe.c` (`children=3
   init=1/0/0 after=0/1/1 c1_desired=58x24`, `xaml-toggle-done ok=1`) wired
   into `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).
+- **P5 (XAML ControlTemplate) — added**: a control with
+  `Template="<Border><TextBlock Text=&quot;{TemplateBinding Content}&quot;/>..."`
+  parses the template into a real visual child subtree at load time, with
+  `{TemplateBinding Content}` bound to the control's Content/text and
+  `{TemplateBinding IsChecked}` to its checked state.  Probe
+  `tests/modern/winrt/xaml_template_probe.c` (`button children=1 tmpl=1 tb=1
+  text=Save`, `xaml-template-done ok=1`) wired into `tests/modern/winrt/run.sh`
+  (`P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

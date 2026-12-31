@@ -950,6 +950,7 @@ struct XamlElementData {
     row: u32, col: u32, cols: Vec<f64>, rows: Vec<f64>,
     cell_w: Vec<f64>, cell_h: Vec<f64>, horizontal: bool,
     checked: bool,
+    template: Option<String>,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1442,7 +1443,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "ToggleSwitch" => (vt_xaml_toggle(), K_XAML_TOGGLE),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1462,6 +1463,7 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "RowDefinitions" => d.rows = xaml_parse_defs(v),
             "Orientation" => d.horizontal = v.trim().eq_ignore_ascii_case("Horizontal"),
             "IsChecked" => d.checked = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1",
+            "Template" => d.template = Some(v.clone()),
             "BindingContext" | "DataContext" => {
                 // "Name=Value;Other=..." data context
                 for kv in v.split(';') {
@@ -1542,6 +1544,24 @@ fn xaml_resolve_bindings(el: *mut RtObj, ctx: &[(String, String)]) {
     for k in kids { xaml_resolve_bindings(k, &merged); }
 }
 
+/// P5.15: ControlTemplate — a Button/CheckBox with Template="<Border><TextBlock
+/// Text=\"{TemplateBinding Content}\"/></Border>" gets its template parsed
+/// into a real visual subtree; {TemplateBinding Content} resolves to the
+/// control's Content/text, {TemplateBinding IsChecked} to its checked state.
+fn xaml_apply_template(o: *mut RtObj) {
+    if o.is_null() { return; }
+    let (tmpl, text, checked) = match xaml_data(o) { Some(d) => (d.template.clone(), d.text.clone(), d.checked), None => return };
+    let Some(src) = tmpl else { return; };
+    let sub = src.replace("{TemplateBinding Content}", &text).replace("{TemplateBinding IsChecked}", if checked { "True" } else { "False" });
+    if std::env::var_os("WINDULATOR_TRACE_XAML").is_some() { eprintln!("[xaml] template src={:?}", sub); }
+    if let Some(node) = xml_parse(&sub) {
+        let child = xaml_build(&node);
+        if !child.is_null() {
+            if let Some(pd) = xaml_data(o) { pd.children.clear(); pd.children.push(child); }
+        }
+    }
+}
+
 /// Load styles+r of a tree via xnode_new_with_style (used by XamlReader.Load)./// Load styles+r of a tree via xnode_new_with_style (used by XamlReader.Load).
 fn xaml_build(n: &XNode) -> *mut RtObj {
     let local = n.tag.rsplit('.').next().unwrap_or(&n.tag);
@@ -1558,6 +1578,7 @@ fn xaml_build(n: &XNode) -> *mut RtObj {
             if !co.is_null() { pd.children.push(co); }
         }
     }
+    xaml_apply_template(o);
     o
 }
 
@@ -1765,7 +1786,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).

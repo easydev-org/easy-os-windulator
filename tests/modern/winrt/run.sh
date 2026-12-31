@@ -144,5 +144,11 @@ tout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_toggle_probe.exe" 2
 echo "$tout"
 echo "$tout" | grep -qx 'children=3 init=1/0/0 after=0/1/1 c1_desired=58x24' || { echo "XAML toggle state/size wrong"; ok=0; }
 echo "$tout" | grep -qx 'xaml-toggle-done ok=1' || { echo "XAML toggle probe did not finish"; ok=0; }
+# P5.15 XAML ControlTemplate (Template= with TemplateBinding)
+"$CC" -O1 "$HERE/xaml_template_probe.c" -o "$OUT/xaml_template_probe.exe" -lole32 2>/dev/null
+tmout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_template_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$tmout"
+echo "$tmout" | grep -qx 'button children=1 tmpl=1 tb=1 text=Save' || { echo "XAML ControlTemplate wrong"; ok=0; }
+echo "$tmout" | grep -qx 'xaml-template-done ok=1' || { echo "XAML template probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi
