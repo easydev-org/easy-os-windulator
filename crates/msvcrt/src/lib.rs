@@ -3646,11 +3646,13 @@ fn stream_bufs() -> &'static std::sync::Mutex<StreamBufMap> {
     crt_fseeki64(f, p, 0)
 }
 // Returns a pointer to an array of 5 locale-name pointers (LC_ALL..LC_TIME),
-// matching UCRT's ___lc_locale_name_func contract.
-static mut LC_NAME_PTRS: [*const u8; 5] = [core::ptr::null(); 5];
+// matching UCRT's ___lc_locale_name_func contract: UCRT returns WIDE strings
+// (callers pass them to _wcsdup/_wcslen).  P6.1: returning narrow "C" made
+// _wcsdup read past the 2-byte buffer (ASan global-buffer-overflow).
+static mut LC_NAME_PTRS: [*const u16; 5] = [core::ptr::null(); 5];
 static mut LC_NAME_INIT: bool = false;
-static LC_NAME_ALL: &[u8] = b"C\0";
-#[no_mangle] pub extern "win64" fn crt_lc_locale_name_func() -> *const *const u8 {
+static LC_NAME_ALL: [u16; 2] = [b'C' as u16, 0];
+#[no_mangle] pub extern "win64" fn crt_lc_locale_name_func() -> *const *const u16 {
     unsafe {
         if !LC_NAME_INIT {
             let p = LC_NAME_ALL.as_ptr();
