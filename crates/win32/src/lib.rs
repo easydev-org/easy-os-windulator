@@ -4199,7 +4199,17 @@ extern "win64" fn shcore_get_dpi_for_monitor(_h: *mut c_void, dpi_type: i32, dpi
     0
 }
 
-pub fn symbol_tables() -> HashMap<String, HashMap<String, u64>> {
+/// P6.1: build the full DLL export table map ONCE.  GetProcAddress and the
+/// import resolver used to rebuild every table on every call (thousands of
+/// HashMap inserts + large allocations, which on Windows paths raced with the
+/// loader and corrupted the heap — CLR 0x80131506 in MSBuild).  Build in a
+/// single-threaded OnceLock and hand out references.
+pub fn symbol_tables() -> &'static HashMap<String, HashMap<String, u64>> {
+    static TABLES: std::sync::OnceLock<HashMap<String, HashMap<String, u64>>> = std::sync::OnceLock::new();
+    TABLES.get_or_init(build_symbol_tables)
+}
+
+fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     let mut dlls = HashMap::new();
     dlls.insert("ws2_32.dll".into(), table(vec![
         ("WSAStartup", wsa_startup as usize), ("WSACleanup", wsa_cleanup as usize),
