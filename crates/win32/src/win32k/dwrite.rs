@@ -69,6 +69,8 @@ pub(crate) const K_DW_COLLECTION: u32 = 4;
 pub(crate) const K_DW_FAMILY: u32 = 5;
 pub(crate) const K_DW_FONT: u32 = 6;
 pub(crate) const K_DW_FONTFILE: u32 = 17;
+pub(crate) const K_DW_TEXTANALYZER: u32 = 18;
+pub(crate) const K_DW_NUMSUB: u32 = 19;
 pub(crate) const K_DW_TYPOGRAPHY: u32 = 7;
 pub(crate) const K_DW_INLINE: u32 = 8;
 pub(crate) const K_DW_GDIIOP: u32 = 9;
@@ -197,6 +199,7 @@ extern "win64" fn common_release(this: *mut DwObj) -> u32 {
                     K_DW_FAMILY => drop(Box::from_raw(o.payload as *mut DwFamily)),
                     K_DW_FONT => drop(Box::from_raw(o.payload as *mut DwFont)),
                     K_DW_FONTFILE => drop(Box::from_raw(o.payload as *mut DwFontFile)),
+                    K_DW_TEXTANALYZER | K_DW_NUMSUB => {}
                     K_DW_COLLECTION | K_DW_TYPOGRAPHY | K_DW_INLINE | K_DW_GDIIOP | K_DW_FACTORY | K_DW_RENDERING | K_DW_GLYPHANALYSIS => {
                         if o.kind != K_DW_FACTORY { drop(Box::from_raw(o.payload as *mut u8)); }
                     }
@@ -594,6 +597,97 @@ extern "win64" fn vt_fontfile() -> *const usize {
     }) as *const usize
 }
 
+/// IDWriteTextAnalyzer (IUnknown + 10 slots + 1.x extras): minimal software
+/// implementation used by WPF's TextFormatter (MS.Internal.TextFormatting).
+/// Analyze* return S_OK with trivial results; GetGlyphs/GetGlyphPlacements
+/// report one cluster per character with a zero glyph (WPF only needs the
+/// line metrics/width to lay out).
+#[repr(C)]
+struct GlyphRunOut { text_len: u32, glyph_len: u32, cluster_len: u32 }
+fn ta_call_sink(sink: *mut c_void, slot: usize, a: u64, b: u32, c: u64, d: u64) -> i32 {
+    if sink.is_null() { return 0; }
+    let vt = unsafe { *(sink as *const *const usize) };
+    if vt.is_null() { return 0; }
+    let f: extern "win64" fn(*mut c_void, u64, u32, u64, u64, u64) -> i32 = unsafe { core::mem::transmute(*(vt.add(slot))) };
+    f(sink, a, b, c, d, 0)
+}
+/// IDWriteTextAnalyzer::AnalyzeScript(source, position, length, sink): calls
+/// sink->SetScriptAnalysis(position, length, &{script=0, shapingLevel=0}).
+extern "win64" fn ta_analyze_script(_this: *mut DwObj, _source: *mut c_void, pos: u32, len: u32, sink: *mut c_void) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] textanalyzer AnalyzeScript pos={} len={} sink={:p}", pos, len, sink); }
+    let sa = [0u16, 0u16];
+    let r = ta_call_sink(sink, 3, pos as u64, len, sa.as_ptr() as u64, 0);
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] SetScriptAnalysis ret={:#x}", r); }
+    r
+}
+/// AnalyzeBidi(source, position, length, sink): sink->SetBidiLevel(pos, len, 0, 0).
+extern "win64" fn ta_analyze_bidi(_this: *mut DwObj, _source: *mut c_void, pos: u32, len: u32, sink: *mut c_void) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] textanalyzer AnalyzeBidi pos={} len={}", pos, len); }
+    let r = ta_call_sink(sink, 5, pos as u64, len, 0, 0);
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] SetBidiLevel ret={:#x}", r); }
+    r
+}
+/// AnalyzeNumberSubstitution(source, position, length, sink): sink->SetNumberSubstitution(pos, len, &default).
+extern "win64" fn ta_analyze_number(_this: *mut DwObj, _source: *mut c_void, pos: u32, len: u32, sink: *mut c_void) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] textanalyzer AnalyzeNumberSubstitution pos={} len={}", pos, len); }
+    // IDWriteNumberSubstitution is a COM object (IUnknown only); WPF's sink
+    // stores the pointer and later passes it to GetGlyphs.
+    let ns = new_obj(vt_numsub(), K_DW_NUMSUB, _this as *const u8, core::ptr::null_mut());
+    let ns_ptr = ns as u64;
+    let r = ta_call_sink(sink, 6, pos as u64, len, ns_ptr, 0);
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] SetNumberSubstitution ret={:#x}", r); }
+    r
+}
+/// AnalyzeLineBreakpoints(source, position, length, sink): sink->SetLineBreakpoints(pos, len, array).
+extern "win64" fn ta_analyze_line_breakpoints(_this: *mut DwObj, _source: *mut c_void, pos: u32, len: u32, sink: *mut c_void) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] textanalyzer AnalyzeLineBreakpoints pos={} len={}", pos, len); }
+    let n = len as usize;
+    let mut buf = vec![0u8; n * 2];
+    for i in 0..n { buf[i * 2] = 1; } // allowed = 1
+    let r = ta_call_sink(sink, 4, pos as u64, len, buf.as_ptr() as u64, 0);
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] SetLineBreakpoints ret={:#x}", r); }
+    r
+}
+extern "win64" fn ta_get_glyphs(_this: *mut DwObj, text_len: u32, text: *const u16, _fnt_face: *mut DwObj, _cl: *mut u32, _cll: u32, _clp: *mut u32, _glyphs: *mut u16, _props: *mut c_void, _gi: *mut u16, _gl: *mut u32, _glc: *mut u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] textanalyzer GetGlyphs len={}", text_len); }
+    if text.is_null() || _glyphs.is_null() || _gl.is_null() { return e_invalidarg(); }
+    unsafe {
+        for i in 0..text_len as usize { *_glyphs.add(i) = 0; }
+        *_gl = text_len;
+        if !_cl.is_null() { for i in 0..text_len as usize { *(_cl as *mut u32).add(i) = *text.add(i) as u32; } }
+    }
+    let _ = (_cll, _clp, _props, _gi, _fnt_face, _glc);
+    0
+}
+extern "win64" fn ta_get_glyph_placements(_this: *mut DwObj, _text_len: u32, _glyphs: *const u16, _gl: u32, _props: *mut c_void, _script: *mut c_void, _fnt_face: *mut DwObj, _adv: *mut f32, _off: *mut c_void, _cl: *const u32, _cll: u32, _clp: *mut u32, _gi: *mut u16, _gl2: *mut u32, _flags: u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] textanalyzer GetGlyphPlacements glyphs={}", _gl); }
+    if !_adv.is_null() { for i in 0.._gl as usize { unsafe { *_adv.add(i) = 7.0; } } }
+    if !_off.is_null() { unsafe { core::ptr::write_bytes(_off as *mut u8, 0, _gl as usize * 8); } }
+    0
+}
+extern "win64" fn vt_text_analyzer() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IUnknown(0-2) AnalyzeScript(3) AnalyzeBidi(4) AnalyzeNumberSubstitution(5)
+        // AnalyzeLineBreakpoints(6) GetGlyphs(7) GetGlyphPlacements(8)
+        let v: Vec<usize> = vec![common_qi as usize, common_add_ref as usize, common_release as usize,
+            ta_analyze_script as usize, ta_analyze_bidi as usize, ta_analyze_number as usize,
+            ta_analyze_line_breakpoints as usize, ta_get_glyphs as usize, ta_get_glyph_placements as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_numsub() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![common_qi as usize, common_add_ref as usize, common_release as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn fac_create_text_analyzer(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    unsafe { *out = new_obj(vt_text_analyzer(), K_DW_TEXTANALYZER, this as *const u8, core::ptr::null_mut()); }
+    0
+}
 extern "win64" fn vt_factory() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -629,7 +723,7 @@ extern "win64" fn vt_factory() -> *const usize {
         v[18] = fac_create_text_layout as usize;
         v[19] = fac_create_gdi_compatible_text_layout as usize;
         v[20] = fac_s20 as usize; // CreateEllipsisTrimmingSign
-        v[21] = fac_s21 as usize; // CreateTextAnalyzer
+        v[21] = fac_create_text_analyzer as usize; // CreateTextAnalyzer
         v[22] = fac_s22 as usize; // CreateNumberSubstitution
         v[23] = fac_create_glyph_run_analysis as usize;
         // IDWriteFactory1/2 extras: 24 GetEudcFontCollection,

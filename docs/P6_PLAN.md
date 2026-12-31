@@ -562,6 +562,20 @@ Order (cheapest / most informative first):
   TextMetrics+FullTextLine.FormatLine` (native text formatting engine), where
   it still fails with `0x80131506`; `tests/dwrite`, `d2d`, `d2d11`, fuzz and
   both gates stay green.
+- **P3 WPF (IDWriteTextAnalyzer implemented, 2026-12-31)**: WPF's
+  `MS.Internal.TextFormatting` calls `IDWriteFactory::CreateTextAnalyzer`
+  (slot 21) during `FullTextLine.FormatLine`.  Implemented a minimal
+  `IDWriteTextAnalyzer`: `AnalyzeScript` → sink `SetScriptAnalysis(pos, len,
+  {script=0,shapingLevel=0})`, `AnalyzeBidi` → `SetBidiLevel`, `AnalyzeNumber
+  Substitution` → `SetNumberSubstitution(pos, len, IDWriteNumberSubstitution*)`
+  (real COM object), `AnalyzeLineBreakpoints` → `SetLineBreakpoints`, plus
+  `GetGlyphs`/`GetGlyphPlacements` (one glyph per UTF-16 unit, 7px advance).
+  Result: `TextAnalyzer.Itemize` now succeeds and WPF's layout advances
+  further to `MS.Internal.Shaping.TypefaceMap.MapUnresolvedCharacters`, where
+  the managed shaper calls `Environment.FailFast` ("Unrecoverable system
+  error") because no real glyph typeface could be resolved for "hello wpf"
+  (font file / glyph face analysis still stubbed).  `tests/dwrite`,
+  `d2d`, `d2d11`, `winrt`, `dcomp`, fuzz and both gates stay green.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
