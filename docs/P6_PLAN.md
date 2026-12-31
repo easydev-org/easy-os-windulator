@@ -493,6 +493,19 @@ Order (cheapest / most informative first):
   `UpdateWindow` / `WM_PAINT` is invoked before the hang.  Next: trace who
   creates `0x202a`/`0x202e` (WPF MediaContext render-thread start event /
   InvokeOnRenderThread) and why it is never SetEvent'ed.
+- **P3 WPF (hang: event creators, 2026-12-31)**: gdb breakpoints on
+  `kernel32!CreateEventW` show the WPF auto-reset events (`manual=0,
+  initial=0`) are created from **wpfgfx/MILCore** code at `0x7fffe22ec0d8`
+  (MediaContext render-thread start event), `0x7fffe234f5f7` and
+  `0x7fffe234e5e8` (dispatcher/channel wait helpers).  `WINDULATOR_TRACE_SYNC`
+  shows the main thread repeatedly `SetEvent(0x202a)` (its own queue event),
+  but **`0x202e` is never SetEvent'ed**, so the MILCore thread blocks on it
+  forever (and the main thread blocks on `0x202a` once its work is done).
+  The missing signal is a cross-thread wakeup from the WPF Dispatcher/Media
+  integration inside wpfgfx (`0x7fffe22e…`), not a kernel32 bug.  Next:
+  determine which `SetEvent` call the wpfgfx code path expects (e.g. via a
+  `SetEvent` on `0x202e` from the render-thread start path) or why the
+  wpfgfx dispatcher loop never reaches it.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

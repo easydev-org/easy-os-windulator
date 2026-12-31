@@ -1651,6 +1651,9 @@ extern "win64" fn k32_set_waitable_timer(h: HANDLE, _due: *const i64, _period: i
 }
 extern "win64" fn k32_cancel_waitable_timer(h: HANDLE) -> BOOL { k32_reset_event(h) }
 pub(crate) extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
+    if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
+        eprintln!("[sync] set h={:#x}", h as u64);
+    }
     sync_events().lock().unwrap().insert(h as u64, true);
     notify_waiters();
     TRUE
