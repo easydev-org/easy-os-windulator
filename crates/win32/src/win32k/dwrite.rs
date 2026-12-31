@@ -535,7 +535,18 @@ extern "win64" fn coll_find_family_name(this: *mut DwObj, name: *const u16, inde
     if !exists.is_null() { unsafe { *exists = if pos.is_some() { 1 } else { 0 }; } }
     0
 }
-extern "win64" fn coll_get_font_from_font_face(_this: *mut DwObj, _face: *mut DwObj, out: *mut *mut DwObj) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } e_notimpl() }
+/// GetFontFromFontFace(IDWriteFontFace*, IDWriteFont**): wrap the face's
+/// family/weight into an IDWriteFont (WPF GlyphTypeface.Initialize uses it).
+extern "win64" fn coll_get_font_from_font_face(_this: *mut DwObj, face: *mut DwObj, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let (fam, w) = if !face.is_null() {
+        let (k, p) = unsafe { ((*face).kind, (*face).payload) };
+        if k == K_DW_FACEFACE && !p.is_null() { let f = unsafe { &*(p as *const DwFace) }; (f.family.clone(), f.weight) } else { (FONT_FAMILIES[0].to_string(), 400) }
+    } else { (FONT_FAMILIES[0].to_string(), 400) };
+    let fac = if _this.is_null() { core::ptr::null() } else { unsafe { (*_this).factory } };
+    unsafe { *out = make_font(fac, &fam, w); }
+    0
+}
 
 // ---- IDWriteFontFamily / IDWriteFontList / IDWriteFont -----------------------------
 extern "win64" fn fam_get_font_collection(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
@@ -1332,7 +1343,17 @@ extern "win64" fn font_get_face_names(this: *mut DwObj, out: *mut *mut DwObj) ->
     0
 }
 extern "win64" fn font_get_informational_strings(_this: *mut DwObj, _id: u32, out: *mut *mut DwObj, exists: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } if !exists.is_null() { unsafe { *exists = 0; } } e_notimpl() }
-extern "win64" fn font_get_metrics(_this: *mut DwObj, out: *mut u8) -> i32 { if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 80); *(out as *mut u16) = 2048; *(out.add(2) as *mut u16) = 1493; *(out.add(4) as *mut u16) = 409; *(out.add(6) as *mut u16) = 16; } } 0 }
+extern "win64" fn font_get_metrics(_this: *mut DwObj, out: *mut u8) -> i32 {
+    // DWRITE_FONT_METRICS is exactly 20 bytes.  WPF stores it in a stack slot
+    // adjacent to its stack cookie: writing 80 bytes here corrupted the cookie
+    // and caused a fail-fast (0x80131506) in the caller's epilogue.
+    if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 20);
+        *(out as *mut u16) = 2048; *(out.add(2) as *mut u16) = 1901; *(out.add(4) as *mut u16) = 483;
+        *(out.add(6) as *mut i16) = 0; *(out.add(8) as *mut u16) = 1493; *(out.add(10) as *mut u16) = 1118;
+        *(out.add(12) as *mut i16) = -175; *(out.add(14) as *mut u16) = 90;
+        *(out.add(16) as *mut i16) = 500; *(out.add(18) as *mut u16) = 100; } }
+    0
+}
 extern "win64" fn font_get_simulations(_this: *mut DwObj) -> u32 { 0 /* DWRITE_FONT_SIMULATIONS_NONE (by value) */ }
 extern "win64" fn font_get_weight(_this: *mut DwObj) -> u32 { 400 }
 extern "win64" fn font_get_style(_this: *mut DwObj) -> u32 { 0 }

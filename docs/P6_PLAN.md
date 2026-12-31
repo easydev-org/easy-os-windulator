@@ -627,6 +627,19 @@ Order (cheapest / most informative first):
   This is the first failure *after* `GetDesignGlyphMetrics`; the JIT'd
   method is the `IntMap`/`CharacterToGlyphMap` path in PresentationCore.
   All dwrite/d2d/d2d11/winrt/dcomp/fuzz gates and both gates pass.
+- **P3 WPF (Font::GetMetrics 80-byte overwrite fixed; GlyphTypeface fully works, 2026-12-31)**:
+  the JIT/stack-cookie fail-fast after `GetDesignGlyphMetrics` was caused by
+  our `IDWriteFont::GetMetrics` zeroing/writing **80 bytes** into a 20-byte
+  `DWRITE_FONT_METRICS` stack slot adjacent to WPF's stack cookie (the caller
+  epilogue then failed the cookie check → `0x80131506`).  Fixed to write
+  exactly 20 bytes (em 2048, ascent 1901, descent 483, lineGap 0, capHeight
+  1493, xHeight 1118, underline -175/90, strikethrough 500/100).  Also
+  implemented `IDWriteFontCollection::GetFontFromFontFace` (was E_NOTIMPL, used
+  by `GlyphTypeface.Initialize(Uri)`).  Typeface probe now prints
+  `gid(h)=104 adv=0.6298828125` and `gt2 ok glyphs=4000` (both
+  `TryGetGlyphTypeface` and `new GlyphTypeface(uri)` succeed).  `wpf_min2`
+  advances to `MS.Internal.FontCache.FontFaceLayoutInfo.
+  ComputeTypographyAvailabilities` (fails with `0x80131506` — next target).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
