@@ -614,7 +614,7 @@ extern "win64" fn sb_imbue_stub(_this: *mut u8, _loc: *const u8) {}
 extern "win64" fn sb_w_sputc(this: *mut u8, ch: u16) -> i32 {
     if this.is_null() { return -1; }
     unsafe {
-        if sb_pnavail(this) > 0 { let p = sb_pninc(this); if !p.is_null() { *(p as *mut u16) = ch; return ch as i32; } }
+        if sb_pnavail(this) > 0 { let p = sb_w_pninc(this); if !p.is_null() { *(p as *mut u16) = ch; return ch as i32; } }
         call_overflow(this, ch as i32)
     }
 }
@@ -655,7 +655,7 @@ extern "win64" fn sb_w_sgetc(this: *mut u8) -> i32 {
 extern "win64" fn sb_w_sbumpc(this: *mut u8) -> i32 {
     if this.is_null() { return -1; }
     unsafe {
-        if sb_gnavail(this) > 0 { let p = sb_gninc(this); if !p.is_null() { return *(p as *const u16) as i32; } }
+        if sb_gnavail(this) > 0 { let p = sb_w_gninc(this); if !p.is_null() { return *(p as *const u16) as i32; } }
         call_uflow(this)
     }
 }
@@ -721,6 +721,9 @@ extern "win64" fn sb_w_setg(this: *mut u8, first: *mut u8, next: *mut u8, last: 
     }
 }
 extern "win64" fn sb_w_setp3(this: *mut u8, first: *mut u8, next: *mut u8, last: *mut u8) {
+    // P1: setp(first, next, last): _Pfirst=first, _Pnext=next, _Pcount=last-next
+    // (in wchar_t elements).  (The char sb_setp3 uses 32/64/88 like the real
+    // layout: _Pfirst@32 _IPfirst@40 _Pnext@64 _IPnext@72 _Pcount@88.)
     unsafe {
         let (pf, pn, pc) = (r64(this, 32), r64(this, 64), r64(this, 88));
         if pf != 0 { *(pf as *mut *mut u8) = first; }

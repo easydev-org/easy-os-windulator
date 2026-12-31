@@ -2615,6 +2615,67 @@ extern "win64" fn k32_load_library_w(name: LPCWSTR) -> HMODULE {
     let n = unsafe { wstr_to_string(name) };
     k32_load_library_w_str(&n)
 }
+/// P1: Thread/UI language APIs used by MSVC tools to pick a resource DLL
+/// (clui.dll etc.).  A minimal en-US implementation.
+static THREAD_UI_LANGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Vec<String>>>> = std::sync::OnceLock::new();
+fn thread_ui_langs() -> &'static std::sync::Mutex<std::collections::HashMap<u32, Vec<String>>> {
+    THREAD_UI_LANGS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+extern "win64" fn k32_set_thread_preferred_ui_languages(flags: u32, langs: *const u16, num: u32) -> BOOL {
+    let tid = k32_get_current_thread_id();
+    let mut v: Vec<String> = Vec::new();
+    if !langs.is_null() {
+        let mut p = langs;
+        for _ in 0..num.max(1) {
+            let s = unsafe { wstr_to_string(p) };
+            if s.is_empty() { break; }
+            let off = s.encode_utf16().count() + 1;
+            p = unsafe { p.add(off) };
+            v.push(s);
+        }
+    }
+    if v.is_empty() { v.push("en-US".into()); v.push("en".into()); }
+    thread_ui_langs().lock().unwrap().insert(tid, v);
+    let _ = flags;
+    TRUE
+}
+extern "win64" fn k32_get_thread_preferred_ui_languages(flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {
+    let tid = k32_get_current_thread_id();
+    let v = thread_ui_langs().lock().unwrap().get(&tid).cloned().unwrap_or_else(|| vec!["en-US".into(), "en".into()]);
+    let mut w: Vec<u16> = Vec::new();
+    for l in &v { w.extend(l.encode_utf16()); w.push(0); }
+    w.push(0);
+    if !num.is_null() { unsafe { *num = v.len() as u32; } }
+    if size.is_null() { return FALSE; }
+    let cap = unsafe { *size } as usize;
+    // Windows: a NULL buffer (or one too small) queries the required size and
+    // still returns TRUE (MSVC cl.exe calls with pvBuffer=NULL first).
+    if buf.is_null() || cap < w.len() { unsafe { *size = w.len() as u32; } return TRUE; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *size = w.len() as u32; }
+    let _ = flags;
+    TRUE
+}
+extern "win64" fn k32_get_thread_ui_language() -> u16 { 0x0409 }
+extern "win64" fn k32_get_user_default_ui_language() -> u16 { 0x0409 }
+extern "win64" fn k32_get_system_default_ui_language() -> u16 { 0x0409 }
+extern "win64" fn k32_get_user_default_lang_id() -> u16 { 0x0409 }
+extern "win64" fn k32_get_system_default_lang_id() -> u16 { 0x0409 }
+extern "win64" fn k32_get_user_default_lcid() -> u32 { 0x0409 }
+extern "win64" fn k32_get_system_default_lcid() -> u32 { 0x0409 }
+extern "win64" fn k32_get_thread_locale_name(_flags: u32, name: *mut u16, cch: i32) -> i32 {
+    if name.is_null() || cch <= 0 { return 0; }
+    let w: Vec<u16> = "en-US\0".encode_utf16().collect();
+    let n = w.len().min(cch as usize);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), name, n); }
+    n as i32
+}
+extern "win64" fn k32_get_user_default_locale_name_k(buf: *mut u16, cch: i32) -> i32 {
+    if buf.is_null() || cch <= 0 { return 0; }
+    let w: Vec<u16> = "en-US\0".encode_utf16().collect();
+    let n = w.len().min(cch as usize);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); }
+    n as i32
+}
 fn k32_load_library_w_str(n: &str) -> HMODULE {
     if std::env::var_os("WINDULATOR_TRACE_API").is_some() { eprintln!("[k32] LoadLibrary({n})"); }
     // Built-in (Rust) DLLs may already be "loaded": return a synthetic base.
@@ -4328,6 +4389,18 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("TerminateProcess", k32_terminate_process as usize),
         ("LoadLibraryA", k32_load_library_a as usize),
         ("LoadLibraryW", k32_load_library_w as usize),
+        ("SetThreadPreferredUILanguages", k32_set_thread_preferred_ui_languages as usize),
+        ("GetThreadPreferredUILanguages", k32_get_thread_preferred_ui_languages as usize),
+        ("GetThreadUILanguage", k32_get_thread_ui_language as usize),
+        ("GetUserDefaultUILanguage", k32_get_user_default_ui_language as usize),
+        ("GetSystemDefaultUILanguage", k32_get_system_default_ui_language as usize),
+        ("GetUserDefaultLangID", k32_get_user_default_lang_id as usize),
+        ("GetSystemDefaultLangID", k32_get_system_default_lang_id as usize),
+        ("GetUserDefaultLCID", k32_get_user_default_lcid as usize),
+        ("GetSystemDefaultLCID", k32_get_system_default_lcid as usize),
+        ("GetThreadLocale", k32_get_user_default_lcid as usize),
+        ("GetThreadLocaleName", k32_get_thread_locale_name as usize),
+        ("GetUserDefaultLocaleName", k32_get_user_default_locale_name_k as usize),
         ("FreeLibrary", k32_free_library as usize),
         ("FreeLibraryWhenCallbackReturns", k32_free_library_when_callback_returns as usize),
         ("DisableThreadLibraryCalls", k32_disable_thread_library_calls as usize),

@@ -196,8 +196,22 @@ pub extern "win64" fn crt_find_resource_ex_a(hmodule: HMODULE, name: *const u8, 
 }
 #[no_mangle]
 pub extern "win64" fn crt_load_resource(hmodule: HMODULE, hrsrc: u64) -> HANDLE {
+    // P1: on Windows LoadResource returns the resource data pointer itself for
+    // image resources (LockResource is a no-op returning the handle).  MSVC
+    // tools (cl.exe) call LoadResource and dereference the result directly;
+    // returning the IMAGE_RESOURCE_DATA_ENTRY pointer instead made them read
+    // the entry struct as string data.
     let _ = hmodule;
-    hrsrc as HANDLE
+    if hrsrc == 0 { return core::ptr::null_mut(); }
+    unsafe {
+        let de = hrsrc;
+        let data_rva = rd32(de as *const u8) as u64;
+        let mut img = main_base();
+        for m in crate::dllmgr::list_modules() {
+            if de >= m.base && de < m.base + m.size { img = m.base; break; }
+        }
+        (img + data_rva) as HANDLE
+    }
 }
 #[no_mangle]
 pub extern "win64" fn crt_lock_resource(hres: HANDLE) -> *mut c_void {

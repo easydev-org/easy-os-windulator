@@ -311,6 +311,12 @@ fn locate_dll(name: &str) -> Option<String> {
             let p = format!("{d}/{c}");
             if std::path::Path::new(&p).is_file() { return Some(p); }
         }
+        // P1: MUI resource DLLs (clui.dll, linkui.dll, ...) live in a `1033/`
+        // language subdirectory next to the tool; mirror Windows' MUI loader.
+        for d in &dirs {
+            let p = format!("{d}/1033/{c}");
+            if std::path::Path::new(&p).is_file() { return Some(p); }
+        }
         // Also try the current directory.
         if std::path::Path::new(c).is_file() { return Some(c.clone()); }
     }
