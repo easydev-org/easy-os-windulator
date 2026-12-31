@@ -403,6 +403,16 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
     Some(info)
 }
 
+/// P6.2: GPU DLLs that should use the real PE implementation when the guest
+/// ships one (DXVK's d3d11.dll/dxgi.dll, vkd3d-proton's d3d12.dll, the real
+/// d3dcompiler_47.dll) instead of the built-in software implementation.
+pub fn prefer_disk_gpu_dll(name: &str) -> bool {
+    let n = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    let n = if n.ends_with(".dll") { n } else { format!("{n}.dll") };
+    matches!(n.as_str(), "d3d11.dll" | "dxgi.dll" | "d3d12.dll" | "d3d10.dll" | "d3d10_1.dll"
+        | "d3d10core.dll" | "d3d9.dll" | "d3dcompiler_47.dll" | "d3dcompiler_43.dll" | "vulkan-1.dll")
+}
+
 /// Resolve a symbol from a real PE DLL on disk (used by the runner when the
 /// built-in table has no implementation and the guest ships the real DLL, e.g.
 /// link.exe's tbbmalloc.dll).  Does NOT consult the built-in table again.

@@ -274,8 +274,15 @@ fn resolve_import(
     ordinal: u16,
     by_ordinal: bool,
 ) -> Option<u64> {
-    let _ = ordinal;
     let mapped = map_api_set(dll);
+    // P6.2: if the guest ships a real GPU DLL (DXVK d3d11.dll/dxgi.dll,
+    // vkd3d-proton d3d12.dll, real d3dcompiler_47.dll), prefer its exports
+    // over the built-in software implementation.
+    if windulator_win32::dllmgr::prefer_disk_gpu_dll(&mapped) {
+        if let Some(a) = windulator_win32::dllmgr::resolve_disk_export(&mapped, name.unwrap_or(""), ordinal, by_ordinal) {
+            return Some(a);
+        }
+    }
     let t = tables.get(&mapped).or_else(|| tables.get(&dll.to_ascii_lowercase()))?;
     if by_ordinal {
         if let Some(a) = t.get(&format!("#{ordinal}")) { return Some(*a); }
