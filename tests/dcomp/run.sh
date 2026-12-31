@@ -85,4 +85,24 @@ echo "$aout" | grep -qx 'set-effect=00000000' || { echo "SetEffect failed"; ok=0
 echo "$aout" | grep -qx 'pixel in=80ff80 out=ffffff' || { echo "animated opacity pixel mismatch"; ok=0; }
 echo "$aout" | grep -qx 'dcomp-anim-probe-done ok=1' || { echo "dcomp anim probe did not finish"; ok=0; }
 rm -rf "$WROOT3"
+# P4.6: DirectComposition transforms (translate + scale -> transform group ->
+# visual SetTransform) and IDCompositionRectangleClip (CreateRectangleClip /
+# SetLeft/Top/Right/Bottom -> SetClip): 8x8 bitmap -> 16x16 at (10,10), clipped
+# to local x<5 -> screen x<20.
+"$CC" -O1 "$HERE/dcomp_xform_probe.c" -o "$OUT/dcomp_xform_probe.exe" -lgdi32 -luser32 2>/dev/null
+WROOT4="$(mktemp -d "$WTMP/windulator_dcompxf.XXXXXX")"
+set +e
+xout="$(WINDULATOR_ROOT="$WROOT4" timeout 20 "$RT" "$OUT/dcomp_xform_probe.exe" 2>/dev/null | tr -d '\r')"; xrc=$?
+set -e
+echo "$xout"
+[ "$xrc" -eq 0 ] || { echo "dcomp xform probe exit $xrc"; ok=0; }
+echo "$xout" | grep -qx 'translate hr=00000000 ok=1' || { echo "CreateTranslateTransform failed"; ok=0; }
+echo "$xout" | grep -qx 'scale hr=00000000 ok=1' || { echo "CreateScaleTransform failed"; ok=0; }
+echo "$xout" | grep -qx 'group hr=00000000 ok=1' || { echo "CreateTransformGroup failed"; ok=0; }
+echo "$xout" | grep -qx 'set-transform hr=00000000' || { echo "SetTransform failed"; ok=0; }
+echo "$xout" | grep -qx 'clip hr=00000000 ok=1' || { echo "CreateRectangleClip failed"; ok=0; }
+echo "$xout" | grep -qx 'set-clip hr=00000000' || { echo "SetClip failed"; ok=0; }
+echo "$xout" | grep -qx 'pixel in=00ff00 clipped=ffffff below=ffffff' || { echo "transform/clip pixel mismatch"; ok=0; }
+echo "$xout" | grep -qx 'dcomp-xform-probe-done ok=1' || { echo "dcomp xform probe did not finish"; ok=0; }
+rm -rf "$WROOT4"
 if [ "$ok" -eq 1 ]; then echo "P4_DCOMP_PASS"; else echo "P4_DCOMP_FAIL"; exit 1; fi

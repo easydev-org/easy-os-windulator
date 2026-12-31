@@ -689,6 +689,19 @@ Order (cheapest / most informative first):
   initial `textbox=Alice textblock=Alice` → after `put_Text("Bob")`
   `textbox=Bob textblock=Bob` → `xaml-twoway-done ok=1` (wired into
   `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P4 (DirectComposition transforms + rectangle clip, 2026-12-31)**:
+  `IDCompositionDevice` now creates real transform objects
+  (`CreateTranslateTransform`/`CreateScaleTransform`/`CreateRotateTransform`/
+  `CreateMatrixTransform`/`CreateTransformGroup` with the official per-interface
+  vtables) and `CreateRectangleClip` (`SetLeft/Top/Right/Bottom`).
+  `IDCompositionVisual::SetTransform` accepts both a transform object and a
+  `D2D_MATRIX_3X2_F&`, and `SetClip` accepts a clip object or a `D2D_RECT_F&`;
+  `Commit` applies the affine matrix (translate+scale+rotate+matrix+group) with
+  inverse-mapped sampling and clips in the visual's local space.  Probe
+  `tests/dcomp/dcomp_xform_probe.c`: 8x8 green bitmap → translate(10,10) +
+  scale 2x → 16x16 at (10,10), rectangle clip local x<5 → `in=00ff00
+  clipped=ffffff below=ffffff`; wired into `tests/dcomp/run.sh`
+  (`P4_DCOMP_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

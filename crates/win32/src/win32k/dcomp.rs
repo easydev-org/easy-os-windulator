@@ -35,6 +35,8 @@ const K_VISUAL: u32 = 3;
 const K_SURFACE: u32 = 4;
 const K_ANIMATION: u32 = 5;
 const K_EFFECT: u32 = 6;
+const K_TRANSFORM: u32 = 7;
+const K_CLIP: u32 = 8;
 
 const IID_IUNKNOWN: [u8; 16] = [0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46];
 const IID_DCOMP_DEVICE: [u8; 16] = [0x3a,0xa9,0x7e,0xc3, 0xaa,0xe7, 0x0d,0x45, 0xb1,0x6f,0x97,0x46,0xcb,0x04,0x07,0xf3];
@@ -43,6 +45,12 @@ const IID_DCOMP_VISUAL: [u8; 16] = [0x9d,0x05,0x93,0x4d, 0x7b,0x09, 0x51,0x46, 0
 const IID_DCOMP_SURFACE: [u8; 16] = [0x53,0x49,0x8a,0xbb, 0x99,0x2c, 0x5a,0x4f, 0x96,0xf5,0x48,0x19,0x02,0x7f,0xa3,0xac];
 const IID_DCOMP_ANIMATION: [u8; 16] = [0xd9,0x91,0xfd,0xcb, 0xb2,0x51, 0xe4,0x45, 0xb3,0xde,0xd1,0x9c,0xcf,0xb8,0x63,0xc5];
 const IID_DCOMP_EFFECT: [u8; 16] = [0x74,0x9a,0x92,0xa7, 0xb2,0xe6, 0x4b,0xbd, 0x8b,0x95,0x40,0x40,0x11,0x9c,0xa3,0x4d];
+const IID_DCOMP_TRANSFORM: [u8; 16] = [0xa7,0xfa,0x55,0xfd, 0xe0,0x37, 0x20,0x4c, 0x95,0xd2,0x9b,0xe4,0x5b,0xc3,0x3f,0x55];
+const IID_DCOMP_TRANSLATE: [u8; 16] = [0x22,0x11,0x79,0x06, 0xf0,0xc6, 0x7d,0x41, 0x83,0x23,0x26,0x9e,0x98,0x7f,0x59,0x54];
+const IID_DCOMP_SCALE: [u8; 16] = [0x14,0xe9,0xfd,0x71, 0xef,0x40, 0xef,0x45, 0xbd,0x51,0x68,0xb0,0x37,0xc3,0x39,0xf9];
+const IID_DCOMP_MATRIX: [u8; 16] = [0x07,0xff,0xcd,0x16, 0x03,0xc5, 0x9c,0x41, 0x83,0xf2,0x09,0x65,0xc7,0xaf,0x1f,0xa6];
+const IID_DCOMP_CLIP: [u8; 16] = [0x03,0x37,0xac,0x64, 0x3f,0x9d, 0xec,0x45, 0xa1,0x09,0x7c,0xac,0x0e,0x7a,0x13,0xa7];
+const IID_DCOMP_RECTCLIP: [u8; 16] = [0x7d,0xad,0x42,0x98, 0xcf,0xd9, 0x08,0x49, 0xae,0xd7,0x48,0xb5,0x1d,0xa5,0xe7,0xc2];
 
 struct Device { targets: Vec<*mut CompObj> }
 struct Target { hwnd: u64, root: *mut CompObj }
@@ -55,7 +63,21 @@ struct Visual {
     content: *mut D2dObj,
     children: Vec<*mut CompObj>,
     effect: *mut CompObj,
+    transform: *mut CompObj,
+    clip_obj: *mut CompObj,
 }
+/// IDCompositionTransform family: translate / scale / rotate / matrix / group.
+struct Transform {
+    kind: u32, // 1 translate, 2 scale, 3 rotate, 4 matrix, 5 group
+    ox: f32, oy: f32,
+    sx: f32, sy: f32,
+    cx: f32, cy: f32,
+    angle: f32,
+    m: [f32; 6],
+    children: Vec<*mut CompObj>,
+}
+/// IDCompositionRectangleClip: left/top/right/bottom.
+struct RectClip { left: f32, top: f32, right: f32, bottom: f32 }
 struct Surface { w: u32, h: u32, bitmap: *mut D2dObj }
 /// IDCompositionAnimation: piecewise cubic curve segments (AddCubic) plus an
 /// optional final End value.  Evaluated at `elapsed_ms` since creation.
@@ -98,6 +120,11 @@ extern "win64" fn c_qi(this: *mut CompObj, riid: *const u8, out: *mut *mut c_voi
             K_SURFACE => g == IID_DCOMP_SURFACE,
             K_ANIMATION => g == IID_DCOMP_ANIMATION,
             K_EFFECT => g == IID_DCOMP_EFFECT,
+            K_TRANSFORM => {
+                g == IID_DCOMP_TRANSFORM || g == IID_DCOMP_TRANSLATE || g == IID_DCOMP_SCALE || g == IID_DCOMP_MATRIX
+                    || match payload::<Transform>(this) { Some(t) => t.kind == 1 && g == IID_DCOMP_TRANSLATE || t.kind == 2 && g == IID_DCOMP_SCALE || t.kind == 4 && g == IID_DCOMP_MATRIX || t.kind == 5 && g == IID_DCOMP_TRANSFORM, None => false }
+            }
+            K_CLIP => g == IID_DCOMP_CLIP || g == IID_DCOMP_RECTCLIP,
             _ => false,
         }
     };
@@ -119,6 +146,8 @@ extern "win64" fn c_release(this: *mut CompObj) -> u32 {
                     K_SURFACE => drop(Box::from_raw(o.payload as *mut Surface)),
                     K_ANIMATION => drop(Box::from_raw(o.payload as *mut Animation)),
                     K_EFFECT => drop(Box::from_raw(o.payload as *mut Effect)),
+                    K_TRANSFORM => drop(Box::from_raw(o.payload as *mut Transform)),
+                    K_CLIP => drop(Box::from_raw(o.payload as *mut RectClip)),
                     _ => {}
                 }
             }
@@ -157,44 +186,104 @@ fn visual_offsets(v: &Visual) -> (f32, f32) {
     } else { v.offset_y };
     (ox, oy)
 }
+/// 2x3 affine matrix: x' = x*m11 + y*m21 + dx; y' = x*m12 + y*m22 + dy.
+fn mat_identity() -> [f32; 6] { [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+fn mat_mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+fn mat_apply(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5])
+}
+fn mat_inv(m: [f32; 6]) -> Option<[f32; 6]> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det.abs() < 1e-9 { return None; }
+    let id = 1.0 / det;
+    let a = m[3] * id; let b = -m[1] * id; let c = -m[2] * id; let d = m[0] * id;
+    Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
+}
+/// Matrix of an IDCompositionTransform object (identity for null).
+fn transform_matrix(t: *mut CompObj) -> [f32; 6] {
+    if t.is_null() { return mat_identity(); }
+    let Some(tr) = payload::<Transform>(t) else { return mat_identity(); };
+    match tr.kind {
+        1 => [1.0, 0.0, 0.0, 1.0, tr.ox, tr.oy],
+        2 => [tr.sx, 0.0, 0.0, tr.sy, tr.cx - tr.sx * tr.cx, tr.cy - tr.sy * tr.cy],
+        3 => {
+            let (sn, cs) = tr.angle.sin_cos();
+            [cs, sn, -sn, cs, tr.cx - tr.cx * cs + tr.cy * sn, tr.cy - tr.cx * sn - tr.cy * cs]
+        }
+        4 => tr.m,
+        5 => {
+            let mut acc = mat_identity();
+            for c in &tr.children { acc = mat_mul(acc, transform_matrix(*c)); }
+            acc
+        }
+        _ => mat_identity(),
+    }
+}
 fn composite_visual(v: &Visual, base_x: i32, base_y: i32, out: &mut Vec<u32>, ow: i32, oh: i32) {
     let (offx, offy) = visual_offsets(v);
     let opacity = visual_opacity(v);
+    // Total transform: base translation, then offset, then the visual's transform.
+    let t = transform_matrix(v.transform);
+    let m = mat_mul(mat_mul([1.0, 0.0, 0.0, 1.0, base_x as f32, base_y as f32], [1.0, 0.0, 0.0, 1.0, offx, offy]), t);
     if std::env::var_os("WINDULATOR_TRACE_DCOMP").is_some() {
-        eprintln!("[dcomp] vis off=({},{}) op={} content={:p} kids={} pixels={:?}", offx, offy, opacity, v.content, v.children.len(), visual_pixels(v.content).map(|x| (x.0, x.1)));
+        eprintln!("[dcomp] vis off=({},{}) op={} m={:?} content={:p} kids={} pixels={:?}", offx, offy, opacity, m, v.content, v.children.len(), visual_pixels(v.content).map(|x| (x.0, x.1)));
     }
     if opacity <= 0.0 { return; }
+    // Effective clip: legacy SetClip(D2D_RECT_F&) in offset space, or an
+    // IDCompositionRectangleClip object in the visual's local (offset) space.
+    let clip_rect: Option<(f32, f32, f32, f32)> = if !v.clip_obj.is_null() {
+        payload::<RectClip>(v.clip_obj).map(|c| (c.left, c.top, c.right, c.bottom))
+    } else { v.clip };
     if let Some((cw, ch, px)) = visual_pixels(v.content) {
-        let ox = base_x + offx.round() as i32;
-        let oy = base_y + offy.round() as i32;
-        for y in 0..ch {
-            let ty = oy + y;
-            if ty < 0 || ty >= oh { continue; }
-            for x in 0..cw {
-                let tx = ox + x;
-                if tx < 0 || tx >= ow { continue; }
-                if let Some((cl, ct, cr, cb)) = v.clip {
-                    let rx = (offx + x as f32); let ry = (offy + y as f32);
-                    if rx < cl || rx >= cr || ry < ct || ry >= cb { continue; }
+        if let Some(inv) = mat_inv(m) {
+            // Destination bounding box: transformed content corners.
+            let corners = [(0.0f32, 0.0f32), (cw as f32, 0.0), (0.0, ch as f32), (cw as f32, ch as f32)];
+            let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (x, y) in corners {
+                let (px2, py2) = mat_apply(m, x, y);
+                minx = minx.min(px2); miny = miny.min(py2); maxx = maxx.max(px2); maxy = maxy.max(py2);
+            }
+            let x0 = (minx.floor() as i32).max(0); let y0 = (miny.floor() as i32).max(0);
+            let x1 = (maxx.ceil() as i32 + 1).min(ow); let y1 = (maxy.ceil() as i32 + 1).min(oh);
+            for ty in y0..y1 {
+                for tx in x0..x1 {
+                    let (lx, ly) = mat_apply(inv, tx as f32 + 0.5, ty as f32 + 0.5);
+                    let xi = lx.floor() as i32; let yi = ly.floor() as i32;
+                    if xi < 0 || yi < 0 || xi >= cw || yi >= ch { continue; }
+                    if let Some((cl, ct, cr, cb)) = clip_rect {
+                        if lx < cl || lx >= cr || ly < ct || ly >= cb { continue; }
+                    }
+                    let s = px[(yi * cw + xi) as usize];
+                    let a = ((((s >> 24) & 0xff) as f32) * opacity) as u32;
+                    let d = out[(ty * ow + tx) as usize];
+                    let blend = |sc: u32, dc: u32| -> u32 {
+                        if a >= 255 { return sc; }
+                        if a == 0 { return dc; }
+                        (sc * a + dc * (255 - a) + 127) / 255
+                    };
+                    let r = blend((s >> 16) & 0xff, (d >> 16) & 0xff);
+                    let g = blend((s >> 8) & 0xff, (d >> 8) & 0xff);
+                    let b = blend(s & 0xff, d & 0xff);
+                    out[(ty * ow + tx) as usize] = (r << 16) | (g << 8) | b;
                 }
-                let s = px[(y * cw + x) as usize];
-                let a = ((((s >> 24) & 0xff) as f32) * opacity) as u32;
-                let d = out[(ty * ow + tx) as usize];
-                let blend = |sc: u32, dc: u32| -> u32 {
-                    if a >= 255 { return sc; }
-                    if a == 0 { return dc; }
-                    (sc * a + dc * (255 - a) + 127) / 255
-                };
-                let r = blend((s >> 16) & 0xff, (d >> 16) & 0xff);
-                let g = blend((s >> 8) & 0xff, (d >> 8) & 0xff);
-                let b = blend(s & 0xff, d & 0xff);
-                out[(ty * ow + tx) as usize] = (r << 16) | (g << 8) | b;
             }
         }
     }
     for c in &v.children {
         if let Some(cv) = payload::<Visual>(*c) {
-            composite_visual(cv, base_x + offx.round() as i32, base_y + offy.round() as i32, out, ow, oh);
+            // Children live in this visual's coordinate space: transform the
+            // child origin by this visual's matrix.
+            let (cx, cy) = mat_apply(m, 0.0, 0.0);
+            composite_visual(cv, cx.round() as i32, cy.round() as i32, out, ow, oh);
         }
     }
 }
@@ -238,6 +327,7 @@ extern "win64" fn dev_create_visual(this: *mut CompObj, out: *mut *mut CompObj) 
     let v = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual {
         offset_x: 0.0, offset_y: 0.0, offset_x_anim: core::ptr::null_mut(), offset_y_anim: core::ptr::null_mut(),
         clip: None, content: core::ptr::null_mut(), children: Vec::new(), effect: core::ptr::null_mut(),
+        transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut(),
     })) as *mut u8);
     unsafe { *out = v; }
     0
@@ -315,6 +405,121 @@ extern "win64" fn dev_check_state(this: *mut CompObj, ok: *mut i32) -> i32 {
     let _ = this;
     0
 }
+// ---- IDCompositionTransform family (IUnknown only; properties via vtables) ----
+extern "win64" fn tr_set_ox(this: *mut CompObj, v: f32) -> i32 { if let Some(t) = payload::<Transform>(this) { t.ox = v; } 0 }
+extern "win64" fn tr_set_oy(this: *mut CompObj, v: f32) -> i32 { if let Some(t) = payload::<Transform>(this) { t.oy = v; } 0 }
+extern "win64" fn tr_set_sx(this: *mut CompObj, v: f32) -> i32 { if let Some(t) = payload::<Transform>(this) { t.sx = v; } 0 }
+extern "win64" fn tr_set_sy(this: *mut CompObj, v: f32) -> i32 { if let Some(t) = payload::<Transform>(this) { t.sy = v; } 0 }
+extern "win64" fn tr_set_cx(this: *mut CompObj, v: f32) -> i32 { if let Some(t) = payload::<Transform>(this) { t.cx = v; } 0 }
+extern "win64" fn tr_set_cy(this: *mut CompObj, v: f32) -> i32 { if let Some(t) = payload::<Transform>(this) { t.cy = v; } 0 }
+extern "win64" fn tr_set_angle(this: *mut CompObj, v: f32) -> i32 { if let Some(t) = payload::<Transform>(this) { t.angle = v; } 0 }
+extern "win64" fn tr_set_matrix(this: *mut CompObj, m: *const f32) -> i32 {
+    if let Some(t) = payload::<Transform>(this) { if !m.is_null() { let s = unsafe { core::slice::from_raw_parts(m, 6) }; t.m = [s[0], s[1], s[2], s[3], s[4], s[5]]; } }
+    0
+}
+extern "win64" fn tr_set_elem(this: *mut CompObj, row: i32, col: i32, v: f32) -> i32 {
+    if let Some(t) = payload::<Transform>(this) { let idx = (row * 2 + col) as usize; if idx < 6 { t.m[idx] = v; } }
+    0
+}
+extern "win64" fn tr_noop(_this: *mut CompObj) -> i32 { 0 }
+extern "win64" fn vt_translate() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDCompositionTranslateTransform: 3 SetOffsetX, 4 SetOffsetY
+        let v: Vec<usize> = vec![c_qi as usize, c_addref as usize, c_release as usize,
+            tr_set_ox as usize, tr_set_oy as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_scale() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDCompositionScaleTransform: 3 SetScaleX, 4 SetScaleY, 5 SetCenterX, 6 SetCenterY
+        let v: Vec<usize> = vec![c_qi as usize, c_addref as usize, c_release as usize,
+            tr_set_sx as usize, tr_set_sy as usize, tr_set_cx as usize, tr_set_cy as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_rotate() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDCompositionRotateTransform: 3 SetAngle, 4 SetCenterX, 5 SetCenterY
+        let v: Vec<usize> = vec![c_qi as usize, c_addref as usize, c_release as usize,
+            tr_set_angle as usize, tr_set_cx as usize, tr_set_cy as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_matrix() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDCompositionMatrixTransform: 3 SetMatrix, 4 SetMatrixElement
+        let v: Vec<usize> = vec![c_qi as usize, c_addref as usize, c_release as usize,
+            tr_set_matrix as usize, tr_set_elem as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_transform_group() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![c_qi as usize, c_addref as usize, c_release as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn dev_create_translate(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let t = Transform { kind: 1, ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0, cx: 0.0, cy: 0.0, angle: 0.0, m: mat_identity(), children: Vec::new() };
+    unsafe { *out = new_obj(vt_translate(), K_TRANSFORM, Box::into_raw(Box::new(t)) as *mut u8); }
+    0
+}
+extern "win64" fn dev_create_scale(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let t = Transform { kind: 2, ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0, cx: 0.0, cy: 0.0, angle: 0.0, m: mat_identity(), children: Vec::new() };
+    unsafe { *out = new_obj(vt_scale(), K_TRANSFORM, Box::into_raw(Box::new(t)) as *mut u8); }
+    0
+}
+extern "win64" fn dev_create_rotate(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let t = Transform { kind: 3, ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0, cx: 0.0, cy: 0.0, angle: 0.0, m: mat_identity(), children: Vec::new() };
+    unsafe { *out = new_obj(vt_rotate(), K_TRANSFORM, Box::into_raw(Box::new(t)) as *mut u8); }
+    0
+}
+extern "win64" fn dev_create_matrix(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let t = Transform { kind: 4, ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0, cx: 0.0, cy: 0.0, angle: 0.0, m: mat_identity(), children: Vec::new() };
+    unsafe { *out = new_obj(vt_matrix(), K_TRANSFORM, Box::into_raw(Box::new(t)) as *mut u8); }
+    0
+}
+/// CreateTransformGroup(IDCompositionTransform **transforms, UINT elements, IDCompositionTransform **transform)
+extern "win64" fn dev_create_transform_group(_this: *mut CompObj, arr: *const *mut CompObj, n: u32, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let mut children = Vec::new();
+    if !arr.is_null() { for i in 0..n as usize { let p = unsafe { *arr.add(i) }; if !p.is_null() { c_addref(p); children.push(p); } } }
+    let t = Transform { kind: 5, ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0, cx: 0.0, cy: 0.0, angle: 0.0, m: mat_identity(), children };
+    unsafe { *out = new_obj(vt_transform_group(), K_TRANSFORM, Box::into_raw(Box::new(t)) as *mut u8); }
+    0
+}
+// ---- IDCompositionRectangleClip (IUnknown + 4 SetLeft/Top/Right/Bottom + 16 radius) ----
+extern "win64" fn rc_set_left(this: *mut CompObj, v: f32) -> i32 { if let Some(c) = payload::<RectClip>(this) { c.left = v; } 0 }
+extern "win64" fn rc_set_top(this: *mut CompObj, v: f32) -> i32 { if let Some(c) = payload::<RectClip>(this) { c.top = v; } 0 }
+extern "win64" fn rc_set_right(this: *mut CompObj, v: f32) -> i32 { if let Some(c) = payload::<RectClip>(this) { c.right = v; } 0 }
+extern "win64" fn rc_set_bottom(this: *mut CompObj, v: f32) -> i32 { if let Some(c) = payload::<RectClip>(this) { c.bottom = v; } 0 }
+extern "win64" fn vt_rect_clip() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v: Vec<usize> = vec![tr_noop as usize; 3 + 20];
+        v[0] = c_qi as usize; v[1] = c_addref as usize; v[2] = c_release as usize;
+        v[3] = rc_set_left as usize; v[4] = rc_set_top as usize;
+        v[5] = rc_set_right as usize; v[6] = rc_set_bottom as usize;
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn dev_create_rect_clip(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let c = RectClip { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+    unsafe { *out = new_obj(vt_rect_clip(), K_CLIP, Box::into_raw(Box::new(c)) as *mut u8); }
+    0
+}
+
 extern "win64" fn vt_device() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -329,7 +534,11 @@ extern "win64" fn vt_device() -> *const usize {
         v[3] = dev_commit as usize; v[4] = dev_wait_commit as usize; v[5] = dev_frame_stats as usize;
         v[6] = dev_create_target as usize; v[7] = dev_create_visual as usize; v[8] = dev_create_surface as usize;
         v[9] = dev_create_surface as usize;
-        v[23] = dev_create_effect as usize; v[25] = dev_create_anim as usize; v[26] = dev_check_state as usize;
+        v[12] = dev_create_translate as usize; v[13] = dev_create_scale as usize;
+        v[14] = dev_create_rotate as usize; v[16] = dev_create_matrix as usize;
+        v[17] = dev_create_transform_group as usize;
+        v[23] = dev_create_effect as usize; v[24] = dev_create_rect_clip as usize;
+        v[25] = dev_create_anim as usize; v[26] = dev_check_state as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -375,13 +584,76 @@ extern "win64" fn vis_set_effect(this: *mut CompObj, eff: *mut CompObj) -> i32 {
     if let Some(v) = payload::<Visual>(this) { v.effect = eff; if !eff.is_null() { c_addref(eff); } }
     0
 }
-extern "win64" fn vis_set_transform(this: *mut CompObj, _m: *const u8) -> i32 { let _ = this; 0 }
-extern "win64" fn vis_set_clip(this: *mut CompObj, rc: *const f32) -> i32 {
-    if let Some(v) = payload::<Visual>(this) {
-        if rc.is_null() { v.clip = None; } else {
-            let r = unsafe { core::slice::from_raw_parts(rc, 4) };
-            v.clip = Some((r[0], r[1], r[2], r[3]));
-        }
+/// The SetTransform / SetClip vtable slots are overloaded: the float/reference
+/// overload passes a pointer in RDX, the animation/object overload passes an
+/// IDComposition* in RDX as well, but the (float) overloads of SetOffsetX/Y use
+/// XMM0.  For SetTransform/SetClip the caller passes either a transform/clip
+/// object or a pointer to a D2D_MATRIX_3X2_F/D2D_RECT_F in RDX; the previous
+/// f32 parameter shifted RDX to R8.  This naked thunk reorders the registers
+/// into (this=rcx, arg=rdx) and tail-calls the Rust handler.
+extern "win64" fn vis_set_transform_impl(this: *mut CompObj, rdx: u64) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DCOMP").is_some() { eprintln!("[dcomp] set_transform this={:p} rdx={:#x}", this, rdx); }
+    if rdx == 0 {
+        if let Some(v) = payload::<Visual>(this) { v.transform = core::ptr::null_mut(); }
+        return 0;
+    }
+    let is_obj = unsafe { (*(rdx as *const CompObj)).kind == K_TRANSFORM };
+    if is_obj {
+        if let Some(v) = payload::<Visual>(this) { v.transform = rdx as *mut CompObj; c_addref(rdx as *mut CompObj); }
+    } else {
+        let m = unsafe { core::slice::from_raw_parts(rdx as *const f32, 6) };
+        let tr = Transform { kind: 4, ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0, cx: 0.0, cy: 0.0, angle: 0.0, m: [m[0], m[1], m[2], m[3], m[4], m[5]], children: Vec::new() };
+        let o = new_obj(vt_matrix(), K_TRANSFORM, Box::into_raw(Box::new(tr)) as *mut u8);
+        if let Some(v) = payload::<Visual>(this) { v.transform = o; }
+    }
+    0
+}
+extern "win64" fn vis_set_clip_impl(this: *mut CompObj, rdx: u64) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DCOMP").is_some() { eprintln!("[dcomp] set_clip this={:p} rdx={:#x}", this, rdx); }
+    if rdx == 0 {
+        if let Some(v) = payload::<Visual>(this) { v.clip = None; v.clip_obj = core::ptr::null_mut(); }
+        return 0;
+    }
+    let is_obj = unsafe { (*(rdx as *const CompObj)).kind == K_CLIP };
+    if is_obj {
+        if let Some(v) = payload::<Visual>(this) { v.clip_obj = rdx as *mut CompObj; c_addref(rdx as *mut CompObj); }
+    } else {
+        let r = unsafe { core::slice::from_raw_parts(rdx as *const f32, 4) };
+        if let Some(v) = payload::<Visual>(this) { v.clip = Some((r[0], r[1], r[2], r[3])); v.clip_obj = core::ptr::null_mut(); }
+    }
+    0
+}
+/// SetTransform(const D2D_MATRIX_3X2_F&) or SetTransform(IDCompositionTransform*):
+/// both arrive in RDX (reference/pointer).  A CompObj with the transform kind
+/// is a transform object, otherwise RDX points at 6 floats (m11,m12,m21,m22,dx,dy).
+extern "win64" fn vis_set_transform(this: *mut CompObj, _xmm: f32, rdx: u64) -> i32 {
+    if rdx == 0 {
+        if let Some(v) = payload::<Visual>(this) { v.transform = core::ptr::null_mut(); }
+        return 0;
+    }
+    let is_obj = unsafe { (*(rdx as *const CompObj)).kind == K_TRANSFORM };
+    if is_obj {
+        if let Some(v) = payload::<Visual>(this) { v.transform = rdx as *mut CompObj; c_addref(rdx as *mut CompObj); }
+    } else {
+        let m = unsafe { core::slice::from_raw_parts(rdx as *const f32, 6) };
+        let tr = Transform { kind: 4, ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0, cx: 0.0, cy: 0.0, angle: 0.0, m: [m[0], m[1], m[2], m[3], m[4], m[5]], children: Vec::new() };
+        let o = new_obj(vt_matrix(), K_TRANSFORM, Box::into_raw(Box::new(tr)) as *mut u8);
+        if let Some(v) = payload::<Visual>(this) { v.transform = o; }
+    }
+    0
+}
+/// SetClip(const D2D_RECT_F&) or SetClip(IDCompositionClip*): both in RDX.
+extern "win64" fn vis_set_clip(this: *mut CompObj, _xmm: f32, rdx: u64) -> i32 {
+    if rdx == 0 {
+        if let Some(v) = payload::<Visual>(this) { v.clip = None; v.clip_obj = core::ptr::null_mut(); }
+        return 0;
+    }
+    let is_obj = unsafe { (*(rdx as *const CompObj)).kind == K_CLIP };
+    if is_obj {
+        if let Some(v) = payload::<Visual>(this) { v.clip_obj = rdx as *mut CompObj; c_addref(rdx as *mut CompObj); }
+    } else {
+        let r = unsafe { core::slice::from_raw_parts(rdx as *const f32, 4) };
+        if let Some(v) = payload::<Visual>(this) { v.clip = Some((r[0], r[1], r[2], r[3])); v.clip_obj = core::ptr::null_mut(); }
     }
     0
 }
@@ -410,8 +682,8 @@ extern "win64" fn vt_visual() -> *const usize {
         let mut v: Vec<usize> = vec![vis_noop as usize; 20];
         v[0] = c_qi as usize; v[1] = c_addref as usize; v[2] = c_release as usize;
         v[3] = vis_set_offset_x as usize; v[4] = vis_set_offset_y as usize;
-        v[5] = vis_set_transform as usize; v[7] = vis_set_effect as usize;
-        v[10] = vis_set_clip as usize;
+        v[5] = vis_set_transform_impl as usize; v[7] = vis_set_effect as usize;
+        v[10] = vis_set_clip_impl as usize;
         v[11] = vis_set_content as usize; v[12] = vis_add_visual as usize;
         v[13] = vis_remove_visual as usize; v[14] = vis_remove_all as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
@@ -489,6 +761,7 @@ extern "win64" fn island_get_visual(_this: *mut CompObj, out: *mut *mut CompObj)
         d.visual = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual {
             offset_x: 0.0, offset_y: 0.0, offset_x_anim: core::ptr::null_mut(), offset_y_anim: core::ptr::null_mut(),
             clip: None, content: core::ptr::null_mut(), children: Vec::new(), effect: core::ptr::null_mut(),
+            transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut(),
         })) as *mut u8);
     }
     let v = d.visual;
@@ -527,7 +800,7 @@ pub fn island_present(island: *mut CompObj, hwnd: u64, bmp: *mut D2dObj) -> i32 
     let (dev, root) = {
         let Some(d) = payload::<IslandData>(island) else { return 0x8007_0057u32 as i32; };
         if d.device.is_null() { d.device = new_obj(vt_device(), K_DEVICE, Box::into_raw(Box::new(Device { targets: Vec::new() })) as *mut u8); }
-        if d.visual.is_null() { d.visual = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual { offset_x: 0.0, offset_y: 0.0, offset_x_anim: core::ptr::null_mut(), offset_y_anim: core::ptr::null_mut(), clip: None, content: core::ptr::null_mut(), children: Vec::new(), effect: core::ptr::null_mut() })) as *mut u8); }
+        if d.visual.is_null() { d.visual = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual { offset_x: 0.0, offset_y: 0.0, offset_x_anim: core::ptr::null_mut(), offset_y_anim: core::ptr::null_mut(), clip: None, content: core::ptr::null_mut(), children: Vec::new(), effect: core::ptr::null_mut(), transform: core::ptr::null_mut(), clip_obj: core::ptr::null_mut() })) as *mut u8); }
         (d.device, d.visual)
     };
     vis_set_content(root, bmp);
