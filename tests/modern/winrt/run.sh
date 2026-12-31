@@ -114,5 +114,11 @@ echo "$xout" | grep -qx 'stack children=3 desired=120x72' || { echo "XAML layout
 echo "$xout" | grep -qx 'child0 at 10,20 child1 at 10,44' || { echo "XAML StackPanel arrange wrong"; ok=0; }
 echo "$xout" | grep -qx 'child0 desired=120x24 text=Hello border-kids=1' || { echo "XAML TextBlock/Border wrong"; ok=0; }
 echo "$xout" | grep -qx 'xaml-layout-done ok=1' || { echo "XAML layout probe did not finish"; ok=0; }
+# P5.10 XAML styles + x:Name: Style TargetType / keyed StaticResource / FindName
+"$CC" -O1 "$HERE/xaml_style_probe.c" -o "$OUT/xaml_style_probe.exe" -lole32 2>/dev/null
+sout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_style_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$sout"
+echo "$sout" | grep -qx 'children=2 a=1 b=1 desired_a=100x20 desired_b=100x20 text_b=Styled' || { echo "XAML style/FindName wrong"; ok=0; }
+echo "$sout" | grep -qx 'xaml-style-done ok=1' || { echo "XAML style probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

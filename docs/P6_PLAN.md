@@ -325,6 +325,17 @@ Order (cheapest / most informative first):
   border-kids=1` → `xaml-layout-done ok=1`), wired into
   `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  Still a simplified
   XAML subset (no styles/templates/bindings, no real Windows App SDK DLLs).
+- **P5 (XAML styles + x:Name + FindName) — added**: `XamlReader.Load` now also
+  parses `<Style TargetType="..." x:Key="...">` with `<Setter Property=...
+  Value=.../>` children (style nodes are skipped in the visual tree),
+  applies type-targeted styles to matching elements and keyed styles through
+  `Style="{StaticResource key}"`; `x:Name`/`Name` attributes are recorded and
+  `XamlReader.FindName(HSTRING)` (statics slot 7) returns the element.
+  Probe `tests/modern/winrt/xaml_style_probe.c` (style Width/Height 100x20,
+  keyed style Text=Styled, `children=2 a=1 b=1 desired_a=100x20
+  desired_b=100x20 text_b=Styled`, `xaml-style-done ok=1`) wired into
+  `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  Bindings/templates
+  and real Windows App SDK XAML are still out of scope.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

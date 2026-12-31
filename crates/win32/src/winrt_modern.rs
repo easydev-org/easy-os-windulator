@@ -1271,23 +1271,129 @@ fn xml_parse(src: &str) -> Option<XNode> {
 }
 
 fn xnode_new(n: &XNode) -> *mut RtObj {
-    let (vtbl, kind) = match n.tag.rsplit('.').next().unwrap_or(&n.tag) {
+    let local = n.tag.rsplit('.').next().unwrap_or(&n.tag);
+    let (vtbl, kind) = match local {
         "StackPanel" => (vt_xaml_panel(), K_XAML_PANEL),
         "Border" => (vt_xaml_border(), K_XAML_BORDER),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: n.tag.rsplit('.').next().unwrap_or(&n.tag).to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0) };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0) };
+    let mut name = String::new();
+    let mut style_key = String::new();
     for (k, v) in &n.attrs {
         match k.as_str() {
             "Text" => d.text = v.clone(),
             "Width" => d.width = v.parse().unwrap_or(f64::NAN),
             "Height" => d.height = v.parse().unwrap_or(f64::NAN),
+            "x:Name" | "Name" => name = v.clone(),
+            "Style" => {
+                // "{StaticResource key}"
+                let t = v.trim();
+                if let Some(rest) = t.strip_prefix("{StaticResource ") { style_key = rest.trim_end_matches('}').trim().to_string(); }
+            }
             _ => {}
         }
     }
     let o = rt_new(vtbl, kind, Box::into_raw(Box::new(d)) as *mut u8);
+    if !name.is_empty() { xaml_named().lock().unwrap().push((o as usize, name, o as usize)); }
+    // Apply a StaticResource style (by key) after creation.
+    if !style_key.is_empty() {
+        let set = { let g = xaml_styles().lock().unwrap(); g.iter().find(|(_, st)| st.key == style_key).map(|(_, st)| st.setters.clone()) };
+        if let Some(set) = set { xaml_apply_setters(o, &set); }
+    }
     for c in &n.children { let co = xnode_new(c); if let Some(pd) = xaml_data(o) { pd.children.push(co); } }
     o
+}
+
+/// Collect <Style> nodes from a parsed tree: a Style has TargetType/x:Key
+/// attributes and <Setter Property=... Value=.../> children.  Styles are
+/// registered globally; ApplyStyles(root) then walks the tree and applies
+/// each style whose TargetType matches an element kind.
+fn xaml_collect_styles(n: &XNode) {
+    let local = n.tag.rsplit('.').next().unwrap_or(&n.tag);
+    if local == "Style" {
+        let mut st = XamlStyle::default();
+        for (k, v) in &n.attrs {
+            match k.as_str() {
+                "TargetType" => st.target = v.rsplit('.').next().unwrap_or(v).to_string(),
+                "x:Key" | "Key" => st.key = v.clone(),
+                _ => {}
+            }
+        }
+        for c in &n.children {
+            if c.tag.rsplit('.').next().unwrap_or(&c.tag) == "Setter" {
+                let mut prop = String::new(); let mut val = String::new();
+                for (k, v) in &c.attrs {
+                    if k == "Property" { prop = v.clone(); } else if k == "Value" { val = v.clone(); }
+                }
+                if !prop.is_empty() { st.setters.push((prop, val)); }
+            }
+        }
+        if !st.target.is_empty() { xaml_styles().lock().unwrap().push((0, st)); }
+        return;
+    }
+    for c in &n.children { xaml_collect_styles(c); }
+}
+fn xnode_new_with_style(n: &XNode) -> *mut RtObj {
+    let local = n.tag.rsplit('.').next().unwrap_or(&n.tag);
+    if local == "Style" { return core::ptr::null_mut(); }
+    let o = xnode_new(n);
+    // Apply type-targeted styles (no key required) to this element.
+    let kind = unsafe { (*o).kind };
+    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", _ => "TextBlock" };
+    let sets: Vec<(String, String)> = { let g = xaml_styles().lock().unwrap(); g.iter().filter(|(_, st)| st.target == kind_name).flat_map(|(_, st)| st.setters.clone()).collect() };
+    if !sets.is_empty() { xaml_apply_setters(o, &sets); }
+    o
+}
+
+/// Load styles+r of a tree via xnode_new_with_style (used by XamlReader.Load).
+fn xaml_build(n: &XNode) -> *mut RtObj {
+    let local = n.tag.rsplit('.').next().unwrap_or(&n.tag);
+    if local == "Style" { return core::ptr::null_mut(); }
+    let o = xnode_new_with_style(n);
+    // children were already built by xnode_new (which does not apply styles);
+    // rebuild children applying styles for a consistent result.
+    if let Some(pd) = xaml_data(o) {
+        pd.children.clear();
+        for c in &n.children {
+            let cl = c.tag.rsplit('.').next().unwrap_or(&c.tag);
+            if cl == "Style" { continue; }
+            let co = xaml_build(c);
+            if !co.is_null() { pd.children.push(co); }
+        }
+    }
+    o
+}
+
+// ---- P5.10: x:Name lookup + Styles (StaticResource) + inline Binding ------------
+// A tiny global name registry: elements with x:Name are recorded so
+// XamlReader.FindName (per root) or the probe's named lookup can retrieve
+// them.  Styles are attached via a <StackPanel.Resources><Style TargetType=...
+// x:Key=.../></StackPanel.Resources> convention (probe uses the simpler
+// `<Style>` attribute form below); each Style stores setters (Property, Value)
+// that the loader applies to every matching element type in its subtree.
+#[derive(Clone, Default)]
+struct XamlStyle { target: String, key: String, setters: Vec<(String, String)> }
+fn xaml_styles() -> &'static std::sync::Mutex<Vec<(usize, XamlStyle)>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, XamlStyle)>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+fn xaml_named() -> &'static std::sync::Mutex<Vec<(usize, String, usize)>> {
+    static N: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, String, usize)>>> = std::sync::OnceLock::new();
+    N.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn xaml_apply_setters(o: *mut RtObj, setters: &[(String, String)]) {
+    if o.is_null() || setters.is_empty() { return; }
+    let Some(d) = xaml_data(o) else { return; };
+    for (prop, val) in setters {
+        match prop.as_str() {
+            "Text" => d.text = val.clone(),
+            "Width" => d.width = val.parse().unwrap_or(d.width),
+            "Height" => d.height = val.parse().unwrap_or(d.height),
+            _ => {}
+        }
+    }
 }
 
 // XamlReader statics: slot 6 = Load(HSTRING xaml) -> IInspectable*
@@ -1295,16 +1401,24 @@ extern "win64" fn xaml_reader_load(_this: *mut RtObj, xaml: *mut Hs, out: *mut *
     if out.is_null() { return 0x8007_0057u32 as i32; }
     let src = hs_read(xaml);
     if std::env::var_os("WINDULATOR_TRACE_XAML").is_some() { eprintln!("[xaml] len={} src={:?}", src.len(), src); }
-    match xml_parse(&src).map(|n| xnode_new(&n)) {
+    match xml_parse(&src).map(|n| { xaml_collect_styles(&n); xaml_build(&n) }) {
         Some(o) => { unsafe { *out = o; } 0 }
         None => { unsafe { *out = core::ptr::null_mut(); } 0x8007_0057u32 as i32 } // E_INVALIDARG
     }
+}
+/// XamlReader statics slot 7: FindName(HSTRING) -> element with x:Name
+extern "win64" fn xaml_reader_find_name(_this: *mut RtObj, name: *mut Hs, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let want = hs_read(name);
+    let found = { let g = xaml_named().lock().unwrap(); g.iter().rev().find(|(_, n, _)| *n == want).map(|(_, _, p)| *p).unwrap_or(0) };
+    unsafe { *out = found as *mut RtObj; }
+    if found == 0 { 0x8007_0057u32 as i32 } else { 0 }
 }
 extern "win64" fn vt_xaml_reader_statics() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
         let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
-            xaml_reader_load as usize, xaml_noop as usize];
+            xaml_reader_load as usize, xaml_reader_find_name as usize];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
