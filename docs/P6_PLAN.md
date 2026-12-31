@@ -291,6 +291,17 @@ Order (cheapest / most informative first):
 - **P10 (low priority / non-goals) — documented**: 32-bit/WOW64, ARM64, kernel
   drivers, MSI engine, legacy .NET Framework 4.x/UWP, easyos backend (P8) are
   explicitly out of scope; see the scope decision above.
+- **P4 (real D2D1-on-D3D11 interop) — added**: `ID2D1DeviceContext::CreateBitmapFromDxgiSurface`
+  (slot 62) now wraps an `IDXGISurface` (our D3D11 `ID3D11Texture2D`) as an
+  `ID2D1Bitmap1`; rendering into that bitmap through `SetTarget` syncs pixels
+  back into the D3D11 texture, so `CopyResource` + staging `Map` (or a swap
+  chain `Present`) sees real D2D output.  `ID3D11Texture2D::QueryInterface`
+  accepts `IID_IDXGISurface`.  New probe `tests/modern/d2d11/d2d_on_d3d11_probe.c`
+  (D3D11CreateDevice -> CreateTexture2D R8G8B8A8_UNORM/BIND_RENDER_TARGET ->
+  D2D1 Factory1 -> CreateDevice -> CreateDeviceContext ->
+  CreateBitmapFromDxgiSurface -> SetTarget/Clear white/FillRectangle red 4x4 ->
+  staging CopyResource/Map readback) wired into `tests/modern/d2d11/run.sh`
+  (`P3_MODERN_D2D11_PASS`; pixels `in=ff0000 out=ffffff`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
