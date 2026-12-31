@@ -128,10 +128,15 @@ Order (cheapest / most informative first):
   preferred over the built-in software path (`prefer_disk_gpu_dll`);
   vkd3d-proton's `D3D12CreateDevice` succeeds (`hr=0`, device created) on
   lavapipe; DXVK's DXGI enumerates the llvmpipe adapter with a real LUID
-  (`AllocateLocallyUniqueId`).  Still open: DXVK `D3D11CreateDevice` returns
-  E_INVALIDARG (0x80070057) on the llvmpipe device, and the Vulkan trampoline
-  must preserve all Win64 callee-saved registers (r12-r15) around host calls
-  (llvmpipe crashes in a 6-argument physical-device query path).
+  (`AllocateLocallyUniqueId`).  **Step 4**: the Vulkan trampoline now preserves xmm6-xmm15 as well; with
+  that DXVK's `D3D11CreateDevice` succeeds (`hr=0`, feature level 0xb000) on
+  the llvmpipe adapter, the real `d3dcompiler_47.dll` produces DXBC
+  (vs 696 B / ps 496 B), and DXVK creates the texture/RTV/shaders/input
+  layout/vertex buffer (`tests/gpu/d3d11_dxvk_probe.c`).  Still open: after
+  `Draw` the read-back is still the clear colour (0,0,64) — the draw is not
+  rasterised yet (DXVK's vkCmdDraw/vkQueueSubmit never reach the host loader,
+  so it is likely a DXVK-side dependency on an unimplemented Win32 API or an
+  internal thread/submission path).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
