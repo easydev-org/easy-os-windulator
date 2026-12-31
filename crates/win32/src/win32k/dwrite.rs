@@ -1147,7 +1147,7 @@ extern "win64" fn face_get_glyph_count(_this: *mut DwObj) -> u16 {
 /// advanceWidth, leftSideBearing, rightSideBearing, topSideBearing,
 /// bottomSideBearing, verticalAdvance, verticalOriginY, etc (all UINT32/INT32).
 extern "win64" fn face_get_design_glyph_metrics(this: *mut DwObj, glyphs: *const u16, count: u32, out: *mut u8, _sideways: i32) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_design_glyph_metrics"); }
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { let g0 = if glyphs.is_null() { 0 } else { unsafe { *glyphs } }; eprintln!("[dwrite] face_get_design_glyph_metrics count={} g0={} sideways={}", count, g0, _sideways); }
     if glyphs.is_null() || out.is_null() { return e_invalidarg(); }
     let em = 2048u32 as f32;
     for i in 0..count as usize {
@@ -1156,15 +1156,17 @@ extern "win64" fn face_get_design_glyph_metrics(this: *mut DwObj, glyphs: *const
         let adv = crate::font::advance(ch as u32, 100) as u32; // at 100px
         let aw = (adv as f32 / 100.0 * em) as u32;
         let p = unsafe { out.add(i * 28) };
+        // DWRITE_GLYPH_METRICS: leftSideBearing, advanceWidth, rightSideBearing,
+        // topSideBearing, advanceHeight, bottomSideBearing, verticalOriginY.
         unsafe {
-            let vals: [i32; 7] = [aw as i32, 0, 0, (1493.0f32 / 2048.0 * em) as i32, -(483.0f32 / 2048.0 * em) as i32, (1493.0f32 + 483.0) as i32, (1493.0f32 / 2048.0 * em) as i32];
+            let vals: [i32; 7] = [0, aw as i32, 0, (1493.0f32 / 2048.0 * em) as i32, 0, -(483.0f32 / 2048.0 * em) as i32, 0];
             for (k, v) in vals.iter().enumerate() { *(p.add(k * 4) as *mut i32) = *v; }
         }
     }
     0
 }
 extern "win64" fn face_get_glyph_indices(this: *mut DwObj, codepoints: *const u32, count: u32, out: *mut u16) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_glyph_indices"); }
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { let c0 = if codepoints.is_null() { 0 } else { unsafe { *codepoints } }; eprintln!("[dwrite] face_get_glyph_indices count={} c0={:#x}", count, c0); }
     if codepoints.is_null() || out.is_null() { return e_invalidarg(); }
     for i in 0..count as usize {
         let cp = unsafe { *codepoints.add(i) };
@@ -1176,7 +1178,7 @@ extern "win64" fn face_get_glyph_indices(this: *mut DwObj, codepoints: *const u3
     0
 }
 extern "win64" fn face_try_get_font_table(_this: *mut DwObj, _tag: u32, _data: *mut *const c_void, size: *mut u32, _ctx: *mut *mut c_void, exists: *mut i32) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_try_get_font_table"); }
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { let t = _tag.swap_bytes(); let tb = t.to_le_bytes(); eprintln!("[dwrite] face_try_get_font_table tag={:?} exists={:p}", String::from_utf8_lossy(&tb), exists); }
     if !size.is_null() { unsafe { *size = 0; } }
     if !exists.is_null() { unsafe { *exists = 0; } }
     0
@@ -1184,6 +1186,16 @@ extern "win64" fn face_try_get_font_table(_this: *mut DwObj, _tag: u32, _data: *
 extern "win64" fn face_release_font_table(_this: *mut DwObj, _ctx: *mut c_void) {
     if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_release_font_table"); }}
 extern "win64" fn face_get_glyph_run_outline(_this: *mut DwObj, _em: f32, _g: *const u16, _adv: *const f32, _off: *const u8, _n: u32, _s: i32, _rtl: i32, _sink: *mut c_void) -> i32 { 0 }
+/// GetGdiCompatibleMetrics(emSize, pixelsPerDip, matrix*, DWRITE_FONT_METRICS*):
+/// same metrics as GetMetrics (emSize scaling ignored by the software renderer).
+extern "win64" fn face_get_gdi_metrics(this: *mut DwObj, _em: f32, _ppd: f32, _m: *const c_void, out: *mut u8) -> i32 {
+    face_get_metrics(this, out); 0
+}
+/// GetGdiCompatibleGlyphMetrics(emSize, pixelsPerDip, matrix*, useGdiNat,
+/// glyphIndices, glyphCount, metrics, isSideways)
+extern "win64" fn face_get_gdi_glyph_metrics(this: *mut DwObj, _em: f32, _ppd: f32, _m: *const c_void, _gdi: i32, glyphs: *const u16, count: u32, out: *mut u8, sideways: i32) -> i32 {
+    face_get_design_glyph_metrics(this, glyphs, count, out, sideways)
+}
 extern "win64" fn face_get_recommended_mode(_this: *mut DwObj, _em: f32, _ppd: f32, _mode: u32) -> i32 { 0 }
 extern "win64" fn vt_face() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -1201,8 +1213,8 @@ extern "win64" fn vt_face() -> *const usize {
             face_get_glyph_indices as usize, face_try_get_font_table as usize,
             face_release_font_table as usize, face_get_glyph_run_outline as usize,
             face_get_recommended_mode as usize,
-            face_get_metrics as usize,
-            face_get_design_glyph_metrics as usize,
+            face_get_gdi_metrics as usize,
+            face_get_gdi_glyph_metrics as usize,
         ];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize

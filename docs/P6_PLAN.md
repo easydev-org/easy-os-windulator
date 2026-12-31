@@ -614,6 +614,19 @@ Order (cheapest / most informative first):
   int 0x29) after `face_get_design_glyph_metrics`.  `tests/modern/d2d11`
   `dwrite1_probe.c` was updated to the correct 2-arg CreateFontFace call;
   dwrite/d2d/d2d11/winrt/dcomp/fuzz and both gates stay green.
+- **P3 WPF (GlyphTypeface constructs; next failure after GetDesignGlyphMetrics, 2026-12-31)**:
+  `DWRITE_GLYPH_METRICS` field order fixed (leftSideBearing first, then
+  advanceWidth, ...) and the `IDWriteFontFace` vtable extended with real
+  `GetGdiCompatibleMetrics`/`GetGdiCompatibleGlyphMetrics` (slots 16/17);
+  `dwrite1_probe.c` reads advanceWidth at offset 4.  The typeface probe now
+  reports `uri=file:///C:/Windows/Fonts/DejaVuSans.ttf glyphs=4000` and
+  `gdi`-compatible metrics work.  `wpf_min2` now fails with a CoreCLR
+  fail-fast triggered from JIT code at `0x7ffff413ce4b` (a `call
+  *slot` to `0x7ffff6eb30b0`, a coreclr GC write barrier, with
+  `rcx=0x10000240ec60`, then stack-cookie check fails → `0x7ffff6fd5710`).
+  This is the first failure *after* `GetDesignGlyphMetrics`; the JIT'd
+  method is the `IntMap`/`CharacterToGlyphMap` path in PresentationCore.
+  All dwrite/d2d/d2d11/winrt/dcomp/fuzz gates and both gates pass.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

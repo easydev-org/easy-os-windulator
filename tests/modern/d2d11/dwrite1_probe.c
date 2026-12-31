@@ -116,7 +116,8 @@ int main(void) {
         unsigned char fm[20]; memset(fm, 0, sizeof fm);
         ((void(*)(Face*, void*))face->vt->gmet)(face, fm);
         memcpy(&em, fm, 2); memcpy(&asc, fm + 2, 2); memcpy(&desc, fm + 4, 2);
-        UINT32 aw0 = *(UINT32*)gm; UINT32 awA = *(UINT32*)gm; (void)aw0;
+        /* DWRITE_GLYPH_METRICS: leftSideBearing(0), advanceWidth(4), rightSideBearing(8), ... */
+        UINT32 aw0 = *(UINT32*)(gm + 4); UINT32 awA = *(UINT32*)(gm + 4); (void)aw0;
         printf("fontface glyphcount=%u indices=%d/%d/%d metrics=%08lx/%08lx awA=%u em=%u asc=%u desc=%u\n",
                gc, gids[0], gids[1], gids[2], (unsigned long)hgi, (unsigned long)hdm, awA, em, asc, desc);
     }
