@@ -1753,11 +1753,35 @@ extern "win64" fn xaml_render_tree(root: *mut RtObj, dc: *mut c_void) -> i32 {
 extern "win64" fn xaml_render_statics_render(_this: *mut RtObj, root: *mut RtObj, dc: *mut c_void) -> i32 {
     xaml_render_tree(root, dc)
 }
+/// RenderWindow(root, Window*): rasterize the XAML tree into a D2D bitmap and
+/// compose it to the Window's HWND through the Composition island bridge.
+/// Returns 0 on success.
+extern "win64" fn xaml_render_window(root: *mut RtObj, win: *mut RtObj) -> i32 {
+    if root.is_null() || win.is_null() { return 0x8007_0057u32 as i32; }
+    let (hwnd, island) = {
+        let d = unsafe { &mut *((*win).ptr as *mut XamlWindowData) };
+        if d.island.is_null() { d.island = crate::win32k::dcomp::island_new() as *mut c_void; }
+        (d.hwnd, d.island as *mut crate::win32k::dcomp::CompObj)
+    };
+    if hwnd == 0 { return 0x8007_0057u32 as i32; }
+    // layout + render into a bitmap sized by the root desired (min 1x1)
+    XamlLayout::measure(root, 800.0, 600.0);
+    XamlLayout::arrange(root, 0.0, 0.0, 800.0, 600.0);
+    let (w, h) = xaml_data(root).map(|d| (d.desired.0.max(1.0) as u32, d.desired.1.max(1.0) as u32)).unwrap_or((1, 1));
+    let bmp = crate::win32k::d2d::dcomp_make_bitmap1(w, h);
+    let dc = crate::win32k::d2d::dcomp_make_dc();
+    crate::win32k::d2d::dcomp_set_dc_target(dc, bmp);
+    xaml_render_tree(root, dc as *mut c_void);
+    crate::win32k::dcomp::island_present(island, hwnd, bmp)
+}
+extern "win64" fn xaml_render_statics_render_window(_this: *mut RtObj, root: *mut RtObj, win: *mut RtObj) -> i32 {
+    xaml_render_window(root, win)
+}
 extern "win64" fn vt_xaml_render_statics() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
         let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
-            xaml_render_statics_render as usize, xaml_noop as usize];
+            xaml_render_statics_render as usize, xaml_render_statics_render_window as usize];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }

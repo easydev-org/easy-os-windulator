@@ -20,7 +20,7 @@ use super::d2d::D2dObj;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[repr(C)]
-pub(crate) struct CompObj {
+pub struct CompObj {
     vtbl: *const usize,
     refs: AtomicU32,
     kind: u32,
@@ -382,4 +382,26 @@ extern "win64" fn vt_island() -> *const usize {
             island_get_device as usize, island_get_visual as usize];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
+}
+
+
+/// P5.19: render-to-window composition: ensure the island has a device and a
+/// root visual, set the root visual's content to `bmp` (ID2D1Bitmap1 from the
+/// XAML renderer), create a target for `hwnd`, set it as root and Commit.
+/// Returns 0 on success.
+pub fn island_present(island: *mut CompObj, hwnd: u64, bmp: *mut D2dObj) -> i32 {
+    if island.is_null() { return 0x8007_0057u32 as i32; }
+    let (dev, root) = {
+        let Some(d) = payload::<IslandData>(island) else { return 0x8007_0057u32 as i32; };
+        if d.device.is_null() { d.device = new_obj(vt_device(), K_DEVICE, Box::into_raw(Box::new(Device { targets: Vec::new() })) as *mut u8); }
+        if d.visual.is_null() { d.visual = new_obj(vt_visual(), K_VISUAL, Box::into_raw(Box::new(Visual { offset_x: 0.0, offset_y: 0.0, clip: None, content: core::ptr::null_mut(), children: Vec::new() })) as *mut u8); }
+        (d.device, d.visual)
+    };
+    vis_set_content(root, bmp);
+    let mut target: *mut CompObj = core::ptr::null_mut();
+    let hr = dev_create_target(dev, hwnd, 0, &mut target);
+    if hr != 0 || target.is_null() { return hr; }
+    let hr = target_set_root(target, root);
+    if hr != 0 { return hr; }
+    dev_commit(dev)
 }

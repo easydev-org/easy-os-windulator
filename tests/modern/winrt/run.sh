@@ -172,5 +172,12 @@ echo "$rout"
 echo "$rout" | grep -qx 'render hr=00000000 ok=1' || { echo "XAML render class activation failed"; ok=0; }
 echo "$rout" | grep -qx 'bg=ffffff btn=e0e0e0 txt=808080' || { echo "XAML render pixels wrong"; ok=0; }
 echo "$rout" | grep -qx 'xaml-render-done ok=1' || { echo "XAML render probe did not finish"; ok=0; }
+# P5.19 XAML -> D2D render -> Composition island -> window DC (end to end)
+"$CC" -O1 "$HERE/xaml_window_render_probe.c" -o "$OUT/xaml_window_render_probe.exe" -lole32 -luser32 -lgdi32 2>/dev/null
+wrout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_window_render_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$wrout"
+echo "$wrout" | grep -qx 'render-window hr=00000000' || { echo "XAML RenderWindow failed"; ok=0; }
+echo "$wrout" | grep -qx 'client=220x160 btn=e0e0e0 bg=ffffff' || { echo "XAML window render pixels wrong"; ok=0; }
+echo "$wrout" | grep -qx 'xaml-window-render-done ok=1' || { echo "XAML window render probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

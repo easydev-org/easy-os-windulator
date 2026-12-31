@@ -400,6 +400,16 @@ Order (cheapest / most informative first):
   `bg=ffffff btn=e0e0e0 txt=808080`, `xaml-render-done ok=1`) wired into
   `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  Rendering is software
   D2D (no GPU text shaping / no real WinUI compositor).
+- **P5 (XAML → D2D → Composition island → window, end-to-end) — added**:
+  `XamlRender::RenderTree` has a second entry `RenderWindow(root, Window*)`
+  (statics slot 7): it measures/arranges the tree, renders it into a D2D
+  bitmap, and composes that bitmap onto the Window's HWND through the island
+  bridge (`island_present`: root visual `SetContent(bmp)`, target `SetRoot`,
+  device `Commit`).  Probe
+  `tests/modern/winrt/xaml_window_render_probe.c` (StackPanel + Button "OK") →
+  `render-window hr=00000000` → window DC `client=220x160 btn=e0e0e0
+  bg=ffffff` → `xaml-window-render-done ok=1`; wired into
+  `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
