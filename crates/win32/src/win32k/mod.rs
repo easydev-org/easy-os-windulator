@@ -1821,6 +1821,47 @@ extern "win64" fn u32_get_system_metrics(idx: i32) -> i32 {
 }
 // P3: WinForms needs window-metrics helpers, DPI hosting no-ops, a window
 // station handle and a device-caps query.
+// P3: WinForms/Win32 helpers.
+extern "win64" fn u32_map_window_points(from: HWND, to: HWND, pts: *mut i32, n: u32) -> i32 {
+    if pts.is_null() { return 0; }
+    let g = k().lock().unwrap();
+    let origin = |h: HWND| -> (i32, i32) {
+        if h.is_null() { return (0, 0); }
+        g.windows.get(&(h as u64)).map(|w| (w.client.0, w.client.1)).unwrap_or((0, 0))
+    };
+    let (fx, fy) = origin(from);
+    let (tx, ty) = origin(to);
+    let (dx, dy) = (fx - tx, fy - ty);
+    for i in 0..n as usize {
+        unsafe { *pts.add(i * 2) += dx; *pts.add(i * 2 + 1) += dy; }
+    }
+    0
+}
+extern "win64" fn u32_get_user_object_information_w(h: u64, idx: i32, buf: *mut u8, len: u32, needed: *mut u32) -> i32 {
+    // UOI_FLAGS=1 (USEROBJECTFLAGS: fInherit, fReserved, dwFlags=WSF_VISIBLE=1),
+    // UOI_NAME=2 ("WinSta0"), UOI_TYPE=3 ("WindowStation").
+    if !needed.is_null() { unsafe { *needed = 0; } }
+    match idx {
+        1 => { if !buf.is_null() && len >= 12 { unsafe { core::ptr::write_bytes(buf, 0, 12); *(buf.add(8) as *mut u32) = 1; } } if !needed.is_null() { unsafe { *needed = 12; } } 1 }
+        2 => { let w: Vec<u16> = "WinSta0\0".encode_utf16().collect(); if !buf.is_null() && (len as usize) >= w.len() * 2 { unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf as *mut u16, w.len()); } } if !needed.is_null() { unsafe { *needed = (w.len() * 2) as u32; } } 1 }
+        3 => { let w: Vec<u16> = "WindowStation\0".encode_utf16().collect(); if !buf.is_null() && (len as usize) >= w.len() * 2 { unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf as *mut u16, w.len()); } } if !needed.is_null() { unsafe { *needed = (w.len() * 2) as u32; } } 1 }
+        _ => { let _ = h; 1 }
+    }
+}
+extern "win64" fn gdi_create_dc_w(_driver: *const u16, _dev: *const u16, _out: *const u16, _in: *const u8) -> u64 {
+    // A memory DC covering the screen.
+    let mut g = k().lock().unwrap();
+    let id = g.next_dc; g.next_dc += 1;
+    g.dcs.insert(id, Dc { w: SCREEN_W, h: SCREEN_H, px: vec![0; (SCREEN_W * SCREEN_H) as usize], sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0, bk_color: 0xffffff, bk_mode: 2, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() });
+    id
+}
+extern "win64" fn gdi_get_object_type(h: u64) -> u32 {
+    // OBJ_DC=3, OBJ_BRUSH=2, OBJ_PEN=1, OBJ_FONT=6, OBJ_BITMAP=7.  Handles from
+    // this implementation: DCs live in K.dcs, everything else unknown -> 0.
+    let g = k().lock().unwrap();
+    if g.dcs.contains_key(&h) { return 3; }
+    0
+}
 extern "win64" fn u32_adjust_window_rect_ex(rc: *mut i32, style: u32, _ex: u32, _menu: i32) -> i32 {
     if rc.is_null() { return 0; }
     // Approximate the non-client frame: caption 23 + border 8 on each side.
@@ -3222,6 +3263,9 @@ extern "win64" fn u32_scroll_window(hwnd: HWND, dx: i32, dy: i32, _clip: *const 
 pub fn user32_table() -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = t(dialog::dialog_exports());
     m.extend(t(vec![
+        ("MapWindowPoints", u32_map_window_points as usize),
+        ("GetUserObjectInformationW", u32_get_user_object_information_w as usize),
+        ("GetUserObjectInformationA", u32_get_user_object_information_w as usize),
         ("AdjustWindowRectEx", u32_adjust_window_rect_ex as usize),
         ("AdjustWindowRect", u32_adjust_window_rect as usize),
         ("AreDpiAwarenessContextsEqual", u32_dpi_ctx_equal as usize),
@@ -3471,6 +3515,9 @@ pub fn comctl_task_table() -> Vec<(&'static str, usize)> { theme::comctl_task_ta
 pub fn gdi32_table() -> HashMap<String, u64> {
     t(vec![
         ("GetDeviceCaps", gdi_get_device_caps as usize),
+        ("CreateDCW", gdi_create_dc_w as usize),
+        ("CreateDCA", gdi_create_dc_w as usize),
+        ("GetObjectType", gdi_get_object_type as usize),
         ("CreateCompatibleDC", gdi_create_compatible_dc as usize),
         ("CreateCompatibleBitmap", gdi_create_compatible_bitmap as usize),
         ("CreateSolidBrush", gdi_create_solid_brush as usize),

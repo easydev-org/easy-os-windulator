@@ -869,6 +869,16 @@ pub extern "win64" fn version_query_value_a(block: *const c_void, sub: *const u8
     query_raw(block as *const u8, &key, buf, len)
 }
 
+// P3: WinForms default-icon helpers.
+extern "win64" fn shell_get_stock_icon_info(siid: i32, flags: u32, out: *mut u8) -> i32 {
+    let _ = (siid, flags);
+    if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 0x3b0); *(out as *mut u32) = 0x20; /* SHGFI_ICON */ *(out.add(0x14) as *mut u64) = 0x7720; /* hIcon */ } }
+    0
+}
+extern "win64" fn shell_def_extract_icon_w(_file: *const u16, _idx: i32, _large: u32, _hicon: *mut u64, _sizes: *mut u16, _n: u32) -> i32 {
+    // S_FALSE: no icon extracted (caller falls back to a default icon).
+    1
+}
 pub fn shell32_table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
         ("SHGetFolderPathW", shell_shgetfolderpath_w as usize),
@@ -887,6 +897,8 @@ pub fn shell32_table() -> HashMap<String, u64> {
         ("CommandLineToArgvW", shell_command_line_to_argv_w as usize),
         ("ExtractIconW", shell_extract_icon_w as usize),
         ("SHGetFileInfoW", shell_get_file_info_w as usize),
+        ("SHGetStockIconInfo", shell_get_stock_icon_info as usize),
+        ("SHDefExtractIconW", shell_def_extract_icon_w as usize),
         ("ExtractIconExW", shell_extract_icon_ex_w as usize),
         ("SHBrowseForFolderW", shell_browse_for_folder_w as usize),
         ("SHChangeNotify", shell_change_notify as usize),

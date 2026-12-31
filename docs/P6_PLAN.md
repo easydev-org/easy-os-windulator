@@ -148,12 +148,16 @@ Order (cheapest / most informative first):
   (`AdjustWindowRectEx`/`AdjustWindowRect`, `AreDpiAwarenessContextsEqual`,
   `GetThreadDpiHostingBehavior`/`SetThreadDpiHostingBehavior`,
   `GetProcessWindowStation`, `CreateIconFromResourceEx`, `GetDeviceCaps`),
-  now implemented in `win32k`.  The probe still aborts with a managed
-  exception (0xe0434352) while creating the Form handle
-  (`tests/p3/run.sh` → `P3_WINFORMS_FAIL`); remaining missing pieces seen
-  before the abort: `MapWindowPoints`, `GetUserObjectInformationW`,
-  `SHGetStockIconInfo`/`SHDefExtractIconW`, `GdipCreateFontFromLogfontW`/
-  `GdipGetFontHeight`, `CreateDCW`, `GetObjectType`.  WPF hello not started.
+  now implemented in `win32k`.  A second pass added the next batch: `MapWindowPoints`,
+  `GetUserObjectInformationW`/`A`, `SHGetStockIconInfo`, `SHDefExtractIconW`,
+  `GdipCreateFontFromLogfontW`/`A`, `GdipGetFontHeight`/`GivenDPI`,
+  `GdipGetFontStyle`/`Unit`/`Family`/`EmHeight`/`LineSpacing`/`DpiY`,
+  `CreateDCW`/`CreateDCA`, `GetObjectType` (all with the metadata arity
+  checked by `symbol_gate`).  The WinForms probe still aborts with a managed
+  exception 0xe0434352 (`P3_WINFORMS_FAIL`) with no remaining auto-stub calls
+  before the abort — the failing managed exception is raised by WinForms
+  itself (SEH debug shows it is not caught at the top level).  WPF hello not
+  started.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -482,6 +482,28 @@ extern "win64" fn gdip_create_font_family_from_name(name: *const u16, _coll: *mu
 }
 extern "win64" fn gdip_delete_font_family(f: *mut c_void) -> i32 { if !f.is_null() { unsafe { drop(Box::from_raw(f as *mut GpFontFamily)); } } 0 }
 /// GdipCreateFont(family, emSize, style, unit): unit 2=Pixel, 0=World(1/96in=>px).
+extern "win64" fn gdip_create_font_from_logfont_w(_hdc: HDC, lf: *const u8, out: *mut *mut c_void) -> i32 {
+    // LOGFONTW: lfHeight at offset 0 (negative = character height in px).
+    if out.is_null() { return 2; }
+    let h = if lf.is_null() { 12 } else { unsafe { *(lf as *const i32) } };
+    let px = if h < 0 { -h } else if h > 0 { h } else { 12 };
+    unsafe { *out = Box::into_raw(Box::new(GpFont { px: px.max(1), style: 0, argb: 0xFF00_0000 })) as *mut c_void; } 0
+}
+extern "win64" fn gdip_get_font_style(f: *mut c_void, out: *mut i32) -> i32 { if out.is_null() { return 2; } let st = if f.is_null() { 0 } else { unsafe { (*(f as *mut GpFont)).style } }; unsafe { *out = st; } 0 }
+extern "win64" fn gdip_get_font_unit(_f: *mut c_void, out: *mut i32) -> i32 { if out.is_null() { return 2; } unsafe { *out = 2; } 0 }
+extern "win64" fn gdip_get_font_family(f: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return 2; }
+    unsafe { *out = Box::into_raw(Box::new(GpFontFamily { name: "Segoe UI".into() })) as *mut c_void; } 0
+}
+extern "win64" fn gdip_get_em_height(f: *mut c_void, _style: i32, out: *mut i32) -> i32 { if out.is_null() { return 2; } let px = if f.is_null() { 12 } else { unsafe { (*(f as *mut GpFont)).px } }; unsafe { *out = px; } 0 }
+extern "win64" fn gdip_get_line_spacing(f: *mut c_void, _style: i32, out: *mut f32) -> i32 { gdip_get_font_height(f, 0, out) }
+extern "win64" fn gdip_get_dpi_y(_g: *mut c_void, out: *mut f32) -> i32 { if out.is_null() { return 2; } unsafe { *out = 96.0; } 0 }
+extern "win64" fn gdip_get_font_height(f: *mut c_void, _style: i32, out: *mut f32) -> i32 {
+    if out.is_null() { return 2; }
+    let px = if f.is_null() { 12 } else { unsafe { (*(f as *mut GpFont)).px } };
+    unsafe { *out = px as f32 * 1.2; } 0
+}
+extern "win64" fn gdip_get_font_height_given_dpi(f: *mut c_void, _dpi: f32, out: *mut f32) -> i32 { gdip_get_font_height(f, 0, out) }
 extern "win64" fn gdip_create_font(fam: *mut c_void, size: f32, style: i32, unit: i32, out: *mut *mut c_void) -> i32 {
     if out.is_null() { return 2; }
     let px = if unit == 2 { size.round() as i32 } else { (size * 96.0 / 72.0).round() as i32 };
@@ -569,6 +591,16 @@ pub(crate) fn table() -> HashMap<String, u64> {
     add("GdipCreateFontFamilyFromName", gdip_create_font_family_from_name as usize);
     add("GdipDeleteFontFamily", gdip_delete_font_family as usize);
     add("GdipCreateFont", gdip_create_font as usize);
+    add("GdipCreateFontFromLogfontW", gdip_create_font_from_logfont_w as usize);
+    add("GdipCreateFontFromLogfontA", gdip_create_font_from_logfont_w as usize);
+    add("GdipGetFontHeight", gdip_get_font_height as usize);
+    add("GdipGetFontStyle", gdip_get_font_style as usize);
+    add("GdipGetFontUnit", gdip_get_font_unit as usize);
+    add("GdipGetFamily", gdip_get_font_family as usize);
+    add("GdipGetEmHeight", gdip_get_em_height as usize);
+    add("GdipGetLineSpacing", gdip_get_line_spacing as usize);
+    add("GdipGetDpiY", gdip_get_dpi_y as usize);
+    add("GdipGetFontHeightGivenDPI", gdip_get_font_height_given_dpi as usize);
     add("GdipDeleteFont", gdip_delete_font as usize);
     add("GdipGetFontSize", gdip_get_font_size as usize);
     add("GdipCreateStringFormat", gdip_create_string_format as usize);
