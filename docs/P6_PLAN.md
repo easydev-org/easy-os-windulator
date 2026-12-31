@@ -184,6 +184,15 @@ Order (cheapest / most informative first):
   visual tree into the target window's DC and composites the frame.
   `tests/dcomp` → `P4_DCOMP_PASS` (composed green bitmap appears at the visual
   offset in the window DC; outside stays white).
+- **P6 (application matrix) — gate added**: `tests/apps_matrix/run.sh` runs
+  one minimal project per stack: native Win32 C (mingw) → OK, real MSVC
+  cl→obj→link→exe → GAP when the MSVC toolset is absent, WinForms (.NET 8,
+  host SDK + guest dotnet.exe) → `P3_WINFORMS_PASS`, WPF → GAP
+  (`P3_WPF_FAIL`, native WPF stack incomplete), real apps (jq/sqlite3/busybox/
+  ripgrep/curl via `tests/modern/apps`) → `P4_MODERN_APPS_PASS`, WinUI 3 /
+  Flutter / Electron / Unity → GAP (no toolchain in this pod).  Prints
+  `P6_APP_MATRIX_PASS` with explicit gap lines (`matrix gaps=N`) and is wired
+  into `tests/run_all.sh`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
