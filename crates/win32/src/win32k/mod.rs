@@ -89,6 +89,15 @@ struct Window {
     owner: u64,
     /// Set while a modal dialog owned by this window is running.
     modal_disabled: bool,
+    // ---- WS_EX_LAYERED (P4 layered windows) ----
+    /// Alpha value 0..255 used for LWA_ALPHA (default 255 = opaque).
+    layered_alpha: u8,
+    /// LWA_COLORKEY colour, if the window was created with SetLayeredWindowAttributes(..., LWA_COLORKEY).
+    layered_colorkey: Option<u32>,
+    /// Raw premultiplied BGRA pixels supplied by UpdateLayeredWindow (None = use the DC).
+    layered_pixels: Option<(i32, i32, Vec<u32>)>,
+    /// Screen position of the layered surface (from UpdateLayeredWindow pptDst).
+    layered_pos: (i32, i32),
 }
 #[derive(Clone)]
 struct MenuItem { id: u32, text: String, flags: u32, submenu: u64, state: u32, ftype: u32, data: u64 }
@@ -321,6 +330,64 @@ impl K {
         // an ancestor has WS_CLIPCHILDREN, the union of sibling/child rects is
         // applied at paint time below (children paint after the parent).
         let my_clip: Vec<RECT> = clip.to_vec();
+        // P4: WS_EX_LAYERED windows.  The window's surface is either the raw
+        // premultiplied BGRA pixels from UpdateLayeredWindow or its backing DC
+        // (alpha = LWA_ALPHA); pixels matching LWA_COLORKEY are transparent.
+        let layered = match self.windows.get(&hwnd) {
+            Some(w) => w.exstyle & 0x0008_0000 != 0,
+            None => false,
+        };
+        if layered {
+            let (lay_alpha, colorkey, lay_px, lay_pos) = match self.windows.get(&hwnd) {
+                Some(w) => (w.layered_alpha, w.layered_colorkey, w.layered_pixels.clone(), w.layered_pos),
+                None => return,
+            };
+            let has_lay_px = lay_px.is_some();
+            let (px, pw, ph) = match lay_px {
+                Some((lw, lh, lp)) => (lp, lw, lh),
+                None => match dc_h.and_then(|h| self.dcs.get(&h)) {
+                    Some(d) => (d.px.clone(), d.w, d.h),
+                    None => (vec![], 0, 0),
+                },
+            };
+            let (lx, ly) = lay_pos;
+            for y in 0..ph {
+                let sy = ly + y;
+                if sy < 0 || sy >= SCREEN_H { continue; }
+                for x in 0..pw {
+                    let sx = lx + x;
+                    if sx < 0 || sx >= SCREEN_W { continue; }
+                    let mut skip = false;
+                    for r in my_clip.iter() {
+                        if sx >= r.0 && sx < r.2 && sy >= r.1 && sy < r.3 { skip = true; break; }
+                    }
+                    if skip { continue; }
+                    let s = px[(y * pw + x) as usize];
+                    // UpdateLayeredWindow supplies premultiplied BGRA pixels:
+                    // the RGB channels are already multiplied by alpha, so the
+                    // composite is src + dst*(1 - a/255).  Plain DC pixels use
+                    // the window alpha as a straight multiplier.
+                    let a = if has_lay_px { (s >> 24) & 0xff } else { lay_alpha as u32 };
+                    let rgb = s & 0x00ff_ffff;
+                    if let Some(ck) = colorkey {
+                        if rgb == (ck & 0x00ff_ffff) { continue; }
+                    }
+                    let dst_i = (sy * SCREEN_W + sx) as usize;
+                    let d = self.frame[dst_i];
+                    if a == 0 { continue; }
+                    let (sr, sg, sb) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+                    let (dr, dg, db) = ((d >> 16) & 0xff, (d >> 8) & 0xff, d & 0xff);
+                    let (r, g, b) = if has_lay_px {
+                        let inv = 255 - a;
+                        ((sr + (dr * inv + 127) / 255).min(255), (sg + (dg * inv + 127) / 255).min(255), (sb + (db * inv + 127) / 255).min(255))
+                    } else if a >= 255 { (sr, sg, sb) } else {
+                        ((sr * a + dr * (255 - a) + 127) / 255, (sg * a + dg * (255 - a) + 127) / 255, (sb * a + db * (255 - a) + 127) / 255)
+                    };
+                    self.frame[dst_i] = (r << 16) | (g << 8) | b;
+                }
+            }
+            return;
+        }
         // P3.3 DWM: dark/caption-colored title bar + rounded corners for top-level windows.
         if !is_child {
             let _ = theme::paint_window_chrome(&mut self.frame, hwnd, rect, &title);
@@ -735,6 +802,10 @@ fn create_window_common(
         exstyle: _exstyle, instance: 0,
         owner: if parent != 0 && (style & 0x4000_0000 /* WS_CHILD */ == 0) { parent } else { 0 },
         modal_disabled: false,
+        layered_alpha: 255,
+        layered_colorkey: None,
+        layered_pixels: None,
+        layered_pos: (ax, ay),
     };
     g.windows.insert(hwnd, win);
     dpi::win_track_created(hwnd, (ax, ay, ax + cw, ay + ch));
@@ -3299,6 +3370,90 @@ extern "win64" fn u32_get_window_thread_process_id(hwnd: HWND, pid: *mut u32) ->
 }
 extern "win64" fn u32_set_process_dpi_aware() -> i32 { 1 }
 
+// ---- P4: layered windows (WS_EX_LAYERED) ---------------------------------------
+/// SetLayeredWindowAttributes(hwnd, colorKey, alpha, flags):
+/// LWA_COLORKEY=1, LWA_ALPHA=2.
+extern "win64" fn u32_set_layered_window_attributes(hwnd: HWND, colorkey: u32, alpha: u8, flags: u32) -> i32 {
+    let mut g = k().lock().unwrap();
+    let Some(w) = g.windows.get_mut(&(hwnd as u64)) else { return 0; };
+    if w.exstyle & 0x0008_0000 == 0 { return 0; }
+    if flags & 1 != 0 { w.layered_colorkey = Some(colorkey & 0x00ff_ffff); } else { w.layered_colorkey = None; }
+    if flags & 2 != 0 { w.layered_alpha = alpha; } else { w.layered_alpha = 255; }
+    1
+}
+extern "win64" fn u32_get_layered_window_attributes(hwnd: HWND, colorkey: *mut u32, alpha: *mut u8, flags: *mut u32) -> i32 {
+    let g = k().lock().unwrap();
+    let Some(w) = g.windows.get(&(hwnd as u64)) else { return 0; };
+    if w.exstyle & 0x0008_0000 == 0 { return 0; }
+    if !colorkey.is_null() { unsafe { *colorkey = w.layered_colorkey.unwrap_or(0); } }
+    if !alpha.is_null() { unsafe { *alpha = w.layered_alpha; } }
+    if !flags.is_null() {
+        let mut f = 0u32;
+        if w.layered_colorkey.is_some() { f |= 1; }
+        if w.layered_alpha != 255 { f |= 2; }
+        unsafe { *flags = f; }
+    }
+    1
+}
+/// UpdateLayeredWindow(hwnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags):
+/// copies the source DC (premultiplied BGRA pixels are read from the source
+/// DC's 32bpp DIB if it has one, otherwise the DC surface + alpha from pblend).
+extern "win64" fn u32_update_layered_window(
+    hwnd: HWND, _hdc_dst: HDC, ppt_dst: *const i32, psize: *const i32,
+    hdc_src: HDC, ppt_src: *const i32, cr_key: u32, pblend: *const u8, flags: u32,
+) -> i32 {
+    let (x, y) = if ppt_dst.is_null() {
+        let g = k().lock().unwrap();
+        g.windows.get(&(hwnd as u64)).map(|w| (w.rect.0, w.rect.1)).unwrap_or((0, 0))
+    } else { unsafe { (*ppt_dst, *ppt_dst.add(1)) } };
+    let (sw, sh) = if psize.is_null() { (0, 0) } else { unsafe { (*psize, *psize.add(1)) } };
+    let (sx, sy) = if ppt_src.is_null() { (0, 0) } else { unsafe { (*ppt_src, *ppt_src.add(1)) } };
+    let mut g = k().lock().unwrap();
+    if !g.windows.contains_key(&(hwnd as u64)) { return 0; }
+    // Source pixels: prefer the 32bpp DIB selected into the source DC (this
+    // carries real per-pixel alpha from the caller's BGRA buffer), else the
+    // DC surface with constant alpha from pblend.
+    let mut pixels: Vec<u32> = Vec::new();
+    let (w, h) = (sw.max(1), sh.max(1));
+    let src_dc = g.dcs.get(&(hdc_src as u64)).map(|d| (d.w, d.h, d.px.clone(), d.sel_bitmap));
+    if let Some((dw, dh, dpx, sel)) = src_dc {
+        let bmp_raw = if sel != 0 { g.bitmaps.get(&sel).and_then(|bm| bm.dib.map(|r| (r, bm.w, bm.h, bm.top_down))) } else { None };
+        if let Some((raw, bw, bh, td)) = bmp_raw {
+            // 32bpp BGRA (DIB): keep alpha byte (premultiplied).
+            for yy in 0..h.min(bh) {
+                let syy = sy + yy;
+                if syy < 0 || syy >= bh { continue; }
+                let ry = if td { syy } else { bh - 1 - syy };
+                for xx in 0..w.min(bw) {
+                    let sxx = sx + xx;
+                    if sxx < 0 || sxx >= bw { continue; }
+                    let c = unsafe { *(raw as *const u32).add((ry * bw + sxx) as usize) };
+                    let b = c & 0xff; let gg = (c >> 8) & 0xff; let r = (c >> 16) & 0xff; let a = (c >> 24) & 0xff;
+                    pixels.push((a << 24) | (r << 16) | (gg << 8) | b);
+                }
+            }
+        } else {
+            let const_a = if pblend.is_null() { 255u32 } else { unsafe { *pblend.add(8) as u32 } };
+            for yy in 0..h.min(dh) {
+                for xx in 0..w.min(dw) {
+                    let c = dpx[((sy + yy).max(0) as usize * dw as usize) + (sx + xx).max(0) as usize];
+                    pixels.push((const_a << 24) | (c & 0x00ff_ffff));
+                }
+            }
+        }
+    }
+    if let Some(w0) = g.windows.get_mut(&(hwnd as u64)) {
+        w0.layered_pixels = Some((w, h, pixels));
+        w0.layered_pos = (x, y);
+        w0.rect = (x, y, x + w, y + h);
+        w0.client = (x, y, x + w, y + h);
+        if flags & 1 != 0 { w0.layered_colorkey = Some(cr_key & 0x00ff_ffff); }
+    }
+    drop(g);
+    k().lock().unwrap().composite();
+    1
+}
+
 pub fn user32_table() -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = t(dialog::dialog_exports());
     m.extend(t(vec![
@@ -3465,6 +3620,9 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("ScreenToClient", u32_screen_to_client as usize),
         ("ClientToScreen", u32_client_to_screen as usize),
         ("SetWindowLongPtrW", u32_set_window_long_ptr_w as usize),
+        ("SetLayeredWindowAttributes", u32_set_layered_window_attributes as usize),
+        ("GetLayeredWindowAttributes", u32_get_layered_window_attributes as usize),
+        ("UpdateLayeredWindow", u32_update_layered_window as usize),
         ("SetWindowLongPtrA", u32_set_window_long_ptr_w as usize),
         ("GetWindowLongPtrW", u32_get_window_long_ptr_w as usize),
         ("SetProcessDPIAware", u32_set_process_dpi_aware as usize),

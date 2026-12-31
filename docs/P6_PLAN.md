@@ -667,6 +667,19 @@ Order (cheapest / most informative first):
   — now exported to the real `u32_msg_wait_for_multiple_objects`.  The WPF
   branch of `tests/p3/run.sh` runs with `DOTNET_EnableWriteXorExecute=0`,
   `WINDULATOR_WPF_SIGNAL_WAITS=1`, `WINDULATOR_GETMESSAGE_BLOCK=1`.
+- **P4 (layered windows + DirectComposition animation/opacity, 2026-12-31)**:
+  `WS_EX_LAYERED` is now real: `SetLayeredWindowAttributes` /
+  `GetLayeredWindowAttributes` (LWA_ALPHA, LWA_COLORKEY) and
+  `UpdateLayeredWindow` (premultiplied 32bpp BGRA DIB); `composite_window`
+  alpha-blends layered windows into the frame (50% red over white →
+  (255,127,127); premultiplied 50% blue → (127,127,255)).  DirectComposition
+  gained real `IDCompositionAnimation` (`CreateAnimation`, `AddCubic`,
+  `AddSinusoidal`, `AddRepeat`, `End`, `Reset`) and `IDCompositionEffectGroup`
+  (`CreateEffectGroup`, `SetOpacity` float/animation, `SetTransform3D`);
+  visuals evaluate animated `SetOffsetX/Y` and opacity during `Commit`.
+  New probes `tests/dcomp/layered_probe.c` and `dcomp_anim_probe.c` are wired
+  into `tests/dcomp/run.sh` (`P4_DCOMP_PASS`; animated 50%-opacity green
+  bitmap composed at the animated offset → pixel `80ff80`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

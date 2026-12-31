@@ -32,4 +32,57 @@ echo "$out" | grep -qx 'set-root hr=00000000' || { echo "SetRoot failed"; ok=0; 
 echo "$out" | grep -qx 'commit hr=00000000' || { echo "Commit failed"; ok=0; }
 echo "$out" | grep -qx 'pixel in=00ff00 out=ffffff' || { echo "composed pixel mismatch"; ok=0; }
 echo "$out" | grep -qx 'dcomp-probe-done ok=1' || { echo "probe did not finish"; ok=0; }
+# P4.4: WS_EX_LAYERED windows (SetLayeredWindowAttributes LWA_ALPHA +
+# UpdateLayeredWindow with a premultiplied 32bpp BGRA DIB) verified from the
+# composited framebuffer PPM: 50% red over white = (255,127,127); premultiplied
+# 50%-alpha blue over white = (127,127,255).
+"$CC" -O1 "$HERE/layered_probe.c" -o "$OUT/layered_probe.exe" -lgdi32 -luser32 2>/dev/null
+WROOT2="$(mktemp -d "$WTMP/windulator_layered.XXXXXX")"
+PPM="$WROOT2/layered.ppm"
+set +e
+lout="$(WINDULATOR_ROOT="$WROOT2" WINDULATOR_FRAMEBUFFER="$PPM" timeout 20 "$RT" "$OUT/layered_probe.exe" 2>/dev/null | tr -d '\r')"; lrc=$?
+set -e
+echo "$lout"
+[ "$lrc" -eq 0 ] || { echo "layered probe exit $lrc"; ok=0; }
+echo "$lout" | grep -qx 'set-lwa=1 get-lwa=1 alpha=128 flags=2' || { echo "Set/GetLayeredWindowAttributes failed"; ok=0; }
+echo "$lout" | grep -qx 'update-layered=1' || { echo "UpdateLayeredWindow failed"; ok=0; }
+echo "$lout" | grep -qx 'layered-done' || { echo "layered probe did not finish"; ok=0; }
+if [ -f "$PPM" ]; then
+  python3 - "$PPM" <<'PYE' || ok=0
+import sys
+d = open(sys.argv[1], 'rb').read()
+i = d.index(b'255\n') + 4
+W = 1024
+def px(x, y):
+    o = i + (y * W + x) * 3
+    return d[o], d[o+1], d[o+2]
+lwa = px(20, 20); ulw = px(70, 20); bg = px(150, 100)
+print(f"layered lwa={lwa} ulw={ulw} bg={bg}")
+ok = (lwa[0] > 240 and 100 <= lwa[1] <= 150 and 100 <= lwa[2] <= 150
+      and ulw[2] > 240 and 100 <= ulw[0] <= 150 and 100 <= ulw[1] <= 150
+      and bg == (255, 255, 255))
+sys.exit(0 if ok else 1)
+PYE
+else
+  echo "layered framebuffer missing"; ok=0
+fi
+rm -rf "$WROOT2"
+# P4.5: DirectComposition animation (CreateAnimation/AddCubic/End) +
+# effect group opacity (CreateEffectGroup/SetOpacity/SetEffect): 50%-opacity
+# green bitmap composed at the animated offset -> (128,255,128).
+"$CC" -O1 "$HERE/dcomp_anim_probe.c" -o "$OUT/dcomp_anim_probe.exe" -lgdi32 -luser32 2>/dev/null
+WROOT3="$(mktemp -d "$WTMP/windulator_dcompanim.XXXXXX")"
+set +e
+aout="$(WINDULATOR_ROOT="$WROOT3" timeout 20 "$RT" "$OUT/dcomp_anim_probe.exe" 2>/dev/null | tr -d '\r')"; arc=$?
+set -e
+echo "$aout"
+[ "$arc" -eq 0 ] || { echo "dcomp anim probe exit $arc"; ok=0; }
+echo "$aout" | grep -qx 'create-anim hr=00000000 ok=1' || { echo "CreateAnimation failed"; ok=0; }
+echo "$aout" | grep -qx 'anim-addcubic=00000000 anim-end=00000000' || { echo "AddCubic/End failed"; ok=0; }
+echo "$aout" | grep -qx 'create-effect hr=00000000 ok=1' || { echo "CreateEffectGroup failed"; ok=0; }
+echo "$aout" | grep -qx 'set-opacity=00000000' || { echo "SetOpacity failed"; ok=0; }
+echo "$aout" | grep -qx 'set-effect=00000000' || { echo "SetEffect failed"; ok=0; }
+echo "$aout" | grep -qx 'pixel in=80ff80 out=ffffff' || { echo "animated opacity pixel mismatch"; ok=0; }
+echo "$aout" | grep -qx 'dcomp-anim-probe-done ok=1' || { echo "dcomp anim probe did not finish"; ok=0; }
+rm -rf "$WROOT3"
 if [ "$ok" -eq 1 ]; then echo "P4_DCOMP_PASS"; else echo "P4_DCOMP_FAIL"; exit 1; fi
