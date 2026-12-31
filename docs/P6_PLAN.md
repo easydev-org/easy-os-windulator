@@ -640,6 +640,22 @@ Order (cheapest / most informative first):
   `TryGetGlyphTypeface` and `new GlyphTypeface(uri)` succeed).  `wpf_min2`
   advances to `MS.Internal.FontCache.FontFaceLayoutInfo.
   ComputeTypographyAvailabilities` (fails with `0x80131506` — next target).
+- **P3 WPF (FormatLine/FormattedText work; RenderTargetBitmap next, 2026-12-31)**:
+  the `ComputeTypographyAvailabilities` `0x80131506` was an
+  `IndexOutOfRangeException` inside the JIT'd method (converted to fail-fast
+  by the runtime): our `GetGlyphIndices` returned the raw code point, which
+  exceeds `GlyphCount` (4000) for characters such as U+1E00, and WPF indexes a
+  per-glyph array with it.  Clamped to `< 4000` (else 0/.notdef) and
+  `TryGetFontTable` now returns minimal valid empty `GSUB`/`GPOS` v1.0
+  headers (so OpenTypeLayout finds no complex scripts).  Result: WPF text
+  layout fully works — `FormattedText` gives `width=72.6 height=18.6`, and
+  `wpf_min2` prints `shown` + `layout` (Window.Show + UpdateLayout complete)
+  before failing in `RenderTargetBitmap.FinalizeCreation`
+  (`MILFactory2::CreateBitmapRenderTarget` → wpfgfx bitmap render target,
+  not implemented yet).  `wpf_hello` (`Application.Run`) now creates its
+  windows and pumps `GetMessage` but `Loaded`/`ContentRendered` do not fire
+  yet (no `ShowWindow` reaches the window).  All dwrite/d2d/d2d11/winrt/
+  dcomp/fuzz gates and both gates stay green.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

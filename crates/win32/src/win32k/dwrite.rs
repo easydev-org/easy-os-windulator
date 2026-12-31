@@ -1184,13 +1184,36 @@ extern "win64" fn face_get_glyph_indices(this: *mut DwObj, codepoints: *const u3
         // Glyph id: our renderer consumes Unicode code points directly (the
         // TrueType engine maps code point -> glyph internally); return the
         // code point as the glyph index for consistency with DrawGlyphRun.
-        unsafe { *out.add(i) = if cp <= 0xffff { cp as u16 } else { 0 }; }
+        // WPF's FontFaceLayoutInfo indexes per-glyph bitmaps of GlyphCount
+        // (4000) entries with these values (ComputeTypographyAvailabilities),
+        // so map anything >= GlyphCount to the .notdef glyph 0.
+        unsafe { *out.add(i) = if cp < 4000 { cp as u16 } else { 0 }; }
     }
     0
 }
-extern "win64" fn face_try_get_font_table(_this: *mut DwObj, _tag: u32, _data: *mut *const c_void, size: *mut u32, _ctx: *mut *mut c_void, exists: *mut i32) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { let t = _tag.swap_bytes(); let tb = t.to_le_bytes(); eprintln!("[dwrite] face_try_get_font_table tag={:?} exists={:p}", String::from_utf8_lossy(&tb), exists); }
+extern "win64" fn face_try_get_font_table(_this: *mut DwObj, tag: u32, data: *mut *const c_void, size: *mut u32, ctx: *mut *mut c_void, exists: *mut i32) -> i32 {
+    // OpenType table tags are stored big-endian in the tag argument: WPF
+    // passes 'GSUB' as 0x47535542 ("GSUB" byte order in the high bits) while
+    // our previous trace printed the swapped bytes.  Provide minimal valid
+    // GSUB/GPOS headers (v1.0, empty Script/Feature/Lookup lists) so WPF's
+    // OpenTypeLayout parser finds no complex languages instead of hitting a
+    // null-table fail-fast.
+    let tb = tag.to_be_bytes();
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_try_get_font_table tag={:?}", String::from_utf8_lossy(&tb)); }
+    // Tag is passed as a little-endian u32: 'GSUB' = 0x42555347, 'GPOS' = 0x534F5047.
+    if tag == 0x4255_5347 || tag == 0x534F_5047 {
+        // GSUB/GPOS header (v1.0): version 0x00010000, ScriptList=10,
+        // FeatureList=12, LookupList=14; each list has count 0.
+        static TABLE: [u8; 16] = [0x00,0x01,0x00,0x00, 0x00,0x0a, 0x00,0x0c, 0x00,0x0e, 0x00,0x00, 0x00,0x00, 0x00,0x00];
+        if !data.is_null() { unsafe { *data = TABLE.as_ptr() as *const c_void; } }
+        if !size.is_null() { unsafe { *size = TABLE.len() as u32; } }
+        if !ctx.is_null() { unsafe { *ctx = core::ptr::null_mut(); } }
+        if !exists.is_null() { unsafe { *exists = 1; } }
+        return 0;
+    }
+    if !data.is_null() { unsafe { *data = core::ptr::null(); } }
     if !size.is_null() { unsafe { *size = 0; } }
+    if !ctx.is_null() { unsafe { *ctx = core::ptr::null_mut(); } }
     if !exists.is_null() { unsafe { *exists = 0; } }
     0
 }
