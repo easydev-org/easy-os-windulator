@@ -8,6 +8,9 @@
 //! The easyos backend will reuse `windulator-loader` with a `Host` trait that
 //! maps pages through easyrt (`VSPACE_MAP`/`FRAME_MAP`) instead of host mmap.
 
+mod guardalloc;
+#[global_allocator]
+static GLOBAL_ALLOC: guardalloc::GuardAlloc = guardalloc::GuardAlloc;
 use std::collections::HashMap;
 
 use windulator_loader as loader;

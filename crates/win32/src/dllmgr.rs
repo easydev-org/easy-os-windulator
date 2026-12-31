@@ -101,7 +101,18 @@ pub fn build_peb_ldr() -> (u64, u64) {
     let n = mods.len();
     let ldr_size = 0x80usize;
     let ent_size = 0x120usize;
-    let unicode_pool = 0x4000usize;
+    // P6.1: the unicode pool must hold every module's full path and base name
+    // (rounded up to 8 bytes each).  A fixed 16 KB pool overflowed the
+    // allocation once MSBuild loaded many modules -> heap corruption
+    // (0xc0000005 in the CLR, corrupted double-linked list in glibc).
+    let unicode_pool = mods.iter().map(|m| {
+        let full = m.path.encode_utf16().count();
+        let base = m.name.encode_utf16().count();
+        ((full + 1) * 2 + 7) & !7usize
+    }).sum::<usize>() + mods.iter().map(|m| {
+        let base = m.name.encode_utf16().count();
+        ((base + 1) * 2 + 7) & !7usize
+    }).sum::<usize>() + 64;
     unsafe {
         let layout = Layout::from_size_align(ldr_size + ent_size * n + unicode_pool, 16).unwrap();
         let base = alloc_zeroed(layout) as *mut u8;
