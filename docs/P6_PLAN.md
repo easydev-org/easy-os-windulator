@@ -824,6 +824,15 @@ Order (cheapest / most informative first):
   `tests/modern/winrt/xaml_rating_probe.c`: `Value="3"` → `desired=100x20
   value=3` → `put_Value(4)` → `after value=4` → `xaml-rating-done ok=1`
   (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P5 (XAML CalendarView / CalendarDatePicker, 2026-12-31)**: `CalendarView` and
+  `CalendarDatePicker` parse `SelectedDate`/`Date`/`DisplayDate` (ISO
+  `YYYY-MM-DD`), lay out as 7×32 day columns × (28 header + 6×32 rows) =
+  224x220, and render the month header + day grid with the selected day in the
+  accent color; UIElement slots 38/39 expose `put/get SelectedDate`
+  (YYYYMMDD integer).  Probe `tests/modern/winrt/xaml_calendar_probe.c`:
+  `SelectedDate="2026-12-31"` → `desired=224x220 date=20261231` →
+  `put_SelectedDate(20270115)` → `after date=20270115` → `xaml-calendar-done
+  ok=1` (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

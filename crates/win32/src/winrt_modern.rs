@@ -134,6 +134,7 @@ const K_XAML_PROGRESS: u32 = 39; // ProgressBar / ProgressRing
 const K_XAML_RELATIVE: u32 = 40; // RelativePanel (attached constraints)
 const K_XAML_FLYOUT: u32 = 41; // Flyout / MenuFlyout (light-dismiss overlay)
 const K_XAML_RATING: u32 = 42; // RatingControl (5 stars, Value 0..5)
+const K_XAML_CALENDAR: u32 = 43; // CalendarView / CalendarDatePicker (month grid)
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -195,7 +196,7 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
         K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
-        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_RESOURCE_STATICS | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE | K_XAML_FLYOUT | K_XAML_RATING => true,
+        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_RESOURCE_STATICS | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE | K_XAML_FLYOUT | K_XAML_RATING | K_XAML_CALENDAR => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -222,7 +223,7 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_PACKAGE | K_PACKAGE_ID => drop(Box::from_raw(o.ptr as *mut PackageData)),
                     K_XAML_APP => drop(Box::from_raw(o.ptr as *mut XamlAppData)),
                     K_XAML_WINDOW => drop(Box::from_raw(o.ptr as *mut XamlWindowData)),
-                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE | K_XAML_FLYOUT | K_XAML_RATING => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
+                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE | K_XAML_FLYOUT | K_XAML_RATING | K_XAML_CALENDAR => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
                     _ => {}
                 }
             }
@@ -271,6 +272,7 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_XAML_RELATIVE => "Microsoft.UI.Xaml.Controls.RelativePanel",
         K_XAML_FLYOUT => "Microsoft.UI.Xaml.Controls.Flyout",
         K_XAML_RATING => "Microsoft.UI.Xaml.Controls.RatingControl",
+        K_XAML_CALENDAR => "Microsoft.UI.Xaml.Controls.CalendarView",
         K_XAML_READER_STATICS => "Microsoft.UI.Xaml.Markup.XamlReader",
         K_XAML_RENDER_STATICS => "Microsoft.UI.Xaml.Markup.XamlRender",
         K_XAML_RESOURCE_STATICS => "Microsoft.UI.Xaml.ResourceDictionary",
@@ -994,6 +996,10 @@ struct XamlElementData {
     // P5.30: Flyout/MenuFlyout
     flyout_open: bool,
     flyout_placement: String,
+    // P5.32: CalendarView year/month/day
+    cal_year: i32,
+    cal_month: i32,
+    cal_day: i32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1211,6 +1217,14 @@ extern "win64" fn vt_xaml_textbox() -> *const usize {
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
+extern "win64" fn vt_xaml_calendar() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
 extern "win64" fn vt_xaml_rating() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
@@ -1367,6 +1381,12 @@ impl XamlLayout {
                 // Slider: horizontal bar 120x20 (or explicit)
                 let w = if d.width.is_nan() { 120.0 } else { d.width };
                 let h = if d.height.is_nan() { 20.0 } else { d.height };
+                d.desired = (w, h);
+            }
+            K_XAML_CALENDAR => {
+                // CalendarView: 7x32 columns (224) x (28 header + 6*32 rows = 220).
+                let w = if d.width.is_nan() { 224.0 } else { d.width };
+                let h = if d.height.is_nan() { 220.0 } else { d.height };
                 d.desired = (w, h);
             }
             K_XAML_RATING => {
@@ -1592,6 +1612,16 @@ extern "win64" fn xaml_el_put_enabled(this: *mut RtObj, v: u8) -> i32 {
 extern "win64" fn xaml_el_get_enabled(this: *mut RtObj, out: *mut u8) -> i32 {
     if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *out = d.enabled as u8; } } } 0
 }
+extern "win64" fn xaml_el_put_selected_date(this: *mut RtObj, ymd: i32) -> i32 {
+    if let Some(d) = xaml_data(this) {
+        d.cal_year = ymd / 10000; d.cal_month = (ymd / 100) % 100; d.cal_day = ymd % 100;
+    }
+    0
+}
+extern "win64" fn xaml_el_get_selected_date(this: *mut RtObj, out: *mut i32) -> i32 {
+    if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *out = d.cal_year * 10000 + d.cal_month * 100 + d.cal_day; } } }
+    0
+}
 extern "win64" fn xaml_el_put_isopen(this: *mut RtObj, v: u8) -> i32 {
     if let Some(d) = xaml_data(this) { d.flyout_open = v != 0; } 0
 }
@@ -1624,7 +1654,7 @@ extern "win64" fn xaml_el_toggle(this: *mut RtObj) -> i32 {
 }
 extern "win64" fn vt_xaml_layout_tail(vt: &mut Vec<usize>) {
     // Extend the UIElement vtable with layout slots (9..22).
-    while vt.len() < 38 { vt.push(xaml_noop as usize); }
+    while vt.len() < 40 { vt.push(xaml_noop as usize); }
     vt[26] = xaml_win_get_island as usize;
     vt[27] = xaml_win_put_island as usize;
     vt[28] = xaml_win_get_hwnd as usize;
@@ -1637,6 +1667,8 @@ extern "win64" fn vt_xaml_layout_tail(vt: &mut Vec<usize>) {
     vt[35] = xaml_el_get_value as usize;
     vt[36] = xaml_el_put_isopen as usize;
     vt[37] = xaml_el_get_isopen as usize;
+    vt[38] = xaml_el_put_selected_date as usize;
+    vt[39] = xaml_el_get_selected_date as usize;
     vt[23] = xaml_el_get_checked as usize;
     vt[24] = xaml_el_put_checked as usize;
     vt[25] = xaml_el_toggle as usize;
@@ -1745,9 +1777,10 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
         "RelativePanel" => (vt_xaml_relative(), K_XAML_RELATIVE),
         "Flyout" | "MenuFlyout" => (vt_xaml_flyout(), K_XAML_FLYOUT),
         "RatingControl" => (vt_xaml_rating(), K_XAML_RATING),
+        "CalendarView" | "CalendarDatePicker" => (vt_xaml_calendar(), K_XAML_CALENDAR),
         _ => (vt_xaml_element(), K_XAML_ELEMENT),
     };
-    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false, rel_above: String::new(), rel_below: String::new(), rel_left: String::new(), rel_right: String::new(), rel_align_h: String::new(), rel_align_v: String::new(), flyout_open: false, flyout_placement: String::new() };
+    let mut d = XamlElementData { kind: local.to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false, rel_above: String::new(), rel_below: String::new(), rel_left: String::new(), rel_right: String::new(), rel_align_h: String::new(), rel_align_v: String::new(), flyout_open: false, flyout_placement: String::new(), cal_year: 2026, cal_month: 1, cal_day: 1 };
     let mut name = String::new();
     let mut style_key = String::new();
     for (k, v) in &n.attrs {
@@ -1808,6 +1841,25 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "RelativePanel.AlignVerticalCenterWith" => d.rel_align_v = v.trim().to_string(),
             "IsOpen" => d.flyout_open = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1",
             "Placement" => d.flyout_placement = v.trim().to_string(),
+            "SelectedDate" | "Date" => {
+                // ISO "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS"
+                let t = v.trim();
+                let parts: Vec<&str> = t.split(|c| c == '-' || c == 'T').collect();
+                if parts.len() >= 3 {
+                    d.cal_year = parts[0].parse().unwrap_or(2026);
+                    d.cal_month = parts[1].parse().unwrap_or(1);
+                    d.cal_day = parts[2].parse().unwrap_or(1);
+                }
+            }
+            "DisplayDate" => {
+                let t = v.trim();
+                let parts: Vec<&str> = t.split(|c| c == '-' || c == 'T').collect();
+                if parts.len() >= 3 {
+                    d.cal_year = parts[0].parse().unwrap_or(2026);
+                    d.cal_month = parts[1].parse().unwrap_or(1);
+                    d.cal_day = parts[2].parse().unwrap_or(1);
+                }
+            }
             "Foreground" | "Background" | "Fill" => {
                 let t = v.trim();
                 if let Some(rest) = t.strip_prefix("{ThemeResource ") {
@@ -1878,7 +1930,7 @@ fn xnode_new_with_style(n: &XNode) -> *mut RtObj {
     let o = xnode_new(n);
     // Apply type-targeted styles (no key required) to this element.
     let kind = unsafe { (*o).kind };
-    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", K_XAML_CHECK => "CheckBox", K_XAML_TOGGLE => "ToggleSwitch", K_XAML_TEXTBOX => "TextBox", K_XAML_SLIDER => "Slider", K_XAML_ITEMS => "ItemsControl", K_XAML_PROGRESS => "ProgressBar", K_XAML_RELATIVE => "RelativePanel", K_XAML_FLYOUT => "Flyout", K_XAML_RATING => "RatingControl", _ => "TextBlock" };
+    let kind_name = match kind { K_XAML_PANEL => "StackPanel", K_XAML_BORDER => "Border", K_XAML_GRID => "Grid", K_XAML_CONTROL => "Button", K_XAML_CHECK => "CheckBox", K_XAML_TOGGLE => "ToggleSwitch", K_XAML_TEXTBOX => "TextBox", K_XAML_SLIDER => "Slider", K_XAML_ITEMS => "ItemsControl", K_XAML_PROGRESS => "ProgressBar", K_XAML_RELATIVE => "RelativePanel", K_XAML_FLYOUT => "Flyout", K_XAML_RATING => "RatingControl", K_XAML_CALENDAR => "CalendarView", _ => "TextBlock" };
     let sets: Vec<(String, String)> = { let g = xaml_styles().lock().unwrap(); g.iter().filter(|(_, st)| st.target == kind_name).flat_map(|(_, st)| st.setters.clone()).collect() };
     if !sets.is_empty() { xaml_apply_setters(o, &sets); }
     o
@@ -2204,6 +2256,26 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
         K_XAML_PANEL | K_XAML_RELATIVE => {
             // StackPanel / RelativePanel: nothing special, children drawn below
         }
+        K_XAML_CALENDAR => {
+            // CalendarView: white surface + border, header with "YYYY-MM", and
+            // a 7-column day grid; the selected day gets the accent fill.
+            crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00ffffff);
+            crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
+            let hdr = format!("{}-{:02}", d.cal_year, d.cal_month);
+            let hs = hs_new(&hdr);
+            crate::win32k::d2d::xaml_draw_text_color(dc, (x + 6.0) as f32, (y + 4.0) as f32, hs as *const c_void, 12.0, 0x000000);
+            let days_in_month = match d.cal_month { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, _ => if (d.cal_year % 4 == 0 && d.cal_year % 100 != 0) || d.cal_year % 400 == 0 { 29 } else { 28 } };
+            for day in 1..=days_in_month {
+                let idx = (day - 1) as i32;
+                let cx = x + 4.0 + (idx % 7) as f64 * 31.0;
+                let cy = y + 28.0 + (idx / 7) as f64 * 32.0;
+                if day == d.cal_day {
+                    crate::win32k::d2d::xaml_fill_rect(dc, cx as f32, cy as f32, (cx + 28.0) as f32, (cy + 28.0) as f32, 0x000078d7);
+                }
+                let ds = hs_new(&day.to_string());
+                crate::win32k::d2d::xaml_draw_text_color(dc, (cx + 6.0) as f32, (cy + 6.0) as f32, ds as *const c_void, 12.0, if day == d.cal_day { 0x00ffffff } else { 0x000000 });
+            }
+        }
         K_XAML_RATING => {
             // RatingControl: Value stars filled with accent (0x0078D7), rest c0c0c0.
             let n = d.progress.round().clamp(0.0, 5.0) as i32;
@@ -2453,6 +2525,8 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.Controls.Flyout" => Some((K_XAML_FLYOUT, vt_xaml_flyout())),
         "Microsoft.UI.Xaml.Controls.MenuFlyout" => Some((K_XAML_FLYOUT, vt_xaml_flyout())),
         "Microsoft.UI.Xaml.Controls.RatingControl" => Some((K_XAML_RATING, vt_xaml_rating())),
+        "Microsoft.UI.Xaml.Controls.CalendarView" => Some((K_XAML_CALENDAR, vt_xaml_calendar())),
+        "Microsoft.UI.Xaml.Controls.CalendarDatePicker" => Some((K_XAML_CALENDAR, vt_xaml_calendar())),
         "Microsoft.UI.Xaml.Markup.XamlReader" => Some((K_XAML_READER_STATICS, vt_xaml_reader_statics())),
         "Microsoft.UI.Xaml.Markup.XamlRender" => Some((K_XAML_RENDER_STATICS, vt_xaml_render_statics())),
         "Microsoft.UI.Xaml.ResourceDictionary" => Some((K_XAML_RESOURCE_STATICS, vt_xaml_resource_statics())),
@@ -2508,7 +2582,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE | K_XAML_FLYOUT | K_XAML_RATING => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false, rel_above: String::new(), rel_below: String::new(), rel_left: String::new(), rel_right: String::new(), rel_align_h: String::new(), rel_align_v: String::new(), flyout_open: false, flyout_placement: String::new() })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_ITEMS | K_XAML_PROGRESS | K_XAML_RELATIVE | K_XAML_FLYOUT | K_XAML_RATING | K_XAML_CALENDAR => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0), binding: None, binding_mode: String::from("OneWay"), binding_prop: String::new(), fields: Vec::new(), row: 0, col: 0, cols: Vec::new(), rows: Vec::new(), cell_w: Vec::new(), cell_h: Vec::new(), horizontal: false, checked: false, template: None, content_template: None, item_fields: Vec::new(), padding: 8.0, margin: 0.0, corner: 0.0, foreground: 0x000000, enabled: true, selected: -1, progress: 0.0, placeholder: String::new(), multiline: false, wrap: false, rel_above: String::new(), rel_below: String::new(), rel_left: String::new(), rel_right: String::new(), rel_align_h: String::new(), rel_align_v: String::new(), flyout_open: false, flyout_placement: String::new(), cal_year: 2026, cal_month: 1, cal_day: 1 })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).
