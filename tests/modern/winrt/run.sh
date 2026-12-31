@@ -68,5 +68,20 @@ if [ -f "$WROOT/C:/pkg/regdemo.dll" ]; then
   echo "$aout"
   echo "$aout" | grep -qx 'appx com hr=00000000 value=4660' || { echo "MSIX DLL activation failed"; ok=0; }
 else echo "SKIP MSIX DLL activation (regdemo.dll not built)"; fi
+# P5.7 AppContainer: token AppContainer state (unpackaged vs packaged),
+# CreateRestrictedToken, CreateAppContainerProfile, DeriveAppContainerSid.
+"$CC" -O1 "$HERE/appcontainer_probe.c" -o "$OUT/appcontainer_probe.exe" -ladvapi32 2>/dev/null
+acout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/appcontainer_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$acout"
+echo "$acout" | grep -qx 'advapi proc=1/1/1/1' || { echo "AppContainer procs missing"; ok=0; }
+echo "$acout" | grep -qx 'open-token ok=1' || { echo "OpenProcessToken failed"; ok=0; }
+echo "$acout" | grep -qx 'is-appcontainer ok=1 val=0' || { echo "unpackaged TokenIsAppContainer wrong"; ok=0; }
+echo "$acout" | grep -qx 'capabilities ok=1 len=8' || { echo "TokenCapabilities failed"; ok=0; }
+echo "$acout" | grep -qx 'create-restricted-token ok=1 tok=1' || { echo "CreateRestrictedToken failed"; ok=0; }
+echo "$acout" | grep -qx 'create-profile hr=00000000 sid=1' || { echo "CreateAppContainerProfile failed"; ok=0; }
+echo "$acout" | grep -qx 'derive-sid hr=00000000 sid=1' || { echo "DeriveAppContainerSid failed"; ok=0; }
+acp="$(WINDULATOR_PACKAGE_FAMILY=Windulator.Demo_8wekyb3d8bbwe WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/appcontainer_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$acp" | grep -q 'is-appcontainer ok=1 val=1' || { echo "packaged TokenIsAppContainer wrong"; ok=0; }
+echo "$acp" | grep -q 'appcontainer-sid ok=1 valid=1 len=16' || { echo "packaged TokenAppContainerSid wrong"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

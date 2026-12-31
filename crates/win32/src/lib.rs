@@ -1701,12 +1701,53 @@ extern "win64" fn adv_get_token_information(tok: usize, class: u32, buf: *mut u8
             }
             1
         }
+        29 => { // TokenIsAppContainer: BOOL
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = if appcontainer_active() { 1 } else { 0 }; }
+            1
+        }
+        31 => { // TokenAppContainerSid: TOKEN_APPCONTAINER_INFORMATION { PSID TokenAppContainer }
+            let sid = sid_bytes([0,0,0,0,0,15], &[2, 0x12345678, 0x9abcdef0, 0x11223344, 0x55667788]); // S-1-15-2-... (app container SID family)
+            let need = 16u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 16);
+                if appcontainer_active() {
+                    let sidp = buf.add(16);
+                    // store the SID inline after the pointer? caller passes only 16 bytes; keep pointer to static SID copy
+                    let p = sid.as_ptr();
+                    core::mem::forget(sid);
+                    *(buf as *mut *mut u8) = p as *mut u8;
+                }
+            }
+            1
+        }
+        30 => { // TokenCapabilities: TOKEN_GROUPS { GroupCount(4)+pad(4); Groups[] } = 8 bytes, no capabilities
+            if !ret.is_null() { unsafe { *ret = 8; } }
+            if buf.is_null() || len < 8 { crate::set_last_error_win(122); return 0; }
+            unsafe { core::ptr::write_bytes(buf, 0, 8); }
+            1
+        }
+        32 => { // TokenAppContainerSid length probe (TokenAppContainerSid already covered); TokenIsAppContainer variant
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = if appcontainer_active() { 1 } else { 0 }; }
+            1
+        }
         _ => {
             if !ret.is_null() { unsafe { *ret = len; } }
             if !buf.is_null() && len > 0 { unsafe { for i in 0..len as usize { *buf.add(i) = 0; } } }
             1
         }
     }
+}
+/// True when the process is running with an AppContainer identity (set by
+/// WINDULATOR_APPCONTAINER=1 or a package identity, like a packaged app).
+fn appcontainer_active() -> bool {
+    std::env::var_os("WINDULATOR_APPCONTAINER").map(|v| v != "0").unwrap_or(false)
+        || std::env::var("WINDULATOR_PACKAGE_FAMILY").map(|s| !s.is_empty()).unwrap_or(false)
 }
 extern "win64" fn adv_set_token_information(_tok: usize, _class: u32, _buf: *mut u8, _len: u32) -> i32 { 1 }
 extern "win64" fn adv_get_user_name_a(buf: *mut u8, len: *mut u32) -> i32 {
@@ -1803,6 +1844,48 @@ extern "win64" fn adv_lookup_account_name_a(name: *const u8, dom: *const u8, sid
     1
 }
 extern "win64" fn adv_duplicate_token(_tok: usize, _level: u32, out: *mut usize) -> i32 { if !out.is_null() { unsafe { *out = 0x7002; } } 1 }
+/// CreateRestrictedToken(ExistingTokenHandle, Flags, DisableSidCount, SidsToDisable,
+/// DeletePrivilegeCount, PrivilegesToDelete, RestrictedSidCount, SidsToRestrict, NewTokenHandle)
+extern "win64" fn adv_create_restricted_token(_tok: usize, _flags: u32, _nd: u32, _sd: *mut c_void, _np: u32, _pd: *mut c_void, _nr: u32, _sr: *mut c_void, out: *mut usize) -> i32 {
+    if out.is_null() { return 0; }
+    unsafe { *out = 0x7002; }
+    1
+}
+/// CreateAppContainerProfile(pszAppContainerName, pszDisplayName, pszDescription,
+/// pCapabilities, dwCapabilityCount, pSidAppContainerSid)
+extern "win64" fn adv_create_appcontainer_profile(_name: *const u16, _disp: *const u16, _desc: *const u16, _caps: *mut c_void, _n: u32, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    // S-1-15-2-... app container SID
+    let sid = vec![1u8, 5, 0,0,0,0,0,15, 2,0,0,0, 0x78,0x56,0x34,0x12, 0xf0,0xde,0xbc,0x9a, 0x44,0x33,0x22,0x11, 0x88,0x77,0x66,0x55];
+    let b = sid.into_boxed_slice();
+    unsafe { *out = Box::into_raw(b) as *mut c_void; }
+    0
+}
+extern "win64" fn adv_delete_appcontainer_profile(_sid: *mut c_void) -> i32 { 0 }
+extern "win64" fn adv_derive_appcontainer_sid(_sid: *mut c_void, _cap: u32, _caps: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let sid = vec![1u8, 5, 0,0,0,0,0,15, 2,0,0,0, 0x78,0x56,0x34,0x12, 0xf0,0xde,0xbc,0x9a, 0x44,0x33,0x22,0x11, 0x88,0x77,0x66,0x55];
+    let b = sid.into_boxed_slice();
+    unsafe { *out = Box::into_raw(b) as *mut c_void; }
+    0
+}
+extern "win64" fn adv_get_appcontainer_named_object_sid(_token: usize, _cap: *mut c_void, _n: u32, _flags: u32, out: *mut *mut c_void) -> i32 {
+    // GetAppContainerNamedObjectPath(Token, AppContainerSid, ObjectType, Flags, Buffer, ReturnLength)
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let sid = vec![1u8, 5, 0,0,0,0,0,15, 2,0,0,0, 0x78,0x56,0x34,0x12, 0xf0,0xde,0xbc,0x9a, 0x44,0x33,0x22,0x11, 0x88,0x77,0x66,0x55];
+    let b = sid.into_boxed_slice();
+    unsafe { *out = Box::into_raw(b) as *mut c_void; }
+    0
+}
+extern "win64" fn adv_get_appcontainer_named_object_path(_token: usize, _cap: *mut c_void, _n: u32, _flags: u32, _buf: *mut u16, _len: *mut u32) -> i32 {
+    let _ = (_token, _cap, _n, _flags, _buf, _len);
+    0
+}
+extern "win64" fn adv_get_appcontainer_token(_tok: usize, out: *mut usize) -> i32 {
+    if out.is_null() { return 0; }
+    unsafe { *out = 0x7003; }
+    1
+}
 extern "win64" fn adv_access_check(_sa: *mut c_void, _tok: usize, _desired: u32, _gen: *mut c_void, _privs: *mut c_void, _granted: *mut u32, _privsets: *mut u32, _status: *mut i32) -> i32 { 1 }
 extern "win64" fn adv_get_security_info(_h: usize, _cls: u32, _info: u32, _owner: *mut *mut c_void, _group: *mut *mut c_void, _dacl: *mut *mut c_void, _sacl: *mut *mut c_void, _sd: *mut *mut c_void) -> u32 { 0 }
 extern "win64" fn adv_system_function_036(buf: *mut u8, len: u32) -> i32 {
@@ -4513,6 +4596,14 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("RegCloseKey", adv_reg_close_key as usize),
         ("OpenProcessToken", adv_open_process_token as usize),
         ("GetTokenInformation", adv_get_token_information as usize),
+        ("CreateRestrictedToken", adv_create_restricted_token as usize),
+        ("CreateAppContainerProfile", adv_create_appcontainer_profile as usize),
+        ("DeleteAppContainerProfile", adv_delete_appcontainer_profile as usize),
+        ("DeriveAppContainerSidFromAppContainerSid", adv_derive_appcontainer_sid as usize),
+        ("DeriveRestrictedAppContainerSid", adv_derive_appcontainer_sid as usize),
+        ("GetAppContainerNamedObjectPath", adv_get_appcontainer_named_object_path as usize),
+        ("GetAppContainerNamedObjectPathEx", adv_get_appcontainer_named_object_path as usize),
+        ("GetAppContainerToken", adv_get_appcontainer_token as usize),
         ("SetTokenInformation", adv_set_token_information as usize),
         ("GetUserNameA", adv_get_user_name_a as usize),
         ("CheckTokenMembership", adv_check_token_membership as usize),

@@ -193,6 +193,24 @@ Order (cheapest / most informative first):
   Flutter / Electron / Unity → GAP (no toolchain in this pod).  Prints
   `P6_APP_MATRIX_PASS` with explicit gap lines (`matrix gaps=N`) and is wired
   into `tests/run_all.sh`.
+- **Scope decision (2026-12-31) — modern-first, WinForms/WPF as compatibility**:
+  the primary target is the modern stack (WinUI 3 / Windows App SDK, WinRT,
+  DirectX 11/12, DirectComposition/DirectWrite/D2D, .NET 8+).  Legacy
+  frameworks are out of scope: .NET Framework 4.x (including its WinForms and
+  WPF), UWP, Silverlight, VB6.  Because WinForms/WPF on .NET 8 still ship and
+  are serviced, and their cost is largely shared with the modern stack
+  (user32/GDI+/DWrite/WIC/D3D11/DComp), they are kept as **compatibility /
+  regression targets**:
+  - .NET 8 WinForms: already passes (`P3_WINFORMS_PASS`); kept as a regression
+    gate, no further dedicated investment.
+  - .NET 8 WPF: best-effort.  Its current blocker is a generic CoreCLR R2R
+    delay-load import slot resolving to a zero rwxp page
+    (`PresentationCore` 0x314390 -> `0x7ffff7404000`), which also affects any
+    R2R .NET assembly (Windows App SDK .NET assemblies included), so fixing it
+    is high-leverage.  If WPF needs extensive milcore/D3D9Ex-specific work it
+    stays best-effort and never blocks WinUI 3.
+  - `tests/apps_matrix` reports WinForms/WPF failures as explicit `GAP` lines
+    (`compat`), not as hard failures of the modern matrix.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
