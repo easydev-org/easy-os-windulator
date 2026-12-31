@@ -545,6 +545,23 @@ Order (cheapest / most informative first):
   20,21,22,24,26,27 via `fac_stub24`) or a managed check before it.
   Next: instrument `fac_stub24` to log the slot index, or walk
   `PresentationCore` IL (`Typeface..ctor`) to see the first DWrite vtable call.
+- **P3 WPF (DWrite factory vtable fixed, 2026-12-31)**: the `Typeface..ctor`
+  `0x80131506` root cause was **our `IDWriteFactory` vtable being off by
+  one slot** relative to `dwrite.h`: WPF's `MS.Internal.FontCache.DWriteFactory`
+  calls `RegisterFontCollectionLoader` (slot 5) and got `E_NOTIMPL` from
+  `fac_stub24`, making `FontFamily..cctor` throw `NotImplementedException`.
+  Fixed `vt_factory` to the official order (4 CreateCustomFontCollection,
+  5/6 Register/UnregisterFontCollectionLoader, 7 CreateFontFileReference,
+  8 CreateCustomFontFileReference, 9 CreateFontFace, 10/11/12 rendering params,
+  13/14 Register/UnregisterFontFileLoader, ...); added working
+  `CreateCustomFontCollection`, `CreateCustomRenderingParams`,
+  `CreateFontFileReference` (real `IDWriteFontFile` object) and loader
+  registration returning S_OK.  Result: `Typeface` now constructs
+  (`ff ok: Segoe UI` / `tf ok: True`), and `wpf_min2` advances past layout's
+  `Typeface`/DWrite initialization to `MS.Internal.TextFormatting.
+  TextMetrics+FullTextLine.FormatLine` (native text formatting engine), where
+  it still fails with `0x80131506`; `tests/dwrite`, `d2d`, `d2d11`, fuzz and
+  both gates stay green.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

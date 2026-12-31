@@ -68,6 +68,7 @@ pub(crate) const K_DW_LAYOUT: u32 = 3;
 pub(crate) const K_DW_COLLECTION: u32 = 4;
 pub(crate) const K_DW_FAMILY: u32 = 5;
 pub(crate) const K_DW_FONT: u32 = 6;
+pub(crate) const K_DW_FONTFILE: u32 = 17;
 pub(crate) const K_DW_TYPOGRAPHY: u32 = 7;
 pub(crate) const K_DW_INLINE: u32 = 8;
 pub(crate) const K_DW_GDIIOP: u32 = 9;
@@ -195,6 +196,7 @@ extern "win64" fn common_release(this: *mut DwObj) -> u32 {
                     K_DW_FALLBACK => drop(Box::from_raw(o.payload as *mut DwFallback)),
                     K_DW_FAMILY => drop(Box::from_raw(o.payload as *mut DwFamily)),
                     K_DW_FONT => drop(Box::from_raw(o.payload as *mut DwFont)),
+                    K_DW_FONTFILE => drop(Box::from_raw(o.payload as *mut DwFontFile)),
                     K_DW_COLLECTION | K_DW_TYPOGRAPHY | K_DW_INLINE | K_DW_GDIIOP | K_DW_FACTORY | K_DW_RENDERING | K_DW_GLYPHANALYSIS => {
                         if o.kind != K_DW_FACTORY { drop(Box::from_raw(o.payload as *mut u8)); }
                     }
@@ -563,43 +565,135 @@ extern "win64" fn gdi_create_font_face(_this: *mut DwObj, _font: *mut DwObj, out
 
 // ---- vtables ---------------------------------------------------------------------------
 
+/// IDWriteFontFile (IUnknown + 6 slots): GetReferenceKey(3), GetLoader(4),
+/// Analyze(5).  WPF passes the font file object to CreateFontFace; the
+/// software implementation does not read the file.
+struct DwFontFile { path: String }
+extern "win64" fn ff_analyze(_this: *mut DwObj, _is_supported: *mut i32, _file_type: *mut u32, _face_type: *mut u32, _n: *mut u32) -> i32 {
+    if !_is_supported.is_null() { unsafe { *_is_supported = 0; } }
+    if !_file_type.is_null() { unsafe { *_file_type = 0; } }
+    if !_face_type.is_null() { unsafe { *_face_type = 0; } }
+    if !_n.is_null() { unsafe { *_n = 1; } }
+    0
+}
+extern "win64" fn ff_get_key(_this: *mut DwObj, _key: *mut *mut c_void, _size: *mut u32) -> i32 {
+    if !_size.is_null() { unsafe { *_size = 0; } }
+    if !_key.is_null() { unsafe { *_key = core::ptr::null_mut(); } }
+    0
+}
+extern "win64" fn ff_get_loader(_this: *mut DwObj, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    0
+}
+extern "win64" fn vt_fontfile() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![common_qi as usize, common_add_ref as usize, common_release as usize,
+            ff_get_key as usize, ff_get_loader as usize, ff_analyze as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
 extern "win64" fn vt_factory() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
-        let mut v: Vec<usize> = vec![0; 24];
+        let mut v: Vec<usize> = vec![0; 28];
         v[0] = common_qi as usize; v[1] = common_add_ref as usize; v[2] = common_release as usize;
+        // Official IDWriteFactory vtable order (dwrite.h):
+        //  3 GetSystemFontCollection        4 CreateCustomFontCollection
+        //  5 RegisterFontCollectionLoader   6 UnregisterFontCollectionLoader
+        //  7 CreateFontFileReference        8 CreateCustomFontFileReference
+        //  9 CreateFontFace                 10 CreateRenderingParams
+        // 11 CreateMonitorRenderingParams   12 CreateCustomRenderingParams
+        // 13 RegisterFontFileLoader         14 UnregisterFontFileLoader
+        // 15 CreateTextFormat               16 CreateTypography
+        // 17 GetGdiInterop                  18 CreateTextLayout
+        // 19 CreateGdiCompatibleTextLayout  20 CreateEllipsisTrimmingSign
+        // 21 CreateTextAnalyzer             22 CreateNumberSubstitution
+        // 23 CreateGlyphRunAnalysis
         v[3] = fac_get_system_font_collection as usize;
-        v[4] = fac_stub24 as usize;
-        v[5] = fac_stub24 as usize;
-        v[6] = fac_stub24 as usize;
-        v[7] = fac_create_font_face as usize;
-        v[8] = fac_stub24 as usize;
-        v[9] = fac_create_font_face_slot9 as usize;
+        v[4] = fac_create_custom_collection as usize;
+        v[5] = fac_register_loader as usize;       // RegisterFontCollectionLoader
+        v[6] = fac_register_loader as usize;       // UnregisterFontCollectionLoader
+        v[7] = fac_create_font_file_ref as usize;  // CreateFontFileReference
+        v[8] = fac_create_font_file_ref as usize;  // CreateCustomFontFileReference
+        v[9] = fac_create_font_face_slot9 as usize; // CreateFontFace
         v[10] = fac_create_rendering_params as usize;
         v[11] = fac_create_monitor_rendering_params as usize;
-        v[12] = fac_stub24 as usize;
-        v[13] = fac_stub24 as usize;
-        v[14] = fac_stub24 as usize;
+        v[12] = fac_create_custom_rendering_params as usize;
+        v[13] = fac_register_file_loader as usize; // RegisterFontFileLoader
+        v[14] = fac_register_file_loader as usize; // UnregisterFontFileLoader
         v[15] = fac_create_text_format as usize;
         v[16] = fac_create_typography as usize;
         v[17] = fac_get_gdi_interop as usize;
         v[18] = fac_create_text_layout as usize;
         v[19] = fac_create_gdi_compatible_text_layout as usize;
-        v[20] = fac_stub24 as usize;
-        v[21] = fac_stub24 as usize;
-        v[22] = fac_stub24 as usize;
+        v[20] = fac_s20 as usize; // CreateEllipsisTrimmingSign
+        v[21] = fac_s21 as usize; // CreateTextAnalyzer
+        v[22] = fac_s22 as usize; // CreateNumberSubstitution
         v[23] = fac_create_glyph_run_analysis as usize;
         // IDWriteFactory1/2 extras: 24 GetEudcFontCollection,
         // 25 GetSystemFontFallback (Factory2), 26 CreateFontFallbackBuilder,
         // 27 TranslateColorGlyphRun.
-        v.push(fac_stub24 as usize); // 24 GetEudcFontCollection
-        v.push(fac_get_system_font_fallback as usize); // 25
-        v.push(fac_stub24 as usize); // 26 CreateFontFallbackBuilder
-        v.push(fac_stub24 as usize); // 27 TranslateColorGlyphRun
+        v[24] = fac_s24 as usize;
+        v[25] = fac_get_system_font_fallback as usize;
+        v[26] = fac_s26 as usize;
+        v[27] = fac_s27 as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
-extern "win64" fn fac_stub24(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 { e_notimpl() }
+extern "win64" fn fac_stub24(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() {
+        eprintln!("[dwrite] fac_stub24 this={:#x} a={:#x} b={:#x} c={:#x} d={:#x}", _a, _b, _c, _d, 0u64);
+    }
+    e_notimpl()
+}
+macro_rules! fac_slot {
+    ($name:ident, $slot:expr) => {
+        extern "win64" fn $name(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 {
+            if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() {
+                eprintln!("[dwrite] factory slot {} called this={:#x} a={:#x} b={:#x} c={:#x}", $slot, _a, _b, _c, _d);
+            }
+            e_notimpl()
+        }
+    };
+}
+fac_slot!(fac_s4, 4); fac_slot!(fac_s5, 5); fac_slot!(fac_s6, 6); fac_slot!(fac_s8, 8);
+fac_slot!(fac_s12, 12); fac_slot!(fac_s13, 13); fac_slot!(fac_s14, 14);
+fac_slot!(fac_s20, 20); fac_slot!(fac_s21, 21); fac_slot!(fac_s22, 22);
+fac_slot!(fac_s24, 24); fac_slot!(fac_s26, 26); fac_slot!(fac_s27, 27);
+// P3: WPF's FontFamily..cctor (MS.Internal.FontCache.DWriteFactory) calls the
+// factory's font-loader registration slots while building its IDWriteFactory
+// wrappers:
+//   6  RegisterFontCollectionLoader, 8 UnregisterFontCollectionLoader,
+//   12 RegisterFontFileLoader, 13 UnregisterFontFileLoader,
+//   14 CreateFontFileReference, 20 CreateCustomFontCollection,
+//   21 CreateCustomFontSet, 22 CreateFontFace? (kept E_NOTIMPL where absent)
+// These registrations succeed on Windows (the loader objects are only invoked
+// later when a custom font collection is enumerated); returning E_NOTIMPL
+// here makes WPF's DWriteFactory..cctor throw TypeInitializationException.
+extern "win64" fn fac_register_loader(_this: *mut DwObj, _loader: *mut c_void) -> i32 { 0 }
+/// CreateCustomFontCollection(loader, key, keySize, out): returns the same
+/// software font collection as GetSystemFontCollection (WPF uses it for
+/// packaged font files).
+extern "win64" fn fac_create_custom_collection(this: *mut DwObj, _loader: *mut c_void, _key: *const c_void, _key_len: u32, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    fac_get_system_font_collection(this, out, 0)
+}
+/// CreateCustomRenderingParams(gamma, contrast, level, clearTypeLevel, pixelGeometry, renderingMode, out)
+extern "win64" fn fac_create_custom_rendering_params(this: *mut DwObj, _g: f32, _c: f32, _l: f32, _ct: f32, _pg: u32, _rm: u32, out: *mut *mut DwObj) -> i32 {
+    if !out.is_null() { unsafe { *out = new_obj(vt_rendering(), K_DW_RENDERING, this as *const u8, Box::into_raw(Box::new(0u8)) as *mut u8); } }
+    0
+}
+extern "win64" fn fac_register_file_loader(_this: *mut DwObj, _loader: *mut c_void) -> i32 { 0 }
+extern "win64" fn fac_create_font_file_ref(this: *mut DwObj, path: *const u16, _loader: *mut c_void, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    let p = u16s(path, -1);
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] CreateFontFileReference path={:?}", p); }
+    let o = new_obj(vt_fontfile(), K_DW_FONTFILE, this as *const u8, Box::into_raw(Box::new(DwFontFile { path: p })) as *mut u8);
+    unsafe { *out = o; }
+    0
+}
 
 extern "win64" fn vt_text_format() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -1072,6 +1166,10 @@ extern "win64" fn vt_rendering() -> *const usize {
 // ---- DWriteCreateFactory ---------------------------------------------------------------
 
 pub(crate) extern "win64" fn dwrite_create_factory(_ft: u32, riid: *const u8, factory: *mut *mut u8) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() {
+        let g = if riid.is_null() { [0u8; 16] } else { unsafe { *(riid as *const [u8; 16]) } };
+        eprintln!("[dwrite] DWriteCreateFactory ft={} riid={:02x?}", _ft, g);
+    }
     if factory.is_null() { return e_invalidarg(); }
     if !riid.is_null() && !is_dwrite_factory_iid(riid) && !guid_eq(riid, IID_IUNKNOWN) {
         unsafe { *factory = core::ptr::null_mut(); }
