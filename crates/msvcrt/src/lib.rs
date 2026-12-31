@@ -3481,6 +3481,50 @@ pub fn sync_argv() { unsafe { __argv = ARGV_PTR; } }
 }
 #[no_mangle] pub extern "win64" fn crt_setbuf(_stream: *mut c_void, _buf: *mut u8) {}
 #[no_mangle] pub extern "win64" fn crt_srand(seed: u32) { RAND_STATE.store(seed, std::sync::atomic::Ordering::Relaxed); }
+// P6.2: msvcrt exports imported by the real d3dcompiler_47.dll that the
+// GPU stack needs (D3DCompile -> DXBC).
+#[no_mangle] pub extern "win64" fn crt_isascii(c: i32) -> i32 { if c >= 0 && c <= 0x7f { 1 } else { 0 } }
+#[no_mangle] pub extern "win64" fn crt_clearfp() -> u32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_controlfp(_new: u32, _mask: u32) -> u32 { 0 }
+#[no_mangle] pub extern "win64" fn crt_filelengthi64(fd: i32) -> i64 {
+    let cur = crt_lseeki64(fd, 0, 1);
+    let end = crt_lseeki64(fd, 0, 2);
+    let _ = crt_lseeki64(fd, cur, 0);
+    end
+}
+#[no_mangle] pub extern "win64" fn crt_fpclass(x: f64, cls: i32) -> i32 {
+    let _ = cls;
+    if x.is_nan() { 2 } else if x.is_infinite() { if x < 0.0 { 4 } else { 8 } } else if x == 0.0 { 1 } else { 0 }
+}
+#[no_mangle] pub extern "win64" fn crt_mbscmp(a: *const u8, b: *const u8) -> i32 { crt_strcmp(a, b) }
+#[no_mangle] pub extern "win64" fn crt_mbstrlen(s: *const u8) -> usize { crt_strlen(s) }
+#[no_mangle] pub extern "win64" fn crt_floorf(x: f32) -> f32 { x.floor() }
+#[no_mangle] pub extern "win64" fn crt_wsopen(path: *const u16, oflag: i32, _pmode: i32) -> i32 {
+    let s = wstr_to_string(path);
+    let mut b = s.into_bytes(); b.push(0);
+    crt_open(b.as_ptr(), oflag, 0)
+}
+#[no_mangle] pub extern "win64" fn crt_sscanf_s(src: *const u8, fmt: *const u8, va: *const u64) -> i32 { crt_sscanf(src, fmt, va) }
+#[no_mangle] pub extern "win64" fn crt_sprintf_s_va(buf: *mut u8, size: usize, fmt: *const u8, va: *const u64) -> i32 {
+    rt_snprintf(buf, size, fmt, va)
+}
+#[no_mangle] pub extern "win64" fn crt_vsnwprintf(buf: *mut u16, size: usize, fmt: *const u16, va: *const u64) -> i32 {
+    rt_snwprintf(buf, size, usize::MAX, fmt, va)
+}
+#[no_mangle] pub extern "win64" fn crt_snwprintf_s(buf: *mut u16, size: usize, _max: usize, fmt: *const u16, va: *const u64) -> i32 {
+    rt_snwprintf(buf, size, usize::MAX, fmt, va)
+}
+#[no_mangle] pub extern "win64" fn crt_swprintf_s(buf: *mut u16, size: usize, fmt: *const u16, va: *const u64) -> i32 {
+    rt_snwprintf(buf, size, usize::MAX, fmt, va)
+}
+#[no_mangle] pub extern "win64" fn crt_undname(out: *mut u8, _flags: u32, name: *const u8, _type: *const u8, _outsize: usize) -> i32 {
+    // Minimal: copy the mangled name as-is (callers only print it).
+    if out.is_null() { return 0; }
+    let s = unsafe { read_cstr(name) };
+    let b = s.as_bytes();
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, b.len()); *out.add(b.len()) = 0; }
+    1
+}
 #[no_mangle] pub extern "win64" fn crt_sscanf(src: *const u8, fmt: *const u8, va: *const u64) -> i32 {
     let input = unsafe { read_cstr(src) };
     let f = unsafe { read_cstr(fmt) };
@@ -4255,6 +4299,14 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("_telli64", crt_telli64 as usize), ("_umask", crt_umask as usize),
         ("clock", crt_clock as usize), ("setbuf", crt_setbuf as usize),
         ("srand", crt_srand as usize), ("sscanf", crt_sscanf as usize),
+        ("__isascii", crt_isascii as usize), ("_clearfp", crt_clearfp as usize),
+        ("_controlfp", crt_controlfp as usize), ("_filelengthi64", crt_filelengthi64 as usize),
+        ("_fpclass", crt_fpclass as usize), ("_mbscmp", crt_mbscmp as usize),
+        ("_mbstrlen", crt_mbstrlen as usize), ("floorf", crt_floorf as usize),
+        ("_wsopen", crt_wsopen as usize), ("sscanf_s", crt_sscanf_s as usize),
+        ("sprintf_s", crt_sprintf_s_va as usize), ("_vsnwprintf", crt_vsnwprintf as usize),
+        ("_snwprintf_s", crt_snwprintf_s as usize), ("swprintf_s", crt_swprintf_s as usize),
+        ("__unDName", crt_undname as usize), ("__unDNameEx", crt_undname as usize),
         ("strtok", crt_strtok as usize), ("wcscpy", crt_wcscpy as usize),
         // M9 UCRT breadth
         ("_strtoi64", crt_strtoi64 as usize), ("_strtoui64", crt_strtoui64 as usize),
