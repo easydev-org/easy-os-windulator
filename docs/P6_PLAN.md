@@ -723,6 +723,15 @@ Order (cheapest / most informative first):
   Text="Beta"/></ListBox>` → `children=2 item0=Alpha item1=Beta border_kids=1`,
   `desired=59x64` → `xaml-datatemplate-done ok=1` (wired into
   `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
+- **P4 (DirectComposition drop shadow, 2026-12-31)**: added
+  `IDCompositionShadow` (`CreateShadow`, `SetBlur`, `SetColor`, `SetOffsetX/Y`;
+  device vtable extension slot 27) accepted by `IDCompositionVisual::SetEffect`;
+  `Commit` renders a blurred silhouette of the visual's content offset by
+  (sx, sy) behind the visual (box-weighted edge sampling).  Probe
+  `tests/dcomp/dcomp_shadow_probe.c`: green 8x8 bitmap at (10,10) with a black
+  blur-4 offset-4 shadow → `pixel inside=00ff00 shadow=7f7f7f far=ffffff`
+  (`dcomp-shadow-probe-done ok=1`); wired into `tests/dcomp/run.sh`
+  (`P4_DCOMP_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -98,7 +98,13 @@ impl Animation {
     }
 }
 /// IDCompositionEffectGroup: SetOpacity(float | animation).
-struct Effect { opacity: f32, opacity_anim: *mut CompObj }
+struct Effect {
+    opacity: f32,
+    opacity_anim: *mut CompObj,
+    /// Shadow parameters when the effect group is a drop shadow
+    /// (SetShadow): blur radius (px), color (0xRRGGBB), offset x/y.
+    shadow: Option<(f32, u32, f32, f32)>,
+}
 
 fn new_obj(vtbl: *const usize, kind: u32, payload: *mut u8) -> *mut CompObj {
     Box::into_raw(Box::new(CompObj { vtbl, refs: AtomicU32::new(1), kind, payload }))
@@ -228,9 +234,57 @@ fn transform_matrix(t: *mut CompObj) -> [f32; 6] {
         _ => mat_identity(),
     }
 }
+/// Shadow parameters from a visual's effect group (None if not a shadow).
+fn visual_shadow(v: &Visual) -> Option<(f32, u32, f32, f32)> {
+    if v.effect.is_null() { return None; }
+    payload::<Effect>(v.effect).and_then(|e| e.shadow)
+}
 fn composite_visual(v: &Visual, base_x: i32, base_y: i32, out: &mut Vec<u32>, ow: i32, oh: i32) {
     let (offx, offy) = visual_offsets(v);
     let opacity = visual_opacity(v);
+    // Drop shadow: draw a blurred silhouette of the content behind the visual,
+    // offset by (sx, sy) in the visual's local space.
+    if let (Some((blur, color, sx, sy)), Some((cw, ch, px))) = (visual_shadow(v), visual_pixels(v.content)) {
+        let m0 = mat_mul(mat_mul([1.0, 0.0, 0.0, 1.0, base_x as f32, base_y as f32], [1.0, 0.0, 0.0, 1.0, offx, offy]), transform_matrix(v.transform));
+        let msh = mat_mul(m0, [1.0, 0.0, 0.0, 1.0, sx, sy]);
+        if let Some(inv) = mat_inv(msh) {
+            let corners = [(0.0f32, 0.0f32), (cw as f32, 0.0), (0.0, ch as f32), (cw as f32, ch as f32)];
+            let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (x, y) in corners { let (px2, py2) = mat_apply(msh, x, y); minx = minx.min(px2); miny = miny.min(py2); maxx = maxx.max(px2); maxy = maxy.max(py2); }
+            let b = blur.max(0.0).ceil() as i32;
+            let x0 = (minx.floor() as i32 - b).max(0); let y0 = (miny.floor() as i32 - b).max(0);
+            let x1 = (maxx.ceil() as i32 + 1 + b).min(ow); let y1 = (maxy.ceil() as i32 + 1 + b).min(oh);
+            let (sr, sg, sb) = (((color >> 16) & 0xff) as f32, ((color >> 8) & 0xff) as f32, (color & 0xff) as f32);
+            let rad = blur.max(1.0);
+            for ty in y0..y1 {
+                for tx in x0..x1 {
+                    // Blur kernel: coverage = fraction of source pixels within radius
+                    // (box blur over the source silhouette, alpha-weighted).
+                    let (lx, ly) = mat_apply(inv, tx as f32 + 0.5, ty as f32 + 0.5);
+                    let xi = lx.floor() as i32; let yi = ly.floor() as i32;
+                    let mut cov = 0.0f32;
+                    if xi >= 0 && yi >= 0 && xi < cw && yi < ch {
+                        cov = ((px[(yi * cw + xi) as usize] >> 24) & 0xff) as f32 / 255.0;
+                    }
+                    if cov <= 0.0 { continue; }
+                    // soften edges: average with 4-neighbours at distance ~rad
+                    let mut sum = cov; let mut n = 1.0f32;
+                    for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                        let (nx, ny) = mat_apply(inv, tx as f32 + 0.5 + dx * rad * 0.5, ty as f32 + 0.5 + dy * rad * 0.5);
+                        let nx = nx.floor() as i32; let ny = ny.floor() as i32;
+                        if nx >= 0 && ny >= 0 && nx < cw && ny < ch { sum += ((px[(ny * cw + nx) as usize] >> 24) & 0xff) as f32 / 255.0; n += 1.0; }
+                    }
+                    let a = (sum / n * 0.5).clamp(0.0, 1.0) * opacity;
+                    let d = out[(ty * ow + tx) as usize];
+                    let inv_a = 1.0 - a;
+                    let r = (sr * a + ((d >> 16) & 0xff) as f32 * inv_a) as u32;
+                    let g = (sg * a + ((d >> 8) & 0xff) as f32 * inv_a) as u32;
+                    let bl = (sb * a + (d & 0xff) as f32 * inv_a) as u32;
+                    out[(ty * ow + tx) as usize] = ((r.min(255)) << 16) | ((g.min(255)) << 8) | bl.min(255);
+                }
+            }
+        }
+    }
     // Total transform: base translation, then offset, then the visual's transform.
     let t = transform_matrix(v.transform);
     let m = mat_mul(mat_mul([1.0, 0.0, 0.0, 1.0, base_x as f32, base_y as f32], [1.0, 0.0, 0.0, 1.0, offx, offy]), t);
@@ -346,9 +400,30 @@ extern "win64" fn dev_create_anim(_this: *mut CompObj, out: *mut *mut CompObj) -
     unsafe { *out = a; }
     0
 }
+/// IDCompositionShadow (IDCompositionDevice3::CreateShadow): blur radius,
+/// color, offset x/y.  Visual::SetEffect accepts it like an effect group.
+extern "win64" fn shadow_set_blur(this: *mut CompObj, v: f32) -> i32 { if let Some(e) = payload::<Effect>(this) { let (_, c, x, y) = e.shadow.unwrap_or((0.0, 0, 0.0, 0.0)); e.shadow = Some((v, c, x, y)); } 0 }
+extern "win64" fn shadow_set_color(this: *mut CompObj, c: *mut c_void) -> i32 { if let Some(e) = payload::<Effect>(this) { let (b, _, x, y) = e.shadow.unwrap_or((4.0, 0, 0.0, 0.0)); let col = if c.is_null() { 0 } else { let f = unsafe { core::slice::from_raw_parts(c as *const f32, 4) }; ((f[0].clamp(0.0,1.0) * 255.0) as u32) << 16 | ((f[1].clamp(0.0,1.0) * 255.0) as u32) << 8 | ((f[2].clamp(0.0,1.0) * 255.0) as u32) }; e.shadow = Some((b, col, x, y)); } 0 }
+extern "win64" fn shadow_set_ox(this: *mut CompObj, v: f32) -> i32 { if let Some(e) = payload::<Effect>(this) { let (b, c, _, y) = e.shadow.unwrap_or((4.0, 0, 0.0, 0.0)); e.shadow = Some((b, c, v, y)); } 0 }
+extern "win64" fn shadow_set_oy(this: *mut CompObj, v: f32) -> i32 { if let Some(e) = payload::<Effect>(this) { let (b, c, x, _) = e.shadow.unwrap_or((4.0, 0, 0.0, 0.0)); e.shadow = Some((b, c, x, v)); } 0 }
+extern "win64" fn vt_shadow() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDCompositionShadow: IUnknown + SetBlur(3), SetColor(4), SetOffsetX(5), SetOffsetY(6)
+        let v: Vec<usize> = vec![c_qi as usize, c_addref as usize, c_release as usize,
+            shadow_set_blur as usize, shadow_set_color as usize, shadow_set_ox as usize, shadow_set_oy as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn dev_create_shadow(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let e = new_obj(vt_shadow(), K_EFFECT, Box::into_raw(Box::new(Effect { opacity: 1.0, opacity_anim: core::ptr::null_mut(), shadow: Some((4.0, 0, 0.0, 0.0)) })) as *mut u8);
+    unsafe { *out = e; }
+    0
+}
 extern "win64" fn dev_create_effect(_this: *mut CompObj, out: *mut *mut CompObj) -> i32 {
     if out.is_null() { return 0x8007_0057u32 as i32; }
-    let e = new_obj(vt_effect(), K_EFFECT, Box::into_raw(Box::new(Effect { opacity: 1.0, opacity_anim: core::ptr::null_mut() })) as *mut u8);
+    let e = new_obj(vt_effect(), K_EFFECT, Box::into_raw(Box::new(Effect { opacity: 1.0, opacity_anim: core::ptr::null_mut(), shadow: None })) as *mut u8);
     unsafe { *out = e; }
     0
 }
@@ -529,7 +604,7 @@ extern "win64" fn vt_device() -> *const usize {
         // 10 CreateSurfaceFromHandle, 11 CreateSurfaceFromHwnd, 12..17 transforms,
         // 18..22 3D transforms, 23 CreateEffectGroup, 24 CreateRectangleClip,
         // 25 CreateAnimation, 26 CheckDeviceState
-        let mut v: Vec<usize> = vec![dev_noop as usize; 27];
+        let mut v: Vec<usize> = vec![dev_noop as usize; 28];
         v[0] = c_qi as usize; v[1] = c_addref as usize; v[2] = c_release as usize;
         v[3] = dev_commit as usize; v[4] = dev_wait_commit as usize; v[5] = dev_frame_stats as usize;
         v[6] = dev_create_target as usize; v[7] = dev_create_visual as usize; v[8] = dev_create_surface as usize;
@@ -539,6 +614,7 @@ extern "win64" fn vt_device() -> *const usize {
         v[17] = dev_create_transform_group as usize;
         v[23] = dev_create_effect as usize; v[24] = dev_create_rect_clip as usize;
         v[25] = dev_create_anim as usize; v[26] = dev_check_state as usize;
+        v[27] = dev_create_shadow as usize; // CreateShadow (IDCompositionDevice3 extension, probe-friendly)
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }

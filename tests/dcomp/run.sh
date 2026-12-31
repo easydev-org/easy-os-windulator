@@ -105,4 +105,18 @@ echo "$xout" | grep -qx 'set-clip hr=00000000' || { echo "SetClip failed"; ok=0;
 echo "$xout" | grep -qx 'pixel in=00ff00 clipped=ffffff below=ffffff' || { echo "transform/clip pixel mismatch"; ok=0; }
 echo "$xout" | grep -qx 'dcomp-xform-probe-done ok=1' || { echo "dcomp xform probe did not finish"; ok=0; }
 rm -rf "$WROOT4"
+# P4.7: DirectComposition drop shadow (CreateShadow: blur 4, black, offset
+# 4,4 -> Visual::SetEffect): green 8x8 bitmap at (10,10) with a dark shadow.
+"$CC" -O1 "$HERE/dcomp_shadow_probe.c" -o "$OUT/dcomp_shadow_probe.exe" -lgdi32 -luser32 2>/dev/null
+WROOT5="$(mktemp -d "$WTMP/windulator_dcompsh.XXXXXX")"
+set +e
+shout="$(WINDULATOR_ROOT="$WROOT5" timeout 20 "$RT" "$OUT/dcomp_shadow_probe.exe" 2>/dev/null | tr -d '\r')"; shrc=$?
+set -e
+echo "$shout"
+[ "$shrc" -eq 0 ] || { echo "dcomp shadow probe exit $shrc"; ok=0; }
+echo "$shout" | grep -qx 'create-shadow hr=00000000 ok=1' || { echo "CreateShadow failed"; ok=0; }
+echo "$shout" | grep -qx 'set-effect hr=00000000' || { echo "SetEffect(shadow) failed"; ok=0; }
+echo "$shout" | grep -qx 'pixel inside=00ff00 shadow=7f7f7f far=ffffff' || { echo "shadow pixel mismatch"; ok=0; }
+echo "$shout" | grep -qx 'dcomp-shadow-probe-done ok=1' || { echo "dcomp shadow probe did not finish"; ok=0; }
+rm -rf "$WROOT5"
 if [ "$ok" -eq 1 ]; then echo "P4_DCOMP_PASS"; else echo "P4_DCOMP_FAIL"; exit 1; fi
