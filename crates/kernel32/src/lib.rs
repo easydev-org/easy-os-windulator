@@ -134,6 +134,10 @@ extern "win64" fn k32_get_current_thread_id() -> DWORD {
 }
 
 extern "win64" fn k32_get_tick_count() -> DWORD { monotonic_ms() as DWORD }
+extern "win64" fn k32_process_id_to_session_id(_pid: u32, out: *mut u32) -> BOOL {
+    if !out.is_null() { unsafe { *out = 1; } }
+    TRUE
+}
 
 /// P6.1: QueryPerformanceCounter must be monotonic and strictly increasing
 /// (tools such as CMake busy-wait on it:  while (QPC() - start < delay) ;).
@@ -4386,6 +4390,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("GetModuleFileNameW", k32_get_module_file_name_w as usize),
         ("QueryPerformanceFrequency", k32_query_performance_frequency as usize),
         ("GetTickCount64", k32_get_tick_count64 as usize),
+        ("ProcessIdToSessionId", k32_process_id_to_session_id as usize),
         ("GetSystemTimes", k32_get_system_times as usize),
         ("QueryUnbiasedInterruptTime", k32_query_unbiased_interrupt_time as usize),
         ("GetSystemTimeAsFileTime", k32_get_system_time_as_file_time as usize),

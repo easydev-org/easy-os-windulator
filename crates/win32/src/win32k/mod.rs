@@ -3262,6 +3262,19 @@ extern "win64" fn u32_scroll_window(hwnd: HWND, dx: i32, dy: i32, _clip: *const 
     1
 }
 
+// ---- P3: small user32 surfaces WPF's HwndTarget/Application touch ---------------
+extern "win64" fn u32_get_message_time() -> u32 { k().lock().unwrap().tick as u32 }
+extern "win64" fn u32_get_window_thread_process_id(hwnd: HWND, pid: *mut u32) -> u32 {
+    let h = hwnd as u64;
+    let (thread, process) = {
+        let g = k().lock().unwrap();
+        if g.windows.contains_key(&h) { (windulator_sys::thread_id(), windulator_sys::process_id()) } else { (0, 0) }
+    };
+    if !pid.is_null() { unsafe { *pid = process; } }
+    thread
+}
+extern "win64" fn u32_set_process_dpi_aware() -> i32 { 1 }
+
 pub fn user32_table() -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = t(dialog::dialog_exports());
     m.extend(t(vec![
@@ -3429,6 +3442,9 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("SetWindowLongPtrW", u32_set_window_long_ptr_w as usize),
         ("SetWindowLongPtrA", u32_set_window_long_ptr_w as usize),
         ("GetWindowLongPtrW", u32_get_window_long_ptr_w as usize),
+        ("SetProcessDPIAware", u32_set_process_dpi_aware as usize),
+        ("GetWindowThreadProcessId", u32_get_window_thread_process_id as usize),
+        ("GetMessageTime", u32_get_message_time as usize),
         ("GetWindowLongPtrA", u32_get_window_long_ptr_w as usize),
         ("SetWindowLongW", u32_set_window_long_w as usize),
         ("SetWindowLongA", u32_set_window_long_w as usize),

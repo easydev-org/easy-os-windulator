@@ -404,9 +404,12 @@ pub(crate) fn dwm_table() -> HashMap<String, u64> {
     add("DwmSetWindowIconicThumbnail", dwm_noop3 as usize);
     m
 }
+extern "win64" fn ux_get_current_theme_name(_theme: *mut u16, _theme_len: u32, _color: *mut u16, _color_len: u32, _size: *mut u16, _size_len: u32) -> i32 { 0x80004005u32 as i32 }
+
 pub(crate) fn uxtheme_table() -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = HashMap::new();
     let mut add = |n: &str, f: usize| { m.insert(n.to_string(), f as u64); };
+    add("GetCurrentThemeName", ux_get_current_theme_name as usize);
     add("IsAppThemed", ux_is_app_themed as usize);
     add("IsThemeActive", ux_is_theme_active as usize);
     add("IsThemeServiceActive", ux_is_theme_service_active as usize);
