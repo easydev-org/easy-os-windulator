@@ -192,6 +192,13 @@ echo "$flout"
 echo "$flout" | grep -qx 'children=2 desired=65x64 item0=28,38 open=1' || { echo "XAML Flyout layout/open wrong"; ok=0; }
 echo "$flout" | grep -qx 'after open=0' || { echo "XAML Flyout put_IsOpen wrong"; ok=0; }
 echo "$flout" | grep -qx 'xaml-flyout-done ok=1' || { echo "XAML Flyout probe did not finish"; ok=0; }
+# P5.31 XAML RatingControl (5 stars, Value 0..5, slots 34/35).
+"$CC" -O1 "$HERE/xaml_rating_probe.c" -o "$OUT/xaml_rating_probe.exe" -lole32 2>/dev/null
+raout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_rating_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$raout"
+echo "$raout" | grep -qx 'desired=100x20 value=3' || { echo "XAML RatingControl layout/value wrong"; ok=0; }
+echo "$raout" | grep -qx 'after value=4' || { echo "XAML RatingControl put_Value wrong"; ok=0; }
+echo "$raout" | grep -qx 'xaml-rating-done ok=1' || { echo "XAML RatingControl probe did not finish"; ok=0; }
 # P5.12 XAML Grid/Button controls (Content, padding, x:Name, layout)
 "$CC" -O1 "$HERE/xaml_controls_probe.c" -o "$OUT/xaml_controls_probe.exe" -lole32 2>/dev/null
 cout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_controls_probe.exe" 2>/dev/null | tr -d '\r')"

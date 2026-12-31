@@ -817,6 +817,13 @@ Order (cheapest / most informative first):
   `tests/dcomp/dcomp_composite_probe.c`: opaque black 8x8 bitmap on white →
   `pixel in=000000 far=ffffff` (`dcomp-composite-done ok=1`); wired into
   `tests/dcomp/run.sh` (`P4_DCOMP_PASS`, 4/4 consecutive).
+- **P5 (XAML RatingControl, 2026-12-31)**: `RatingControl` parses `Value`
+  (0..5) and reuses UIElement slots 34/35 (`put/get Value`); layout is
+  5×20px stars = 100x20 (or explicit); the renderer draws filled accent
+  stars (`0x0078D7`) for `Value` and `0xC0C0C0` for the rest.  Probe
+  `tests/modern/winrt/xaml_rating_probe.c`: `Value="3"` → `desired=100x20
+  value=3` → `put_Value(4)` → `after value=4` → `xaml-rating-done ok=1`
+  (wired into `tests/modern/winrt/run.sh`, `P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
