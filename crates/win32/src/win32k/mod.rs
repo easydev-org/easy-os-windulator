@@ -1819,6 +1819,35 @@ extern "win64" fn u32_get_system_metrics(idx: i32) -> i32 {
         _ => 0,
     }
 }
+// P3: WinForms needs window-metrics helpers, DPI hosting no-ops, a window
+// station handle and a device-caps query.
+extern "win64" fn u32_adjust_window_rect_ex(rc: *mut i32, style: u32, _ex: u32, _menu: i32) -> i32 {
+    if rc.is_null() { return 0; }
+    // Approximate the non-client frame: caption 23 + border 8 on each side.
+    let has_caption = style & 0x00c0_0000 != 0; // WS_CAPTION
+    let top = if has_caption { 31 } else { 8 };
+    unsafe { *rc.add(1) -= top; *rc.add(3) += top + 8; *rc.add(0) -= 8; *rc.add(2) += 8; }
+    1
+}
+extern "win64" fn u32_adjust_window_rect(rc: *mut i32, style: u32, _menu: i32) -> i32 {
+    u32_adjust_window_rect_ex(rc, style, 0, 0)
+}
+extern "win64" fn u32_dpi_ctx_equal(a: i64, b: i64) -> i32 { if a == b { 1 } else { 0 } }
+extern "win64" fn u32_dpi_hosting_get() -> i32 { 0 }
+extern "win64" fn u32_dpi_hosting_set(_v: i32) -> i32 { 0 }
+extern "win64" fn u32_get_process_window_station() -> u64 { 0x7700 }
+extern "win64" fn u32_create_icon_from_resource_ex(_data: *const u8, _len: u32, _f: u32, _w: i32, _h: i32, _planes: u32, _bpp: u32) -> u64 { 0x7710 }
+extern "win64" fn gdi_get_device_caps(_hdc: u64, idx: i32) -> i32 {
+    match idx {
+        8 /* HORZRES */ => 1024,
+        10 /* VERTRES */ => 768,
+        12 /* BITSPIXEL */ => 32,
+        14 /* PLANES */ => 1,
+        88 /* LOGPIXELSX */ => 96,
+        90 /* LOGPIXELSY */ => 96,
+        _ => 0,
+    }
+}
 extern "win64" fn u32_system_parameters_info_w(act: u32, _p: u32, pv: *mut c_void, _f: u32) -> i32 {
     // SPI_GETWORKAREA (0x30) / SPI_GETCLIENTAREAANIMATION etc.  Fill the
     // work-area rectangle for the few queries that modern apps (Notepad4)
@@ -3193,6 +3222,13 @@ extern "win64" fn u32_scroll_window(hwnd: HWND, dx: i32, dy: i32, _clip: *const 
 pub fn user32_table() -> HashMap<String, u64> {
     let mut m: HashMap<String, u64> = t(dialog::dialog_exports());
     m.extend(t(vec![
+        ("AdjustWindowRectEx", u32_adjust_window_rect_ex as usize),
+        ("AdjustWindowRect", u32_adjust_window_rect as usize),
+        ("AreDpiAwarenessContextsEqual", u32_dpi_ctx_equal as usize),
+        ("GetThreadDpiHostingBehavior", u32_dpi_hosting_get as usize),
+        ("SetThreadDpiHostingBehavior", u32_dpi_hosting_set as usize),
+        ("GetProcessWindowStation", u32_get_process_window_station as usize),
+        ("CreateIconFromResourceEx", u32_create_icon_from_resource_ex as usize),
         ("RegisterClassExW", u32_register_class_w as usize),
         ("RegisterClassExA", u32_register_class_ex_a as usize),
         ("RegisterClassA", u32_register_class_a as usize),
@@ -3434,6 +3470,7 @@ pub fn uxtheme_table() -> HashMap<String, u64> { theme::uxtheme_table() }
 pub fn comctl_task_table() -> Vec<(&'static str, usize)> { theme::comctl_task_table() }
 pub fn gdi32_table() -> HashMap<String, u64> {
     t(vec![
+        ("GetDeviceCaps", gdi_get_device_caps as usize),
         ("CreateCompatibleDC", gdi_create_compatible_dc as usize),
         ("CreateCompatibleBitmap", gdi_create_compatible_bitmap as usize),
         ("CreateSolidBrush", gdi_create_solid_brush as usize),

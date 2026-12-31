@@ -141,6 +141,19 @@ Order (cheapest / most informative first):
   calling `vkCmdDraw`/`vkQueueSubmit2` all along — confirmed with per-stub
   call counters.  `msvcrt` also gained `wctype`/`fminf`/`fmaxf` that DXVK
   imports.)
+- **P3 (.NET desktop / WinForms / WPF) — IN PROGRESS**: `tests/p3/winforms_hello.csproj`
+  (`UseWindowsForms`, net8.0-windows) builds on the host .NET 8 SDK with the
+  WindowsDesktop targeting pack and runs under windulator-rt via the guest
+  `dotnet.exe`; the first WinForms run exposed 7 missing Win32 APIs
+  (`AdjustWindowRectEx`/`AdjustWindowRect`, `AreDpiAwarenessContextsEqual`,
+  `GetThreadDpiHostingBehavior`/`SetThreadDpiHostingBehavior`,
+  `GetProcessWindowStation`, `CreateIconFromResourceEx`, `GetDeviceCaps`),
+  now implemented in `win32k`.  The probe still aborts with a managed
+  exception (0xe0434352) while creating the Form handle
+  (`tests/p3/run.sh` → `P3_WINFORMS_FAIL`); remaining missing pieces seen
+  before the abort: `MapWindowPoints`, `GetUserObjectInformationW`,
+  `SHGetStockIconInfo`/`SHDefExtractIconW`, `GdipCreateFontFromLogfontW`/
+  `GdipGetFontHeight`, `CreateDCW`, `GetObjectType`.  WPF hello not started.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
