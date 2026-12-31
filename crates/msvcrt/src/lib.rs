@@ -777,7 +777,8 @@ pub fn win_path(p: &str) -> String {
         // windulator root's drive directory.
         if !std::path::Path::new(&s).exists() {
             if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
-                let alt = format!("{}/{drive}:{s}", root.trim_end_matches('/'));
+                let root = root.trim_end_matches('/');
+                let alt = format!("{}/{drive}:{s}", root);
                 if std::path::Path::new(&alt).exists() { return alt; }
                 // P6.1: a *new* file under a directory that lives in the
                 // synthetic root (e.g. C:\\work\\hello.dll when writing output):
@@ -785,6 +786,11 @@ pub fn win_path(p: &str) -> String {
                 if let Some(i) = alt.rfind('/') {
                     if std::path::Path::new(&alt[..i]).is_dir() { return alt; }
                 }
+                // P6.1: new nested directories under the synthetic drive root
+                // (e.g. C:\\Users\\user\\.dotnet created by dotnet first-run):
+                // as long as the drive root itself exists in the synthetic root,
+                // map there so CreateDirectory creates the chain in the zone.
+                if std::path::Path::new(&format!("{}/{drive}:", root)).is_dir() { return alt; }
             }
         }
     }

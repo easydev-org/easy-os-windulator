@@ -3528,13 +3528,56 @@ extern "win64" fn k32_set_thread_stack_guarantee(size: *mut u32) -> BOOL {
     unsafe { *size = 1024 * 1024; }
     TRUE
 }
+/// P6.1: Windows environment variables that tools (.NET Environment.GetFolderPath
+/// fallbacks, NuGet restore) expect to exist.  Host env lacks them, so synthesize
+/// defaults unless the caller already set them.
+pub fn win_env_default(name: &str) -> Option<String> {
+    let up = name.to_ascii_uppercase();
+    Some(match up.as_str() {
+        "PROGRAMFILES(X86)" => "C:\\Program Files (x86)".to_string(),
+        "PROGRAMFILES" => "C:\\Program Files".to_string(),
+        "PROGRAMW6432" => "C:\\Program Files".to_string(),
+        "COMMONPROGRAMFILES" | "COMMONPROGRAMFILES(X86)" => "C:\\Program Files (x86)".to_string(),
+        "PROGRAMDATA" | "ALLUSERSPROFILE" => "C:\\ProgramData".to_string(),
+        "APPDATA" => "C:\\Users\\user\\AppData\\Roaming".to_string(),
+        "LOCALAPPDATA" => "C:\\Users\\user\\AppData\\Local".to_string(),
+        "USERPROFILE" => "C:\\Users\\user".to_string(),
+        "HOMEDRIVE" => "C:".to_string(),
+        "HOMEPATH" => "\\Users\\user".to_string(),
+        "USERNAME" => "user".to_string(),
+        "SYSTEMROOT" | "WINDIR" => "C:\\Windows".to_string(),
+        "SYSTEMDRIVE" => "C:".to_string(),
+        "PUBLIC" => "C:\\Users\\Public".to_string(),
+        "TEMP" | "TMP" => "C:\\Users\\user\\AppData\\Local\\Temp".to_string(),
+        "COMSPEC" => "C:\\Windows\\System32\\cmd.exe".to_string(),
+        _ => return None,
+    })
+}
+/// All synthesized defaults, for GetEnvironmentStringsW/A enumeration.
+pub(crate) fn win_env_defaults() -> Vec<(&'static str, String)> {
+    ["PROGRAMFILES(X86)", "PROGRAMFILES", "PROGRAMW6432", "COMMONPROGRAMFILES",
+     "COMMONPROGRAMFILES(X86)", "PROGRAMDATA", "ALLUSERSPROFILE", "APPDATA", "LOCALAPPDATA",
+     "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "SYSTEMROOT", "WINDIR",
+     "SYSTEMDRIVE", "PUBLIC", "TEMP", "TMP", "COMSPEC"]
+        .iter().map(|n| (*n, win_env_default(n).unwrap())).collect()
+}
 extern "win64" fn k32_get_environment_strings_w() -> *mut u16 {
     // Build a double-NUL-terminated UTF-16 environment block and leak it.
     let mut w: Vec<u16> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for (k, v) in std::env::vars() {
         let s = format!("{k}={v}");
+        seen.push(k.to_ascii_uppercase());
         w.extend(s.encode_utf16());
         w.push(0);
+    }
+    // P6.1: synthesize Windows environment defaults (PROGRAMFILES(X86), APPDATA,
+    // LOCALAPPDATA, PROGRAMDATA, USERPROFILE, ...) that the host env lacks.
+    for (k, v) in win_env_defaults() {
+        if !seen.contains(&k.to_ascii_uppercase()) {
+            w.extend(format!("{k}={v}").encode_utf16());
+            w.push(0);
+        }
     }
     w.push(0);
     let p = w.as_ptr() as *mut u16;
@@ -3545,9 +3588,17 @@ extern "win64" fn k32_free_environment_strings_w(_p: *mut u16) -> BOOL { TRUE }
 extern "win64" fn k32_free_environment_strings_a(_p: *mut u8) -> BOOL { TRUE }
 extern "win64" fn k32_get_environment_strings_a() -> *mut u8 {
     let mut b: Vec<u8> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for (k, v) in std::env::vars() {
+        seen.push(k.to_ascii_uppercase());
         b.extend(format!("{k}={v}").into_bytes());
         b.push(0);
+    }
+    for (k, v) in win_env_defaults() {
+        if !seen.contains(&k.to_ascii_uppercase()) {
+            b.extend(format!("{k}={v}").into_bytes());
+            b.push(0);
+        }
     }
     b.push(0);
     let p = b.as_ptr() as *mut u8;

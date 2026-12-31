@@ -425,18 +425,42 @@ fn csidl_to_known(csidl: i32) -> &'static str {
         0x05 => "documents",  // CSIDL_PERSONAL / MYDOCUMENTS
         0x0d => "profile",    // CSIDL_MYDOCUMENTS alias
         0x10 => "desktop",    // CSIDL_DESKTOPDIRECTORY
-        0x1a => "profile",    // CSIDL_APPDATA
-        0x1c => "profile",    // CSIDL_LOCAL_APPDATA
+        0x1a => "appdata",    // CSIDL_APPDATA
+        0x1c => "localappdata", // CSIDL_LOCAL_APPDATA
         0x24 => "profile",    // CSIDL_PROFILE
         0x27 => "profile",    // CSIDL_PROGRAM_FILES
         0x28 => "profile",    // CSIDL_MYVIDEO
         _ => "profile",
     }
 }
+/// P6.1: present known folders as clean Windows paths (C:\Users\user\AppData\Local
+/// etc.) rather than a host path under $HOME; .NET's Environment.GetFolderPath
+/// and NuGet restore expect Windows-style paths on Windows.
+fn windows_dir_for_known(name: &str, host: &std::path::Path) -> String {
+    let _ = host;
+    match name {
+        "profile" => "C:\\Users\\user".to_string(),
+        "appdata" => "C:\\Users\\user\\AppData\\Roaming".to_string(),
+        "localappdata" => "C:\\Users\\user\\AppData\\Local".to_string(),
+        "commonappdata" => "C:\\ProgramData".to_string(),
+        "documents" => "C:\\Users\\user\\Documents".to_string(),
+        "desktop" => "C:\\Users\\user\\Desktop".to_string(),
+        "downloads" => "C:\\Users\\user\\Downloads".to_string(),
+        "pictures" => "C:\\Users\\user\\Pictures".to_string(),
+        "music" => "C:\\Users\\user\\Music".to_string(),
+        "videos" => "C:\\Users\\user\\Videos".to_string(),
+        "programs" => "C:\\Users\\user\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs".to_string(),
+        "programfilesx86" => "C:\\Program Files (x86)".to_string(),
+        "programfiles" => "C:\\Program Files".to_string(),
+        "system" => "C:\\Windows\\System32".to_string(),
+        "windows" => "C:\\Windows".to_string(),
+        _ => "C:\\Users\\user".to_string(),
+    }
+}
 fn known_dir_windows_path(name: &str) -> String {
     let dir = windulator_desktop::known_folder(name);
     let _ = windulator_sys::fs::create_dir_all(&dir);
-    dir.to_string_lossy().replace('/', "\\")
+    windows_dir_for_known(name, &dir)
 }
 pub extern "win64" fn shell_shgetfolderpath_w(_h: usize, csidl: i32, _tok: usize, _flags: u32, path: *mut u16) -> i32 {
     if path.is_null() { return 0x8007_0057u32 as i32; }
@@ -465,6 +489,15 @@ fn known_folder_name(id: *const u8) -> &'static str {
     else if d0 == 0x4bd8_d5ce { "music" }
     else if d0 == 0x189d_0e4a { "videos" }
     else if d0 == 0x0762_d1e4 { "programs" }
+    // P6.1: app data / program folders (used by .NET Environment.GetFolderPath
+    // and NuGet restore).  Data1 is little-endian in the GUID bytes.
+    else if d0 == 0xf1b3_2785 { "localappdata" }     // FOLDERID_LocalAppData  {F1B32785-...}
+    else if d0 == 0x3eb6_85db { "appdata" }          // FOLDERID_RoamingAppData {3EB685DB-...}
+    else if d0 == 0x62ab_5d82 { "commonappdata" }    // FOLDERID_ProgramData {62AB5D82-...}
+    else if d0 == 0x7c5a_40ef { "programfilesx86" }  // FOLDERID_ProgramFilesX86 {7C5A40EF-...}
+    else if d0 == 0x905e_63b6 { "programfiles" }     // FOLDERID_ProgramFiles {905E63B6-...}
+    else if d0 == 0x1ac1_4e77 { "system" }           // FOLDERID_System {1AC14E77-...}
+    else if d0 == 0xf38b_f404 { "windows" }          // FOLDERID_Windows {F38BF404-...}
     else { "profile" }
 }
 /// SHGetKnownFolderIDList(rfid, flags, hToken, ppidl): PIDL = UTF-16 path.
@@ -481,11 +514,16 @@ pub extern "win64" fn shell_shgetknownfolderidlist(id: *const u8, _flags: u32, _
     0
 }
 pub extern "win64" fn shell_shgetknownfolderpath(id: *const u8, _flags: u32, _tok: usize, path: *mut *mut u16) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_FOLDER").is_some() {
+        let d0 = if id.is_null() { 0 } else { unsafe { u32::from_le_bytes([*id, *id.add(1), *id.add(2), *id.add(3)]) } };
+        eprintln!("[folder] SHGetKnownFolderPath d0={:#x}", d0);
+    }
     if path.is_null() { return 0x8007_0057u32 as i32; }
     let name = known_folder_name(id);
     let dir = windulator_desktop::known_folder(name);
     let _ = windulator_sys::fs::create_dir_all(&dir);
-    let s = dir.to_string_lossy().replace('/', "\\");
+    let s = windows_dir_for_known(name, &dir);
+    if std::env::var_os("WINDULATOR_TRACE_FOLDER").is_some() { eprintln!("[folder] -> name={} s={:?}", name, s); }
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let p = unsafe { crate::seh_bridge::crt_malloc(w.len() * 2) } as *mut u16;
     if p.is_null() { return 0x8007_000Eu32 as i32; }

@@ -1969,6 +1969,7 @@ fn kpath(p: &str) -> String {
             let probe = match alt.rfind('/') { Some(i) if alt[i + 1..].contains(['*', '?']) => &alt[..i], _ => alt.as_str() };
             if std::path::Path::new(probe).exists() { return alt; }
             if let Some(i) = alt.rfind('/') { if std::path::Path::new(&alt[..i]).is_dir() { return alt; } }
+            if std::path::Path::new(&format!("{}/{drive}:", root.trim_end_matches('/'))).is_dir() { return alt; }
         }
     }
     windulator_msvcrt::win_path(&p)
@@ -2101,6 +2102,7 @@ extern "win64" fn k32_get_file_attributes_w(path: LPCWSTR) -> DWORD {
     let s = unsafe { wstr_to_string(path) };
     if std::env::var_os("WINDULATOR_TRACE_FIND").is_some() { eprintln!("[attr] w {:?}", s); }
     let p = kpath(&s);
+    if std::env::var_os("WINDULATOR_TRACE_FIND").is_some() { eprintln!("[proc] GetFileAttributesW({:?}) -> {:?}", s, p); }
     match windulator_sys::fs::metadata(&p) {
         Ok(m) => if m.is_dir() { 0x10 } else { 0x20 },
         Err(_) => { set_last_error(2); 0xffffffff }
@@ -2185,6 +2187,9 @@ extern "win64" fn k32_get_full_path_name_w(path: LPCWSTR, size: DWORD, buf: LPWS
     // under $WINDULATOR_ROOT/C:/...
     if let Some(w) = windows_presented_path(&rel) { return full_path_out(&w, buf, size, file_part); }
     let cur = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
+    // If cwd is under the synthetic root (WINDULATOR_ROOT/C:/...), present it
+    // as C:/... so joined paths stay in Windows form.
+    let cur = windows_presented_path(&cur).map(|w| w.replace('\\', "/")).unwrap_or(cur);
     let joined = if rel.starts_with('/') { rel.clone() } else if rel.len() >= 2 && rel.as_bytes()[1] == b':' { rel.clone() } else { format!("{}/{}", cur.trim_end_matches('/'), rel) };
     let abs = match windulator_sys::fs::canonicalize(&joined) {
         Ok(c) => c.to_string_lossy().into_owned(),
@@ -3188,9 +3193,13 @@ extern "win64" fn k32_create_directory_a(path: LPCSTR, _sa: *mut c_void) -> BOOL
 extern "win64" fn k32_create_directory_w(path: LPCWSTR, _sa: *mut c_void) -> BOOL {
     let p = unsafe { wstr_to_string(path) };
     if p.is_empty() { return FALSE; }
-    match windulator_sys::fs::create_dir(kpath(&p)) {
+    // P6.1: create the full chain (Windows callers like .NET's CreateDirectory
+    // on a known-folder path expect the intermediate roots to exist; in the
+    // synthetic zone layout they may not have been materialised yet).
+    let hp = kpath(&p);
+    if std::path::Path::new(&hp).is_dir() { set_last_error(183); return FALSE; }
+    match windulator_sys::fs::create_dir_all(&hp) {
         Ok(_) => TRUE,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { set_last_error(183); FALSE }
         Err(_) => { set_last_error(3); FALSE }
     }
 }
@@ -4080,9 +4089,9 @@ extern "win64" fn k32_get_environ_w(name: LPCWSTR, buf: LPWSTR, size: DWORD) -> 
         }
         set_last_error(203); return 0;
     }
-    match std::env::var(&n) {
-        Ok(v) => { let w: Vec<u16> = v.encode_utf16().collect(); if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; } unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; } w.len() as DWORD }
-        Err(_) => { set_last_error(203); 0 }
+    match std::env::var(&n).ok().or_else(|| windulator_win32::win_env_default(&n)) {
+        Some(v) => { let w: Vec<u16> = v.encode_utf16().collect(); if buf.is_null() || size as usize <= w.len() { return (w.len() + 1) as DWORD; } unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len()); *buf.add(w.len()) = 0; } w.len() as DWORD }
+        None => { set_last_error(203); 0 }
     }
 }
 
