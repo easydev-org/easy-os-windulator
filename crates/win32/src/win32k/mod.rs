@@ -1855,6 +1855,7 @@ extern "win64" fn gdi_create_dc_w(_driver: *const u16, _dev: *const u16, _out: *
     g.dcs.insert(id, Dc { w: SCREEN_W, h: SCREEN_H, px: vec![0; (SCREEN_W * SCREEN_H) as usize], sel_brush: 0, sel_pen: 0, sel_font: 0, text_color: 0, bk_color: 0xffffff, bk_mode: 2, window: 0, cursor_x: 0, cursor_y: 0, sel_bitmap: 0, text_align: 0, saved: Vec::new() });
     id
 }
+extern "win64" fn gdi_get_palette_entries(_h: u64, _start: u32, _count: u32, _out: *mut u8) -> u32 { 0 }
 extern "win64" fn gdi_get_object_type(h: u64) -> u32 {
     // OBJ_DC=3, OBJ_BRUSH=2, OBJ_PEN=1, OBJ_FONT=6, OBJ_BITMAP=7.  Handles from
     // this implementation: DCs live in K.dcs, everything else unknown -> 0.
@@ -3518,6 +3519,7 @@ pub fn gdi32_table() -> HashMap<String, u64> {
         ("CreateDCW", gdi_create_dc_w as usize),
         ("CreateDCA", gdi_create_dc_w as usize),
         ("GetObjectType", gdi_get_object_type as usize),
+        ("GetPaletteEntries", gdi_get_palette_entries as usize),
         ("CreateCompatibleDC", gdi_create_compatible_dc as usize),
         ("CreateCompatibleBitmap", gdi_create_compatible_bitmap as usize),
         ("CreateSolidBrush", gdi_create_solid_brush as usize),

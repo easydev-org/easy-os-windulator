@@ -497,6 +497,7 @@ extern "win64" fn gdip_get_font_family(f: *mut c_void, out: *mut *mut c_void) ->
 }
 extern "win64" fn gdip_get_em_height(f: *mut c_void, _style: i32, out: *mut i32) -> i32 { if out.is_null() { return 2; } let px = if f.is_null() { 12 } else { unsafe { (*(f as *mut GpFont)).px } }; unsafe { *out = px; } 0 }
 extern "win64" fn gdip_get_line_spacing(f: *mut c_void, _style: i32, out: *mut f32) -> i32 { gdip_get_font_height(f, 0, out) }
+extern "win64" fn gdip_create_halftone_palette() -> u64 { 0x7800 }
 extern "win64" fn gdip_get_dpi_y(_g: *mut c_void, out: *mut f32) -> i32 { if out.is_null() { return 2; } unsafe { *out = 96.0; } 0 }
 extern "win64" fn gdip_get_font_height(f: *mut c_void, _style: i32, out: *mut f32) -> i32 {
     if out.is_null() { return 2; }
@@ -516,6 +517,21 @@ extern "win64" fn gdip_create_string_format(flags: i32, _lang: u16, out: *mut *m
     unsafe { *out = Box::into_raw(Box::new(GpStringFormat { flags: flags as u32 })) as *mut c_void; } 0
 }
 extern "win64" fn gdip_delete_string_format(f: *mut c_void) -> i32 { if !f.is_null() { unsafe { drop(Box::from_raw(f as *mut GpStringFormat)); } } 0 }
+// P3: GDI+ matrix / region / clip helpers used by WinForms paint setup.
+extern "win64" fn gdip_create_matrix(_out: *mut *mut c_void) -> i32 { gdip_noop1(_out as *mut c_void) }
+extern "win64" fn gdip_create_region(_out: *mut *mut c_void) -> i32 { gdip_noop1(_out as *mut c_void) }
+extern "win64" fn gdip_create_region_rect(_rc: *mut f32, _out: *mut *mut c_void) -> i32 { gdip_noop2(_rc as *mut c_void, _out as *mut c_void) }
+extern "win64" fn gdip_create_region_rect_i(_rc: *mut i32, _out: *mut *mut c_void) -> i32 { gdip_noop2(_rc as *mut c_void, _out as *mut c_void) }
+extern "win64" fn gdip_get_clip(_g: *mut c_void, _r: *mut c_void) -> i32 { gdip_noop2(_g, _r) }
+extern "win64" fn gdip_get_world_transform(_g: *mut c_void, _m: *mut c_void) -> i32 { gdip_noop2(_g, _m) }
+extern "win64" fn gdip_get_matrix_elements(_m: *mut c_void, _e: *mut f32) -> i32 { if !_e.is_null() { unsafe { *_e = 1.0; *_e.add(1) = 0.0; *_e.add(2) = 0.0; *_e.add(3) = 1.0; *_e.add(4) = 0.0; *_e.add(5) = 0.0; } } 0 }
+extern "win64" fn gdip_set_clip_rect_i(_g: *mut c_void, _x: i32, _y: i32, _w: i32, _h: i32, _combine: i32) -> i32 { let _ = (_g, _x, _y, _w, _h, _combine); 0 }
+extern "win64" fn gdip_set_clip_rect(_g: *mut c_void, _x: f32, _y: f32, _w: f32, _h: f32, _combine: i32) -> i32 { let _ = (_g, _x, _y, _w, _h, _combine); 0 }
+extern "win64" fn gdip_set_clip_region(_g: *mut c_void, _r: *mut c_void, _combine: i32) -> i32 { let _ = (_g, _r, _combine); 0 }
+extern "win64" fn gdip_set_clip_path(_g: *mut c_void, _p: *mut c_void, _combine: i32) -> i32 { let _ = (_g, _p, _combine); 0 }
+extern "win64" fn gdip_is_infinite_region(_r: *mut c_void, _g: *mut c_void, out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = 1; } } let _ = (_r, _g); 0 }
+extern "win64" fn gdip_save_graphics(_g: *mut c_void, out: *mut u32) -> i32 { if !out.is_null() { unsafe { *out = 1; } } let _ = _g; 0 }
+extern "win64" fn gdip_restore_graphics(_g: *mut c_void, _state: u32) -> i32 { let _ = (_g, _state); 0 }
 extern "win64" fn gdip_noop1(_a: *mut c_void) -> i32 { 0 }
 extern "win64" fn gdip_noop2(_a: *mut c_void, _b: *mut c_void) -> i32 { 0 }
 extern "win64" fn gdip_noop3(_a: *mut c_void, _b: *mut c_void, _c: *mut c_void) -> i32 { 0 }
@@ -600,6 +616,21 @@ pub(crate) fn table() -> HashMap<String, u64> {
     add("GdipGetEmHeight", gdip_get_em_height as usize);
     add("GdipGetLineSpacing", gdip_get_line_spacing as usize);
     add("GdipGetDpiY", gdip_get_dpi_y as usize);
+    add("GdipCreateHalftonePalette", gdip_create_halftone_palette as usize);
+    add("GdipCreateMatrix", gdip_create_matrix as usize);
+    add("GdipCreateRegion", gdip_create_region as usize);
+    add("GdipCreateRegionRect", gdip_create_region_rect as usize);
+    add("GdipCreateRegionRectI", gdip_create_region_rect_i as usize);
+    add("GdipGetClip", gdip_get_clip as usize);
+    add("GdipGetWorldTransform", gdip_get_world_transform as usize);
+    add("GdipGetMatrixElements", gdip_get_matrix_elements as usize);
+    add("GdipSetClipRectI", gdip_set_clip_rect_i as usize);
+    add("GdipSetClipRect", gdip_set_clip_rect as usize);
+    add("GdipSetClipRegion", gdip_set_clip_region as usize);
+    add("GdipSetClipPath", gdip_set_clip_path as usize);
+    add("GdipIsInfiniteRegion", gdip_is_infinite_region as usize);
+    add("GdipSaveGraphics", gdip_save_graphics as usize);
+    add("GdipRestoreGraphics", gdip_restore_graphics as usize);
     add("GdipGetFontHeightGivenDPI", gdip_get_font_height_given_dpi as usize);
     add("GdipDeleteFont", gdip_delete_font as usize);
     add("GdipGetFontSize", gdip_get_font_size as usize);
