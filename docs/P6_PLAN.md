@@ -597,6 +597,23 @@ Order (cheapest / most informative first):
   reached before the failure, so either the `IDWriteFont::CreateFontFace`
   object handed to `DirectWriteForwarder` is not ours or the wrapper rejects
   the returned file.  Still a normal managed/native WPF failure (no hang).
+- **P3 WPF (FontFace.GetFiles ABI fixed — GlyphTypeface works, 2026-12-31)**:
+  root cause of the `FontFace.GetFileZero` failure: our
+  `IDWriteFontFace::GetFiles` had the **wrong parameter order**.  The real ABI
+  is `GetFiles(UINT32 *number_of_files, IDWriteFontFile **fontfiles)` (count
+  pointer first, in/out); we took `(out, n, actual)` and never wrote
+  `fontfiles[0]`, so `GetFileZero()` always saw NULL.  Also added a real
+  `IDWriteLocalFontFileLoader` (returned by `IDWriteFontFile::GetLoader`:
+  `GetFilePathLengthFromKey`/`GetFilePathFromKey` → `C:\\Windows\\Fonts\\DejaVuSans.ttf`,
+  `GetLastWriteTimeFromKey`), extended `IDWriteFontFace` vtable to the full 18
+  slots (GetGdiCompatibleMetrics/GlyphMetrics), and fixed
+  `IDWriteFont::CreateFontFace` to the 2-argument ABI.  Result: the typeface
+  probe reports `glyph: True True` (TryGetGlyphTypeface succeeds) and
+  `wpf_min2` advances past `GlyphTypeface..ctor`, calls
+  `GetDesignGlyphMetrics`, and then hits a CoreCLR fail-fast (`0x80131506`,
+  int 0x29) after `face_get_design_glyph_metrics`.  `tests/modern/d2d11`
+  `dwrite1_probe.c` was updated to the correct 2-arg CreateFontFace call;
+  dwrite/d2d/d2d11/winrt/dcomp/fuzz and both gates stay green.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

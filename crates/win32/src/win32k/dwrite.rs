@@ -71,6 +71,7 @@ pub(crate) const K_DW_FONT: u32 = 6;
 pub(crate) const K_DW_FONTFILE: u32 = 17;
 pub(crate) const K_DW_TEXTANALYZER: u32 = 18;
 pub(crate) const K_DW_NUMSUB: u32 = 19;
+pub(crate) const K_DW_LOADER: u32 = 20;
 pub(crate) const K_DW_TYPOGRAPHY: u32 = 7;
 pub(crate) const K_DW_INLINE: u32 = 8;
 pub(crate) const K_DW_GDIIOP: u32 = 9;
@@ -199,7 +200,7 @@ extern "win64" fn common_release(this: *mut DwObj) -> u32 {
                     K_DW_FAMILY => drop(Box::from_raw(o.payload as *mut DwFamily)),
                     K_DW_FONT => drop(Box::from_raw(o.payload as *mut DwFont)),
                     K_DW_FONTFILE => drop(Box::from_raw(o.payload as *mut DwFontFile)),
-                    K_DW_TEXTANALYZER | K_DW_NUMSUB => {}
+                    K_DW_TEXTANALYZER | K_DW_NUMSUB | K_DW_LOADER => {}
                     K_DW_COLLECTION | K_DW_TYPOGRAPHY | K_DW_INLINE | K_DW_GDIIOP | K_DW_FACTORY | K_DW_RENDERING | K_DW_GLYPHANALYSIS => {
                         if o.kind != K_DW_FACTORY { drop(Box::from_raw(o.payload as *mut u8)); }
                     }
@@ -605,8 +606,53 @@ extern "win64" fn ff_get_key(_this: *mut DwObj, key: *mut *mut c_void, size: *mu
     if !size.is_null() { unsafe { *size = 16; } }
     0
 }
-extern "win64" fn ff_get_loader(_this: *mut DwObj, out: *mut *mut c_void) -> i32 {
+/// IDWriteLocalFontFileLoader: IUnknown + CreateStreamFromKey(3),
+/// GetFilePathLengthFromKey(4), GetFilePathFromKey(5), GetLastWriteTimeFromKey(6).
+/// WPF's FontFile.GetUriPath QIs the loader for IID_IDWriteLocalFontFileLoader
+/// (b2d9f3ec-c9fe-4a11-a2ec-d86208f7c0a2) and asks for the file path; we
+/// report a fixed software font path.
+const FONT_PATH_W: &str = "C:\\Windows\\Fonts\\DejaVuSans.ttf";
+fn font_path_utf16() -> Vec<u16> { FONT_PATH_W.encode_utf16().chain(core::iter::once(0)).collect() }
+extern "win64" fn lfl_qi(this: *mut DwObj, _riid: *const u8, out: *mut *mut c_void) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    unsafe { *out = this as *mut c_void; }
+    common_add_ref(this);
+    0
+}
+extern "win64" fn lfl_create_stream(_this: *mut DwObj, _key: *const c_void, _ks: u32, out: *mut *mut c_void) -> i32 {
     if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    0x8000_4005u32 as i32
+}
+extern "win64" fn lfl_get_path_len(_this: *mut DwObj, _key: *const c_void, _ks: u32, out: *mut u32) -> i32 {
+    if !out.is_null() { unsafe { *out = FONT_PATH_W.encode_utf16().count() as u32; } }
+    0
+}
+extern "win64" fn lfl_get_path(_this: *mut DwObj, _key: *const c_void, _ks: u32, buf: *mut u16, len: u32) -> i32 {
+    if buf.is_null() || len == 0 { return e_invalidarg(); }
+    let v = font_path_utf16();
+    let n = (len as usize).min(v.len());
+    unsafe { for i in 0..n { *buf.add(i) = v[i]; } }
+    0
+}
+extern "win64" fn lfl_get_time(_this: *mut DwObj, _key: *const c_void, _ks: u32, out: *mut u64) -> i32 {
+    if !out.is_null() { unsafe { *out = 0x01D0_0000_0000_0000u64; } }
+    0
+}
+extern "win64" fn vt_local_loader() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![lfl_qi as usize, common_add_ref as usize, common_release as usize,
+            lfl_create_stream as usize, lfl_get_path_len as usize, lfl_get_path as usize, lfl_get_time as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn ff_get_loader(this: *mut DwObj, out: *mut *mut c_void) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] ff_get_loader"); }
+    if !out.is_null() {
+        let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+        let o = new_obj(vt_local_loader(), K_DW_LOADER, fac, core::ptr::null_mut());
+        unsafe { *out = o as *mut c_void; }
+    }
     0
 }
 extern "win64" fn vt_fontfile() -> *const usize {
@@ -1061,15 +1107,20 @@ extern "win64" fn face_get_type(_this: *mut DwObj) -> u32 {
 /// GetFiles(ppFontFile[], numberOfFiles): WPF's GlyphTypeface..ctor calls
 /// GetFileZero() which requires a non-null IDWriteFontFile*.  Return a shared
 /// software font file object.
-extern "win64" fn face_get_files(this: *mut DwObj, out: *mut *mut DwObj, _n: u32, actual: *mut u32) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_files"); }
-    // GetFiles(IDWriteFontFile **fontFiles, UINT32 numberOfFiles, UINT32 *actualNumberOfFontFiles)
-    if !out.is_null() {
+extern "win64" fn face_get_files(this: *mut DwObj, number_of_files: *mut u32, fontfiles: *mut *mut DwObj) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_files this={:p} count={:p} files={:p}", this, number_of_files, fontfiles); }
+    // GetFiles(UINT32 *number_of_files, IDWriteFontFile **fontfiles): WPF's
+    // GlyphTypeface..ctor calls GetFileZero() which requires a non-null
+    // IDWriteFontFile*.  Fill files[0] with a software font file object when
+    // the caller supplies room (number_of_files is in/out: capacity on entry,
+    // count on exit).
+    let cap = if number_of_files.is_null() { 0 } else { unsafe { *number_of_files } };
+    if !fontfiles.is_null() && cap > 0 {
         let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
         let ff = new_obj(vt_fontfile(), K_DW_FONTFILE, fac, Box::into_raw(Box::new(DwFontFile { path: "DejaVuSans".into() })) as *mut u8);
-        unsafe { *out = ff; }
+        unsafe { *fontfiles = ff; }
     }
-    if !actual.is_null() { unsafe { *actual = 1; } }
+    if !number_of_files.is_null() { unsafe { *number_of_files = 1; } }
     0
 }
 extern "win64" fn face_get_index(_this: *mut DwObj) -> u32 {
@@ -1150,6 +1201,8 @@ extern "win64" fn vt_face() -> *const usize {
             face_get_glyph_indices as usize, face_try_get_font_table as usize,
             face_release_font_table as usize, face_get_glyph_run_outline as usize,
             face_get_recommended_mode as usize,
+            face_get_metrics as usize,
+            face_get_design_glyph_metrics as usize,
         ];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
@@ -1166,7 +1219,8 @@ extern "win64" fn fac_create_font_face(_this: *mut DwObj, out: *mut *mut DwObj) 
     unsafe { *out = new_obj(vt_face(), K_DW_FACEFACE, fac, Box::into_raw(Box::new(DwFace { family: FONT_FAMILIES[0].into(), weight: 400 })) as *mut u8); }
     0
 }
-extern "win64" fn font_create_face_real(this: *mut DwObj, _t: u32, out: *mut *mut DwObj) -> i32 {
+extern "win64" fn font_create_face_real(this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] font_create_face_real this={:p} out={:p}", this, out); }
     if out.is_null() { return e_invalidarg(); }
     let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
     let (fam, w) = if this.is_null() { (FONT_FAMILIES[0].to_string(), 400) } else {

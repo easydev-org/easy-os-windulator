@@ -101,7 +101,8 @@ int main(void) {
     printf("firstmatch hr=%08lx ok=%d\n", (unsigned long)hgm, font != NULL);
     Face *face = NULL;
     printf("font ok=%d\n", font != NULL);
-    HRESULT hcf = font ? ((HRESULT(*)(void*, UINT32, Face**))(*(void***)font)[13])(font, 0, &face) : E_FAIL;
+    /* IDWriteFont::CreateFontFace(IDWriteFontFace **face) — 2 args (this + out) */
+    HRESULT hcf = font ? ((HRESULT(*)(void*, Face**))(*(void***)font)[13])(font, &face) : E_FAIL;
     printf("fontface hr=%08lx ok=%d\n", (unsigned long)hcf, face != NULL);
     if (face) {
         unsigned short gc = ((unsigned short(*)(Face*))face->vt->ggc)(face);
