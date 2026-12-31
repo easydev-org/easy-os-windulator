@@ -462,6 +462,12 @@ fn main() {
     // Register the main image and install the import resolver so real PE DLLs
     // can be loaded on demand by LoadLibrary / the loader.
     windulator_win32::dllmgr::register_main_image(path, pe.image_base, pe.size_of_image as u64, pe.image_base + pe.entry_rva as u64, pe.subsystem != 2);
+    // P1: the CRT reads PATH through getenv/_wgetenv_s to locate sibling
+    // compiler passes (c1.dll).  Publish the guest exe's directory so the CRT
+    // can present it as C:\... in the synthesized Windows PATH.
+    if let Some(m) = windulator_win32::dllmgr::find_module_by_base(pe.image_base) {
+        if let Some(i) = m.path.rfind(['/', '\\']) { std::env::set_var("WINDULATOR_MAIN_EXEDIR", &m.path[..i]); }
+    }
     windulator_win32::dllmgr::set_resolver(resolve_import_static);
     if let Ok(libpath) = std::env::var("WINDULATOR_LIBPATH") {
         for d in libpath.split(':').filter(|s| !s.is_empty()) {

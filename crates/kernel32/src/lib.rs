@@ -2074,7 +2074,11 @@ fn file_paths() -> &'static Mutex<HashMap<u64, String>> { FILE_PATHS.get_or_init
 fn file_fd(h: HANDLE) -> Option<i32> {
     let v = h as u64;
     if (STD_HANDLE_TAG..STD_HANDLE_TAG + 3).contains(&v) { return Some((v - STD_HANDLE_TAG) as i32); }
-    files_m().lock().unwrap().get(&v).copied()
+    if let Some(&fd) = files_m().lock().unwrap().get(&v) { return Some(fd); }
+    // P1: handles opened by the guest through ntdll (NtCreateFile/NtOpenFile)
+    // live in ntdll's own handle table; consult it through the C bridge.
+    let fd = unsafe { __windulator_nt_fd_of(h) };
+    if fd >= 0 { Some(fd) } else { None }
 }
 extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWORD, ov: *mut c_void) -> BOOL {
     if buf.is_null() { return FALSE; }
@@ -3701,10 +3705,10 @@ extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, inf
             unsafe { *(p as *mut i64) = cur; }
             TRUE
         }
-        18 => { // FileIdInfo (32 bytes): VolumeSerialNumber(8), FileId(16), ...
-            if len < 32 { return FALSE; }
+        18 => { // FileIdInfo (24 bytes): VolumeSerialNumber(8), FileId(16)
+            if len < 24 { return FALSE; }
             unsafe {
-                core::ptr::write_bytes(p, 0, 32);
+                core::ptr::write_bytes(p, 0, 24);
                 *(p as *mut u64) = 0x5749_4e44_0000_0001;
                 *(p.add(8) as *mut u64) = u64_at(8); // st_ino (low)
                 *(p.add(16) as *mut u64) = u64_at(0); // st_dev
@@ -5312,6 +5316,7 @@ extern "C" {
     fn k32_sleep_condition_variable_srw_tramp();
     fn k32_get_queued_completion_status_tramp();
     fn k32_get_queued_completion_status_ex_tramp();
+    fn __windulator_nt_fd_of(h: *mut c_void) -> i32;
 }
 
 pub fn symbol_table() -> HashMap<String, u64> {

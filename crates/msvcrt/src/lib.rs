@@ -138,7 +138,44 @@ pub fn win_env_default(name: &str) -> Option<String> {
     })
 }
 fn win_env_lookup(key: &str) -> Result<String, ()> {
+    // P1: real MSVC tools read PATH through the CRT (_wgetenv_s / getenv) to
+    // locate sibling compiler passes (c1.dll/c1xx.dll).  The host's PATH is a
+    // POSIX path list, so present a Windows-style PATH rooted at the running
+    // executable's directory (matching kernel32 GetEnvironmentVariableW).
+    if key.eq_ignore_ascii_case("PATH") {
+        return Ok(windows_tool_path());
+    }
     std::env::var(key).ok().or_else(|| win_env_default(key)).ok_or(())
+}
+/// Windows-style PATH for CRT env lookups: the current module's directory
+/// (presented as C:\...) followed by System32 and Windows.
+fn windows_tool_path() -> String {
+    let exe_dir = match std::env::var("WINDULATOR_MAIN_EXEDIR") {
+        Ok(d) if !d.is_empty() => present_windows_dir(&d),
+        _ => std::env::current_exe().ok()
+            .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+            .map(|d| present_windows_dir(&d))
+            .unwrap_or_default(),
+    };
+    if exe_dir.is_empty() {
+        "C:\\Windows\\System32;C:\\Windows".to_string()
+    } else {
+        format!("{exe_dir};C:\\Windows\\System32;C:\\Windows")
+    }
+}
+fn present_windows_dir(host: &str) -> String {
+    if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
+        let root = root.trim_end_matches('/');
+        if let Some(rest) = host.strip_prefix(root) {
+            let rest = rest.trim_start_matches('/');
+            let b = rest.as_bytes();
+            if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+                let drive = (b[0] as char).to_ascii_uppercase();
+                return format!("{drive}:{}", rest[2..].replace('/', "\\"));
+            }
+        }
+    }
+    host.replace('/', "\\")
 }
 extern "win64" fn crt_getenv(name: *const u8) -> *const u8 {
     if !name.is_null() {
@@ -2680,6 +2717,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 #[no_mangle] pub extern "win64" fn crt_getcwd(buf: *mut u8, max: usize) -> *mut u8 {
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
     if buf.is_null() {
+        // _getcwd(NULL, 0) allocates with the CRT heap; callers free() it.
         let p = crt_malloc(cwd.len() + 1);
         unsafe { core::ptr::copy_nonoverlapping(cwd.as_ptr(), p, cwd.len()); *p.add(cwd.len()) = 0; }
         return p;
@@ -2688,12 +2726,16 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
     buf
 }
 #[no_mangle] pub extern "win64" fn crt_wgetcwd(buf: *mut u16, max: usize) -> *mut u16 {
-    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into());
+    // P1: c1.dll calls _wgetcwd(NULL, 0) and frees() the returned block, so it
+    // must come from the CRT heap (crt_malloc), not a leaked Vec.  Present the
+    // directory as a Windows path (C:\...) like the real CRT.
+    let cwd = std::env::current_dir().map(|p| present_windows_dir(&p.to_string_lossy())).unwrap_or_else(|_| ".".into());
     if buf.is_null() {
         let w: Vec<u16> = cwd.encode_utf16().chain(Some(0)).collect();
-        let p = w.as_ptr();
-        core::mem::forget(w);
-        return p as *mut u16;
+        let p = crt_malloc(w.len() * 2) as *mut u16;
+        if p.is_null() { return core::ptr::null_mut(); }
+        unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); }
+        return p;
     }
     unsafe { wcopy_out(&cwd, buf, max); }
     buf
@@ -4448,6 +4490,7 @@ fn win_vsnprintf_ptr() -> usize { win_vsnprintf as usize }
 
 // ---- bridges for windulator-msvcp (C++ runtime) -----------------------------
 #[no_mangle] pub extern "C" fn __windulator_crt_malloc(n: usize) -> *mut u8 { crt_malloc(n) }
+#[no_mangle] pub extern "C" fn __windulator_crt_calloc(n: usize, sz: usize) -> *mut u8 { crt_calloc(n, sz) }
 #[no_mangle] pub extern "C" fn __windulator_crt_free(p: *mut u8) { crt_free(p) }
 #[no_mangle] pub extern "C" fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8 { crt_realloc(p, n) }
 #[no_mangle] pub extern "C" fn __windulator_crt_fopen(name: *const u8, mode: *const u8) -> *mut c_void { crt_fopen(name, mode) }

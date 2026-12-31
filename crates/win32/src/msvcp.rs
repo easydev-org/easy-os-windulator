@@ -14,7 +14,15 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use windulator_sys::libc::{malloc, calloc, free, write, read, gettid};
+use windulator_sys::libc::{write, read, gettid};
+// P1: MSVC C++ runtime objects are freed by guest code through the CRT's
+// free() (ucrtbase/api-ms-win-crt-heap), which is windulator-msvcrt's
+// crt_free (16-byte header allocator).  Allocate through the same allocator
+// so the two sides agree on the block layout (declared in the extern "C"
+// block above).
+#[inline] unsafe fn malloc(n: usize) -> *mut u8 { __windulator_crt_malloc(n) }
+#[inline] unsafe fn calloc(n: usize, sz: usize) -> *mut u8 { __windulator_crt_calloc(n, sz) }
+#[inline] unsafe fn free(p: *mut u8) { __windulator_crt_free(p) }
 
 #[inline]
 unsafe fn r64(p: *const u8, off: usize) -> u64 { *(p.add(off) as *const u64) }
@@ -40,6 +48,10 @@ extern "C" {
     fn __windulator_crt_stderr_write(p: *const u8, n: usize) -> usize;
     fn __windulator_crt_abort_msg(p: *const u8) -> !;
     fn __windulator_crt_fopen(name: *const u8, mode: *const u8) -> *mut c_void;
+    fn __windulator_crt_malloc(n: usize) -> *mut u8;
+    fn __windulator_crt_calloc(n: usize, sz: usize) -> *mut u8;
+    fn __windulator_crt_free(p: *mut u8);
+    fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8;
 }
 
 pub(crate) unsafe fn fatal(msg: &str) -> ! {
@@ -1785,7 +1797,7 @@ extern "win64" fn cpp_locimp_ctor_copy(this: *mut u8, right: *const u8) {
         let n = cpp_new_locimp_copy(right);
         core::ptr::copy_nonoverlapping(n, this, 64);
         core::ptr::write_bytes(n, 0, 64);
-        let _ = windulator_sys::libc::free(n);
+        let _ = free(n);
     }
 }
 /// _Locimp_Addfac(_Locimp*, facet*, size_t id): put the facet in the vector at
@@ -1903,11 +1915,11 @@ extern "win64" fn cpp_yarn_assign(this: *mut u8, right: *const u8) -> *mut u8 {
     unsafe {
         let old = r64(this, 0) as *mut u8;
         if old as *const u8 != right {
-            if !old.is_null() { windulator_sys::libc::free(old); }
+            if !old.is_null() { free(old); }
             if right.is_null() { w64(this, 0, 0); }
             else {
                 let mut n = 0usize; while *right.add(n) != 0 { n += 1; }
-                let p = windulator_sys::libc::malloc(n + 1);
+                let p = malloc(n + 1);
                 if !p.is_null() { core::ptr::copy_nonoverlapping(right, p, n); *p.add(n) = 0; }
                 w64(this, 0, p as usize as u64);
             }

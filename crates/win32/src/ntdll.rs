@@ -86,18 +86,26 @@ fn win_to_host(p: &str) -> String { windulator_msvcrt_win_path(p) }
 /// for modules under $WINDULATOR_ROOT/C:/...) resolves to that synthetic root
 /// when it exists there; otherwise the legacy host-root mapping.
 fn windulator_msvcrt_win_path(p: &str) -> String {
-    let p = p.replace('\\', "/");
-    if let Some(rest) = p.strip_prefix("C:/").or_else(|| p.strip_prefix("c:/")) {
-        if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
-            let alt = format!("{}/C:/{}", root.trim_end_matches('/'), rest);
-            if std::path::Path::new(&alt).exists() { return alt; }
-            if let Some(i) = alt.rfind('/') {
-                if std::path::Path::new(&alt[..i]).is_dir() { return alt; }
-            }
-        }
-        return rest.to_string();
-    }
-    if let Some(rest) = p.strip_prefix("//?/") { return rest.replace('\\', "/"); }
+    let mut p = p.replace('\\', "/");
+    // NT object paths: \??\C:\work -> C:/work (then drive-mapped below).
+    if let Some(rest) = p.strip_prefix("//??/") { p = rest.to_string(); }
+    else if let Some(rest) = p.strip_prefix("//?/") { p = rest.to_string(); }
+    if let Some(rest) = p.strip_prefix("/??/") { p = rest.to_string(); }
+    let mapped = {
+        let b = p.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let drive = (b[0] as char).to_ascii_uppercase();
+            let rest = p[2..].trim_start_matches('/');
+            if let Ok(root) = std::env::var("WINDULATOR_ROOT") {
+                let alt = format!("{}/{drive}:/{}", root.trim_end_matches('/'), rest);
+                if std::path::Path::new(&alt).exists() { Some(alt) }
+                else if let Some(i) = alt.rfind('/') {
+                    if std::path::Path::new(&alt[..i]).is_dir() { Some(alt) } else { None }
+                } else { None }
+            } else { None }
+        } else { None }
+    };
+    if let Some(m) = mapped { return m; }
     p
 }
 
@@ -420,6 +428,13 @@ pub unsafe extern "win64" fn crt_nt_write_file(
     }
 }
 
+/// Bridge for kernel32: map an ntdll handle (from NtCreateFile/NtOpenFile) to
+/// its host fd, so kernel32's GetFileInformationByHandleEx / GetFinalPathNameByHandleW
+/// work on handles opened by the guest through ntdll.
+#[no_mangle]
+pub extern "C" fn __windulator_nt_fd_of(handle: *mut c_void) -> i32 {
+    files().lock().unwrap().get(&(handle as usize)).copied().unwrap_or(-1)
+}
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
     dir_state_reset(handle as usize);
@@ -480,6 +495,73 @@ pub unsafe extern "win64" fn crt_nt_query_information_file(
     STATUS_NOT_IMPLEMENTED
 }
 
+/// NtQueryVolumeInformationFile: report a fixed disk volume.  c1.exe queries
+/// FileFsVolumeInformation (class 1) / FileFsSizeInformation (class 3) to
+/// decide case sensitivity and free space; the auto-stub returning 0 with an
+/// uninitialised buffer made it think the source file was missing.
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_query_volume_information_file(
+    handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
+) -> u32 {
+    let _ = handle;
+    if info.is_null() || iosb.is_null() { return STATUS_INVALID_PARAMETER; }
+    let p = info as *mut u8;
+    match class {
+        4 /* FileFsDeviceInformation */ => {
+            // ULONG DeviceType; ULONG Characteristics;
+            // c1.dll (0x6fe4c) tests DeviceType-7 <= 1 (FILE_DEVICE_DISK/CD_ROM)
+            // and rejects the directory otherwise -> C1083.
+            if length < 8 { return 0xC000_0004; }
+            core::ptr::write_bytes(p, 0, 8);
+            *(p as *mut u32) = 7;          // FILE_DEVICE_DISK
+            *(p.add(4) as *mut u32) = 0x20; // FILE_DEVICE_IS_MOUNTED
+            (*iosb).status = 0; (*iosb).information = 8;
+            STATUS_SUCCESS
+        }
+        1 /* FileFsVolumeInformation */ => {
+            // ULONGLONG VolumeCreationTime; ULONG VolumeSerialNumber;
+            // ULONG VolumeLabelLength; BOOLEAN SupportsObjects; WCHAR VolumeLabel[1]
+            if length < 24 { return 0xC000_0004; /* STATUS_INFO_LENGTH_MISMATCH */ }
+            core::ptr::write_bytes(p, 0, length.min(0x40) as usize);
+            *(p.add(8) as *mut u32) = 0x1234_5678; // serial
+            *(p.add(12) as *mut u32) = 0;          // label length
+            *p.add(16) = 0;                        // SupportsObjects
+            (*iosb).status = 0; (*iosb).information = 18;
+            STATUS_SUCCESS
+        }
+        3 /* FileFsSizeInformation */ => {
+            // LARGE_INTEGER TotalAllocationUnits, AvailableAllocationUnits;
+            // ULONG SectorsPerAllocationUnit, BytesPerSector
+            if length < 24 { return 0xC000_0004; }
+            core::ptr::write_bytes(p, 0, 24);
+            *(p as *mut i64) = 1_000_000_000;
+            *(p.add(8) as *mut i64) = 500_000_000;
+            *(p.add(16) as *mut u32) = 8;
+            *(p.add(20) as *mut u32) = 512;
+            (*iosb).status = 0; (*iosb).information = 24;
+            STATUS_SUCCESS
+        }
+        5 /* FileFsAttributeInformation */ => {
+            // ULONG FileSystemAttributes; LONG MaximumComponentNameLength;
+            // ULONG FileSystemNameLength; WCHAR FileSystemName[1]
+            if length < 12 { return 0xC000_0004; }
+            core::ptr::write_bytes(p, 0, length.min(0x40) as usize);
+            // FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK
+            *(p as *mut u32) = 0x0000_0003 | 0x0000_0004;
+            *(p.add(4) as *mut i32) = 255;
+            let name: [u16; 5] = [b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0];
+            *(p.add(8) as *mut u32) = 8;
+            core::ptr::copy_nonoverlapping(name.as_ptr(), p.add(12) as *mut u16, 5);
+            (*iosb).status = 0; (*iosb).information = 22;
+            STATUS_SUCCESS
+        }
+        _ => {
+            core::ptr::write_bytes(p, 0, length.min(0x100) as usize);
+            (*iosb).status = 0; (*iosb).information = length as usize;
+            STATUS_SUCCESS
+        }
+    }
+}
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_set_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
@@ -1010,6 +1092,22 @@ pub unsafe extern "win64" fn crt_rtl_init_ansi_string(dst: *mut UnicodeString, s
     (*dst).length = n as u16;
     (*dst).maximum_length = (n + 1) as u16;
 }
+/// RtlCreateUnicodeString(dst, src): allocate a NUL-terminated copy of the
+/// source string with the CRT heap so RtlFreeUnicodeString can release it.
+#[no_mangle]
+pub unsafe extern "win64" fn crt_rtl_create_unicode_string(dst: *mut UnicodeString, src: *const u16) -> u8 {
+    if dst.is_null() { return 0; }
+    let mut n = 0usize;
+    if !src.is_null() { while *src.add(n) != 0 && n < 32767 { n += 1; } }
+    let buf = __windulator_crt_malloc((n + 1) * 2) as *mut u16;
+    if buf.is_null() { return 0; }
+    if n > 0 { core::ptr::copy_nonoverlapping(src, buf, n); }
+    *buf.add(n) = 0;
+    (*dst).buffer = buf;
+    (*dst).length = (n * 2) as u16;
+    (*dst).maximum_length = ((n + 1) * 2) as u16;
+    1
+}
 #[no_mangle]
 pub unsafe extern "win64" fn crt_rtl_ansi_string_to_unicode_string(
     dst: *mut UnicodeString, src: *const UnicodeString, _allocate: u8,
@@ -1019,7 +1117,8 @@ pub unsafe extern "win64" fn crt_rtl_ansi_string_to_unicode_string(
     let bytes = core::slice::from_raw_parts((*src).buffer as *const u8, len);
     let s = String::from_utf8_lossy(bytes);
     let w: Vec<u16> = s.encode_utf16().collect();
-    let alloc = std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align((w.len() + 1) * 2, 2).unwrap()) as *mut u16;
+    let alloc = __windulator_crt_malloc((w.len() + 1) * 2) as *mut u16;
+    if alloc.is_null() { return 0xC000_0017; /* STATUS_NO_MEMORY */ }
     for (i, ch) in w.iter().enumerate() { *alloc.add(i) = *ch; }
     *alloc.add(w.len()) = 0;
     (*dst).buffer = alloc;
@@ -1036,7 +1135,8 @@ pub unsafe extern "win64" fn crt_rtl_unicode_string_to_ansi_string(
     let w = core::slice::from_raw_parts((*src).buffer, n);
     let s = String::from_utf16_lossy(w);
     let b = s.as_bytes();
-    let alloc = std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(b.len() + 1, 1).unwrap());
+    let alloc = __windulator_crt_malloc(b.len() + 1);
+    if alloc.is_null() { return 0xC000_0017; }
     core::ptr::copy_nonoverlapping(b.as_ptr(), alloc, b.len());
     *alloc.add(b.len()) = 0;
     (*dst).buffer = alloc as *mut u16;
@@ -1048,8 +1148,7 @@ pub unsafe extern "win64" fn crt_rtl_unicode_string_to_ansi_string(
 pub unsafe extern "win64" fn crt_rtl_free_unicode_string(s: *mut UnicodeString) {
     if s.is_null() { return; }
     if !(*s).buffer.is_null() && (*s).maximum_length > 0 {
-        let size = (*s).maximum_length as usize;
-        std::alloc::dealloc((*s).buffer as *mut u8, std::alloc::Layout::from_size_align(size, 2).unwrap());
+        __windulator_crt_free((*s).buffer as *mut u8);
     }
     (*s).buffer = core::ptr::null_mut();
     (*s).length = 0;
@@ -1061,6 +1160,8 @@ pub unsafe extern "win64" fn crt_rtl_free_unicode_string(s: *mut UnicodeString) 
 // The host scheduler lives in kernel32; ntdll exposes the NT-shaped entry
 // points (arguments, NTSTATUS, CONTEXT layout) as thin adapters.
 extern "C" {
+    fn __windulator_crt_malloc(n: usize) -> *mut u8;
+    fn __windulator_crt_free(p: *mut u8);
     fn __windulator_m16_suspend(h: *mut c_void) -> u32;
     fn __windulator_m16_resume(h: *mut c_void) -> u32;
     fn __windulator_m16_wait(h: *mut c_void, ms: u32) -> u32;
@@ -1344,6 +1445,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtWriteFile", crt_nt_write_file as usize),
         ("NtClose", crt_nt_close as usize),
         ("NtQueryInformationFile", crt_nt_query_information_file as usize),
+        ("NtQueryVolumeInformationFile", crt_nt_query_volume_information_file as usize),
         ("NtSetInformationFile", crt_nt_set_information_file as usize),
         ("NtAllocateVirtualMemory", crt_nt_allocate_virtual_memory as usize),
         ("NtFreeVirtualMemory", crt_nt_free_virtual_memory as usize),
@@ -1364,6 +1466,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("RtlInitAnsiString", crt_rtl_init_ansi_string as usize),
         ("RtlAnsiStringToUnicodeString", crt_rtl_ansi_string_to_unicode_string as usize),
         ("RtlUnicodeStringToAnsiString", crt_rtl_unicode_string_to_ansi_string as usize),
+        ("RtlCreateUnicodeString", crt_rtl_create_unicode_string as usize),
         ("RtlFreeUnicodeString", crt_rtl_free_unicode_string as usize),
         ("RtlFreeAnsiString", crt_rtl_free_unicode_string as usize),
         ("RtlNtStatusToDosError", crt_rtl_nt_status_to_dos_error as usize),

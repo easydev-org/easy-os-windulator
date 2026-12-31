@@ -2044,6 +2044,7 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("SetSystemTime", k32_set_system_time as usize),
         ("UnlockFile", k32_unlock_file as usize),
         ("GetVolumeInformationW", k32_get_volume_information_w as usize),
+        ("GetVolumeInformationByHandleW", k32_get_volume_information_by_handle_w as usize),
         ("GetVolumeInformationA", k32_get_volume_information_a as usize),
         ("GetVolumeNameForVolumeMountPointA", k32_get_volume_name_for_volume_mount_point_a as usize),
         ("GetVolumePathNamesForVolumeNameA", k32_get_volume_path_names_for_volume_name_a as usize),
@@ -2319,6 +2320,17 @@ extern "win64" fn k32_set_console_title_a(_title: LPCSTR) -> BOOL { TRUE }
 extern "win64" fn k32_set_system_time(_st: *const c_void) -> BOOL { TRUE }
 extern "win64" fn k32_unlock_file(_h: HANDLE, _off: DWORD, _hi: DWORD, _lo: DWORD, _n: DWORD) -> BOOL { TRUE }
 extern "win64" fn k32_get_volume_information_w(_root: LPCWSTR, vol: LPWSTR, vsize: DWORD, serial: *mut DWORD, maxc: *mut DWORD, flags: *mut DWORD, fs: LPWSTR, fssize: DWORD) -> BOOL {
+    if !vol.is_null() && vsize > 0 { let w: Vec<u16> = "Windulator\0".encode_utf16().collect(); let n = w.len().min(vsize as usize); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), vol, n); } }
+    if !serial.is_null() { unsafe { *serial = 0x5749_4e44; } }
+    if !maxc.is_null() { unsafe { *maxc = 255; } }
+    if !flags.is_null() { unsafe { *flags = 0x0004_0000 | 0x0002_0000 | 0x0001_0000; } }
+    if !fs.is_null() && fssize > 0 { let w: Vec<u16> = "NTFS\0".encode_utf16().collect(); let n = w.len().min(fssize as usize); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), fs, n); } }
+    TRUE
+}
+extern "win64" fn k32_get_volume_information_by_handle_w(h: HANDLE, vol: LPWSTR, vsize: DWORD, serial: *mut DWORD, maxc: *mut DWORD, flags: *mut DWORD, fs: LPWSTR, fssize: DWORD) -> BOOL {
+    // P1: c1.dll calls this on the opened directory handle; present the same
+    // NTFS volume information as GetVolumeInformationW.
+    let _ = h;
     if !vol.is_null() && vsize > 0 { let w: Vec<u16> = "Windulator\0".encode_utf16().collect(); let n = w.len().min(vsize as usize); unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), vol, n); } }
     if !serial.is_null() { unsafe { *serial = 0x5749_4e44; } }
     if !maxc.is_null() { unsafe { *maxc = 255; } }
