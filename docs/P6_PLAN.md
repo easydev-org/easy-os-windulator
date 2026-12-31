@@ -120,9 +120,18 @@ Order (cheapest / most informative first):
   `vkCreateSwapchainKHR`/`vkGetSwapchainImagesKHR`/`vkAcquireNextImageKHR`/
   `vkQueuePresentKHR` present into the window DC and composite;
   `tests/gpu/run.sh` also runs `vk_surface_probe` → `GPU_VK_SURFACE_PASS`
-  (red window pixel in the frame buffer).  Still to do: DXVK
-  `d3d11.dll`/`dxgi.dll` and vkd3d-proton `d3d12.dll`, real `d3dcompiler_47.dll`
-  DXBC.
+  (red window pixel in the frame buffer).  **Step 3**: real `d3dcompiler_47.dll`
+  compiles HLSL → 460-byte DXBC (msvcrt exports `__isascii`/`_fpclass`/
+  `sprintf_s`/`_vsnwprintf`/`__unDName`/... added); DXVK 3.2.1
+  (`d3d11.dll`/`dxgi.dll`/`d3d10core.dll`) and vkd3d-proton 3.2
+  (`d3d12.dll`/`d3d12core.dll`) are installed in the guest toolset and
+  preferred over the built-in software path (`prefer_disk_gpu_dll`);
+  vkd3d-proton's `D3D12CreateDevice` succeeds (`hr=0`, device created) on
+  lavapipe; DXVK's DXGI enumerates the llvmpipe adapter with a real LUID
+  (`AllocateLocallyUniqueId`).  Still open: DXVK `D3D11CreateDevice` returns
+  E_INVALIDARG (0x80070057) on the llvmpipe device, and the Vulkan trampoline
+  must preserve all Win64 callee-saved registers (r12-r15) around host calls
+  (llvmpipe crashes in a 6-argument physical-device query path).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

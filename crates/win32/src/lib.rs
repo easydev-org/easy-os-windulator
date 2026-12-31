@@ -2526,6 +2526,13 @@ extern "win64" fn tbb_aligned_malloc(size: usize, alignment: usize) -> *mut u8 {
 }
 extern "win64" fn tbb_aligned_realloc(ptr: *mut u8, size: usize, alignment: usize) -> *mut u8 { let _ = alignment; unsafe { __windulator_crt_realloc(ptr, size) } }
 extern "win64" fn tbb_aligned_free(ptr: *mut u8) { if !ptr.is_null() { unsafe { __windulator_crt_free(ptr); } } }
+extern "win64" fn adv_allocate_locally_unique_id(out: *mut [u32; 2]) -> i32 {
+    if out.is_null() { return 0; }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x0000_1000_0000_0001);
+    let v = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    unsafe { *out = [v as u32, (v >> 32) as u32]; }
+    1
+}
 extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32, _strings: u32, _slen: u32, _data: *const u8, _dlen: u32, _raw: *const u8) -> BOOL { TRUE }
 
 
@@ -4473,6 +4480,7 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
     dlls.insert("vulkan-1.dll".into(), table(vulkan::table()));
     dlls.insert("concrt140.dll".into(), msvcp::concrt140_table());
     let mut adv = table(vec![
+        ("AllocateLocallyUniqueId", adv_allocate_locally_unique_id as usize),
         ("RegOpenKeyExW", adv_reg_open_key_ex_w as usize), ("RegOpenKeyExA", adv_reg_open_key_ex_a as usize),
         ("RegCreateKeyExA", adv_reg_create_key_ex_a as usize),
         ("RegDeleteKeyA", adv_reg_delete_key_a2 as usize),

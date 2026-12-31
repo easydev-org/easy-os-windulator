@@ -2755,6 +2755,15 @@ fn synthetic_base(name: &str) -> u64 {
 pub fn synthetic_module_name(base: u64) -> Option<String> {
     synth_mods().lock().ok()?.iter().find(|(b, _)| *b == base).map(|(_, n)| n.clone())
 }
+/// P6.2: AllocateLocallyUniqueId (advapi32) — DXVK uses it to allocate the
+/// DXGI adapter LUID; without it the LUID stays 0:0 and device creation fails.
+extern "win64" fn k32_allocate_locally_unique_id(out: *mut [u32; 2]) -> BOOL {
+    if out.is_null() { set_last_error(87); return FALSE; }
+    static LUID_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x0000_1000_0000_0001);
+    let v = LUID_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    unsafe { *out = [v as u32, (v >> 32) as u32]; }
+    TRUE
+}
 extern "win64" fn k32_free_library(h: HMODULE) -> BOOL { windulator_win32::dllmgr::free_library(h as u64); TRUE }
 extern "win64" fn k32_free_library_when_callback_returns(_m: *mut c_void, _r: u32) {}
 extern "win64" fn k32_disable_thread_library_calls(_h: HMODULE) -> BOOL { TRUE }
@@ -4396,6 +4405,7 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("GetFileType", k32_get_file_type as usize),
         ("SetStdHandle", k32_set_std_handle as usize),
         ("GetEnvironmentVariableA", k32_get_environment_variable_a as usize),
+        ("AllocateLocallyUniqueId", k32_allocate_locally_unique_id as usize),
         ("GetCurrentProcess", k32_get_current_process as usize),
         ("GetCurrentThread", k32_get_current_thread as usize),
         ("CloseHandle", k32_close_handle as usize),

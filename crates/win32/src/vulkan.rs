@@ -24,41 +24,44 @@ core::arch::global_asm!(
     // Win64: arg1..4 = rcx,rdx,r8,r9 ; arg5.. at [rsp+0x28] (entry) = [rbp+0x30].
     // SysV:  arg1..6 = rdi,rsi,rdx,rcx,r8,r9 ; arg7.. at [rsp+0].
     // Win64 callee-saved registers that SysV uses as argument registers
-    // (rdi, rsi) must be preserved across the host call.
+    // (rdi, rsi) must be preserved across the host call.  rbp is our own
+    // frame pointer.  We push three registers, so after "mov rbp, rsp" the
+    // entry rsp is rbp + 24; Win64 arg5 is at entry rsp + 0x28 = [rbp+0x40].
     "push rdi",
     "push rsi",
     "push rbp",
     "mov rbp, rsp",
     "sub rsp, 0x90",
     "and rsp, -16",
-    // Win64 stack args 7..16 -> SysV stack [rsp+0..0x48]
-    "mov rax, [rbp+0x40]",
-    "mov [rsp+0x00], rax",
-    "mov rax, [rbp+0x48]",
-    "mov [rsp+0x08], rax",
+    // SysV stack args (arg7..) from Win64 stack args (arg7 at [rbp+0x50]).
     "mov rax, [rbp+0x50]",
-    "mov [rsp+0x10], rax",
+    "mov [rsp+0x00], rax",
     "mov rax, [rbp+0x58]",
-    "mov [rsp+0x18], rax",
+    "mov [rsp+0x08], rax",
     "mov rax, [rbp+0x60]",
-    "mov [rsp+0x20], rax",
+    "mov [rsp+0x10], rax",
     "mov rax, [rbp+0x68]",
-    "mov [rsp+0x28], rax",
+    "mov [rsp+0x18], rax",
     "mov rax, [rbp+0x70]",
-    "mov [rsp+0x30], rax",
+    "mov [rsp+0x20], rax",
     "mov rax, [rbp+0x78]",
-    "mov [rsp+0x38], rax",
+    "mov [rsp+0x28], rax",
     "mov rax, [rbp+0x80]",
-    "mov [rsp+0x40], rax",
+    "mov [rsp+0x30], rax",
     "mov rax, [rbp+0x88]",
+    "mov [rsp+0x38], rax",
+    "mov rax, [rbp+0x90]",
+    "mov [rsp+0x40], rax",
+    "mov rax, [rbp+0x98]",
     "mov [rsp+0x48], rax",
-    // registers: rcx->rdi, rdx->rsi, r8->rdx, r9->rcx, [rbp+0x30]->r8, [rbp+0x38]->r9
+    // Win64 -> SysV registers: arg1 rcx->rdi, arg2 rdx->rsi, arg3 r8->rdx,
+    // arg4 r9->rcx, arg5 [rbp+0x40]->r8, arg6 [rbp+0x48]->r9.
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rdx, r8",
     "mov rcx, r9",
-    "mov r8, [rbp+0x30]",
-    "mov r9, [rbp+0x38]",
+    "mov r8, [rbp+0x40]",
+    "mov r9, [rbp+0x48]",
     "call r11",
     "mov rsp, rbp",
     "pop rbp",
@@ -1113,6 +1116,9 @@ fn wsi_proc(s: &str) -> usize {
         "vkDeviceWaitIdle" => vk_device_wait_idle as usize,
         "vkEnumerateInstanceExtensionProperties" => vk_enumerate_instance_ext_props as usize,
         "vkCreateInstance" => vk_create_instance as usize,
+        "vkCreateDevice" => vk_create_device_intercept as usize,
+        "vkGetInstanceProcAddr" => vk_get_instance_proc_addr as usize,
+        "vkGetDeviceProcAddr" => vk_get_device_proc_addr as usize,
         _ => 0,
     }
 }
@@ -1145,8 +1151,31 @@ extern "win64" fn vk_get_device_proc_addr(device: usize, name: *const i8) -> usi
     if host_gdpa == 0 { return 0; }
     let f: extern "C" fn(usize, *const i8) -> usize = unsafe { core::mem::transmute(host_gdpa) };
     let addr = f(device, name);
-    if addr == 0 { return 0; }
+    if addr == 0 {
+        // Fall back to the loader's exported entry point for core device
+        // commands (it dispatches on the handle).
+        if let Some(a) = host_sym(s.as_ref()) { return make_stub(a); }
+        return 0;
+    }
     make_stub(addr)
+}
+// P6.2: the host loader cannot look up device-level functions before the
+// device exists.  Intercept vkCreateDevice so that vkGetDeviceProcAddr can
+// answer core device commands (vkGetDeviceQueue, vkQueueSubmit, ...) by
+// returning the loader's global entry points (they dispatch on the handle).
+struct WsiDeviceState { devices: Vec<usize> }
+static DEVICES: OnceLock<Mutex<WsiDeviceState>> = OnceLock::new();
+fn devices() -> &'static Mutex<WsiDeviceState> { DEVICES.get_or_init(|| Mutex::new(WsiDeviceState { devices: Vec::new() })) }
+extern "win64" fn vk_create_device_intercept(pd: usize, info: usize, alloc: usize, out: *mut usize) -> i32 {
+    let host_fn = host_sym("vkCreateDevice").unwrap_or(0);
+    if host_fn == 0 { return VK_ERROR_INITIALIZATION_FAILED; }
+    let f: extern "C" fn(usize, usize, usize, *mut usize) -> i32 = unsafe { core::mem::transmute(host_fn) };
+    let r = f(pd, info, alloc, out);
+    if r == VK_SUCCESS && !out.is_null() {
+        let d = unsafe { *out };
+        if d != 0 { devices().lock().unwrap().devices.push(d); }
+    }
+    r
 }
 pub fn function_names() -> &'static [&'static str] { VK_FUNCTIONS }
 
