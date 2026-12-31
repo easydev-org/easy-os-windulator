@@ -384,6 +384,13 @@ Order (cheapest / most informative first):
   same=1` → `device=1 (hr=00000000) root=1 (hr=00000000)` → target/set-root/
   commit → `xaml-island-done ok=1`; wired into `tests/modern/winrt/run.sh`
   (`P4_MODERN_WINRT_PASS`).
+- **P5 (Composition island end-to-end) — added**: probe
+  `tests/modern/winrt/xaml_island_present_probe.c`: WinUI `Window` →
+  `get_Island` → DComp device + hwnd target + root visual, D2D renders a 64x48
+  bitmap (white bg, blue 20x10 rect at (10,10)), root visual `SetContent(bmp)`,
+  target `SetRoot(root)`, device `Commit` → window DC readback gives
+  `client=200x160 pixel in=0000ff out=ffffff` (`island-present-done ok=1`);
+  wired into `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

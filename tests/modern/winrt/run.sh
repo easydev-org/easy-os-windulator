@@ -158,5 +158,12 @@ echo "$iout" | grep -qx 'island hr=00000000 ok=1 same=1' || { echo "XAML island 
 echo "$iout" | grep -qx 'device=1 (hr=00000000) root=1 (hr=00000000)' || { echo "XAML island device/root visual failed"; ok=0; }
 echo "$iout" | grep -qx 'target=1 set-root=00000000 commit=00000000' || { echo "XAML island target/root/commit failed"; ok=0; }
 echo "$iout" | grep -qx 'xaml-island-done ok=1' || { echo "XAML island probe did not finish"; ok=0; }
+# P5.17 island end-to-end: D2D bitmap -> island root visual -> DComp commit -> window DC
+"$CC" -O1 "$HERE/xaml_island_present_probe.c" -o "$OUT/xaml_island_present_probe.exe" -lole32 -luser32 -lgdi32 2>/dev/null
+ipout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_island_present_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$ipout"
+echo "$ipout" | grep -qx 'island present hr=00000000 target=1 set-root=00000000 commit=00000000' || { echo "island present setup failed"; ok=0; }
+echo "$ipout" | grep -qx 'client=200x160 pixel in=0000ff out=ffffff' || { echo "island composed pixels wrong"; ok=0; }
+echo "$ipout" | grep -qx 'island-present-done ok=1' || { echo "island present probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi
