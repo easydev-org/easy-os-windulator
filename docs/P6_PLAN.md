@@ -482,6 +482,17 @@ Order (cheapest / most informative first):
   DispatcherFrame/event or a render-thread start event) and signal it (or
   handle its creation) so `Window.Show()` completes and `Loaded` /
   `ContentRendered` fire.
+- **P3 WPF (hang: waited objects identified, 2026-12-31)**: `WINDULATOR_TRACE_SYNC=1`
+  (now in kernel32 `new_sync` / `k32_wait_for_single_object_impl`) shows the
+  WPF probe's final state: main thread waits `WaitForSingleObject(0x202a,
+  INFINITE)` and a MILCore/render thread waits `(0x202e, INFINITE)` — both are
+  auto-reset events (`kind=1`, created right after `0x202b` thread handle).
+  All four threads are blocked on auto-reset events that are never signalled;
+  the window set (`hwndwrapper`, `SystemResourceNotifyWindow`, `"WPF Hello"`,
+  `MediaContextNotificationWindow`) is created, but no `ShowWindow` /
+  `UpdateWindow` / `WM_PAINT` is invoked before the hang.  Next: trace who
+  creates `0x202a`/`0x202e` (WPF MediaContext render-thread start event /
+  InvokeOnRenderThread) and why it is never SetEvent'ed.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

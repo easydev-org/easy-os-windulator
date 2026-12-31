@@ -1538,6 +1538,9 @@ pub(crate) fn new_sync(kind: u32) -> HANDLE {
     let id = SYNC_NEXT_M.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     sync_types().lock().unwrap().insert(id, kind);
     register_handle(id, HandleKind::Sync, false);
+    if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
+        eprintln!("[sync] new id={:#x} kind={}", id, kind);
+    }
     id as HANDLE
 }
 fn create_event_common(attr: *mut c_void, manual: BOOL, initial: BOOL, name: Option<String>) -> HANDLE {
@@ -1709,6 +1712,9 @@ extern "win64" fn k32_release_mutex(h: HANDLE) -> BOOL {
 }
 #[inline(never)]
 pub(crate) extern "win64" fn k32_wait_for_single_object_impl(h: HANDLE, ms: DWORD) -> DWORD {
+    if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
+        eprintln!("[sync] wait h={:#x} ms={:#x} kind={}", h as u64, ms, sync_types().lock().unwrap().get(&(h as u64)).copied().unwrap_or(0));
+    }
     k32_wait_for_multiple_objects_impl(1, &h as *const HANDLE, TRUE, ms)
 }
 #[inline(never)]
