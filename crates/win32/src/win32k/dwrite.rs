@@ -510,9 +510,26 @@ extern "win64" fn coll_get_font_family(this: *mut DwObj, idx: u32, out: *mut *mu
     unsafe { *out = make_family(fac, name); }
     0
 }
+/// Windows font names WPF asks for by default (Segoe UI etc.) that do not
+/// exist in the Linux software font table: alias them to the first family
+/// (DejaVu Sans) so WPF's FontFamily/Typeface lookups succeed instead of
+/// falling through to a fail-fast.  `exists` is reported 1 for aliases.
+fn font_alias(want: &str) -> Option<&'static str> {
+    let w = want.to_ascii_lowercase();
+    for n in ["segoe ui", "segoe ui symbol", "segoe ui emoji", "arial", "arial narrow", "calibri",
+              "cambria", "candara", "consolas", "corbel", "courier new", "georgia", "impact",
+              "lucida console", "microsoft sans serif", "ms shell dlg", "ms shell dlg 2", "palatino linotype",
+              "simsun", "tahoma", "times new roman", "trebuchet ms", "verdana", "wingdings",
+              "microsoft yahei", "malgun gothic", "meiryo", "yugothic", "global user interface",
+              "global sans serif", "global serif", "global monospace", "system"] {
+        if w == n { return Some(FONT_FAMILIES[0]); }
+    }
+    None
+}
 extern "win64" fn coll_find_family_name(this: *mut DwObj, name: *const u16, index: *mut u32, exists: *mut i32) -> i32 {
     let want = u16s(name, -1);
-    let pos = FONT_FAMILIES.iter().position(|f| f.eq_ignore_ascii_case(&want));
+    let pos = FONT_FAMILIES.iter().position(|f| f.eq_ignore_ascii_case(&want))
+        .or_else(|| font_alias(&want).and_then(|a| FONT_FAMILIES.iter().position(|f| *f == a)));
     if !index.is_null() { unsafe { *index = pos.unwrap_or(0) as u32; } }
     if !exists.is_null() { unsafe { *exists = if pos.is_some() { 1 } else { 0 }; } }
     0
@@ -573,6 +590,7 @@ extern "win64" fn gdi_create_font_face(_this: *mut DwObj, _font: *mut DwObj, out
 /// software implementation does not read the file.
 struct DwFontFile { path: String }
 extern "win64" fn ff_analyze(_this: *mut DwObj, _is_supported: *mut i32, _file_type: *mut u32, _face_type: *mut u32, _n: *mut u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] ff_analyze"); }
     if !_is_supported.is_null() { unsafe { *_is_supported = 0; } }
     if !_file_type.is_null() { unsafe { *_file_type = 0; } }
     if !_face_type.is_null() { unsafe { *_face_type = 0; } }
@@ -1035,15 +1053,29 @@ extern "win64" fn strings_get_locale_name(this: *mut DwObj, index: u32, buf: *mu
     0
 }
 // ---- IDWriteFontFace (software metrics over the TrueType engine) ----------------
-extern "win64" fn face_get_type(_this: *mut DwObj) -> u32 { 0 /* DWRITE_FONT_FACE_TYPE_TRUETYPE */ }
-extern "win64" fn face_get_files(this: *mut DwObj, out: *mut *mut DwObj, _n: u32) -> i32 {
-    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
-    let _ = this; 0
+extern "win64" fn face_get_type(_this: *mut DwObj) -> u32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_type"); } 0 /* DWRITE_FONT_FACE_TYPE_TRUETYPE */ }
+/// GetFiles(ppFontFile[], numberOfFiles): WPF's GlyphTypeface..ctor calls
+/// GetFileZero() which requires a non-null IDWriteFontFile*.  Return a shared
+/// software font file object.
+extern "win64" fn face_get_files(this: *mut DwObj, out: *mut *mut DwObj, _n: u32, actual: *mut u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_files"); }
+    // GetFiles(IDWriteFontFile **fontFiles, UINT32 numberOfFiles, UINT32 *actualNumberOfFontFiles)
+    if !out.is_null() {
+        let fac = if this.is_null() { core::ptr::null() } else { unsafe { (*this).factory } };
+        let ff = new_obj(vt_fontfile(), K_DW_FONTFILE, fac, Box::into_raw(Box::new(DwFontFile { path: "DejaVuSans".into() })) as *mut u8);
+        unsafe { *out = ff; }
+    }
+    if !actual.is_null() { unsafe { *actual = 1; } }
+    0
 }
-extern "win64" fn face_get_index(_this: *mut DwObj) -> u32 { 0 }
-extern "win64" fn face_get_simulations(_this: *mut DwObj) -> u32 { 0 }
+extern "win64" fn face_get_index(_this: *mut DwObj) -> u32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_index"); } 0 }
+extern "win64" fn face_get_simulations(_this: *mut DwObj) -> u32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_simulations"); } 0 }
 extern "win64" fn face_is_symbol(_this: *mut DwObj) -> i32 { 0 }
 extern "win64" fn face_get_metrics(_this: *mut DwObj, out: *mut u8) {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_metrics"); }
     // DWRITE_FONT_METRICS (20 bytes): designUnitsPerEm@0, ascent@2, descent@4, lineGap@6,
     // capHeight@8, xHeight@10, underlinePosition@12, underlineThickness@14,
     // strikethroughPosition@16, strikethroughThickness@18.
@@ -1054,12 +1086,14 @@ extern "win64" fn face_get_metrics(_this: *mut DwObj, out: *mut u8) {
         *(out.add(12) as *mut i16) = -175; *(out.add(14) as *mut u16) = 90;
         *(out.add(16) as *mut i16) = 500; *(out.add(18) as *mut u16) = 100; }
 }
-extern "win64" fn face_get_glyph_count(_this: *mut DwObj) -> u16 { 4000 }
+extern "win64" fn face_get_glyph_count(_this: *mut DwObj) -> u16 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_glyph_count"); } 4000 }
 /// GetDesignGlyphMetrics(glyphIndices, count, DWRITE_GLYPH_METRICS*, isSideways):
 /// DWRITE_GLYPH_METRICS is 14 x int32/u16 fields = 28 bytes:
 /// advanceWidth, leftSideBearing, rightSideBearing, topSideBearing,
 /// bottomSideBearing, verticalAdvance, verticalOriginY, etc (all UINT32/INT32).
 extern "win64" fn face_get_design_glyph_metrics(this: *mut DwObj, glyphs: *const u16, count: u32, out: *mut u8, _sideways: i32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_design_glyph_metrics"); }
     if glyphs.is_null() || out.is_null() { return e_invalidarg(); }
     let em = 2048u32 as f32;
     for i in 0..count as usize {
@@ -1076,6 +1110,7 @@ extern "win64" fn face_get_design_glyph_metrics(this: *mut DwObj, glyphs: *const
     0
 }
 extern "win64" fn face_get_glyph_indices(this: *mut DwObj, codepoints: *const u32, count: u32, out: *mut u16) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_get_glyph_indices"); }
     if codepoints.is_null() || out.is_null() { return e_invalidarg(); }
     for i in 0..count as usize {
         let cp = unsafe { *codepoints.add(i) };
@@ -1087,11 +1122,13 @@ extern "win64" fn face_get_glyph_indices(this: *mut DwObj, codepoints: *const u3
     0
 }
 extern "win64" fn face_try_get_font_table(_this: *mut DwObj, _tag: u32, _data: *mut *const c_void, size: *mut u32, _ctx: *mut *mut c_void, exists: *mut i32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_try_get_font_table"); }
     if !size.is_null() { unsafe { *size = 0; } }
     if !exists.is_null() { unsafe { *exists = 0; } }
     0
 }
-extern "win64" fn face_release_font_table(_this: *mut DwObj, _ctx: *mut c_void) {}
+extern "win64" fn face_release_font_table(_this: *mut DwObj, _ctx: *mut c_void) {
+    if std::env::var_os("WINDULATOR_TRACE_DWRITE").is_some() { eprintln!("[dwrite] face_release_font_table"); }}
 extern "win64" fn face_get_glyph_run_outline(_this: *mut DwObj, _em: f32, _g: *const u16, _adv: *const f32, _off: *const u8, _n: u32, _s: i32, _rtl: i32, _sink: *mut c_void) -> i32 { 0 }
 extern "win64" fn face_get_recommended_mode(_this: *mut DwObj, _em: f32, _ppd: f32, _mode: u32) -> i32 { 0 }
 extern "win64" fn vt_face() -> *const usize {
@@ -1227,7 +1264,7 @@ extern "win64" fn font_get_face_names(this: *mut DwObj, out: *mut *mut DwObj) ->
 }
 extern "win64" fn font_get_informational_strings(_this: *mut DwObj, _id: u32, out: *mut *mut DwObj, exists: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } if !exists.is_null() { unsafe { *exists = 0; } } e_notimpl() }
 extern "win64" fn font_get_metrics(_this: *mut DwObj, out: *mut u8) -> i32 { if !out.is_null() { unsafe { core::ptr::write_bytes(out, 0, 80); *(out as *mut u16) = 2048; *(out.add(2) as *mut u16) = 1493; *(out.add(4) as *mut u16) = 409; *(out.add(6) as *mut u16) = 16; } } 0 }
-extern "win64" fn font_get_simulations(_this: *mut DwObj, out: *mut u32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 0 }
+extern "win64" fn font_get_simulations(_this: *mut DwObj) -> u32 { 0 /* DWRITE_FONT_SIMULATIONS_NONE (by value) */ }
 extern "win64" fn font_get_weight(_this: *mut DwObj) -> u32 { 400 }
 extern "win64" fn font_get_style(_this: *mut DwObj) -> u32 { 0 }
 extern "win64" fn font_get_stretch(_this: *mut DwObj) -> u32 { 5 }

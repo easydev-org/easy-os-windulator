@@ -576,6 +576,17 @@ Order (cheapest / most informative first):
   error") because no real glyph typeface could be resolved for "hello wpf"
   (font file / glyph face analysis still stubbed).  `tests/dwrite`,
   `d2d`, `d2d11`, `winrt`, `dcomp`, fuzz and both gates stay green.
+- **P3 WPF (DWrite font lookup fixes, 2026-12-31)**: after the text analyzer,
+  WPF's layout failed in `TypefaceMap.MapUnresolvedCharacters` (FailFast)
+  because `FindFamilyName("Segoe UI")` was not found.  Added Windows font-name
+  aliases (Segoe UI, Arial, Calibri, Times New Roman, … → DejaVu Sans) in
+  `IDWriteFontCollection::FindFamilyName`; fixed `IDWriteFont::GetSimulations`
+  to return the value (not via out-pointer) — WPF read garbage and crashed in
+  `GlyphTypeface..ctor`; `IDWriteFontFace::GetFiles` now returns a real
+  `IDWriteFontFile` object + actual count.  Layout now reaches
+  `MS.Internal.Text.TextInterface.FontFace.GetFileZero()` (glyph typeface file
+  access, inside wpfgfx's font-face wrapper) before failing — next target.
+  All dwrite/d2d/d2d11/winrt/dcomp/fuzz gates stay green.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
