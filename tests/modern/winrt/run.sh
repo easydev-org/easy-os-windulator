@@ -103,5 +103,16 @@ wvout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/webview2_probe.exe" 2>/
 echo "$wvout"
 echo "$wvout" | grep -q 'webview2-probe-done' || { echo "WebView2 probe crashed"; ok=0; }
 echo "$wvout" | grep -q 'gap=no-loader' || echo "WebView2: GAP no Edge WebView2 runtime (loader present, no runtime)"
+# P5.9 XAML markup + layout: XamlReader.Load -> StackPanel/TextBlock/Border,
+# Measure/Arrange, DesiredSize/ActualWidth/Children checks.
+"$CC" -O1 "$HERE/xaml_layout_probe.c" -o "$OUT/xaml_layout_probe.exe" -lole32 2>/dev/null
+xout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/xaml_layout_probe.exe" 2>/dev/null | tr -d '\r')"
+echo "$xout"
+echo "$xout" | grep -qx 'xamlreader hr=00000000 ok=1' || { echo "XamlReader activation failed"; ok=0; }
+echo "$xout" | grep -qx 'load hr=00000000 ok=1' || { echo "XamlReader.Load failed"; ok=0; }
+echo "$xout" | grep -qx 'stack children=3 desired=120x72' || { echo "XAML layout desired size wrong"; ok=0; }
+echo "$xout" | grep -qx 'child0 at 10,20 child1 at 10,44' || { echo "XAML StackPanel arrange wrong"; ok=0; }
+echo "$xout" | grep -qx 'child0 desired=120x24 text=Hello border-kids=1' || { echo "XAML TextBlock/Border wrong"; ok=0; }
+echo "$xout" | grep -qx 'xaml-layout-done ok=1' || { echo "XAML layout probe did not finish"; ok=0; }
 rm -rf "$WROOT"
 if [ "$ok" -eq 1 ]; then echo "P4_MODERN_WINRT_PASS"; else echo "P4_MODERN_WINRT_FAIL"; exit 1; fi

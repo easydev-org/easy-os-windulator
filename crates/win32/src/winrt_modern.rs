@@ -116,6 +116,11 @@ const K_UI_DISPATCHER: u32 = 23;
 const K_WINUI_APP_STATICS: u32 = 24;
 const K_WINUI_WINDOW_STATICS: u32 = 25;
 const K_DISPATCHER_QUEUE_STATICS: u32 = 26;
+// P5.9: XAML markup (XamlReader.Load) + layout (Border/StackPanel/TextBlock
+// Width/Height/Measure/Arrange) for the headless WinUI 3 surface.
+const K_XAML_READER_STATICS: u32 = 27;
+const K_XAML_PANEL: u32 = 28;
+const K_XAML_BORDER: u32 = 29;
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -177,6 +182,7 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
         K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
+        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -203,7 +209,7 @@ extern "win64" fn rt_release(this: *mut RtObj) -> u32 {
                     K_PACKAGE | K_PACKAGE_ID => drop(Box::from_raw(o.ptr as *mut PackageData)),
                     K_XAML_APP => drop(Box::from_raw(o.ptr as *mut XamlAppData)),
                     K_XAML_WINDOW => drop(Box::from_raw(o.ptr as *mut XamlWindowData)),
-                    K_XAML_ELEMENT => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
+                    K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER => drop(Box::from_raw(o.ptr as *mut XamlElementData)),
                     _ => {}
                 }
             }
@@ -239,6 +245,9 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_XAML_APP => "Microsoft.UI.Xaml.Application", K_WINUI_APP_STATICS => "Microsoft.UI.Xaml.Application",
         K_XAML_WINDOW => "Microsoft.UI.Xaml.Window", K_WINUI_WINDOW_STATICS => "Microsoft.UI.Xaml.Window",
         K_XAML_ELEMENT => "Microsoft.UI.Xaml.UIElement",
+        K_XAML_PANEL => "Microsoft.UI.Xaml.Controls.StackPanel",
+        K_XAML_BORDER => "Microsoft.UI.Xaml.Controls.Border",
+        K_XAML_READER_STATICS => "Microsoft.UI.Xaml.Markup.XamlReader",
         K_UI_DISPATCHER_QUEUE | K_DISPATCHER_QUEUE_STATICS => "Microsoft.UI.Dispatching.DispatcherQueue",
         K_UI_DISPATCHER => "Microsoft.UI.Dispatching.DispatcherQueueController",
         _ => "",
@@ -925,7 +934,7 @@ extern "win64" fn vt_app_statics() -> *const usize {
 // statics IID; the probe passes a custom IID (accepted for these classes).
 struct XamlAppData { start: usize, started: bool }
 struct XamlWindowData { title: String, width: f64, height: f64, content: *mut RtObj, activated: bool, closed: bool }
-struct XamlElementData { kind: String, text: String }
+struct XamlElementData { kind: String, text: String, width: f64, height: f64, children: Vec<*mut RtObj>, desired: (f64, f64), arranged: (f64, f64) }
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct XamlPoint { x: f32, y: f32 }
@@ -1034,11 +1043,268 @@ extern "win64" fn xaml_el_get_text(this: *mut RtObj, out: *mut *mut Hs) -> i32 {
     let t = unsafe { &*((*this).ptr as *const XamlElementData) }.text.clone();
     unsafe { hs_out(out, &t); } 0
 }
+fn vt_xaml_base() -> Vec<usize> {
+    vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+        xaml_el_get_kind as usize, xaml_el_get_text as usize, xaml_noop as usize]
+}
 extern "win64" fn vt_xaml_element() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_xaml_panel() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn vt_xaml_border() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let mut v = vt_xaml_base();
+        vt_xaml_layout_tail(&mut v);
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
+// ---- P5.9: layout + XAML markup (XamlReader.Load) --------------------------------
+// A tiny XAML parser over the headless element model:
+//   <StackPanel> / <Border> / <TextBlock Text="..."/> with XML attributes
+//   Width="..." Height="..." (and nested children).  TextBlock has
+//   Measure/Arrange + DesiredSize; StackPanel stacks children vertically and
+//   Border adds Padding around its single child.  The probe reads
+//   Width/Height/DesiredSize/ActualWidth via dedicated slots (see
+//   xaml_probe.c) and checks the computed layout rectangles.
+struct XamlLayout;
+impl XamlLayout {
+    fn measure(el: *mut RtObj, avail_w: f64, avail_h: f64) {
+        if el.is_null() { return; }
+        let (kind, p) = unsafe { ((*el).kind, (*el).ptr as *mut XamlElementData) };
+        if p.is_null() { return; }
+        let d = unsafe { &mut *p };
+        match kind {
+            K_XAML_ELEMENT => { // TextBlock: width = text length * 7 (approx), height = 16 unless explicit
+                let tw = (d.text.chars().count() as f64) * 7.0;
+                let th = 16.0;
+                let w = if d.width.is_nan() { tw } else { d.width };
+                let h = if d.height.is_nan() { th } else { d.height };
+                d.desired = (w, h);
+            }
+            K_XAML_PANEL => { // StackPanel: vertical children
+                let mut w = 0.0f64; let mut h = 0.0f64;
+                let kids = d.children.clone();
+                for k in kids { XamlLayout::measure(k, avail_w, avail_h); if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } { w = w.max(kd.desired.0); h += kd.desired.1; } }
+                let w = if d.width.is_nan() { w } else { d.width };
+                let h = if d.height.is_nan() { h } else { d.height };
+                d.desired = (w, h);
+            }
+            K_XAML_BORDER => {
+                let mut w = 0.0f64; let mut h = 0.0f64;
+                let kids = d.children.clone();
+                for k in kids { XamlLayout::measure(k, avail_w, avail_h); if let kd = unsafe { &*((*k).ptr as *const XamlElementData) } { w = w.max(kd.desired.0); h = h.max(kd.desired.1); } }
+                let pad = 8.0; // default padding for the probe
+                let w = if d.width.is_nan() { w + pad * 2.0 } else { d.width };
+                let h = if d.height.is_nan() { h + pad * 2.0 } else { d.height };
+                d.desired = (w, h);
+            }
+            _ => {}
+        }
+    }
+    fn arrange(el: *mut RtObj, x: f64, y: f64, w: f64, h: f64) {
+        if el.is_null() { return; }
+        let (kind, p) = unsafe { ((*el).kind, (*el).ptr as *mut XamlElementData) };
+        if p.is_null() { return; }
+        let d = unsafe { &mut *p };
+        d.arranged = (x, y);
+        match kind {
+            K_XAML_PANEL => {
+                let kids = d.children.clone();
+                let mut cy = y;
+                for k in kids {
+                    let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired;
+                    XamlLayout::arrange(k, x, cy, kw, kh);
+                    cy += kh;
+                }
+            }
+            K_XAML_BORDER => {
+                let kids = d.children.clone();
+                for k in kids { let (kw, kh) = unsafe { &*((*k).ptr as *const XamlElementData) }.desired; XamlLayout::arrange(k, x + 8.0, y + 8.0, kw, kh); }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Layout slots on UIElement-derived objects (beyond the base 9 slots used by
+// xaml_el_get_kind/text/noop):
+//   9  Measure(availW, availH)   [args as f64 in xmm0/xmm1]
+//  10  Arrange(x, y, w, h)       [xmm0..xmm3]
+//  11  get_DesiredSize(out f64[2])
+//  12  get_Width(out f32) / put_Width
+//  13  put_Width(f64)
+//  14  get_Height(out f32)
+//  15  put_Height(f64)
+//  16  get_ActualWidth(out f64)
+//  17  get_ActualHeight(out f64)
+//  18  get_Text(out HSTRING) / put_Text(HSTRING)
+//  19  put_Text(HSTRING)
+//  20  get_ChildrenSize() -> u32
+//  21  get_ChildAt(i) -> UIElement*
+extern "win64" fn xaml_el_measure(this: *mut RtObj, w: f64, h: f64) {
+    XamlLayout::measure(this, w, h);
+}
+extern "win64" fn xaml_el_arrange(this: *mut RtObj, x: f64, y: f64, w: f64, h: f64) {
+    let _ = (w, h);
+    XamlLayout::arrange(this, x, y, w, h);
+}
+fn xaml_data(this: *mut RtObj) -> Option<&'static mut XamlElementData> {
+    if this.is_null() { return None; }
+    let p = unsafe { (*this).ptr as *mut XamlElementData };
+    if p.is_null() { None } else { Some(unsafe { &mut *p }) }
+}
+extern "win64" fn xaml_el_get_desired(this: *mut RtObj, out: *mut u8) -> i32 {
+    if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *(out as *mut f64) = d.desired.0; *(out.add(8) as *mut f64) = d.desired.1; } } }
+    0
+}
+extern "win64" fn xaml_el_put_width(this: *mut RtObj, v: f64) -> i32 { if let Some(d) = xaml_data(this) { d.width = v; } 0 }
+extern "win64" fn xaml_el_put_height(this: *mut RtObj, v: f64) -> i32 { if let Some(d) = xaml_data(this) { d.height = v; } 0 }
+extern "win64" fn xaml_el_get_actual_w(this: *mut RtObj, out: *mut u8) -> i32 {
+    if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *(out as *mut f64) = d.arranged.0; } } }
+    0
+}
+extern "win64" fn xaml_el_get_actual_h(this: *mut RtObj, out: *mut u8) -> i32 {
+    if let Some(d) = xaml_data(this) { if !out.is_null() { unsafe { *(out as *mut f64) = d.arranged.1; } } }
+    0
+}
+extern "win64" fn xaml_el_put_text(this: *mut RtObj, v: *mut Hs) -> i32 {
+    if let Some(d) = xaml_data(this) { d.text = hs_read(v); } 0
+}
+extern "win64" fn xaml_el_children_size(this: *mut RtObj) -> u32 { xaml_data(this).map(|d| d.children.len() as u32).unwrap_or(0) }
+extern "win64" fn xaml_el_child_at(this: *mut RtObj, idx: u32) -> *mut RtObj {
+    xaml_data(this).and_then(|d| d.children.get(idx as usize).copied()).unwrap_or(core::ptr::null_mut())
+}
+extern "win64" fn xaml_el_add_child(this: *mut RtObj, child: *mut RtObj) -> i32 {
+    if let Some(d) = xaml_data(this) { if !child.is_null() { d.children.push(child); } }
+    0
+}
+extern "win64" fn vt_xaml_layout_tail(vt: &mut Vec<usize>) {
+    // Extend the UIElement vtable with layout slots (9..22).
+    while vt.len() < 23 { vt.push(xaml_noop as usize); }
+    vt[9] = xaml_el_measure as usize;
+    vt[10] = xaml_el_arrange as usize;
+    vt[11] = xaml_el_get_desired as usize;
+    vt[13] = xaml_el_put_width as usize;
+    vt[15] = xaml_el_put_height as usize;
+    vt[16] = xaml_el_get_actual_w as usize;
+    vt[17] = xaml_el_get_actual_h as usize;
+    vt[19] = xaml_el_put_text as usize;
+    vt[20] = xaml_el_children_size as usize;
+    vt[21] = xaml_el_child_at as usize;
+    vt[22] = xaml_el_add_child as usize;
+}
+
+// Minimal XML parser for XamlReader.Load: element tags + attributes.
+#[derive(Clone)]
+struct XNode { tag: String, attrs: Vec<(String, String)>, children: Vec<XNode> }
+
+fn xml_decode(s: &str) -> String {
+    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
+}
+
+fn xml_parse(src: &str) -> Option<XNode> {
+    let b: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    fn skip_ws(b: &[char], i: &mut usize) { while *i < b.len() && b[*i].is_whitespace() { *i += 1; } }
+    fn parse_node(b: &[char], i: &mut usize) -> Option<XNode> {
+        skip_ws(b, i);
+        if *i >= b.len() || b[*i] != '<' { return None; }
+        *i += 1;
+        // tag name
+        let mut tag = String::new();
+        while *i < b.len() && !b[*i].is_whitespace() && b[*i] != '>' && b[*i] != '/' { tag.push(b[*i]); *i += 1; }
+        let mut attrs = Vec::new();
+        // attributes
+        loop {
+            skip_ws(b, i);
+            if *i >= b.len() { return None; }
+            if b[*i] == '/' { *i += 1; skip_ws(b, i); if *i < b.len() && b[*i] == '>' { *i += 1; } return Some(XNode { tag, attrs, children: Vec::new() }); }
+            if b[*i] == '>' { *i += 1; break; }
+            let mut name = String::new();
+            while *i < b.len() && b[*i] != '=' && !b[*i].is_whitespace() && b[*i] != '>' { name.push(b[*i]); *i += 1; }
+            skip_ws(b, i);
+            if *i < b.len() && b[*i] == '=' { *i += 1; }
+            skip_ws(b, i);
+            let mut val = String::new();
+            if *i < b.len() && (b[*i] == '"' || b[*i] == '\'') {
+                let q = b[*i]; *i += 1;
+                while *i < b.len() && b[*i] != q { val.push(b[*i]); *i += 1; }
+                if *i < b.len() { *i += 1; }
+            }
+            if !name.is_empty() { attrs.push((name, xml_decode(&val))); }
+        }
+        let mut children = Vec::new();
+        loop {
+            skip_ws(b, i);
+            if *i >= b.len() { break; }
+            if b[*i] == '<' {
+                if *i + 1 < b.len() && b[*i + 1] == '/' {
+                    // closing tag
+                    *i += 2;
+                    while *i < b.len() && b[*i] != '>' { *i += 1; }
+                    if *i < b.len() { *i += 1; }
+                    break;
+                }
+                if let Some(c) = parse_node(b, i) { children.push(c); } else { break; }
+            } else {
+                // text content (ignored except for TextBlock via Text attr)
+                while *i < b.len() && b[*i] != '<' { *i += 1; }
+            }
+        }
+        Some(XNode { tag, attrs, children })
+    }
+    parse_node(&b, &mut i)
+}
+
+fn xnode_new(n: &XNode) -> *mut RtObj {
+    let (vtbl, kind) = match n.tag.rsplit('.').next().unwrap_or(&n.tag) {
+        "StackPanel" => (vt_xaml_panel(), K_XAML_PANEL),
+        "Border" => (vt_xaml_border(), K_XAML_BORDER),
+        _ => (vt_xaml_element(), K_XAML_ELEMENT),
+    };
+    let mut d = XamlElementData { kind: n.tag.rsplit('.').next().unwrap_or(&n.tag).to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0) };
+    for (k, v) in &n.attrs {
+        match k.as_str() {
+            "Text" => d.text = v.clone(),
+            "Width" => d.width = v.parse().unwrap_or(f64::NAN),
+            "Height" => d.height = v.parse().unwrap_or(f64::NAN),
+            _ => {}
+        }
+    }
+    let o = rt_new(vtbl, kind, Box::into_raw(Box::new(d)) as *mut u8);
+    for c in &n.children { let co = xnode_new(c); if let Some(pd) = xaml_data(o) { pd.children.push(co); } }
+    o
+}
+
+// XamlReader statics: slot 6 = Load(HSTRING xaml) -> IInspectable*
+extern "win64" fn xaml_reader_load(_this: *mut RtObj, xaml: *mut Hs, out: *mut *mut RtObj) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let src = hs_read(xaml);
+    if std::env::var_os("WINDULATOR_TRACE_XAML").is_some() { eprintln!("[xaml] len={} src={:?}", src.len(), src); }
+    match xml_parse(&src).map(|n| xnode_new(&n)) {
+        Some(o) => { unsafe { *out = o; } 0 }
+        None => { unsafe { *out = core::ptr::null_mut(); } 0x8007_0057u32 as i32 } // E_INVALIDARG
+    }
+}
+extern "win64" fn vt_xaml_reader_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
         let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
-            xaml_el_get_kind as usize, xaml_el_get_text as usize, xaml_noop as usize];
+            xaml_reader_load as usize, xaml_noop as usize];
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -1132,6 +1398,9 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.Window" => Some((K_WINUI_WINDOW_STATICS, vt_xaml_window_statics())),
         "Microsoft.UI.Xaml.Controls.TextBlock" => Some((K_XAML_ELEMENT, vt_xaml_element())),
         "Microsoft.UI.Xaml.UIElement" => Some((K_XAML_ELEMENT, vt_xaml_element())),
+        "Microsoft.UI.Xaml.Controls.StackPanel" => Some((K_XAML_PANEL, vt_xaml_panel())),
+        "Microsoft.UI.Xaml.Controls.Border" => Some((K_XAML_BORDER, vt_xaml_border())),
+        "Microsoft.UI.Xaml.Markup.XamlReader" => Some((K_XAML_READER_STATICS, vt_xaml_reader_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueue" => Some((K_DISPATCHER_QUEUE_STATICS, vt_dq_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueueController" => Some((K_UI_DISPATCHER, vt_dqc())),
         _ => None,
@@ -1176,13 +1445,13 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
         K_FILEIO_STATICS => guid_eq(iid, &IID_IFILEIO_STATICS),
         K_APP_STATICS => guid_eq(iid, &IID_IAPPLICATION_STATICS),
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS | K_UI_DISPATCHER => true,
-        K_XAML_ELEMENT => true,
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_READER_STATICS => true,
         _ => false,
     };
     if !ok { return E_NOINTERFACE; }
     let obj = match kind {
         K_MAP => make_map(),
-        K_XAML_ELEMENT => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new() })) as *mut u8),
+        K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER => rt_new(vtbl, kind, Box::into_raw(Box::new(XamlElementData { kind: name.rsplit('.').next().unwrap_or("UIElement").to_string(), text: String::new(), width: f64::NAN, height: f64::NAN, children: Vec::new(), desired: (0.0, 0.0), arranged: (0.0, 0.0) })) as *mut u8),
         _ => rt_new(vtbl, kind, core::ptr::null_mut()),
     };
     // The factory object itself is returned (refcount 1 owned by the caller).

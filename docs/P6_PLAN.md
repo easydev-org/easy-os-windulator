@@ -311,6 +311,20 @@ Order (cheapest / most informative first):
   `client=200x160 pixel in=ff0000 out=ffffff` (the 32x32 back buffer is scaled
   into the 200x160 client).  Wired into `tests/modern/d2d11/run.sh`
   (`P3_MODERN_D2D11_PASS`).
+- **P5 (XAML markup + layout) — added**: headless WinUI 3 XAML surface:
+  `Microsoft.UI.Xaml.Markup.XamlReader` statics (`Load(HSTRING xaml)`) parses a
+  miniature XML tree (`<StackPanel>`, `<Border>`, `<TextBlock Text= Width=
+  Height=>`) into the element model; UIElement gains layout slots
+  `Measure(availW, availH)`, `Arrange(x, y, w, h)`, `DesiredSize`,
+  `put_Width/Height`, `ActualWidth/ActualHeight`, `put_Text`, `ChildrenSize`,
+  `ChildAt`, `AddChild`.  Layout: TextBlock desired = text length × 7 × 16
+  (or explicit Width/Height), StackPanel stacks children vertically, Border
+  pads by 8.  Probe `tests/modern/winrt/xaml_layout_probe.c`
+  (`XamlReader.Load` → `stack children=3 desired=120x72` → Arrange
+  `child0 at 10,20 child1 at 10,44` → `child0 desired=120x24 text=Hello
+  border-kids=1` → `xaml-layout-done ok=1`), wired into
+  `tests/modern/winrt/run.sh` (`P4_MODERN_WINRT_PASS`).  Still a simplified
+  XAML subset (no styles/templates/bindings, no real Windows App SDK DLLs).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
