@@ -302,6 +302,15 @@ Order (cheapest / most informative first):
   CreateBitmapFromDxgiSurface -> SetTarget/Clear white/FillRectangle red 4x4 ->
   staging CopyResource/Map readback) wired into `tests/modern/d2d11/run.sh`
   (`P3_MODERN_D2D11_PASS`; pixels `in=ff0000 out=ffffff`).
+- **P4 (D2D1-on-D3D11 present, end-to-end) — added**: new probe
+  `tests/modern/d2d11/d2d_present_probe.c`: DXGI `CreateSwapChain` on a real
+  window -> `IDXGISwapChain::GetBuffer(0, ID3D11Texture2D)` ->
+  `ID2D1DeviceContext::CreateBitmapFromDxgiSurface` -> `SetTarget` / Clear white /
+  FillRectangle red 8x8 at (4,4) / EndDraw -> `IDXGISwapChain::Present(0,0)` ->
+  read the window DC (`GetDC` + `BitBlt` + `GetDIBits`) gives
+  `client=200x160 pixel in=ff0000 out=ffffff` (the 32x32 back buffer is scaled
+  into the 200x160 client).  Wired into `tests/modern/d2d11/run.sh`
+  (`P3_MODERN_D2D11_PASS`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
