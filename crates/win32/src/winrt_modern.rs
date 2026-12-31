@@ -128,6 +128,7 @@ const K_XAML_TOGGLE: u32 = 33; // ToggleSwitch
 const K_XAML_RENDER_STATICS: u32 = 34;
 const K_XAML_TEXTBOX: u32 = 35; // TextBox
 const K_XAML_SLIDER: u32 = 36;  // Slider
+const K_XAML_RESOURCE_STATICS: u32 = 37; // ResourceDictionary / ThemeResource
 
 #[repr(C)]
 struct RtObj { vtbl: *const usize, refs: AtomicU32, kind: u32, ptr: *mut u8 }
@@ -189,7 +190,7 @@ extern "win64" fn rt_qi(this: *mut RtObj, riid: *const u8, out: *mut *mut c_void
         K_XAML_APP | K_XAML_WINDOW | K_XAML_ELEMENT => true,
         K_UI_DISPATCHER_QUEUE | K_UI_DISPATCHER => true,
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS => true,
-        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS | K_XAML_TEXTBOX | K_XAML_SLIDER => true,
+        K_XAML_READER_STATICS | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE | K_XAML_RENDER_STATICS | K_XAML_TEXTBOX | K_XAML_SLIDER | K_XAML_RESOURCE_STATICS => true,
         _ => false,
     };
     if ok { unsafe { (*this).refs.fetch_add(1, Ordering::SeqCst); *out = this as *mut c_void; } 0 }
@@ -262,6 +263,7 @@ extern "win64" fn rt_get_class_name(this: *mut RtObj, out: *mut *mut Hs) -> i32 
         K_XAML_SLIDER => "Microsoft.UI.Xaml.Controls.Slider",
         K_XAML_READER_STATICS => "Microsoft.UI.Xaml.Markup.XamlReader",
         K_XAML_RENDER_STATICS => "Microsoft.UI.Xaml.Markup.XamlRender",
+        K_XAML_RESOURCE_STATICS => "Microsoft.UI.Xaml.ResourceDictionary",
         K_UI_DISPATCHER_QUEUE | K_DISPATCHER_QUEUE_STATICS => "Microsoft.UI.Dispatching.DispatcherQueue",
         K_UI_DISPATCHER => "Microsoft.UI.Dispatching.DispatcherQueueController",
         _ => "",
@@ -1545,6 +1547,12 @@ fn xnode_new(n: &XNode) -> *mut RtObj {
             "Orientation" => d.horizontal = v.trim().eq_ignore_ascii_case("Horizontal"),
             "IsChecked" => d.checked = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1",
             "Template" => d.template = Some(v.clone()),
+            "Foreground" | "Background" | "Fill" => {
+                if let Some(rest) = v.trim().strip_prefix("{ThemeResource ") {
+                    let key = rest.trim_end_matches('}').trim().to_string();
+                    if let Some(val) = xaml_theme_lookup(&key) { d.fields.push((format!("__theme_{}", k), val)); }
+                }
+            }
             "BindingContext" | "DataContext" => {
                 // "Name=Value;Other=..." data context
                 for kv in v.split(';') {
@@ -1694,6 +1702,46 @@ fn xaml_apply_setters(o: *mut RtObj, setters: &[(String, String)]) {
     }
 }
 
+// ---- P5.21: ThemeResource / ResourceDictionary --------------------------------
+fn xaml_theme() -> &'static std::sync::Mutex<Vec<(String, u32)>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<Vec<(String, u32)>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(vec![
+        ("SystemAccentColor".into(), 0x0078d7),
+        ("ControlFillColorDefault".into(), 0xe0e0e0),
+        ("TextFillColorPrimary".into(), 0x000000),
+        ("TextFillColorSecondary".into(), 0x808080),
+        ("SolidBackgroundFillColorBase".into(), 0xffffff),
+        ("ControlStrokeColorDefault".into(), 0x808080),
+    ]))
+}
+fn xaml_theme_lookup(key: &str) -> Option<String> {
+    let g = xaml_theme().lock().unwrap();
+    g.iter().find(|(k, _)| k == key).map(|(_, v)| format!("{:06x}", v))
+}
+extern "win64" fn res_get(_this: *mut RtObj, key: *mut Hs, out: *mut u32) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let k = hs_read(key);
+    let g = xaml_theme().lock().unwrap();
+    match g.iter().find(|(kk, _)| *kk == k) {
+        Some((_, v)) => { unsafe { *out = *v; } 0 }
+        None => { unsafe { *out = 0; } 0x8007_0057u32 as i32 }
+    }
+}
+extern "win64" fn res_set(_this: *mut RtObj, key: *mut Hs, val: u32) -> i32 {
+    let k = hs_read(key);
+    let mut g = xaml_theme().lock().unwrap();
+    if let Some(e) = g.iter_mut().find(|(kk, _)| *kk == k) { e.1 = val; } else { g.push((k, val)); }
+    0
+}
+extern "win64" fn vt_xaml_resource_statics() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        let v: Vec<usize> = vec![rt_qi as usize, rt_addref as usize, rt_release as usize, rt_get_iids as usize, rt_get_class_name as usize, rt_get_trust_level as usize,
+            res_get as usize, res_set as usize];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+
 // XamlReader statics: slot 6 = Load(HSTRING xaml) -> IInspectable*
 extern "win64" fn xaml_reader_load(_this: *mut RtObj, xaml: *mut Hs, out: *mut *mut RtObj) -> i32 {
     if out.is_null() { return 0x8007_0057u32 as i32; }
@@ -1770,8 +1818,10 @@ fn xaml_render_walk(el: *mut RtObj, dc: *mut c_void, ox: f64, oy: f64) {
             crate::win32k::d2d::xaml_fill_rect(dc, x as f32, (y + 2.0) as f32, (x + 10.0) as f32, (y + h - 2.0) as f32, 0x000078d7);
         }
         K_XAML_CONTROL | K_XAML_CHECK | K_XAML_TOGGLE => {
-            // Control: light gray fill + border (Button/CheckBox/ToggleSwitch)
-            crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00e0e0e0);
+            // Control: light gray fill (or ThemeResource fill) + border
+            let fill = d.fields.iter().find(|(k, _)| k == "__theme_Fill" || k == "__theme_Background")
+                .and_then(|(_, v)| u32::from_str_radix(v, 16).ok()).unwrap_or(0x00e0e0e0);
+            crate::win32k::d2d::xaml_fill_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, fill);
             crate::win32k::d2d::xaml_draw_rect(dc, x as f32, y as f32, (x + w) as f32, (y + h) as f32, 0x00808080);
             if !d.text.is_empty() {
                 let s = hs_new(&d.text);
@@ -1932,6 +1982,7 @@ fn class_factory(name: &str) -> Option<(u32, *const usize)> {
         "Microsoft.UI.Xaml.Controls.Slider" => Some((K_XAML_SLIDER, vt_xaml_slider())),
         "Microsoft.UI.Xaml.Markup.XamlReader" => Some((K_XAML_READER_STATICS, vt_xaml_reader_statics())),
         "Microsoft.UI.Xaml.Markup.XamlRender" => Some((K_XAML_RENDER_STATICS, vt_xaml_render_statics())),
+        "Microsoft.UI.Xaml.ResourceDictionary" => Some((K_XAML_RESOURCE_STATICS, vt_xaml_resource_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueue" => Some((K_DISPATCHER_QUEUE_STATICS, vt_dq_statics())),
         "Microsoft.UI.Dispatching.DispatcherQueueController" => Some((K_UI_DISPATCHER, vt_dqc())),
         _ => None,
@@ -1978,6 +2029,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
         K_WINUI_APP_STATICS | K_WINUI_WINDOW_STATICS | K_DISPATCHER_QUEUE_STATICS | K_UI_DISPATCHER => true,
         K_XAML_ELEMENT | K_XAML_PANEL | K_XAML_BORDER | K_XAML_GRID | K_XAML_CONTROL | K_XAML_READER_STATICS | K_XAML_RENDER_STATICS => true,
         K_XAML_CHECK | K_XAML_TOGGLE => true,
+        K_XAML_RESOURCE_STATICS => true,
         _ => false,
     };
     if !ok { return E_NOINTERFACE; }
