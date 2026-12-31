@@ -113,7 +113,45 @@ extern "win64" fn crt_getmainargs(argc: *mut i32, argv: *mut *mut *mut i8, env: 
 
 extern "win64" fn crt_get_initial_env() -> *mut *mut i8 { ensure_args(); unsafe { ENVP_PTR } }
 
-extern "win64" fn crt_getenv(name: *const u8) -> *const u8 { unsafe { getenv(name) } }
+/// P1: Windows environment defaults (same set as windulator_win32's
+/// GetEnvironmentVariableW synthesis) for CRT getenv/_wgetenv_s callers.
+pub fn win_env_default(name: &str) -> Option<String> {
+    let up = name.to_ascii_uppercase();
+    Some(match up.as_str() {
+        "PROGRAMFILES(X86)" => "C:\\Program Files (x86)".to_string(),
+        "PROGRAMFILES" => "C:\\Program Files".to_string(),
+        "PROGRAMW6432" => "C:\\Program Files".to_string(),
+        "COMMONPROGRAMFILES" | "COMMONPROGRAMFILES(X86)" => "C:\\Program Files (x86)".to_string(),
+        "PROGRAMDATA" | "ALLUSERSPROFILE" => "C:\\ProgramData".to_string(),
+        "APPDATA" => "C:\\Users\\user\\AppData\\Roaming".to_string(),
+        "LOCALAPPDATA" => "C:\\Users\\user\\AppData\\Local".to_string(),
+        "USERPROFILE" => "C:\\Users\\user".to_string(),
+        "HOMEDRIVE" => "C:".to_string(),
+        "HOMEPATH" => "\\Users\\user".to_string(),
+        "USERNAME" => "user".to_string(),
+        "SYSTEMROOT" | "WINDIR" => "C:\\Windows".to_string(),
+        "SYSTEMDRIVE" => "C:".to_string(),
+        "PUBLIC" => "C:\\Users\\Public".to_string(),
+        "TEMP" | "TMP" => "C:\\Users\\user\\AppData\\Local\\Temp".to_string(),
+        "COMSPEC" => "C:\\Windows\\System32\\cmd.exe".to_string(),
+        _ => return None,
+    })
+}
+fn win_env_lookup(key: &str) -> Result<String, ()> {
+    std::env::var(key).ok().or_else(|| win_env_default(key)).ok_or(())
+}
+extern "win64" fn crt_getenv(name: *const u8) -> *const u8 {
+    if !name.is_null() {
+        let key = unsafe { read_cstr(name) };
+        if let Ok(v) = win_env_lookup(&key) {
+            let mut b = v.into_bytes(); b.push(0);
+            let p = crt_malloc(b.len());
+            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len()); }
+            return p;
+        }
+    }
+    unsafe { getenv(name) }
+}
 
 extern "win64" fn crt_putenv(_s: *const u8) -> i32 { 0 }
 
@@ -2555,7 +2593,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 // ---- environment / cwd / access -------------------------------------------
 #[no_mangle] pub extern "win64" fn crt_getenv_s(out_len: *mut usize, buf: *mut u8, size: usize, name: *const u8) -> i32 {
     let key = unsafe { read_cstr(name) };
-    match std::env::var(&key) {
+    match win_env_lookup(&key) {
         Ok(v) => {
             if !out_len.is_null() { unsafe { *out_len = v.len() + 1; } }
             if buf.is_null() || size == 0 { return 0; }
@@ -2568,7 +2606,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 }
 #[no_mangle] pub extern "win64" fn crt_dupenv_s(out: *mut *mut u8, out_len: *mut usize, name: *const u8) -> i32 {
     let key = unsafe { read_cstr(name) };
-    match std::env::var(&key) {
+    match win_env_lookup(&key) {
         Ok(v) => {
             let p = crt_malloc(v.len() + 1);
             unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len()); *p.add(v.len()) = 0; }
@@ -2581,7 +2619,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 }
 #[no_mangle] pub extern "win64" fn crt_wgetenv_s(out_len: *mut usize, buf: *mut u16, size: usize, name: *const u16) -> i32 {
     let key = wstr_to_string(name);
-    match std::env::var(&key) {
+    match win_env_lookup(&key) {
         Ok(v) => {
             if !out_len.is_null() { unsafe { *out_len = v.chars().count() + 1; } }
             if buf.is_null() || size == 0 { return 0; }
@@ -2595,7 +2633,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 }
 #[no_mangle] pub extern "win64" fn crt_wdupenv_s(out: *mut *mut u16, out_len: *mut usize, name: *const u16) -> i32 {
     let key = wstr_to_string(name);
-    match std::env::var(&key) {
+    match win_env_lookup(&key) {
         Ok(v) => {
             let w: Vec<u16> = v.encode_utf16().collect();
             let p = crt_malloc((w.len() + 1) * 2) as *mut u16;
@@ -2609,7 +2647,7 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
 }
 #[no_mangle] pub extern "win64" fn crt_wgetenv(name: *const u16) -> *const u16 {
     let key = wstr_to_string(name);
-    match std::env::var(&key) {
+    match win_env_lookup(&key) {
         Ok(v) => {
             let mut w: Vec<u16> = v.encode_utf16().collect();
             w.push(0);
@@ -2708,6 +2746,11 @@ fn itoa_radix(mut v: u64, neg: bool, radix: u32, upper: bool) -> String {
     let s = wstr_to_string(path);
     let mut b = s.into_bytes(); b.push(0);
     crt_stat64(b.as_ptr(), st)
+}
+#[no_mangle] pub extern "win64" fn crt_wstat64i32(path: *const u16, st: *mut Stat64i32) -> i32 {
+    let s = wstr_to_string(path);
+    let mut b = s.into_bytes(); b.push(0);
+    crt_stat64i32(b.as_ptr(), st)
 }
 /// _stat64i32 layout (48 bytes): st_size is a 32-bit value at offset 20;
 /// times follow at 24/32/40 (unlike _stat64's 56-byte layout).
@@ -4042,6 +4085,7 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("_access", crt_access as usize), ("_waccess", crt_waccess as usize),
         ("_chmod", crt_chmod as usize), ("_wfullpath", crt_wfullpath as usize),
         ("_wstat64", crt_wstat64 as usize), ("_stat64i32", crt_stat64i32 as usize),
+        ("_wstat64i32", crt_wstat64i32 as usize), ("_fstat64i32", crt_fstat64i32 as usize),
         ("_fstat64i32", crt_fstat64i32 as usize),
         ("_wfindfirst64i32", crt_wfindfirst64i32 as usize), ("_wfindnext64i32", crt_wfindnext64i32 as usize),
         ("_findfirst64", crt_findfirst64 as usize), ("_findnext64", crt_findnext64 as usize),
