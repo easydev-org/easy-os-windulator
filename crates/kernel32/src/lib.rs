@@ -2410,6 +2410,17 @@ extern "win64" fn k32_set_named_pipe_handle_state(h: HANDLE, _mode: *mut DWORD, 
 extern "win64" fn k32_peek_named_pipe(h: HANDLE, buf: *mut c_void, bufsize: DWORD, read: *mut DWORD, avail: *mut DWORD, left: *mut DWORD) -> BOOL {
     let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
     
+    // P6.1: a pipe whose write end was closed reports no data via FIONREAD,
+    // but Windows signals EOF: PeekNamedPipe must fail with ERROR_BROKEN_PIPE
+    // (libuv's zero-read loop relies on this to call the read callback with
+    // UV_EOF; otherwise it spins forever).
+    #[repr(C)] struct PollFd { fd: i32, events: i16, revents: i16 }
+    let mut pf = PollFd { fd, events: 1 /* POLLIN */, revents: 0 };
+    let pr = unsafe { windulator_sys::libc::poll(&mut pf as *mut PollFd as *mut core::ffi::c_void, 1, 0) };
+    if pr > 0 && pf.revents & 0x18 != 0 && pf.revents & 1 == 0 {
+        set_last_error(109 /* ERROR_BROKEN_PIPE */);
+        return FALSE;
+    }
     let mut n: i32 = 0;
     // FIONREAD = 0x541B on Linux.
     if unsafe { ioctl(fd, 0x541B, &mut n as *mut i32) } != 0 {
@@ -4977,6 +4988,8 @@ core::arch::global_asm!(
     ".type k32_get_queued_completion_status_tramp, @function",
     "k32_get_queued_completion_status_tramp:",
     "sub rsp, 0x98",
+    // P6.1: 5th arg (timeout) lives on the stack; copy it where the Rust
+    // callee reads it ([callee_rsp+0x28] = [tramp_rsp+0x20]).
     "mov [rsp + 0x20], rcx",
     "mov [rsp + 0x28], rdx",
     "mov [rsp + 0x30], r8",
@@ -5007,6 +5020,8 @@ core::arch::global_asm!(
     "mov r13, [rsp + 0x68]",
     "mov r14, [rsp + 0x70]",
     "mov r15, [rsp + 0x78]",
+    "mov rax, [rsp + 0xc0]",
+    "mov [rsp + 0x20], rax",
     "call {real}",
     "mov [rsp + 0x80], rax",
     "call {clr}",
@@ -5053,6 +5068,10 @@ core::arch::global_asm!(
     "mov r13, [rsp + 0x68]",
     "mov r14, [rsp + 0x70]",
     "mov r15, [rsp + 0x78]",
+    "mov rax, [rsp + 0xc0]",
+    "mov [rsp + 0x20], rax",
+    "mov rax, [rsp + 0xc8]",
+    "mov [rsp + 0x28], rax",
     "call {real}",
     "mov [rsp + 0x80], rax",
     "call {clr}",
