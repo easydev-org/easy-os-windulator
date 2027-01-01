@@ -37,6 +37,16 @@ pub(crate) fn pipe_name_of(p: &str) -> Option<String> {
 static PIPE_CONNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, i32>>> = std::sync::OnceLock::new();
 fn pipe_conns() -> &'static std::sync::Mutex<std::collections::HashMap<u64, i32>> { PIPE_CONNS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())) }
 static PIPE_NEXT: AtomicU64 = AtomicU64::new(0x90000);
+/// P7: (server_pid, client_pid) for named-pipe handles, used by
+/// GetNamedPipeServerProcessId / GetNamedPipeClientProcessId (Chromium's
+/// embedded-browser connection verifies the pipe server process).
+static PIPE_PIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (u32, u32)>>> = std::sync::OnceLock::new();
+fn pipe_pids() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (u32, u32)>> {
+    PIPE_PIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+pub(crate) fn pipe_server_pid(h: u64) -> Option<u32> { pipe_pids().lock().ok()?.get(&h).map(|p| p.0) }
+pub(crate) fn pipe_client_pid(h: u64) -> Option<u32> { pipe_pids().lock().ok()?.get(&h).map(|p| p.1) }
+fn pid_file(path: &str) -> String { format!("{}.pid", path) }
 
 /// CreateNamedPipeW(name, openMode, pipeMode, maxInstances, outBuf, inBuf,
 /// defaultTimeout, sa) -> HANDLE (a listening socket bound to the pipe path).
@@ -52,6 +62,9 @@ extern "win64" fn ipc_create_named_pipe_w(name: *const u16, _open_mode: u32, _pi
     if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] pid={} CreateNamedPipeW({}) -> {}", windulator_sys::process::id(), s, path); }
     let listener = match windulator_sys::unix_listen(&path) { Some(l) => l, None => { crate::set_last_error_win(231 /* ERROR_PIPE_BUSY */); return u64::MAX; } };
     let h = PIPE_NEXT.fetch_add(1, Ordering::SeqCst);
+    let mypid = windulator_sys::process::id();
+    let _ = windulator_sys::fs::write(pid_file(&path), format!("{}", mypid));
+    pipe_pids().lock().unwrap().insert(h, (mypid, 0));
     // Inheritable listener handle is passed to the crashpad handler child,
     // which calls GetFileInformationByHandleEx(FileNameInfo) on it.
     let inherit = if _sa.is_null() { false } else { unsafe { *(_sa as *const u8).add(16) != 0 } };
@@ -100,6 +113,8 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
             // WriteFile/CloseHandle work on the server handle.
             crate::kernel_register_file(h, cfd);
             pipe_conns().lock().unwrap().insert(h, cfd);
+            let mypid = windulator_sys::process::id();
+            pipe_pids().lock().unwrap().entry(h).or_insert((mypid, 0));
             let _ = path;
             if already {
                 crate::set_last_error_win(535); // ERROR_PIPE_CONNECTED
@@ -118,13 +133,21 @@ extern "win64" fn ipc_disconnect_named_pipe(h: u64) -> i32 {
 /// WaitNamedPipeW(name, timeoutMs): succeeds when a listener for the pipe exists.
 extern "win64" fn ipc_wait_named_pipe_w(name: *const u16, timeout: u32) -> i32 {
     let s = win64_wstr(name);
-    let Some(bare) = pipe_name_of(&s) else { return 0; };
+    let trace = std::env::var_os("WINDULATOR_TRACE_PIPE").is_some();
+    if trace { eprintln!("[pipe] pid={} WaitNamedPipeW({:?})", windulator_sys::process::id(), s); }
+    let Some(bare) = pipe_name_of(&s) else { if trace { eprintln!("[pipe] WaitNamedPipeW bad name"); } return 0; };
     let path = pipe_path(&bare);
-    let deadline = windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(if timeout == 0 { 1 } else { timeout as u64 });
+    // NMPWAIT_USE_DEFAULT_WAIT (0) means the default server timeout; for us
+    // that is "wait a reasonable moment for the socket file to appear".
+    let wait_ms = if timeout == 0 || timeout == 0xffff_ffff { 5000 } else { timeout as u64 };
+    let deadline = windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(wait_ms);
     loop {
-        // The pipe exists only when a live listener (CreateNamedPipeW) is
-        // active for it (stale socket files are removed on bind).
-        let listening = pipe_listeners().lock().unwrap().values().any(|(_, p)| *p == path);
+        // A pipe exists if ANY process has a live listener: the socket file
+        // is created by CreateNamedPipeW in the server process (possibly a
+        // different process, e.g. the browser connecting to the host's mojo
+        // channel).  Do NOT consult this process's listener table only.
+        let listening = windulator_sys::fs::metadata(&path).is_ok()
+            || pipe_listeners().lock().unwrap().values().any(|(_, p)| *p == path);
         if listening { return 1; }
         if windulator_sys::time::Instant::now() >= deadline { crate::set_last_error_win(121 /* ERROR_SEM_TIMEOUT */); return 0; }
         windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(5));
@@ -133,6 +156,18 @@ extern "win64" fn ipc_wait_named_pipe_w(name: *const u16, timeout: u32) -> i32 {
 
 /// Host socket path for a pipe name (used by the RPC server listeners too).
 pub(crate) fn pipe_socket_path(bare: &str) -> String { pipe_path(bare) }
+/// Server pid recorded by the listener for pipe `bare` (0 if unknown).
+/// Record the server pid for a client handle (set at CreateFileW connect).
+pub(crate) fn register_pipe_client(h: u64, bare: &str) {
+    let server = pipe_server_pid_for_name(bare);
+    let client = windulator_sys::process::id();
+    pipe_pids().lock().unwrap().insert(h, (server, client));
+}
+pub(crate) fn pipe_server_pid_for_handle(h: u64) -> Option<u32> { pipe_server_pid(h) }
+pub(crate) fn pipe_server_pid_for_name(bare: &str) -> u32 {
+    let path = pipe_path(bare);
+    windulator_sys::fs::read_to_string(pid_file(&path)).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0)
+}
 /// Client side: connect to the named pipe `bare` (after \\.\pipe\); returns fd.
 pub(crate) fn pipe_connect(bare: &str) -> Option<i32> {
     // Retry briefly: the listener may be bound a moment after WaitNamedPipe.

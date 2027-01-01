@@ -1479,6 +1479,19 @@ Order (cheapest / most informative first):
      manager, proxy config, crashpad messages) until the 30s test timeout.
      The WebView2 controller completion callback still does not fire
      (`ctl=0`) - next step is the browser/host IPC handshake.
+- **P7 (WaitNamedPipeW cross-process + NamedPipe pid APIs, 2027-01-01)**:
+  The browser process called `WaitNamedPipeW(\\.\pipe\LOCAL\mojo.<host>...)`
+  for the host's mojo channel, but our `WaitNamedPipeW` only consulted THIS
+  process's listener table (the pipe is created by the host process), so it
+  always timed out and the browser skipped `CreateFileW` - the host's
+  `ConnectNamedPipe` blocked forever and the controller callback never fired.
+  Fixed: `WaitNamedPipeW` checks the shared socket file (any process) and
+  treats NMPWAIT_USE_DEFAULT_WAIT(0) as a 5s wait.  The browser now connects
+  (`CreateFileW("\\.\pipe\LOCAL\mojo.<host>...")` -> pipe_connect).
+  Next blocker was `GetNamedPipeServerProcessId` (auto-stub): implemented
+  `GetNamedPipeServerProcessId` / `GetNamedPipeClientProcessId` /
+  `GetNamedPipeInfo`; `CreateNamedPipeW` writes a `.pid` sidecar next to the
+  socket and `CreateFileW` registers the (server, client) pid pair.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

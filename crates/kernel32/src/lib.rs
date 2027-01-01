@@ -2242,6 +2242,7 @@ extern "win64" fn k32_create_file_w(path: LPCWSTR, access: DWORD, share: DWORD, 
             let h = fd as u64 + 0x10000;
             files_m().lock().unwrap().insert(h, fd);
             register_handle(h, HandleKind::File, false);
+            windulator_win32::win32k::register_pipe_client(h, &bare);
             return h as HANDLE;
         }
         set_last_error(2);
@@ -2896,6 +2897,37 @@ extern "win64" fn k32_need_current_directory_for_exe_path(_name: LPCWSTR) -> BOO
 /// P6.1: libuv's uv_pipe_open -> uv__set_pipe_handle calls
 /// SetNamedPipeHandleState(pipe, &mode=PIPE_READMODE_BYTE|PIPE_WAIT, NULL, NULL)
 /// on pipe handles; accept it for host pipe fds.
+extern "win64" fn k32_get_named_pipe_server_process_id(h: HANDLE, pid: *mut DWORD) -> BOOL {
+    if pid.is_null() { return FALSE; }
+    let v = h as u64;
+    let server = windulator_win32::win32k::pipe_server_pid(v).unwrap_or(0);
+    if server == 0 {
+        // For a client handle the server pid was recorded at connect time.
+        let s = windulator_win32::win32k::pipe_server_pid_for_handle(v).unwrap_or(0);
+        if s == 0 { set_last_error(6); return FALSE; }
+        unsafe { *pid = s; }
+        return TRUE;
+    }
+    unsafe { *pid = server; }
+    TRUE
+}
+extern "win64" fn k32_get_named_pipe_client_process_id(h: HANDLE, pid: *mut DWORD) -> BOOL {
+    if pid.is_null() { return FALSE; }
+    let v = h as u64;
+    let c = windulator_win32::win32k::pipe_client_pid(v).unwrap_or(0);
+    if c == 0 { set_last_error(6); return FALSE; }
+    unsafe { *pid = c; }
+    TRUE
+}
+extern "win64" fn k32_get_named_pipe_info(h: HANDLE, flags: *mut DWORD, outsz: *mut DWORD, insz: *mut DWORD, max: *mut DWORD) -> BOOL {
+    if windulator_win32::win32k::pipe_is_listener(h as u64) || files_m().lock().map(|g| g.contains_key(&(h as u64))).unwrap_or(false) {
+        if !flags.is_null() { unsafe { *flags = 0; } }
+        if !outsz.is_null() { unsafe { *outsz = 4096; } }
+        if !insz.is_null() { unsafe { *insz = 4096; } }
+        if !max.is_null() { unsafe { *max = 1; } }
+        TRUE
+    } else { set_last_error(6); FALSE }
+}
 extern "win64" fn k32_set_named_pipe_handle_state(h: HANDLE, _mode: *mut DWORD, _max: *mut DWORD, _timeout: *mut DWORD) -> BOOL {
     if file_fd(h).is_some() { TRUE } else { set_last_error(6); FALSE }
 }
@@ -5029,6 +5061,9 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("FlushViewOfFile", k32_flush_view_of_file as usize),
         ("PeekNamedPipe", k32_peek_named_pipe as usize),
         ("SetNamedPipeHandleState", k32_set_named_pipe_handle_state as usize),
+        ("GetNamedPipeServerProcessId", k32_get_named_pipe_server_process_id as usize),
+        ("GetNamedPipeClientProcessId", k32_get_named_pipe_client_process_id as usize),
+        ("GetNamedPipeInfo", k32_get_named_pipe_info as usize),
         ("NeedCurrentDirectoryForExePathW", k32_need_current_directory_for_exe_path as usize),
         ("NeedCurrentDirectoryForExePathA", k32_need_current_directory_for_exe_path as usize),
         ("WaitNamedPipeA", k32_wait_named_pipe_a as usize),
