@@ -117,7 +117,12 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
             crate::kernel_register_file(h, cfd);
             pipe_conns().lock().unwrap().insert(h, cfd);
             let mypid = windulator_sys::process::id();
-            pipe_pids().lock().unwrap().entry(h).or_insert((mypid, 0));
+            // P7: record the actual CLIENT pid from SO_PEERCRED.  Chromium's
+            // EmbeddedBrowserWebView verifies GetNamedPipeClientProcessId
+            // after ConnectNamedPipe completes (it must equal the browser
+            // process that connected to our pipe).
+            let client_pid = windulator_sys::unix_peer_pid(cfd).unwrap_or(0);
+            pipe_pids().lock().unwrap().insert(h, (mypid, client_pid));
             // P7: remember the pipe name for the accepted server handle too,
             // so ReadFile/WriteFile trace and FileNameInfo work on it.
             let bare_name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".sock").to_string();

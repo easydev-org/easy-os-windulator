@@ -882,6 +882,17 @@ pub fn unix_connect(path: &str) -> Option<i32> {
     UnixStream::connect(path).ok().map(|s| s.into_raw_fd())
 }
 pub fn unix_close(fd: i32) { unsafe { libc::close(fd); } }
+/// Peer credentials of a connected unix socket (SO_PEERCRED): (pid, uid, gid).
+/// On Linux this is the PID of the process that called connect(2).
+pub fn unix_peer_pid(fd: i32) -> Option<u32> {
+    #[repr(C)]
+    struct Ucred { pid: i32, uid: u32, gid: u32 }
+    let mut cred = Ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = core::mem::size_of::<Ucred>() as u32;
+    // SOL_SOCKET = 1, SO_PEERCRED = 17 on Linux x86_64.
+    let r = unsafe { libc::getsockopt(fd, 1, 17, &mut cred as *mut Ucred as *mut core::ffi::c_void, &mut len) };
+    if r == 0 && cred.pid > 0 { Some(cred.pid as u32) } else { None }
+}
 /// Accept with a timeout (milliseconds): polls the listener fd with `poll(2)`
 /// then accepts.  Returns the client fd or None.
 pub fn unix_accept_timeout(lfd: i32, timeout_ms: i32) -> Option<i32> {
