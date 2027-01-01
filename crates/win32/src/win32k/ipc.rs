@@ -107,6 +107,9 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
     let already = unsafe { windulator_sys::libc::poll(&mut pfd as *mut PollFd as *mut core::ffi::c_void, 1, 0) > 0 && (pfd.revents & 1) != 0 };
     let cfd = windulator_sys::unix_accept(lfd);
     let _ = windulator_sys::unix_close(lfd);
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        eprintln!("[pipe] ConnectNamedPipe({:#x}) accept -> {:?} already={}", h, cfd, already);
+    }
     match cfd {
         Some(cfd) => {
             // Register the accepted fd in the kernel32 file table so ReadFile/

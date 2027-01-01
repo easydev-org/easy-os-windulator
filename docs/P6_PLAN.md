@@ -1534,6 +1534,45 @@ Order (cheapest / most informative first):
   previously 0) and no `GPU process launch failed` message appears; the
   network utility, crashpad handler and gpu process all start.  Controller
   callback still `ctl=0`.
+- **P7 (browser stable + host mojo connected, 2027-01-01)**: six more root causes:
+  1. **TerminateProcess**: unknown handles fell through to `_exit()` and killed
+     the CALLER (the browser itself) - the silent 3s browser death.  Only
+     `GetCurrentProcess()` (-1) / the self handle may terminate self; unknown
+     handles now return FALSE + ERROR_INVALID_HANDLE.  After this the host's
+     `ConnectNamedPipe(0x90000)` is finally accepted (the browser connects to
+     the host's mojo pipe).
+  2. **QueryInformationJobObject** only knew classes 1/2/3; Chromium's sandbox
+     `Job::SetActiveProcessLimit` queries class 9 (ExtendedLimitInformation)
+     before setting it -> GPU launch `error_code=60`
+     (SBOX_ERROR_CANNOT_UPDATE_JOB_PROCESS_LIMIT).  Implemented class 9/4 and
+     remember LimitFlags/ActiveProcessLimit/UIRestrictions.
+  3. **crashpad GET_FUNCTION_REQUIRED** (in msedgewebview2.exe) resolves
+     ntdll exports by parsing the module's PE export table itself instead of
+     calling kernel32!GetProcAddress; our synthetic DLL images had only an
+     empty header -> `NtOpenThread` etc. returned NULL -> ud2 at
+     msedgewebview2.exe +0x1a3633.  `ensure_synthetic_pe_image` now builds a
+     real PE32+ header + export directory (EAT/ENPT/ordinals/names) and
+     16-byte trampolines for every symbol in the DLL's table; each synthetic
+     DLL gets its own 1 MiB slot (kernel32 0x7ff800000000, msvcrt
+     0x7ff800100000, ntdll 0x7ff800200000).  Also added the missing ntdll
+     exports NtOpenThread / NtCreateThreadEx / NtSuspendProcess /
+     NtResumeProcess / RtlGetUnloadEventTraceEx.
+  4. **crashpad CreateNamedPipe FATAL** (87 ERROR_INVALID_PARAMETER): the
+     crashpad-handler child inherits the browser's pipe handle 0x90000 and
+     asks GetFileInformationByHandleEx(FileNameInfo) for its name; the child
+     had no name for the inherited handle (got the host socket path), built
+     `\\.\pipe<host path>` and our pipe_name_of rejected it.  CreateProcess
+     now also passes `WINDULATOR_INHERITED_PIPES` (handle:name) and the child
+     imports it into PIPE_NAMES.
+  5. **ReadProcessMemory/WriteProcessMemory** blindly copied memory; crashpad
+     probes addresses like 0xffffffffffffffff -> memcpy AV (rsi=-1, libc
+     0x1a7bcd).  Both now validate the range against /proc/self/maps
+     (windulator_sys::mem_range_ok) and return FALSE + ERROR_PARTIAL_COPY.
+  6. host_gate: new /proc/self/maps + std::fs/std::process uses moved into
+     windulator_sys (proc_maps / mem_range_ok / process::id).
+  Result: the browser main process runs with ~49 threads, no crash, connects
+  to the host mojo pipe; crashpad handler + GPU + network utility all start.
+  Controller callback still `ctl=0` - next: the browser/controller IPC.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

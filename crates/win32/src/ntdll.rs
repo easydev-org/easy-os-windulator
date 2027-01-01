@@ -1573,6 +1573,10 @@ extern "C" {
     fn __windulator_m16_close(h: *mut c_void) -> i32;
     fn __windulator_m16_get_context(h: *mut c_void, ctx: *mut c_void) -> i32;
     fn __windulator_m16_set_context(h: *mut c_void, ctx: *const c_void) -> i32;
+    fn __windulator_open_thread(tid: u32) -> u64;
+    fn __windulator_create_thread_ex(out: *mut *mut c_void, access: u32, oa: *mut c_void, proc_: *mut c_void,
+        start: usize, arg: *mut c_void, flags: u32, zero: usize, stack: usize, max: usize, attr: *mut c_void) -> u32;
+    fn __windulator_suspend_process(h: *mut c_void, suspend: i32) -> u32;
 }
 const STATUS_SUCCESS_NT: u32 = 0;
 #[no_mangle]
@@ -2023,6 +2027,37 @@ extern "win64" fn crt_nt_query_system_information(class: u32, info: *mut c_void,
     }
 }
 
+/// P7: crashpad (in msedgewebview2.exe) resolves these ntdll exports with
+/// GET_FUNCTION_REQUIRED and ud2's when GetProcAddress returns NULL.
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_open_thread(
+    out: *mut *mut c_void, _access: u32, _oa: *mut c_void, client_id: *mut [u64; 2],
+) -> u32 {
+    if out.is_null() { return 0xc000_000d; }
+    let tid = if client_id.is_null() { 0u32 } else { (*client_id)[1] as u32 };
+    let h = __windulator_open_thread(tid);
+    if h == 0 { return 0xc000_0008; /* STATUS_INVALID_HANDLE */ }
+    *out = h as *mut c_void;
+    0
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_create_thread_ex(
+    out: *mut *mut c_void, access: u32, oa: *mut c_void, proc_: *mut c_void,
+    start: usize, arg: *mut c_void, flags: u32, zero: usize, stack: usize, max: usize, attr: *mut c_void,
+) -> u32 {
+    __windulator_create_thread_ex(out, access, oa, proc_, start, arg, flags, zero, stack, max, attr)
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_suspend_process(h: *mut c_void) -> u32 { __windulator_suspend_process(h, 1) }
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_resume_process(h: *mut c_void) -> u32 { __windulator_suspend_process(h, 0) }
+/// RtlGetUnloadEventTraceEx(ElementSize*, ElementCount*, EventTrace*)
+#[no_mangle]
+pub unsafe extern "win64" fn crt_rtl_get_unload_event_trace_ex(es: *mut u32, ec: *mut u32, et: *mut *mut c_void) {
+    if !es.is_null() { *es = 0; }
+    if !ec.is_null() { *ec = 0; }
+    if !et.is_null() { *et = core::ptr::null_mut(); }
+}
 pub fn symbol_table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
         ("NtCreateFile", crt_nt_create_file as usize),
@@ -2048,6 +2083,11 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("LdrRegisterDllNotification", crt_ldr_register_dll_notification as usize),
         ("LdrUnregisterDllNotification", crt_ldr_unregister_dll_notification as usize),
         ("NtQueryInformationThread", crt_nt_query_information_thread as usize),
+        ("NtOpenThread", crt_nt_open_thread as usize),
+        ("NtCreateThreadEx", crt_nt_create_thread_ex as usize),
+        ("NtSuspendProcess", crt_nt_suspend_process as usize),
+        ("NtResumeProcess", crt_nt_resume_process as usize),
+        ("RtlGetUnloadEventTraceEx", crt_rtl_get_unload_event_trace_ex as usize),
         ("NtQuerySystemTime", crt_nt_query_system_time as usize),
         ("NtQuerySystemInformation", crt_nt_query_system_information as usize),
         ("NtQueryDirectoryFile", crt_nt_query_directory_file as usize),

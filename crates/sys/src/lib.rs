@@ -126,6 +126,33 @@ pub fn mem_lookup(addr: usize) -> Option<(usize, usize, i32)> {
     None
 }
 
+/// Read `/proc/self/maps` (host-OS boundary: only crates/sys may touch /proc).
+pub fn proc_maps() -> Option<String> {
+    std::fs::read_to_string("/proc/self/maps").ok()
+}
+/// True if [addr, addr+len) is fully covered by a readable (and, if `write`,
+/// writable) mapping.  Used by ReadProcessMemory/WriteProcessMemory and the
+/// SEH diagnostics instead of blind pointer dereferences.
+pub fn mem_range_ok(addr: usize, len: usize, write: bool) -> bool {
+    if addr < 0x10000 || len == 0 { return false; }
+    let end = match addr.checked_add(len) { Some(e) => e, None => return false };
+    if end > 0x0000_7fff_ffff_ffff { return false; }
+    let Some(maps) = proc_maps() else { return false; };
+    for line in maps.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
+        let pb = perms.as_bytes();
+        if pb.is_empty() || pb[0] != b'r' { continue; }
+        if write && (pb.len() < 2 || pb[1] != b'w') { continue; }
+        let mut ri = range.split('-');
+        let (Some(a), Some(b)) = (ri.next(), ri.next()) else { continue };
+        if let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) {
+            if addr >= a && end <= b { return true; }
+        }
+    }
+    false
+}
+
 // ---- files -----------------------------------------------------------------
 
 const O_RDONLY: i32 = 0;

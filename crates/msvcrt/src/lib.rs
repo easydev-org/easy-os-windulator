@@ -680,12 +680,18 @@ extern "win64" fn crt_wrename(a: *const u16, b: *const u16) -> i32 {
 
 extern "win64" fn crt_exit(code: i32) -> ! {
     extern "C" { fn __windulator_autostub_report(); }
+    if std::env::var_os("WINDULATOR_TRACE_EXIT").is_some() {
+        eprintln!("[exit] pid={} crt_exit code={:#x}", windulator_sys::process::id(), code);
+    }
     unsafe { __windulator_autostub_report(); }
     run_atexit();
     unsafe { _exit(code) }
 }
 extern "win64" fn crt__exit(code: i32) -> ! {
     extern "C" { fn __windulator_autostub_report(); }
+    if std::env::var_os("WINDULATOR_TRACE_EXIT").is_some() {
+        eprintln!("[exit] pid={} crt__exit code={:#x}", windulator_sys::process::id(), code);
+    }
     unsafe { __windulator_autostub_report(); }
     unsafe { _exit(code) }
 }
@@ -697,6 +703,9 @@ extern "win64" fn crt_amsg_exit(code: i32) -> ! {
 }
 extern "win64" fn crt_abort() -> ! {
     eprintln!("abort() called");
+    if std::env::var_os("WINDULATOR_TRACE_EXIT").is_some() {
+        eprintln!("[exit] pid={} crt_abort", windulator_sys::process::id());
+    }
     unsafe { _exit(3) }
 }
 extern "win64" fn crt_atexit(f: usize) -> i32 {

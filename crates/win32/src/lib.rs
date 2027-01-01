@@ -2716,8 +2716,19 @@ extern "win64" fn k32_get_number_of_console_input_events(_h: HANDLE, n: *mut DWO
     unsafe { *n = con_input().lock().unwrap().len() as DWORD; }
     TRUE
 }
+fn range_readable(addr: u64, len: usize) -> bool {
+    windulator_sys::mem_range_ok(addr as usize, len, false)
+}
+fn range_writable(addr: u64, len: usize) -> bool {
+    windulator_sys::mem_range_ok(addr as usize, len, true)
+}
 extern "win64" fn k32_read_process_memory(_p: HANDLE, base: *const u8, buf: *mut u8, size: usize, read: *mut usize) -> BOOL {
     if buf.is_null() || base.is_null() { return FALSE; }
+    if !range_readable(base as u64, size) {
+        if !read.is_null() { unsafe { *read = 0; } }
+        crate::set_last_error_win(299 /* ERROR_PARTIAL_COPY */);
+        return FALSE;
+    }
     unsafe { core::ptr::copy_nonoverlapping(base, buf, size); if !read.is_null() { *read = size; } }
     TRUE
 }
@@ -3062,6 +3073,11 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
 }
 extern "win64" fn k32_write_process_memory(_p: HANDLE, dst: *mut u8, src: *const u8, size: usize, written: *mut usize) -> BOOL {
     if dst.is_null() || src.is_null() { return FALSE; }
+    if !range_readable(src as u64, size) || !range_writable(dst as u64, size) {
+        if !written.is_null() { unsafe { *written = 0; } }
+        crate::set_last_error_win(299 /* ERROR_PARTIAL_COPY */);
+        return FALSE;
+    }
     unsafe { core::ptr::copy_nonoverlapping(src, dst, size); if !written.is_null() { *written = size; } }
     TRUE
 }

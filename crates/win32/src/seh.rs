@@ -1117,6 +1117,24 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
     if debug {
         eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
             ctx.rip, ctx.rsp, ctx.rax, ctx.rbx, ctx.rcx, ctx.rdx, ctx.rbp, ctx.rsi, ctx.rdi, ctx.r12, ctx.r13, ctx.r14, ctx.r15);
+        if let Some(maps) = windulator_sys::proc_maps() {
+            let mut hit = None;
+            for line in maps.lines() {
+                let range = line.split_whitespace().next().unwrap_or("");
+                let mut it = range.split('-');
+                if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                    if let (Ok(a), Ok(b)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) {
+                        if ctx.rip >= a && ctx.rip < b { hit = Some(line.to_string()); break; }
+                    }
+                }
+            }
+            eprintln!("[seh] ripmap {} pid={}", hit.as_deref().unwrap_or("NONE"), windulator_sys::process::id());
+            // Dump raw stack words to identify the caller.
+            let sp = ctx.rsp as *const u64;
+            let mut words = Vec::new();
+            for i in 0..24 { words.push(unsafe { *sp.add(i) }); }
+            eprintln!("[seh] rsp words: {:x?}", words);
+        }
         {
             let b = ctx.rip as *const u8;
             let mut bs = [0u8; 16];
@@ -1280,6 +1298,19 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
         }
     }
     if std::env::var_os("WINDULATOR_SEH_DEBUG").is_some() {
+        if let Some(maps) = windulator_sys::proc_maps() {
+            let mut found = false;
+            for line in maps.lines() {
+                let range = line.split_whitespace().next().unwrap_or("");
+                let mut it = range.split('-');
+                if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                    if let (Ok(a), Ok(b)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) {
+                        if ctx.rip >= a && ctx.rip < b { eprintln!("[seh] ripmap {}", line); found = true; break; }
+                    }
+                }
+            }
+            if !found { eprintln!("[seh] ripmap NONE rip={:#x} pid={}", ctx.rip, windulator_sys::process::id()); }
+        }
         // Print a rough stack trace (return addresses in loaded modules).
         let sp = ctx.rsp as *const u64;
         let mut printed = 0;
@@ -1292,7 +1323,20 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
             }
         }
     }
-    let modinfo = crate::dllmgr::find_module_by_addr(ctx.rip).map(|m| format!("{} + {:#x}", m.path, ctx.rip.wrapping_sub(m.base))).unwrap_or_else(|| "?".into());
+    let mut modinfo = crate::dllmgr::find_module_by_addr(ctx.rip).map(|m| format!("{} + {:#x}", m.path, ctx.rip.wrapping_sub(m.base))).unwrap_or_else(|| "?".into());
+    if modinfo == "?" && std::env::var_os("WINDULATOR_SEH_DEBUG").is_some() {
+        if let Some(maps) = windulator_sys::proc_maps() {
+            for line in maps.lines() {
+                let range = line.split_whitespace().next().unwrap_or("");
+                let mut it = range.split('-');
+                if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                    if let (Ok(a), Ok(b)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) {
+                        if ctx.rip >= a && ctx.rip < b { modinfo = format!("map[{}]", line); break; }
+                    }
+                }
+            }
+        }
+    }
     eprintln!("[windulator] unhandled hardware exception {code:#x} at rip={:#x} ({}) pid={}", ctx.rip, modinfo, windulator_sys::process::id());
     if std::env::var_os("WINDULATOR_DUMP_CONTEXT").is_some() {
         // Try to symbolize the faulting RIP against the loaded PE modules by

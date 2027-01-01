@@ -126,7 +126,9 @@ extern "win64" fn k32_exit_process(u_exit_code: UINT) -> ! {
     // (glibc aborts in that race).
     windulator_win32::win32k::dump_windows();
     windulator_win32::autostub::emit_report_if_enabled();
-    
+    if std::env::var_os("WINDULATOR_TRACE_EXIT").is_some() {
+        eprintln!("[exit] pid={} ExitProcess code={:#x}", windulator_sys::process::id(), u_exit_code);
+    }
     unsafe { _exit((u_exit_code & 0xff) as i32) }
 }
 extern "win64" fn k32_get_current_process_id() -> DWORD { windulator_sys::process::id() }
@@ -1377,6 +1379,8 @@ struct JobState {
     procs: Vec<u64>,       // process handles (ProcTable keys)
     pids: Vec<u32>,        // pids assigned even via pseudo handles (-1)
     active_limit: u32,     // 0 = unlimited
+    limit_flags: u32,      // JobObjectExtendedLimitInformation.LimitFlags
+    ui_restrictions: u32,  // JobObjectBasicUIRestrictions
     exit_code: Option<u32>,
 }
 static JOBS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, JobState>>> = std::sync::OnceLock::new();
@@ -1386,7 +1390,7 @@ fn jobs() -> &'static std::sync::Mutex<HashMap<u64, JobState>> {
 }
 fn create_job(name: Option<String>) -> HANDLE {
     let h = JOB_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    jobs().lock().unwrap().insert(h, JobState { name, procs: Vec::new(), pids: Vec::new(), active_limit: 0, exit_code: None });
+    jobs().lock().unwrap().insert(h, JobState { name, procs: Vec::new(), pids: Vec::new(), active_limit: 0, limit_flags: 0, ui_restrictions: 0, exit_code: None });
     register_handle(h, HandleKind::Sync, false);
     h as HANDLE
 }
@@ -1422,6 +1426,9 @@ extern "win64" fn k32_assign_process_to_job(job: HANDLE, proc: HANDLE) -> BOOL {
     let jv = job as u64;
     let pv = proc as u64;
     let pid = if pv == 0xffff_ffff_ffff_ffff { Some(windulator_sys::process::id()) } else { proc_handle_pid(pv) };
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] AssignProcessToJobObject job={:#x} proc={:#x} pid={:?}", jv, pv, pid);
+    }
     if pid.is_none() { set_last_error(6); return FALSE; }
     let mut g = jobs().lock().unwrap();
     let Some(j) = g.get_mut(&jv) else { set_last_error(6); return FALSE; };
@@ -1474,6 +1481,9 @@ extern "win64" fn k32_is_process_in_job(proc: HANDLE, job: HANDLE, result: *mut 
 }
 extern "win64" fn k32_query_information_job_object(job: HANDLE, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> BOOL {
     let jv = job as u64;
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] QueryInformationJobObject job={:#x} class={} len={}", jv, class, len);
+    }
     let g = jobs().lock().unwrap();
     let Some(j) = g.get(&jv) else { set_last_error(6); return FALSE; };
     let p = info as *mut u8;
@@ -1503,6 +1513,22 @@ extern "win64" fn k32_query_information_job_object(job: HANDLE, class: u32, info
                 *(p.add(20) as *mut u32) = j.active_limit;  // ActiveProcessLimit
             }
             if !ret.is_null() { unsafe { *ret = 64; } }
+            TRUE
+        }
+        9 => { // JobObjectExtendedLimitInformation (144 bytes)
+            if info.is_null() || len < 144 { set_last_error(122); return FALSE; }
+            unsafe {
+                for i in 0..144 { *p.add(i) = 0; }
+                *(p.add(16) as *mut u32) = j.limit_flags;        // BasicLimitInformation.LimitFlags
+                *(p.add(20) as *mut u32) = j.active_limit;       // ActiveProcessLimit
+            }
+            if !ret.is_null() { unsafe { *ret = 144; } }
+            TRUE
+        }
+        4 => { // JobObjectBasicUIRestrictions (4 bytes)
+            if info.is_null() || len < 4 { set_last_error(122); return FALSE; }
+            unsafe { *(p as *mut u32) = j.ui_restrictions; }
+            if !ret.is_null() { unsafe { *ret = 4; } }
             TRUE
         }
         3 => { // JobObjectBasicProcessIdList
@@ -1538,8 +1564,15 @@ extern "win64" fn k32_set_information_job_object(job: HANDLE, class: u32, info: 
         j.active_limit = if flags & 0x8 != 0 { limit } else { 0 };
         TRUE
     } else if class == 9 { // JobObjectExtendedLimitInformation
+        if len >= 24 {
+            let flags = unsafe { *((info as *const u8).add(16) as *const u32) };
+            let limit = unsafe { *((info as *const u8).add(20) as *const u32) };
+            j.limit_flags = flags;
+            j.active_limit = if flags & 0x8 != 0 { limit } else { 0 };
+        }
         TRUE
     } else if class == 4 { // JobObjectBasicUIRestrictions (DWORD flags)
+        if len >= 4 { j.ui_restrictions = unsafe { *(info as *const u32) }; }
         TRUE
     } else if class == 7 { // JobObjectAssociateCompletionPortInformation
         TRUE
@@ -1594,12 +1627,22 @@ pub fn inheritable_files() -> Vec<(u64, i32)> {
 /// (`h1:fd1;h2:fd2`), so handles created inheritable in the parent keep
 /// working in the child process.
 pub fn import_inherited_handles() {
-    let Ok(spec) = std::env::var("WINDULATOR_INHERITED_HANDLES") else { return };
-    for item in spec.split(';').filter(|s| !s.is_empty()) {
-        if let Some((hs, fds)) = item.split_once(':') {
-            if let (Ok(h), Ok(fd)) = (hs.parse::<u64>(), fds.parse::<i32>()) {
-                files_m().lock().unwrap().insert(h, fd);
-                register_handle(h, HandleKind::File, true);
+    if let Ok(spec) = std::env::var("WINDULATOR_INHERITED_HANDLES") {
+        for item in spec.split(';').filter(|s| !s.is_empty()) {
+            if let Some((hs, fds)) = item.split_once(':') {
+                if let (Ok(h), Ok(fd)) = (hs.parse::<u64>(), fds.parse::<i32>()) {
+                    files_m().lock().unwrap().insert(h, fd);
+                    register_handle(h, HandleKind::File, true);
+                }
+            }
+        }
+    }
+    if let Ok(spec) = std::env::var("WINDULATOR_INHERITED_PIPES") {
+        for item in spec.split(';').filter(|s| !s.is_empty()) {
+            if let Some((hs, n)) = item.split_once(':') {
+                if let Ok(h) = hs.parse::<u64>() {
+                    pipe_names().lock().unwrap().insert(h, n.to_string());
+                }
             }
         }
     }
@@ -3129,13 +3172,23 @@ extern "win64" fn k32_set_console_ctrl_handler(handler: usize, add: BOOL) -> BOO
 }
 extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL {
     let v = h as u64;
-    if v == 0xffff_ffff_ffff_ffff {
-        
+    let trace = std::env::var_os("WINDULATOR_TRACE_EXIT").is_some();
+    if trace {
+        let known: Vec<u64> = procs().lock().map(|g| g.by_handle.keys().copied().collect()).unwrap_or_default();
+        eprintln!("[exit] pid={} TerminateProcess h={:#x} code={:#x} known={:?} aliases={:?}", windulator_sys::process::id(), v, code, known, procs().lock().map(|g| g.aliases.clone()).unwrap_or_default());
+    }
+    // P7: only the pseudo handle GetCurrentProcess() (-1) or the self-process
+    // handle terminates THIS process.  An unknown handle must fail with
+    // ERROR_INVALID_HANDLE: previously we called _exit() as a fallback, so the
+    // browser's own TerminateProcess(stale handle, 1) killed the caller
+    // (silent browser death, controller callback never fired).
+    if v == 0xffff_ffff_ffff_ffff || v == SELF_PROC_HANDLE || proc_handle_pid(v) == Some(windulator_sys::process::id()) {
         unsafe { _exit((code & 0xff) as i32) }
     }
     if let Some(pid) = proc_handle_pid(v) {
         let mut g = procs().lock().unwrap();
-        if let Some(pe) = g.by_handle.get_mut(&v) {
+        let key = g.aliases.get(&v).copied().unwrap_or(v);
+        if let Some(pe) = g.by_handle.get_mut(&key) {
             let _ = pe.child.kill();
             let _ = pe.child.wait();
             pe.exit_code = Some(code);
@@ -3144,8 +3197,8 @@ extern "win64" fn k32_terminate_process(h: HANDLE, code: UINT) -> BOOL {
             return TRUE;
         }
     }
-    
-    unsafe { _exit((code & 0xff) as i32) }
+    set_last_error(6 /* ERROR_INVALID_HANDLE */);
+    FALSE
 }
 extern "win64" fn k32_load_library_a(name: LPCSTR) -> HMODULE {
     if name.is_null() { return 0x140000000 as HMODULE; }
@@ -3255,47 +3308,126 @@ fn synthetic_base(name: &str) -> u64 {
     // Stable handle values: keep the historical shared values for the core
     // DLLs, then allocate one unique base per other synthetic DLL so
     // GetProcAddress resolves deterministically within that DLL.
+    // P7: each synthetic DLL image is 1 MiB (PE header + export directory +
+    // trampolines), so bases must be spaced 1 MiB apart.  Previously kernel32,
+    // msvcrt and ntdll were 64 KiB apart, which made their MAP_FIXED mappings
+    // overwrite each other.
     let base = match name {
         "kernel32.dll" | "kernelbase.dll" => 0x7ff800000000,
-        "msvcrt.dll" | "ucrtbase.dll" => 0x7ff800010000,
-        "ntdll.dll" => 0x7ff800000000,
-        _ => 0x7ff8_1000_0000u64 + ((g.len() as u64) + 1) * 0x10000,
+        "msvcrt.dll" | "ucrtbase.dll" => 0x7ff800100000,
+        "ntdll.dll" => 0x7ff800200000,
+        _ => 0x7ff8_1000_0000u64 + ((g.len() as u64) + 1) * 0x10_0000,
     };
     g.push((base, name.to_string()));
     drop(g);
-    ensure_synthetic_pe_image(base);
+    ensure_synthetic_pe_image(base, name);
     base
 }
-/// Map a minimal MZ/PE32+ header page at a synthetic DLL base so callers that
-/// inspect the module headers (GetModuleHandle -> read e_lfanew / PE signature
-/// / machine / optional header magic, e.g. Chromium's PE-image helpers) do not
-/// crash on an unmapped address.
-fn ensure_synthetic_pe_image(base: u64) {
+/// Map a synthetic DLL image (1 MiB) at `base` with a real PE32+ header,
+/// section table and EXPORT DIRECTORY.  Some guest code (crashpad's
+/// GET_FUNCTION_REQUIRED in msedgewebview2.exe) resolves exports by parsing
+/// the module's PE export table itself instead of calling kernel32
+/// GetProcAddress; with an empty header every lookup returned NULL and the
+/// caller hit ud2 (msedgewebview2.exe +0x1a3633, "NtOpenThread").
+///
+/// Layout: 0x0000 headers (0x400), 0x1000 export directory + EAT/ENPT/ordinals
+/// + name strings, then 16-byte-aligned trampolines (mov rax, imm64; jmp rax).
+fn ensure_synthetic_pe_image(base: u64, name: &str) {
     static DONE: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
     let done = DONE.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
     if !done.lock().unwrap().insert(base) { return; }
+    const IMAGE_SIZE: usize = 0x10_0000;
     unsafe {
-        let p = windulator_sys::libc::mmap(base as *mut u8, 0x10000, 3 /* RW */, 0x32 /* PRIVATE|ANON|FIXED */, -1, 0);
+        let p = windulator_sys::libc::mmap(base as *mut u8, IMAGE_SIZE, 7 /* RWX */, 0x32 /* PRIVATE|ANON|FIXED */, -1, 0);
         if p == !0usize as *mut u8 || p.is_null() || p as u64 != base { return; }
         let b = base as *mut u8;
-        core::ptr::write_bytes(b, 0, 0x10000);
-        // DOS header: MZ + e_lfanew at 0x3c = 0x80.
+        core::ptr::write_bytes(b, 0, IMAGE_SIZE);
+        // DOS header.
         *b = b'M'; *b.add(1) = b'Z';
         *(b.add(0x3c) as *mut u32) = 0x80;
         let pe = b.add(0x80);
         *pe = b'P'; *pe.add(1) = b'E'; *pe.add(2) = 0; *pe.add(3) = 0;
-        // IMAGE_FILE_HEADER (20 bytes): Machine=AMD64, NumberOfSections=0,
-        // SizeOfOptionalHeader=0xF0, Characteristics=DLL|EXECUTABLE_IMAGE.
-        *(pe.add(4) as *mut u16) = 0x8664;
-        *(pe.add(6) as *mut u16) = 0;
-        *(pe.add(20) as *mut u16) = 0xF0;
-        *(pe.add(22) as *mut u16) = 0x2022;
-        // IMAGE_OPTIONAL_HEADER64: Magic=0x20B, SizeOfImage at +56.
+        // IMAGE_FILE_HEADER (20 bytes).
+        *(pe.add(4) as *mut u16) = 0x8664;  // Machine AMD64 (IMAGE_FILE_HEADER starts at PE+4)
+        *(pe.add(6) as *mut u16) = 1;       // NumberOfSections
+        *(pe.add(20) as *mut u16) = 0xF0;   // SizeOfOptionalHeader (PE+4+16)
+        *(pe.add(22) as *mut u16) = 0x2022; // Characteristics (PE+4+18): DLL | EXECUTABLE_IMAGE
+        // IMAGE_OPTIONAL_HEADER64 (0xF0 bytes).
         let opt = pe.add(24);
-        *(opt as *mut u16) = 0x20B;
-        *(opt.add(56) as *mut u32) = 0x10000;
-        *(opt.add(60) as *mut u32) = 0;
-        *(opt.add(108) as *mut u32) = 16; // NumberOfRvaAndSizes
+        *(opt as *mut u16) = 0x20B;          // Magic PE32+
+        *(opt.add(16) as *mut u32) = 0x1000; // AddressOfEntryPoint (unused)
+        *(opt.add(24) as *mut u64) = base;   // ImageBase
+        *(opt.add(32) as *mut u32) = 0x1000; // SectionAlignment
+        *(opt.add(36) as *mut u32) = 0x200;  // FileAlignment
+        *(opt.add(56) as *mut u32) = IMAGE_SIZE as u32; // SizeOfImage
+        *(opt.add(60) as *mut u32) = 0x400;  // SizeOfHeaders
+        *(opt.add(108) as *mut u32) = 16;    // NumberOfRvaAndSizes
+        // Section header: .text at RVA 0x1000, RWX.
+        let sec = pe.add(24 + 0xF0);
+        let nm = b".text\0\0\0";
+        for i in 0..8 { *sec.add(i) = nm[i]; }
+        *(sec.add(8) as *mut u32) = (IMAGE_SIZE - 0x1000) as u32; // VirtualSize
+        *(sec.add(12) as *mut u32) = 0x1000;                       // VirtualAddress
+        *(sec.add(16) as *mut u32) = (IMAGE_SIZE - 0x1000) as u32; // SizeOfRawData
+        *(sec.add(20) as *mut u32) = 0x400;                        // PointerToRawData
+        *(sec.add(36) as *mut u32) = 0x6000_0020;                  // CODE|EXECUTE|READ
+
+        // Collect exports from the DLL's symbol table (real + autostub).
+        let dll_key = synth_dll_key(name);
+        let mut syms: Vec<(String, u64)> = Vec::new();
+        if let Some(tbl) = windulator_win32::symbol_tables().get(&dll_key) {
+            for (n, a) in tbl.iter() {
+                if n.starts_with('#') || *a == 0 { continue; }
+                syms.push((n.clone(), *a));
+            }
+        }
+        syms.sort_by(|a, b| a.0.cmp(&b.0));
+        // Export directory at RVA 0x1000.
+        let ed = b.add(0x1000);
+        let n = syms.len();
+        // Compute offsets after the export directory (40 bytes).
+        let eat_rva = 0x1000u32 + 40;
+        let enpt_rva = eat_rva + (n as u32) * 4;
+        let ord_rva = enpt_rva + (n as u32) * 4;
+        let names_rva = ord_rva + (n as u32) * 2;
+        let mut cur = names_rva;
+        let mut name_rvas: Vec<u32> = Vec::with_capacity(n);
+        for (nm, _) in &syms {
+            name_rvas.push(cur);
+            for byte in nm.as_bytes() { *b.add(cur as usize) = *byte; cur += 1; }
+            *b.add(cur as usize) = 0; cur += 1;
+        }
+        cur = (cur + 15) & !15;
+        let tramp_rva = cur;
+        // Write EAT, ENPT, ordinals, names, trampolines.
+        for (i, (_, addr)) in syms.iter().enumerate() {
+            let tr = tramp_rva + (i as u32) * 16;
+            let t = b.add(tr as usize);
+            // mov rax, imm64; jmp rax
+            *t = 0x48; *t.add(1) = 0xB8;
+            core::ptr::write_unaligned(t.add(2) as *mut u64, *addr);
+            *t.add(10) = 0xFF; *t.add(11) = 0xE0;
+            *(b.add(eat_rva as usize + i * 4) as *mut u32) = tr;
+            *(b.add(enpt_rva as usize + i * 4) as *mut u32) = name_rvas[i];
+            *(b.add(ord_rva as usize + i * 2) as *mut u16) = i as u16;
+        }
+        // IMAGE_EXPORT_DIRECTORY (40 bytes).
+        *(ed.add(12) as *mut u32) = names_rva;  // AddressOfNames
+        *(ed.add(16) as *mut u32) = 1;          // OrdinalBase
+        *(ed.add(20) as *mut u32) = n as u32;   // NumberOfFunctions
+        *(ed.add(24) as *mut u32) = n as u32;   // NumberOfNames
+        *(ed.add(28) as *mut u32) = eat_rva;    // AddressOfFunctions
+        *(ed.add(32) as *mut u32) = enpt_rva;   // AddressOfNames
+        *(ed.add(36) as *mut u32) = ord_rva;    // AddressOfNameOrdinals
+        let exp_size = tramp_rva + (n as u32) * 16 - 0x1000;
+        // DataDirectory[0] (Export) at opt + 112.
+        *(opt.add(112) as *mut u32) = 0x1000;
+        *(opt.add(116) as *mut u32) = exp_size;
+        if std::env::var_os("WINDULATOR_TRACE_GETPROC").is_some() {
+            let has = syms.iter().any(|(n, _)| n == "NtOpenThread");
+            eprintln!("[synth-pe] {} base={:#x} exports={} has_NtOpenThread={} first={:?} last={:?} exp_rva=0x1000 exp_size={:#x}", name, base, n, has,
+                syms.first().map(|x| x.0.as_str()), syms.last().map(|x| x.0.as_str()), exp_size);
+        }
     }
 }
 /// Name of the synthetic DLL associated with a base, if any.
@@ -3820,6 +3952,9 @@ fn finish_current_thread() {
 /// only this thread; Win32 thread handles track completion via
 /// `finish_current_thread()` and the detached Rust JoinHandle is forgotten.
 fn exit_current_os_thread(code: u32) -> ! {
+    if std::env::var_os("WINDULATOR_TRACE_EXIT").is_some() {
+        eprintln!("[exit] pid={} ExitThread code={:#x} tid={}", windulator_sys::process::id(), code, windulator_sys::thread_id());
+    }
     finish_current_thread();
     unsafe { syscall(60 /* SYS_exit */, code as usize, 0usize, 0usize, 0usize, 0usize, 0usize); }
     loop { windulator_sys::thread::yield_now(); }
@@ -4817,6 +4952,8 @@ fn create_process_common(
     // with FD_CLOEXEC cleared so the fd survives exec.
     if inherit != 0 {
         let mut pairs = Vec::new();
+        let mut pipes: Vec<String> = Vec::new();
+        let pnames = pipe_names().lock().unwrap().clone();
         for (h, fd) in inheritable_files() {
             if let Some(only) = &only_handles { if !only.contains(&h) { continue; } }
             // Standard handles are inherited through stdio redirection below.
@@ -4824,9 +4961,17 @@ fn create_process_common(
             
             unsafe { fcntl(fd, 2 /* F_SETFD */, 0 /* clear FD_CLOEXEC */); }
             pairs.push(format!("{h}:{fd}"));
+            // P7: named-pipe handles also inherit their pipe NAME so the child
+            // (crashpad handler) can answer GetFileInformationByHandleEx(
+            // FileNameInfo) — otherwise it gets a host path and its
+            // CreateNamedPipe(\\.\pipe<hostpath>) fails with ERROR_INVALID_PARAMETER.
+            if let Some(n) = pnames.get(&h) { pipes.push(format!("{h}:{n}")); }
         }
         if !pairs.is_empty() {
             cmd.env("WINDULATOR_INHERITED_HANDLES", pairs.join(";"));
+        }
+        if !pipes.is_empty() {
+            cmd.env("WINDULATOR_INHERITED_PIPES", pipes.join(";"));
         }
     }
     // Std handles: redirect when STARTF_USESTDHANDLES is set and the handle is
@@ -6225,6 +6370,42 @@ pub extern "C" fn __windulator_m16_get_context(h: *mut c_void, ctx: *mut c_void)
 #[no_mangle]
 pub extern "C" fn __windulator_m16_set_context(h: *mut c_void, ctx: *const c_void) -> i32 {
     k32_set_thread_context(h, ctx)
+}
+/// P7: open a thread by Win32 thread id (NtOpenThread).  Returns a thread
+/// handle (0xffff_ffff_ffff_fffe for the current thread, else the registered
+/// handle) or 0 if unknown.
+#[no_mangle]
+pub extern "C" fn __windulator_open_thread(tid: u32) -> u64 {
+    let cur = unsafe { gettid() as u32 };
+    if tid == cur || tid == 0 { return PSEUDO_CURRENT_THREAD; }
+    for (h, c) in thread_reg().lock().unwrap().iter() {
+        if c.tid.load(Ordering::SeqCst) == tid || (*h as u32 & 0xffffff) == tid { return *h; }
+    }
+    0
+}
+/// P7: NtSuspendProcess / NtResumeProcess: suspend/resume all registered
+/// threads of the current process (crashpad's process snapshot uses these).
+#[no_mangle]
+pub extern "C" fn __windulator_suspend_process(_h: *mut c_void, suspend: i32) -> u32 {
+    let list: Vec<Arc<ThreadCtl>> = thread_reg().lock().unwrap().values().cloned().collect();
+    for c in list {
+        if suspend != 0 { let _ = windulator_win32::threads::suspend(&c); }
+        else { windulator_win32::threads::resume(&c); }
+    }
+    0
+}
+/// P7: NtCreateThreadEx (crashpad): create a thread via CreateThread.
+#[no_mangle]
+pub extern "C" fn __windulator_create_thread_ex(
+    out: *mut *mut c_void, _access: u32, _oa: *mut c_void, _proc: *mut c_void,
+    start: usize, arg: *mut c_void, _flags: u32, _zero: usize, _stack: usize, _max: usize, _attr: *mut c_void,
+) -> u32 {
+    if out.is_null() { return 0xc000_000d; }
+    let mut tid: DWORD = 0;
+    let h = k32_create_thread(core::ptr::null_mut(), 0, start, arg, 0, &mut tid);
+    if h.is_null() { return 0xc000_0017; }
+    unsafe { *out = h as *mut c_void; }
+    0
 }
 
 /// Delete a file/dir by handle (SetFileInformationByHandle FileDispositionInfo).
