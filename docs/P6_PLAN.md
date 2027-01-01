@@ -1445,6 +1445,19 @@ Order (cheapest / most informative first):
   The next stop is `msedge.dll +0x8d600fd` (in `0x1814c7910`, the
   metrics-shmem-handle setup: `CHECK(g_metrics_allocator != nullptr)` /
   `SharedMemoryRegion` creation failure path).
+- **P7 (0x8d600fd probe, 2027-01-01)**: `0x1814c7910` (metrics-shmem-handle
+  setup) does `FeatureList::IsEnabled("metrics-shmem-handle")` (0x181078c30),
+  parses the handle field (0x180803320), creates a SharedMemoryRegion
+  (0x1814c7bb0), then calls `0x1814c7e10` and checks
+  `[0x195828c68] != 0` (the metrics allocator global, set by `0x1814c7fe0`).
+  With the probe: `0x1814c7e10` is entered with `rcx=1`; `0x1814c7e10` calls
+  `0x181aa41f0` -> `0x180508ed0` (unpack/copy the region info) and only calls
+  `0x1814c7fe0` (set the global) when `[rsi+0x10] != 0` and `0x1814c7f10`
+  (pointer/size validation: `[rcx+8] != 0`, `[rcx+0x18]` in range, 8-byte
+  aligned) pass.  The failing run leaves `[0x195828c68] == 0`, so either the
+  handle field parsed from the command line is empty or the SharedMemoryRegion
+  creation/validation failed; the CHECK at `0x1814c7af3` then jumps to
+  `0x8d600fc`/`0x8d600fd` (ud2).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
