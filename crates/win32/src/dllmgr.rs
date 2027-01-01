@@ -396,7 +396,7 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
     // is set, patch a 12-byte absolute jump at `base+offset` to a logging
     // thunk so a specific function entry (e.g. msedge.dll +0x7dd1b0) can be
     // observed without a debugger.  Only "msedge.dll" is instrumented.
-    if lower == "msedge.dll" { install_offsets_probe(&img); }
+    if lower == "msedge.dll" { install_offsets_probe(&img); install_store_probes(&img); }
     // Register unwind tables so SEH works inside the DLL.
     crate::seh::register_pe_tables(img.base, img.size as u64);
     crate::tls::register_image(img.base, img.size as u64);
@@ -771,6 +771,108 @@ fn riprel_disp_off(b: &[u8]) -> Option<usize> {
     let m = b[i];
     if (m >> 6) == 0 && (m & 7) == 5 { return Some(i + 1); }
     None
+}
+
+/// Log a mid-function store captured by `WINDULATOR_PROBE_STORE`.
+#[inline(never)]
+#[no_mangle]
+pub extern "win64" fn windulator_store_probe_log(addr: u64, val: u64) -> u64 {
+    let old = if addr > 0x10000 && addr < 0x0000_7fff_ffff_ffff {
+        let p = addr as *const u64;
+        unsafe { *p }
+    } else { 0 };
+    eprintln!("[store] tid={} addr={:#x} old={:#x} new={:#x}", windulator_sys::thread_id(), addr, old, val);
+    0
+}
+
+/// `WINDULATOR_PROBE_STORE=<hex RVA>[,<hex RVA>...]` (msedge.dll): patch a
+/// mid-function **store** instruction (`mov [rdx], r8` style) so the value
+/// written (from r8, destination rdx) is logged before the store executes.
+/// The original instructions (decoded whole until >= 5 bytes) run in the thunk
+/// and execution resumes after them.
+fn install_store_probes(img: &windulator_loader::MappedImage) {
+    let Ok(spec) = std::env::var("WINDULATOR_PROBE_STORE") else { return };
+    let offsets: Vec<u64> = spec.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect();
+    if offsets.is_empty() { return; }
+    let page_size = 0x1000usize;
+    for off in offsets.iter() {
+        let site = img.base + *off;
+        if *off + 0x80 >= img.size as u64 { continue; }
+        unsafe {
+            let orig_area: [u8; 32] = core::ptr::read_volatile(site as *const [u8; 32]);
+            let mut n = 0usize;
+            while n < 5 && n < 24 {
+                let l = x64_insn_len(&orig_area[n..]);
+                if l == 0 { break; }
+                n += l;
+            }
+            if n < 5 || n > 24 { continue; }
+            // Allocate thunk within ±2GB.
+            let mut thunk = 0usize;
+            let mut delta: i64 = 0x10000;
+            while delta < 0x7000_0000 {
+                for sign in [1i64, -1i64] {
+                    let hint = (site as i64 + sign * delta) as usize;
+                    let p = windulator_sys::libc::mmap(hint as *mut u8, page_size, 7, 0x22, -1, 0);
+                    if !p.is_null() && p as usize != !0usize {
+                        let addr = p as usize;
+                        if (addr as i64 - site as i64).abs() < 0x7fff_0000 { thunk = addr; break; }
+                        let _ = windulator_sys::libc::munmap(p, page_size);
+                    }
+                }
+                if thunk != 0 { break; }
+                delta *= 2;
+            }
+            if thunk == 0 { continue; }
+            let mut code: Vec<u8> = Vec::new();
+            // Save regs + flags.
+            code.extend_from_slice(&[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52]); // push rax,rcx,rdx,r8,r9,r10
+            code.extend_from_slice(&[0x41, 0x53]); // push r11
+            code.extend_from_slice(&[0x9C]);       // pushfq
+            // Align rsp for the call and keep the saved-rsp value.
+            code.extend_from_slice(&[0x4C, 0x89, 0xDC]); // mov r11, rsp (saved area)
+            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
+            code.extend_from_slice(&[0x4C, 0x89, 0x5C, 0x24, 0x18]); // mov [rsp+0x18], r11
+            // rcx = rdx (address), rdx = r8 (value)
+            code.extend_from_slice(&[0x48, 0x89, 0xD1]); // mov rcx, rdx
+            code.extend_from_slice(&[0x4C, 0x89, 0xC2]); // mov rdx, r8
+            code.push(0x48); code.push(0xB8); code.extend_from_slice(&(windulator_store_probe_log as u64).to_le_bytes());
+            code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+            code.extend_from_slice(&[0x48, 0x8B, 0x64, 0x24, 0x18]); // mov rsp, [rsp+0x18]
+            code.extend_from_slice(&[0x9D]); // popfq
+            code.extend_from_slice(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58]); // pop r11,r10,r9,r8,rdx,rcx,rax
+            // Copy original bytes with relative branches relocated.
+            {
+                let mut copied: Vec<u8> = orig_area[..n].to_vec();
+                let delta = site as i64 - (thunk as i64 + code.len() as i64);
+                let mut pos = 0usize;
+                while pos < n {
+                    let l = x64_insn_len(&orig_area[pos..]);
+                    if l == 0 { break; }
+                    let op = orig_area[pos];
+                    if (op == 0xE8 || op == 0xE9) && l >= 5 && pos + 5 <= n {
+                        let d = i32::from_le_bytes(orig_area[pos+1..pos+5].try_into().unwrap());
+                        let nd = (d as i64 + delta) as i32;
+                        copied[pos+1..pos+5].copy_from_slice(&nd.to_le_bytes());
+                    }
+                    pos += l;
+                }
+                code.extend_from_slice(&copied);
+            }
+            code.push(0x49); code.push(0xBB); code.extend_from_slice(&(site + n as u64).to_le_bytes());
+            code.extend_from_slice(&[0x41, 0xFF, 0xE3]);
+            core::ptr::copy_nonoverlapping(code.as_ptr(), thunk as *mut u8, code.len());
+            let pstart = (site as usize) & !(page_size - 1);
+            let _ = windulator_sys::mem_protect(pstart, page_size * 2, 1 | 2 | 4);
+            let rel = (thunk as i64 - (site as i64 + 5)) as i32;
+            let mut patch = vec![0x90u8; n];
+            patch[0] = 0xE9;
+            patch[1..5].copy_from_slice(&rel.to_le_bytes());
+            core::ptr::copy_nonoverlapping(patch.as_ptr(), site as *mut u8, n);
+            eprintln!("[store] probe installed at {:#x} n={} thunk={:#x}", site, n, thunk);
+        }
+    }
 }
 
 fn install_offsets_probe(img: &windulator_loader::MappedImage) {

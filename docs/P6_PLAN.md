@@ -1346,6 +1346,16 @@ Order (cheapest / most informative first):
   the type was replaced.  This is a Chromium-side state/ordering dependency,
   not a missing Win32 export; our entry-only probe cannot capture the
   mid-function stores and gdb is unusable in this environment.
+- **P7 (store probe, 2027-01-01)**: added `WINDULATOR_PROBE_STORE=<hex RVA>`
+  which patches a mid-function store instruction (`mov [rdx], r8` style) with a
+  thunk that saves all GPRs + flags, calls `windulator_store_probe_log`
+  (logs tid/addr/old/new), restores, executes the original instructions
+  (with E8/E9 relocation) and jumps back.  Installing it at
+  `0x181ad90+0x17` (the `mov [rdx], r8` that stores back into `helper+0x20`)
+  did not fire in 2 runs (the path is thread/timing dependent) but the process
+  no longer crashes at `0x7dd206` - it ran to `ctl` timeout without hitting
+  the store.  Probe installation is cheap; the store path needs more runs or a
+  different site (e.g. `0x181aca0`'s write) to catch the sentinel writer.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
