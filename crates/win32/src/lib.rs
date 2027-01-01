@@ -3095,7 +3095,28 @@ extern "win64" fn k32_set_thread_ideal_processor_ex(_h: HANDLE, inp: *mut u8, pr
     }
     0 // previous ideal processor number
 }
-extern "win64" fn k32_get_enabled_xstate_features() -> u64 { 0 }
+extern "win64" fn k32_get_enabled_xstate_features() -> u64 {
+    // Real Windows returns the XSTATE feature mask enabled for the process
+    // (XSTATE_MASK_LEGACY = 0x1 always; AVX bit 2 when the CPU/OS supports it).
+    // Query the host CPUID leaf 1 (OSXSAVE bit 27) + XGETBV(0) so CRT
+    // __isa_available / XState-based code sees the same features as native.
+    let (_, _, c, _): (u32, u32, u32, u32);
+    unsafe {
+        core::arch::asm!("mov {0:e}, eax", "mov {1:e}, ebx", "mov {2:e}, ecx", "mov {3:e}, edx",
+            out(reg) _, out(reg) _, out(reg) c, out(reg) _,
+            inlateout("eax") 1u32 => _, inlateout("ecx") 0u32 => _, options(nostack));
+    }
+    let osxsave = (c >> 27) & 1 != 0;
+    let mut mask: u64 = 0x1; // legacy x87/SSE state
+    if osxsave {
+        let (eax, _edx): (u32, u32);
+        unsafe { core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") eax, out("edx") _edx, options(nostack, nomem)); }
+        // bits 0-1 legacy, bit 2 AVX (YMM_Hi128), bits 5-7 opmask/ZMM_Hi256/Hi16_ZMM
+        if eax & 0x6 == 0x6 { mask |= 0x4; }
+        if eax & 0xE6 == 0xE6 { mask |= 0xE0; }
+    }
+    mask
+}
 extern "win64" fn k32_locate_xstate_feature(_mask: u64, _feature: u32, _off: *mut u32) -> *mut c_void {
     // With no XSTATE features enabled (GetEnabledXStateFeatures => 0) there is
     // no per-feature area in the CONTEXT; callers must handle NULL.

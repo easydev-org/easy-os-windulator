@@ -878,7 +878,11 @@ Order (cheapest / most informative first):
   `EmbeddedBrowserWebView.dll`'s CRT startup where it traps with `ud2`
   (its CRT feature-dispatch epilogue does `add eax,-5; cmp eax,8; jbe ...;
   int3; ud2` on a value our CPU/XState detection path returns as `eax=-5`
-  (`0xfffffffb`), outside 5..13, so it hits the `ud2` guard at RVA 0x357fa0).  So the next gap is the CRT CPU/XState feature reporting
+  (`0xfffffffb`), outside 5..13, so it hits the `ud2` guard at RVA 0x357fa0).
+  Implementing `GetEnabledXStateFeatures` with real CPUID(1).OSXSAVE +
+  XGETBV(0) feature bits (legacy|AVX|AVX512) did not change this outcome,
+  confirming the -5 is not from XState but from the CRT's AVX2/ISA dispatch
+  path itself (the `ud2` is the MSVC `__fastfail` for an unsupported ISA).  So the next gap is the CRT CPU/XState feature reporting
   (`GetEnabledXStateFeatures`, `__isa_available`) rather than a missing
   WebView2 API.  Runtime stays out of the gate (documented GAP).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
