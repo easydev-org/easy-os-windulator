@@ -731,6 +731,31 @@ fn modrm_len(b: &[u8], _imm: i32, _rex_w: bool) -> usize {
     l
 }
 
+/// If the instruction starting at `b` has a RIP-relative memory operand
+/// (modrm mod=00 rm=101), return the byte offset of its disp32 within `b`.
+fn riprel_disp_off(b: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < b.len() && matches!(b[i], 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65) { i += 1; }
+    if i < b.len() && (b[i] & 0xF0) == 0x40 { i += 1; }
+    if i >= b.len() { return None; }
+    let op = b[i]; i += 1;
+    let has_modrm = match op {
+        0x0F => {
+            if i >= b.len() { return None; }
+            let op2 = b[i]; i += 1;
+            // Only common two-byte opcodes with modrm; jcc has none.
+            !(0x80..=0x8F).contains(&op2)
+        }
+        0x50..=0x5F | 0x90 | 0x98 | 0x99 | 0xC3 | 0xCC | 0xF8 | 0xF9 | 0xFC | 0xFD | 0x68 | 0x6A
+        | 0xB0..=0xB7 | 0xB8..=0xBF | 0xE8 | 0xE9 | 0xEB | 0xE0..=0xE3 | 0x70..=0x7F => false,
+        _ => true,
+    };
+    if !has_modrm || i >= b.len() { return None; }
+    let m = b[i];
+    if (m >> 6) == 0 && (m & 7) == 5 { return Some(i + 1); }
+    None
+}
+
 fn install_offsets_probe(img: &windulator_loader::MappedImage) {
     let Ok(spec) = std::env::var("WINDULATOR_PROBE") else { return };
     let offsets: Vec<u64> = spec.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect();
@@ -800,6 +825,12 @@ fn install_offsets_probe(img: &windulator_loader::MappedImage) {
                         let d = i32::from_le_bytes(orig_area[pos+2..pos+6].try_into().unwrap());
                         let nd = (d as i64 + delta) as i32;
                         copied[pos+2..pos+6].copy_from_slice(&nd.to_le_bytes());
+                    } else if let Some(doff) = riprel_disp_off(&orig_area[pos..pos + l]) {
+                        if pos + doff + 4 <= n {
+                            let d = i32::from_le_bytes(orig_area[pos+doff..pos+doff+4].try_into().unwrap());
+                            let nd = (d as i64 + delta) as i32;
+                            copied[pos+doff..pos+doff+4].copy_from_slice(&nd.to_le_bytes());
+                        }
                     }
                     pos += l;
                 }
