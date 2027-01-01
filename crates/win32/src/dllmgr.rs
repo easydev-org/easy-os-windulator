@@ -745,7 +745,29 @@ fn install_offsets_probe(img: &windulator_loader::MappedImage) {
             code.push(0x49); code.push(0xBA); code.extend_from_slice(&(windulator_probe_log as u64).to_le_bytes());
             code.extend_from_slice(&[0x41, 0xFF, 0xD2]);                 // call r10
             code.extend_from_slice(&[0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58]); // pop r9,r8,rdx,rcx,rax
-            code.extend_from_slice(&orig_area[..n]);
+            // Copy the original instructions, relocating any relative
+            // call/jmp/jcc within the prefix (their rel32 is thunk-relative).
+            {
+                let mut pos = 0usize;
+                let mut copied: Vec<u8> = orig_area[..n].to_vec();
+                let delta = (site as i64 - (thunk as i64 + code.len() as i64));
+                while pos < n {
+                    let l = x64_insn_len(&orig_area[pos..]);
+                    if l == 0 { break; }
+                    let op = orig_area[pos];
+                    if (op == 0xE8 || op == 0xE9) && l >= 5 && pos + 5 <= n {
+                        let d = i32::from_le_bytes(orig_area[pos+1..pos+5].try_into().unwrap());
+                        let nd = (d as i64 + delta) as i32;
+                        copied[pos+1..pos+5].copy_from_slice(&nd.to_le_bytes());
+                    } else if op == 0x0F && pos + 6 <= n && (0x80..=0x8F).contains(&orig_area[pos+1]) && l >= 6 {
+                        let d = i32::from_le_bytes(orig_area[pos+2..pos+6].try_into().unwrap());
+                        let nd = (d as i64 + delta) as i32;
+                        copied[pos+2..pos+6].copy_from_slice(&nd.to_le_bytes());
+                    }
+                    pos += l;
+                }
+                code.extend_from_slice(&copied);
+            }
             code.push(0x49); code.push(0xBB); code.extend_from_slice(&(site + n as u64).to_le_bytes());
             code.extend_from_slice(&[0x41, 0xFF, 0xE3]);
             core::ptr::copy_nonoverlapping(code.as_ptr(), thunk as *mut u8, code.len());

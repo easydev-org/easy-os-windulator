@@ -1266,6 +1266,16 @@ Order (cheapest / most informative first):
   `mem_lookup` readability checks so probing never faults.  With
   `WINDULATOR_PROBE=181ad90` the log shows the helper is entered with
   `rcx[0]=+0x18=rcx+0x18`, `rcx[1]=rdx`, `rcx[3]=[this+0x20]`, and hits twice.
+- **P7 (probe observations + relative branch relocation, 2027-01-01)**: probe
+  evidence at `msedge.dll +0x7dd1b0` (3 hits): hits 2/3 have a valid wrapper
+  (`[rcx+0x20] -> vtable 0x186b6398`), hit 1 and 3 have
+  `[this+0x20] -> [7fffffffffffffff, 1]` (another object shape).  The probe
+  thunk now also relocates E8/E9/0F8x rel32 displacements when copying the
+  original prefix (probes inside functions with relative calls no longer
+  crash).  The crash site with the probe installed moves to `msedge.dll
+  +0x7de406` (in `0x7dde60`: `mov rax,[rbx]; mov rax,[rax+8]` with `rbx=1`),
+  i.e. the `0x7dd206` fault is timing-dependent and `0x7de406` is a second,
+  related uninitialized-object fault in the same call path.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
