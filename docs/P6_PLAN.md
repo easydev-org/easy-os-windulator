@@ -1390,6 +1390,18 @@ Order (cheapest / most informative first):
   whose `[this+0x20]` is a heap object holding `{TimeTicks::Max(), 1}` -- i.e.
   the failing task object is constructed elsewhere (default-initialized) and
   never configured; locating that constructor/caller is the remaining work.
+- **P7 (0x7dde60 / 0x7de930 probe, 2027-01-01)**: probing the other crash
+  site: `0x7dde60` is entered with **`rcx = 0` (null `this`)** and `rdx`
+  pointing to a `[0x7fffffffffffffff, 0]` pair (i.e. `base::TimeTicks::Max()`,
+  Chromium's "no delayed run time / immediate" sentinel), and it then faults at
+  `0x7de406` (`mov rax,[rbx]` with `rbx=1`).  `0x7de930` (the large helper
+  called from `0x7de3bb`) is likewise entered with `rcx=0`, `rdx ->
+  [0x7fffffffffffffff, 0]`.  This shows the `0x7fffffffffffffff` sentinel is a
+  **legitimate Chromium default** ("infinity / immediate"), not a corrupted
+  pointer: the failure is that code path treats a default-constructed
+  time/delay value (or a null `this`) as a polymorphic object and dereferences
+  its vtable.  Both crash sites therefore belong to the same "default state
+  used before configuration" family in Edge's internal task/timer machinery.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
