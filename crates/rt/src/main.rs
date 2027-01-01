@@ -64,8 +64,11 @@ extern "C" fn hw_signal_handler(sig: i32, info: *const u8, uctx: *mut u8) {
         let g = |i: usize| *gregs.add(i);
         let rip = g(16);
         let rsp = g(15);
-        let regs: [u64; 10] = [
+        // First 10: rip,rsp,rbx,rbp,rsi,rdi,r12,r13,r14,r15
+        // Extra 3: rax,rcx,rdx (used by SEH_DEBUG diagnostics).
+        let regs: [u64; 13] = [
             rip, rsp, g(11), g(10), g(9), g(8), g(4), g(5), g(6), g(7),
+            g(13), g(14), g(12),
         ];
         let si_code = if info.is_null() { 0 } else { *(info.add(8) as *const i32) };
         let si_addr = if info.is_null() { 0 } else { *(info.add(16) as *const u64) };

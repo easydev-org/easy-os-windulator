@@ -1098,7 +1098,7 @@ unsafe extern "win64" fn raise_exception_inner(code: u32, flags: u32, nargs: u32
 /// [0]=0 read / 1 write, [1]=faulting address).
 #[no_mangle]
 pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32, info: *const u64, regs: *const u64) -> ! {
-    let r = core::slice::from_raw_parts(regs, 10);
+    let r = core::slice::from_raw_parts(regs, 13);
     let mut er = ExceptionRecord {
         code, flags, record: core::ptr::null_mut(), address: r[0] as *mut c_void,
         num_params: nargs.min(15), _pad: 0, info: [0; 15],
@@ -1112,6 +1112,7 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
     ctx.rip = r[0]; ctx.rsp = r[1];
     ctx.rbx = r[2]; ctx.rbp = r[3]; ctx.rsi = r[4]; ctx.rdi = r[5];
     ctx.r12 = r[6]; ctx.r13 = r[7]; ctx.r14 = r[8]; ctx.r15 = r[9];
+    ctx.rax = r[10]; ctx.rcx = r[11]; ctx.rdx = r[12];
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
     if debug {
         eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
@@ -1135,6 +1136,14 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                 for i in 0..(len.min(200) as usize) { s.push(*ptr.add(i) as char); }
                 eprintln!("[seh]   rbx long string (len={}): {:?}", len, s);
             }
+        }
+        if ctx.rcx > 0x10000 && ctx.rcx < 0x0000_7fff_ffff_ffff {
+            let q = ctx.rcx as *const u64;
+            eprintln!("[seh]   rcx mem: {:x} {:x} {:x} {:x}", *q, *q.add(1), *q.add(2), *q.add(3));
+        }
+        if ctx.rdx > 0x10000 && ctx.rdx < 0x0000_7fff_ffff_ffff {
+            let q = ctx.rdx as *const u64;
+            eprintln!("[seh]   rdx mem: {:x} {:x} {:x} {:x}", *q, *q.add(1), *q.add(2), *q.add(3));
         }
         if ctx.rsi > 0x10000 {
             let q = ctx.rsi as *const u64;

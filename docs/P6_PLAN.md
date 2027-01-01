@@ -1075,6 +1075,14 @@ Order (cheapest / most informative first):
   `IErrorInfo` and dereference it (crash at `msedge.dll +0x7dd206`).  It now
   returns S_FALSE (1) with `*ppv = NULL`, matching Windows when no error
   object is stored.  The subprocess continues to `msedge.dll +0x90e8075`.
+- **P7 (crash diagnostics upgrade, 2027-01-01)**: `seh` register array extended
+  from 10 to 13 entries (adds rax/rcx/rdx) so `WINDULATOR_SEH_DEBUG` reports
+  the full register set plus rcx/rdx memory dumps.  It confirmed the current
+  stop is `msedge.dll +0x7dd1b0` at `0x7dd206`: `rcx=this`, `[this+0x20]`
+  points to a nested wrapper whose inner pointer (vtable slot) is 0, so
+  `mov 0x8(%rax)` faults.  The enclosing object's vtable is at
+  `msedge.dll +0x121c5e20` (slot 9 = `0x7dd1b0`); referenced from
+  `0x181571188` and `0x181bec989`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
