@@ -1017,6 +1017,18 @@ Order (cheapest / most informative first):
   `string_view::substr` CHECK in `main_dll_loader_win.cc` (msedgewebview2.exe
   RVA 0x1babf1) during its main DLL loading, so the controller completion
   callback is still not delivered.
+- **P7 (browser main-DLL state check, 2027-01-01)**: the browser subprocess now
+  loads `msedge.dll` (from `udf\msedge.dll` / `udf\159.0.4402.78\msedge.dll`)
+  and reaches `main_dll_loader_win.cc`'s "Browser state checked and exiting"
+  CHECK (`msedgewebview2.exe + 0x1babf1`, `string_view::substr` with an
+  out-of-range offset computed from the browser-state globals at
+  0x14044e510/0x14044e520 — the `[fields]` descriptor of the state, whose
+  offsets come from the `--mojo-named-platform-channel-pipe`/`pfhostedapp`
+  command line).  The state header is parsed by `msedge.dll + 0x8d8f90`
+  (called via `msedge.dll + 0x2979c4`); this is Edge's internal
+  browser-options handshake, not a missing Win32 API.  A `WINDULATOR_SEH_DEBUG`
+  stack trace was added to `seh.rs` to see the guest call chain
+  (`msedge.dll+0x2979c4` -> `+0x1555e12` -> `+0x2b6aaf` ...).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -1192,6 +1192,19 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
             }
         }
     }
+    if std::env::var_os("WINDULATOR_SEH_DEBUG").is_some() {
+        // Print a rough stack trace (return addresses in loaded modules).
+        let sp = ctx.rsp as *const u64;
+        let mut printed = 0;
+        for i in 0..64 {
+            let v = unsafe { *sp.add(i) };
+            if let Some(m) = crate::dllmgr::find_module_by_addr(v) {
+                eprintln!("[seh] stack[{i}] {}+{:#x}", m.name, v - m.base);
+                printed += 1;
+                if printed >= 12 { break; }
+            }
+        }
+    }
     let modinfo = crate::dllmgr::find_module_by_addr(ctx.rip).map(|m| format!("{} + {:#x}", m.path, ctx.rip.wrapping_sub(m.base))).unwrap_or_else(|| "?".into());
     eprintln!("[windulator] unhandled hardware exception {code:#x} at rip={:#x} ({})", ctx.rip, modinfo);
     if std::env::var_os("WINDULATOR_DUMP_CONTEXT").is_some() {
