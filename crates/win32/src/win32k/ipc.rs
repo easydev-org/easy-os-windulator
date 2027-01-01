@@ -118,6 +118,10 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
             pipe_conns().lock().unwrap().insert(h, cfd);
             let mypid = windulator_sys::process::id();
             pipe_pids().lock().unwrap().entry(h).or_insert((mypid, 0));
+            // P7: remember the pipe name for the accepted server handle too,
+            // so ReadFile/WriteFile trace and FileNameInfo work on it.
+            let bare_name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".sock").to_string();
+            if !bare_name.is_empty() { crate::kernel_set_pipe_name(h, &bare_name); }
             let _ = path;
             if already {
                 crate::set_last_error_win(535); // ERROR_PIPE_CONNECTED
