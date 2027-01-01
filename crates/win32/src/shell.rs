@@ -241,25 +241,57 @@ pub extern "win64" fn shlw_path_is_relative_w(p: *const u16) -> i32 {
     if path_is_relative(&s) { 1 } else { 0 }
 }
 pub extern "win64" fn shlw_path_is_relative_w2(p: *const u16, _p2: *mut u16) -> i32 { shlw_path_is_relative_w(p) }
+/// Windows CharLowerW/CharUpperW semantics: when the HIGH word of the argument
+/// is zero the value is a single character, not a string pointer (the result is
+/// returned as the pointer value); otherwise it is a NUL-terminated string
+/// modified in place and returned.
+fn lower_w_char(c: u16) -> u16 { if (65..=90).contains(&c) { c + 32 } else { c } }
+fn upper_w_char(c: u16) -> u16 { if (97..=122).contains(&c) { c - 32 } else { c } }
 pub extern "win64" fn shlw_char_lower_w(p: *mut u16) -> *mut u16 {
-    if p.is_null() { return p; }
-    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= 65 && c <= 90 { *p.add(i) = c + 32; } i += 1; } }
+    let v = p as usize as u64;
+    if v == 0 { return p; }
+    if (v >> 16) == 0 { return lower_w_char(v as u16) as usize as *mut u16; }
+    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); let n = lower_w_char(c); if n != c { *p.add(i) = n; } i += 1; } }
     p
 }
 pub extern "win64" fn shlw_char_lower_a(p: *mut u8) -> *mut u8 {
-    if p.is_null() { return p; }
-    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= b'A' && c <= b'Z' { *p.add(i) = c + 32; } i += 1; } }
+    let v = p as usize as u64;
+    if v == 0 { return p; }
+    if (v >> 16) == 0 { let c = v as u8; let n = if c.is_ascii_uppercase() { c + 32 } else { c }; return n as usize as *mut u8; }
+    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); let n = if c.is_ascii_uppercase() { c + 32 } else { c }; if n != c { *p.add(i) = n; } i += 1; } }
     p
 }
 pub extern "win64" fn shlw_char_upper_w(p: *mut u16) -> *mut u16 {
-    if p.is_null() { return p; }
-    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= 97 && c <= 122 { *p.add(i) = c - 32; } i += 1; } }
+    let v = p as usize as u64;
+    if v == 0 { return p; }
+    if (v >> 16) == 0 { return upper_w_char(v as u16) as usize as *mut u16; }
+    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); let n = upper_w_char(c); if n != c { *p.add(i) = n; } i += 1; } }
     p
 }
 pub extern "win64" fn shlw_char_upper_a(p: *mut u8) -> *mut u8 {
-    if p.is_null() { return p; }
-    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= b'a' && c <= b'z' { *p.add(i) = c - 32; } i += 1; } }
+    let v = p as usize as u64;
+    if v == 0 { return p; }
+    if (v >> 16) == 0 { let c = v as u8; let n = if c.is_ascii_lowercase() { c - 32 } else { c }; return n as usize as *mut u8; }
+    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); let n = if c.is_ascii_lowercase() { c - 32 } else { c }; if n != c { *p.add(i) = n; } i += 1; } }
     p
+}
+/// CharLowerBuffW/CharUpperBuffW(p, cch): in-place conversion of exactly `cch`
+/// UTF-16 code units.
+pub extern "win64" fn shlw_char_lower_buff_w(p: *mut u16, cch: u32) -> u32 {
+    if !p.is_null() { unsafe { for i in 0..cch as usize { *p.add(i) = lower_w_char(*p.add(i)); } } }
+    cch
+}
+pub extern "win64" fn shlw_char_upper_buff_w(p: *mut u16, cch: u32) -> u32 {
+    if !p.is_null() { unsafe { for i in 0..cch as usize { *p.add(i) = upper_w_char(*p.add(i)); } } }
+    cch
+}
+pub extern "win64" fn shlw_char_lower_buff_a(p: *mut u8, cch: u32) -> u32 {
+    if !p.is_null() { unsafe { for i in 0..cch as usize { let c = *p.add(i); if c.is_ascii_uppercase() { *p.add(i) = c + 32; } } } }
+    cch
+}
+pub extern "win64" fn shlw_char_upper_buff_a(p: *mut u8, cch: u32) -> u32 {
+    if !p.is_null() { unsafe { for i in 0..cch as usize { let c = *p.add(i); if c.is_ascii_lowercase() { *p.add(i) = c - 32; } } } }
+    cch
 }
 pub extern "win64" fn shlw_strstr_i_w(hay: *const u16, needle: *const u16) -> *mut u16 {
     if hay.is_null() || needle.is_null() { return core::ptr::null_mut(); }
@@ -1217,6 +1249,10 @@ pub fn shlwapi_table() -> HashMap<String, u64> {
         ("CharLowerA", shlw_char_lower_a as usize),
         ("CharUpperW", shlw_char_upper_w as usize),
         ("CharUpperA", shlw_char_upper_a as usize),
+        ("CharLowerBuffW", shlw_char_lower_buff_w as usize),
+        ("CharUpperBuffW", shlw_char_upper_buff_w as usize),
+        ("CharLowerBuffA", shlw_char_lower_buff_a as usize),
+        ("CharUpperBuffA", shlw_char_upper_buff_a as usize),
         ("StrStrIW", shlw_strstr_i_w as usize),
         ("StrCmpIW", shlw_str_cmp_i_w as usize),
         ("StrCmpNIW", shlw_str_cmp_n_i_w as usize),

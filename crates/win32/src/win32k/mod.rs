@@ -3176,15 +3176,52 @@ extern "win64" fn u32_char_next_ex_a(_cp: u32, _flags: u32, cur: *const u8) -> *
 }
 extern "win64" fn u32_char_prev_a(start: *const u8, cur: *const u8) -> *const u8 { u32_char_prev_ex_a(0, 0, start, cur) }
 extern "win64" fn u32_char_next_a(cur: *const u8) -> *const u8 { u32_char_next_ex_a(0, 0, cur) }
+/// user32!CharUpperW/CharLowerW: a value whose high word is 0 is a single
+/// character (returned as the result), otherwise a NUL-terminated string
+/// modified in place.
 extern "win64" fn u32_char_upper_w(p: *mut u16) -> *mut u16 {
-    if p.is_null() { return p; }
+    let v = p as usize as u64;
+    if v == 0 { return p; }
+    if (v >> 16) == 0 { let c = v as u16; return (if (97..=122).contains(&c) { c - 32 } else { c }) as usize as *mut u16; }
     unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= 97 && c <= 122 { *p.add(i) = c - 32; } i += 1; } }
     p
 }
 extern "win64" fn u32_char_lower_w(p: *mut u16) -> *mut u16 {
-    if p.is_null() { return p; }
+    let v = p as usize as u64;
+    if v == 0 { return p; }
+    if (v >> 16) == 0 { let c = v as u16; return (if (65..=90).contains(&c) { c + 32 } else { c }) as usize as *mut u16; }
     unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c >= 65 && c <= 90 { *p.add(i) = c + 32; } i += 1; } }
     p
+}
+extern "win64" fn u32_char_upper_a(p: *mut u8) -> *mut u8 {
+    let v = p as usize as u64;
+    if v == 0 { return p; }
+    if (v >> 16) == 0 { let c = v as u8; return (if c.is_ascii_lowercase() { c - 32 } else { c }) as usize as *mut u8; }
+    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c.is_ascii_lowercase() { *p.add(i) = c - 32; } i += 1; } }
+    p
+}
+extern "win64" fn u32_char_lower_a(p: *mut u8) -> *mut u8 {
+    let v = p as usize as u64;
+    if v == 0 { return p; }
+    if (v >> 16) == 0 { let c = v as u8; return (if c.is_ascii_uppercase() { c + 32 } else { c }) as usize as *mut u8; }
+    unsafe { let mut i = 0usize; while *p.add(i) != 0 { let c = *p.add(i); if c.is_ascii_uppercase() { *p.add(i) = c + 32; } i += 1; } }
+    p
+}
+extern "win64" fn u32_char_lower_buff_w(p: *mut u16, cch: u32) -> u32 {
+    if !p.is_null() { unsafe { for i in 0..cch as usize { let c = *p.add(i); if (65..=90).contains(&c) { *p.add(i) = c + 32; } } } }
+    cch
+}
+extern "win64" fn u32_char_upper_buff_w(p: *mut u16, cch: u32) -> u32 {
+    if !p.is_null() { unsafe { for i in 0..cch as usize { let c = *p.add(i); if (97..=122).contains(&c) { *p.add(i) = c - 32; } } } }
+    cch
+}
+extern "win64" fn u32_char_lower_buff_a(p: *mut u8, cch: u32) -> u32 {
+    if !p.is_null() { unsafe { for i in 0..cch as usize { let c = *p.add(i); if c.is_ascii_uppercase() { *p.add(i) = c + 32; } } } }
+    cch
+}
+extern "win64" fn u32_char_upper_buff_a(p: *mut u8, cch: u32) -> u32 {
+    if !p.is_null() { unsafe { for i in 0..cch as usize { let c = *p.add(i); if c.is_ascii_lowercase() { *p.add(i) = c - 32; } } } }
+    cch
 }
 extern "win64" fn u32_create_accelerator_table_w(acc: *const u8, count: i32) -> u64 {
     // ACCEL x64: fVirt(u8)@0, pad, key(u16)@2, cmd(u16)@4 -> 6 bytes each.
@@ -3688,6 +3725,12 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("PostThreadMessageW", u32_post_thread_message as usize),
         ("CharUpperW", u32_char_upper_w as usize),
         ("CharLowerW", u32_char_lower_w as usize),
+        ("CharUpperA", u32_char_upper_a as usize),
+        ("CharLowerA", u32_char_lower_a as usize),
+        ("CharLowerBuffW", u32_char_lower_buff_w as usize),
+        ("CharUpperBuffW", u32_char_upper_buff_w as usize),
+        ("CharLowerBuffA", u32_char_lower_buff_a as usize),
+        ("CharUpperBuffA", u32_char_upper_buff_a as usize),
         ("CharPrevExA", u32_char_prev_ex_a as usize),
         ("CharNextExA", u32_char_next_ex_a as usize),
         ("CharPrevA", u32_char_prev_a as usize),

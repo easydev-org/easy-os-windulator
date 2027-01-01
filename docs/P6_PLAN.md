@@ -1209,6 +1209,16 @@ Order (cheapest / most informative first):
   `IDWriteFontFallbackBuilder`: AddMapping/AddMappingWithFallback/CreateFontFallback).
   After the fix the subprocess no longer stops at `+0x90e8075` (6/6 runs);
   the remaining stop is `msedge.dll +0x7dd206`.
+- **P7 (CharLower/CharUpper single-character semantics, 2027-01-01)**: after the
+  DWrite fix the next stop was `msedge.dll +0xcc3929` — a string comparison
+  routine calling the resolved `CharLowerW`/`CharUpperW` pointer with a single
+  UTF-16 code unit (`rcx=0x6d`).  Our `CharLowerW/CharUpperW` (and A variants)
+  always treated the argument as a string pointer.  Windows treats a value with
+  a zero high word as a single character and returns the converted character.
+  Implemented that semantics (user32 and shlwapi registrations) and added
+  `CharLowerBuffW/CharUpperBuffW/CharLowerBuffA/CharUpperBuffA`.  The `+0xcc3929`
+  crash is gone; the next stop (when it occurs) is `msedge.dll +0x8ef00ef`
+  (`mojo/public/cpp/platform/platform_channel.cc` CHECK).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
