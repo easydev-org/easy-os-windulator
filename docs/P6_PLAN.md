@@ -959,6 +959,17 @@ Order (cheapest / most informative first):
   `webview2_ctl_probe.c` covers the version query + controller request.  The
   remaining gap is inside the spawned `msedge_elf.dll` (it hits `ud2` at RVA
   0x1824e5), and the controller completion handler has not been observed yet.
+- **P7 (browser subprocess init: msedge_elf.dll 0x1824e5 ud2, 2027-01-01)**: the
+  spawned `msedgewebview2.exe` child (run standalone under windulator, rc=13)
+  loads `msedge_elf.dll` and hits `ud2` at RVA 0x1824e5 inside the CRT init
+  routine at RVA 0x182414: after calling `0x1800d3b90`/`0x1800d3e10`/
+  `0x1800d3ae0`/`0x18005ce00`/`0x1800d34c0`/`0x1800d3520` it tests the object
+  fields `+0x38 != 0` and `+0x40 >= 0x10` and aborts with `ud2` when the check
+  at `0x1800d3520` (tail of `0x180054560`) returns false; the next check
+  (`+0x30` pointer non-null / 4-aligned) guards the `UST\x01` (0x152545355)
+  INIT-block writer.  So a CRT initialization result is being rejected —
+  likely a CPU-derived transform / memcpy-fusion check fed by one of the
+  `0xd3xxx` helpers, to be traced next with the child process as the repro.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
