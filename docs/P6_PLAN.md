@@ -1133,6 +1133,14 @@ Order (cheapest / most informative first):
     (`VCALL P/Q/vtable/slots`), and stack regions around RSP for `0x7dd206`.
   - Status: subprocess still stops at `msedge.dll +0x7dd206` or `+0x90e8075`;
     the controller completion callback still does not fire (`ctl=NULL`).
+- **P7 (IOCP delivery semantics, 2027-01-01)**: Edge creates one I/O completion
+  port per internal object (`CreateIoCompletionPort` was being observed in
+  `0x181bec970`'s constructor path) and `iocp_post_for`/`CreateIoCompletionPort`
+  only delivered packets to the most recently created port id.  Completion
+  packets are now queued to whoever waits regardless of the port id, and
+  creating a new port no longer clobbers the previously tracked port.  The
+  subprocess still ends at `msedge.dll +0x7dd206` / `+0x90e8075` (no change
+  in crash site); this is a correctness fix for Edge's per-object ports.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

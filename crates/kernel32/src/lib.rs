@@ -5019,10 +5019,12 @@ pub(crate) fn iocp_post_for(h: u64, ov: u64, bytes: u32, status: u64) {
     if let Some(&(port, key)) = iocp_assoc().lock().unwrap().get(&h) {
         let (m, cv) = iocp();
         let mut st = m.lock().unwrap();
-        if st.port == 0 || st.port == port {
-            st.queue.push_back(IocpPacket { key, ov, status, bytes });
-            cv.notify_all();
-        }
+        let _ = port;
+        // P7: several IOCPs can coexist (each Edge completion object creates
+        // its own port).  Completion packets are delivered to whoever waits,
+        // independent of which port id was created last.
+        st.queue.push_back(IocpPacket { key, ov, status, bytes });
+        cv.notify_all();
     }
 }
 extern "win64" fn k32_create_io_completion_port(file: HANDLE, existing: *mut c_void, key: usize, _threads: u32) -> HANDLE {
@@ -5035,7 +5037,8 @@ extern "win64" fn k32_create_io_completion_port(file: HANDLE, existing: *mut c_v
     }
     let id = IOCP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if st.port == 0 { st.port = id; }
-    st.port = id;
+    // Register every port id: Edge creates one completion port per internal
+    // object and waits on its own port.
     if !file.is_null() && (file as u64) != 0xffff_ffff_ffff_ffff {
         // CreateIoCompletionPort(newfile, NULL, key, n) creates the port and
         // associates the file with it.
