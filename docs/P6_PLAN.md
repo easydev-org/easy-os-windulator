@@ -1260,6 +1260,12 @@ Order (cheapest / most informative first):
   same vtable that appears as `Q` in some non-crashing runs), and with the
   probe installed the process then faults at `msedge.dll +0x7de406`
   (function `0x7dde60`: `mov rax,[rbx]; mov rax,[rax+8]` with `rbx=1`).
+- **P7 (probe hardening, 2027-01-01)**: the host-side probe decoder now also
+  accounts for immediate operands (`imm_size_for` returns the immediate size,
+  added to the instruction length) and all memory dereferences go through
+  `mem_lookup` readability checks so probing never faults.  With
+  `WINDULATOR_PROBE=181ad90` the log shows the helper is entered with
+  `rcx[0]=+0x18=rcx+0x18`, `rcx[1]=rdx`, `rcx[3]=[this+0x20]`, and hits twice.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -592,22 +592,32 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
     let r8 = unsafe { *regs.add(3) };
     let r9 = unsafe { *regs.add(4) };
     let mut extra = String::new();
+    // Safe read: only dereference pointers inside a readable host mapping.
+    unsafe fn readable(a: u64, len: usize) -> bool {
+        if a < 0x10000 || a > 0x0000_7fff_ffff_ffff { return false; }
+        match windulator_sys::mem_lookup(a as usize) {
+            Some((start, end, prot)) => prot & 1 != 0 && (a as usize) + len <= end && (a as usize) >= start,
+            None => false,
+        }
+    }
     unsafe {
-        if rcx > 0x10000 && rcx < 0x0000_7fff_ffff_ffff {
+        if readable(rcx, 0x30) {
             let p = rcx as *const u64;
             extra.push_str(&format!(" rcx[0..4]={:x?}", [*p, *p.add(1), *p.add(2), *p.add(3)]));
             let p20 = *p.add(4);
-            if p20 > 0x10000 && p20 < 0x0000_7fff_ffff_ffff {
+            if readable(p20, 0x10) {
                 let q = p20 as *const u64;
                 extra.push_str(&format!(" [rcx+0x20]={:x}->{:x?}", p20, [*q, *q.add(1)]));
             }
         }
-        if rdx > 0x10000 && rdx < 0x0000_7fff_ffff_ffff {
+        if readable(rdx, 0x10) {
             let p = rdx as *const u64;
             extra.push_str(&format!(" rdx[0..2]={:x?}", [*p, *p.add(1)]));
         }
-        let ret = *(rsp as *const u64);
-        extra.push_str(&format!(" ret={:x} rsp={:x}", ret, rsp));
+        if readable(rsp, 8) {
+            let ret = *(rsp as *const u64);
+            extra.push_str(&format!(" ret={:x} rsp={:x}", ret, rsp));
+        }
     }
     eprintln!("[probe] site={:x} rcx={:x} rdx={:x} r8={:x} r9={:x}{}", site, rcx, rdx, r8, r9, extra);
     0
@@ -649,19 +659,23 @@ fn x64_insn_len(b: &[u8]) -> usize {
         0xE8 | 0xE9 => i + 4,
         0xEB | 0xE0..=0xE3 | 0x70..=0x7F => i + 1,
         _ => {
-            let l = modrm_len(&b[i..], imm_size_for(op), has_rex_w);
-            i + l
+            let imm = imm_size_for(op, has_rex_w);
+            let l = modrm_len(&b[i..], imm as i32, has_rex_w);
+            i + l + imm
         }
     }
 }
-fn imm_size_for(op: u8) -> i32 {
+fn imm_size_for(op: u8, rex_w: bool) -> usize {
     match op {
         0x80 | 0x82 | 0x83 | 0xC0 | 0xC1 | 0xC6 | 0x6B => 1,
         0xC7 => 4,
-        0x81 | 0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D | 0xB8..=0xBF => 4,
+        // add/or/adc/sbb/and/sub/xor/cmp with modrm: imm32 (imm8 with 0x83 only)
+        0x81 | 0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D => 4,
+        0xB8..=0xBF => if rex_w { 8 } else { 4 },
         0x69 => 4,
         0xF6 => 1,
         0xF7 => 4,
+        0xA9 => 4, // test eax, imm32
         _ => 0,
     }
 }
