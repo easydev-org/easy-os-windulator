@@ -851,6 +851,23 @@ Order (cheapest / most informative first):
   `tests/dcomp/dwm_thumb_probe.c` (framebuffer PPM): red 100x100 source at 50%
   into dst (100,0)-(200,100) → `thumb left=(255,255,255)
   thumb=(255,127,127)`; wired into `tests/dcomp/run.sh` (`P4_DCOMP_PASS`).
+- **P7 (real WebView2Loader.dll from nuget, 2027-01-01)**: with the user's
+  approval to download from nuget, `Microsoft.Web.WebView2` 1.0.4443.33 (x64)
+  was fetched and its genuine `WebView2Loader.dll` (195 KB PE, 7 exports:
+  `CompareBrowserVersions`, `CreateCoreWebView2Environment`,
+  `CreateCoreWebView2EnvironmentWithOptions`, `CreateOrJoinCoreWebView2ClusterEnvironment`,
+  `GetAvailableCoreWebView2BrowserVersionString[WithOptions]`,
+  `GetCoreWebView2ClusterEnvironmentOptions`) is staged at
+  `tests/modern/winrt/assets/WebView2Loader.dll`.  `webview2_probe.c` now
+  loads the real loader: `create=1 ver=1`, `version-hr=80070002` and
+  `create-env hr=80070002` — the loader runs correctly and reports the Edge
+  WebView2 runtime as not registered.  The Edge WebView2 *runtime* itself
+  (FixedVersionRuntime 159.0.4402.78.x64, 940 MB extracted) was downloaded for
+  experimentation; the loader can load its `EmbeddedBrowserWebView.dll` but
+  the full browser process needs a deep Win32 surface not yet implemented, so
+  the runtime is **not** wired into the gate (kept as an explicit GAP:
+  `WebView2: loader real (nuget 1.0.4443.33), GAP no Edge WebView2 runtime
+  registered`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

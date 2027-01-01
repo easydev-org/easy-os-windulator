@@ -99,10 +99,24 @@ echo "$wout" | grep -qx 'winui3-probe-done' || { echo "WinUI3 probe did not fini
 # installed in this pod, so the probe must fail cleanly (no crash) and is
 # reported as an explicit GAP (never silent).
 "$CC" -O1 "$HERE/webview2_probe.c" -o "$OUT/webview2_probe.exe" 2>/dev/null
-wvout="$(WINDULATOR_ROOT="$WROOT" timeout 15 "$RT" "$OUT/webview2_probe.exe" 2>/dev/null | tr -d '\r')"
+# Real WebView2Loader.dll from nuget Microsoft.Web.WebView2 1.0.4443.33 (x64),
+# staged beside the probe so LoadLibraryA("WebView2Loader.dll") resolves the
+# genuine PE loader.  The Edge WebView2 runtime itself is not registered in
+# this pod, so version query / CreateCoreWebView2EnvironmentWithOptions must
+# fail cleanly (HRESULT 0x80070002) and be reported as an explicit GAP.
+if [ -f "$HERE/assets/WebView2Loader.dll" ]; then cp "$HERE/assets/WebView2Loader.dll" "$OUT/WebView2Loader.dll"; fi
+wvout="$(cd "$OUT" && WINDULATOR_ROOT="$WROOT" timeout 20 "$RT" "$OUT/webview2_probe.exe" 2>/dev/null | tr -d '\r')"
 echo "$wvout"
 echo "$wvout" | grep -q 'webview2-probe-done' || { echo "WebView2 probe crashed"; ok=0; }
-echo "$wvout" | grep -q 'gap=no-loader' || echo "WebView2: GAP no Edge WebView2 runtime (loader present, no runtime)"
+if echo "$wvout" | grep -q 'gap=no-loader'; then
+  echo "WebView2: GAP no WebView2Loader.dll"
+elif echo "$wvout" | grep -q 'create=1 ver=1'; then
+  echo "$wvout" | grep -q 'version-hr=80070002' || { echo "WebView2 version query unexpected"; ok=0; }
+  echo "$wvout" | grep -q 'create-env hr=80070002' || { echo "WebView2 env creation unexpected"; ok=0; }
+  echo "WebView2: loader real (nuget 1.0.4443.33), GAP no Edge WebView2 runtime registered"
+else
+  echo "WebView2: GAP loader present without expected entry points"
+fi
 # P5.9 XAML markup + layout: XamlReader.Load -> StackPanel/TextBlock/Border,
 # Measure/Arrange, DesiredSize/ActualWidth/Children checks.
 "$CC" -O1 "$HERE/xaml_layout_probe.c" -o "$OUT/xaml_layout_probe.exe" -lole32 2>/dev/null
