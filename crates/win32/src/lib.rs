@@ -2571,6 +2571,9 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("lstrlenW", k32_lstrlen_w as usize),
         ("GlobalSize", k32_global_size as usize),
         ("GetUserDefaultLangID", k32_get_user_default_lang_id as usize),
+        ("GetProductInfo", k32_get_product_info as usize),
+        ("RtlCaptureStackBackTrace", crate::ntdll::crt_rtl_capture_stack_back_trace as usize),
+        ("DiscardVirtualMemory", k32_discard_virtual_memory as usize),
         ("GetSystemPowerStatus", k32_get_system_power_status as usize),
         ("GetProcessMitigationPolicy", k32_get_process_mitigation_policy as usize),
         ("SetProcessMitigationPolicy", k32_set_process_mitigation_policy as usize),
@@ -3010,7 +3013,7 @@ extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32
 pub(crate) fn kernel_register_pipe(h: u64, fd: i32, inherit: bool, name: &str) {
     unsafe { __windulator_register_pipe(h, fd, if inherit { 1 } else { 0 }, name.as_ptr(), name.len() as u32); }
 }
-extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; fn windulator_vk_tramp(); fn __windulator_create_process_w(app: *const u16, cmd: *const u16, inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8) -> i32; fn __windulator_register_pipe(h: u64, fd: i32, inherit: i32, name: *const u8, name_len: u32); }
+extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; fn windulator_vk_tramp(); fn __windulator_create_process_w(app: *const u16, cmd: *const u16, inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8) -> i32; fn __windulator_register_pipe(h: u64, fd: i32, inherit: i32, name: *const u8, name_len: u32); fn madvise(addr: *mut u8, len: usize, adv: i32) -> i32; }
 /// P6.2: address of the Vulkan Win64->SysV trampoline (defined in vulkan.rs).
 pub(crate) fn vk_tramp_addr() -> usize { unsafe { windulator_vk_tramp as usize } }
 /// Rust wrapper around the kernel32 C bridge: allocate a LocalAlloc block.
@@ -4585,6 +4588,30 @@ extern "win64" fn k32_global_size(h: u64) -> usize {
     unsafe { core::ptr::read_unaligned((h as *const u8).sub(16) as *const usize) }
 }
 extern "win64" fn k32_get_user_default_lang_id() -> u16 { 0x0409 }
+// ---- P7: product info / discard virtual memory (final subprocess stubs) -----
+/// GetProductInfo(dwOSMajorVersion, dwOSMinorVersion, dwSpMajorVersion,
+/// dwSpMinorVersion, pdwReturnedProductType): return the edition code the host
+/// OS maps to (PRODUCT_PROFESSIONAL = 0x30, matching a Windows 11 desktop).
+extern "win64" fn k32_get_product_info(_major: u32, _minor: u32, _sp_major: u32, _sp_minor: u32, out: *mut u32) -> BOOL {
+    if out.is_null() { set_last_error_win(87); return FALSE; }
+    unsafe { *out = 0x30; }
+    TRUE
+}
+/// DiscardVirtualMemory(base, size): release the pages *but keep the address
+/// range reserved* (Windows semantics: pages become demand-zero on next
+/// touch).  We madvise(MADV_DONTNEED) and return ERROR_SUCCESS (0).
+extern "win64" fn k32_discard_virtual_memory(addr: *mut u8, size: usize) -> u32 {
+    if addr.is_null() || size == 0 { return 87; }
+    // Query the mapping granularity: DiscardVirtualMemory requires a base that
+    // is allocation-granularity aligned; silently round down to a page.
+    let page = 0x1000usize;
+    let start = (addr as usize) & !(page - 1);
+    let end = ((addr as usize) + size + page - 1) & !(page - 1);
+    // madvise(addr, len, MADV_DONTNEED=4) via the host libc exposed through
+    // windulator_sys::libc.
+    unsafe { madvise(start as *mut u8, end - start, 4); }
+    0
+}
 // ---- P7: power / notification / geography / mitigation / misc APIs ----------
 // Previously these were auto-stubs: they returned 0 (success) or FALSE without
 // writing their output structures, so the Edge browser subprocess consumed

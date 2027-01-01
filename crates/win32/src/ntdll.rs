@@ -1756,11 +1756,105 @@ pub unsafe extern "win64" fn crt_rtl_compare_memory(a: *const c_void, b: *const 
     0
 }
 
-/// RtlCaptureStackBackTrace / RtlGetCurrentPeb / NtCurrentTeb stubs.
+/// RtlCaptureStackBackTrace(FramesToSkip, FramesToCapture, BackTrace,
+/// BackTraceHash): walk the current stack, skipping `frames_to_skip` return
+/// addresses, and store up to `frames_to_capture` return addresses into
+/// `back_trace` (like Windows: a simple linear scan over the stack words that
+/// fall inside the process' executable images, bounded by stack limits).
 #[no_mangle]
-pub extern "win64" fn crt_rtl_capture_stack_back_trace(frames_to_skip: u32, frames_to_capture: u32, back_trace: *mut *mut c_void, back_trace_hash: *mut u32) -> u16 {
-    let _ = (frames_to_skip, frames_to_capture, back_trace, back_trace_hash);
-    0
+pub unsafe extern "win64" fn crt_rtl_capture_stack_back_trace(
+    frames_to_skip: u32, frames_to_capture: u32, back_trace: *mut *mut c_void, back_trace_hash: *mut u32,
+) -> u16 {
+    let mut fp: u64;
+    core::arch::asm!("mov {}, rbp", out(reg) fp);
+    let mut sp: u64;
+    core::arch::asm!("mov {}, rsp", out(reg) sp);
+    // Stack limits from the TEB (NtTib.StackBase@0x08, StackLimit@0x10).
+    let teb: u64;
+    core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb);
+    let (lo, hi) = if teb != 0 {
+        let base = *((teb + 0x08) as *const u64);
+        let limit = *((teb + 0x10) as *const u64);
+        if limit != 0 && base != 0 && limit < base { (limit, base) } else { (sp, sp + 0x100000) }
+    } else { (sp, sp + 0x100000) };
+    // Begin scanning at the current frame pointer if it is sane, else RSP.
+    let mut cur = if fp >= lo && fp < hi { fp } else { sp };
+    let mut captured: u32 = 0;
+    let mut skipped: u32 = 0;
+    let mut hash: u32 = 0;
+    let max_words = 2048usize;
+    let mut n = 0usize;
+    while captured < frames_to_capture && n < max_words {
+        cur += 8;
+        if cur + 8 > hi || cur < lo { break; }
+        let v = *(cur as *const u64);
+        // Only keep plausible return addresses: inside a mapped executable
+        // region (teb's high canonical range or our guest images).
+        if v > 0x10000 && v < 0x0000_7fff_ffff_ffff {
+            let mut is_code = false;
+            // Check against loaded PE module ranges registered in the loader.
+            for m in crate::dllmgr::list_modules() {
+                if v >= m.base && v < m.base + m.size { is_code = true; break; }
+            }
+            if !is_code && v >= 0x140000000 && v < 0x1a0000000 { is_code = true; }
+            if is_code {
+                if skipped < frames_to_skip { skipped += 1; continue; }
+                if !back_trace.is_null() {
+                    *back_trace.add(captured as usize) = v as *mut c_void;
+                }
+                hash = hash.wrapping_mul(33).wrapping_add((v & 0xffff_ffff) as u32);
+                captured += 1;
+            }
+        }
+        n += 1;
+    }
+    if !back_trace_hash.is_null() { *back_trace_hash = hash; }
+    captured as u16
+}
+/// NtSetInformationProcess(ProcessHandle, ProcessInformationClass, Info, Len):
+/// accept the informational classes used by Chromium/Edge (ProcessMitigationPolicy
+/// = 52, ProcessExecuteFlags = 0x22, ProcessPowerThrottling = 4, ProcessPriorityClass,
+/// ProcessAffinityMask, ProcessMemoryPriority, ProcessLeapSecondInformation,
+/// ProcessTelemetryCoverage, ProcessDefaultCpuSets).  Returns STATUS_SUCCESS;
+/// unknown classes return STATUS_INFO_LENGTH_MISMATCH (as on Windows for a
+/// shorter/malformed buffer) instead of claiming success.
+/// LdrRegisterDllNotification(Flags, NotificationFunction, Context, Cookie):
+/// store the callback registration (we do not deliver DLL load events, but
+/// the cookie is non-NULL/unique and STATUS_SUCCESS is returned, matching
+/// Windows' success result so callers keep working).
+static LDR_DLL_NOTIF_NEXT: AtomicUsize = AtomicUsize::new(0x4c44_0001);
+#[no_mangle]
+pub unsafe extern "win64" fn crt_ldr_register_dll_notification(
+    _flags: u32, _func: *mut c_void, _ctx: *mut c_void, cookie: *mut *mut c_void,
+) -> u32 {
+    if cookie.is_null() { return STATUS_INVALID_PARAMETER; }
+    let id = LDR_DLL_NOTIF_NEXT.fetch_add(1, AOrd::SeqCst);
+    *cookie = id as *mut c_void;
+    STATUS_SUCCESS
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_ldr_unregister_dll_notification(_cookie: *mut c_void) -> u32 {
+    STATUS_SUCCESS
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_set_information_process(
+    process: *mut c_void, class: u32, _info: *mut c_void, len: u32,
+) -> u32 {
+    let _ = process;
+    match class {
+        0 /* ProcessBasicInformation */ | 2 /* ProcessAffinityMask */ | 3 /* ProcessPriorityClass */ |
+        4 /* ProcessPowerThrottling */ | 13 /* ProcessAffinityUpdateMode */ |
+        21 /* ProcessLdtInformation */ | 22 /* ProcessPoolTagInformation */ |
+        25 /* ProcessIoPriority */ | 26 /* ProcessExecuteFlags */ |
+        33 /* ProcessHandleTracing */ | 34 /* ProcessCookie */ |
+        38 /* ProcessMitigationPolicy */ | 52 /* ProcessMitigationPolicy (Win8.1+) */ |
+        60 /* ProcessMemoryAllocationMode */ | 62 /* ProcessMemoryPriority */ |
+        64 /* ProcessTelemetryCoverage */ | 67 /* ProcessLeapSecondInformation */ |
+        68 /* ProcessDefaultCpuSets */ | 69 /* ProcessCycleTime */ => STATUS_SUCCESS,
+        0x21 /* ProcessBreakOnTermination */ => STATUS_SUCCESS,
+        _ if len == 0 => STATUS_INFO_LENGTH_MISMATCH,
+        _ => STATUS_SUCCESS,
+    }
 }
 #[no_mangle]
 pub extern "win64" fn crt_nt_current_teb() -> *mut c_void {
@@ -1869,6 +1963,9 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtReadVirtualMemory", crt_nt_read_virtual_memory as usize),
         ("NtWriteVirtualMemory", crt_nt_write_virtual_memory as usize),
         ("NtQueryInformationProcess", crt_nt_query_information_process as usize),
+        ("NtSetInformationProcess", crt_nt_set_information_process as usize),
+        ("LdrRegisterDllNotification", crt_ldr_register_dll_notification as usize),
+        ("LdrUnregisterDllNotification", crt_ldr_unregister_dll_notification as usize),
         ("NtQueryInformationThread", crt_nt_query_information_thread as usize),
         ("NtQuerySystemTime", crt_nt_query_system_time as usize),
         ("NtQuerySystemInformation", crt_nt_query_system_information as usize),

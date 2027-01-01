@@ -1180,6 +1180,19 @@ Order (cheapest / most informative first):
   depends on a later writer restoring the wrapper pointer, which is why the
   fault is timing-dependent (in some runs the chain at `this+0x20` is valid:
   Q has a real vtable `msedge.dll +0x186b5398` with real slots).
+- **P7 (final auto-stubs, 2027-01-01)**: the browser subprocess now runs with
+  **zero auto-stub hits**:
+  - `GetProductInfo` -> PRODUCT_PROFESSIONAL (0x30)
+  - `DiscardVirtualMemory` -> madvise(MADV_DONTNEED), returns 0
+  - `NtSetInformationProcess` -> accepts the Chromium mitigation/power/priority
+    information classes (STATUS_SUCCESS; unknown with len==0 ->
+    STATUS_INFO_LENGTH_MISMATCH)
+  - `LdrRegisterDllNotification` / `LdrUnregisterDllNotification` -> unique
+    cookie + STATUS_SUCCESS
+  - `RtlCaptureStackBackTrace` -> walks the caller stack (TEB stack bounds,
+    frame-pointer or RSP start) and stores return addresses that fall inside
+    loaded PE images, with a simple hash.
+  Crash site unchanged: `msedge.dll +0x7dd206` or `+0x90e8075`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
