@@ -479,17 +479,36 @@ fn icu_lookup(name: &str) -> Option<usize> {
     None
 }
 
+/// Normalize a synthetic-DLL name (may be a full Windows path like
+/// `C:\Windows\System32\shlwapi.dll`) to the bare lowercase file name used as
+/// the key in the built-in symbol tables.
+fn synth_dll_key(dll: &str) -> String {
+    let base = dll.rsplit(['\\', '/']).next().unwrap_or(dll);
+    base.to_ascii_lowercase()
+}
 extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -> LPVOID {
+    if std::env::var_os("WINDULATOR_TRACE_GETPROC").is_some() {
+        let raw = lp_proc_name as usize;
+        if raw != 0 && (raw >> 16) == 0 {
+            eprintln!("[gpa] h={:#x} ord={}", hmodule as u64, raw & 0xffff);
+        } else if !lp_proc_name.is_null() {
+            eprintln!("[gpa] h={:#x} name={}", hmodule as u64, unsafe { cstr_to_string(lp_proc_name) });
+        }
+    }
     // GetProcAddress takes either a string pointer or an ordinal in the low
     // 16 bits of the pointer value (HIWORD == 0).
     let raw = lp_proc_name as usize;
     if raw != 0 && (raw >> 16) == 0 {
         let ord = raw as u16;
         let h = if hmodule.is_null() { windulator_win32::dllmgr::main_base() } else { hmodule as u64 };
+        if std::env::var_os("WINDULATOR_TRACE_GETPROC").is_some() {
+            eprintln!("[gpa-ord] h={:#x} synthetic={:?} ord={}", h, synthetic_module_name(h), ord);
+        }
         if let Some(a) = windulator_win32::dllmgr::export_of(h, None, ord) { return a as LPVOID; }
         // Built-in (synthetic) modules: ordinal exports are stored as "#<ord>"
         // keys in the DLL's symbol table (e.g. shlwapi #219 QISearch).
         if let Some(dll) = synthetic_module_name(h) {
+            let dll = synth_dll_key(&dll);
             let key = format!("#{ord}");
             if dll == "kernel32.dll" || dll == "kernelbase.dll" {
                 let t = windulator_win32::kernel32_extra_table();
@@ -530,6 +549,7 @@ extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -
     // symbol present in several DLLs (e.g. NtCreateFile in ntdll vs a stub in
     // another table) resolves to the right implementation.
     if let Some(dll) = synthetic_module_name(h) {
+        let dll = synth_dll_key(&dll);
         if dll == "kernel32.dll" || dll == "kernelbase.dll" {
             if let Some(a) = lookup_kernel32(&name) { return a as LPVOID; }
             if let Some(a) = windulator_win32::kernel32_extra_table().get(&name) { return *a as LPVOID; }

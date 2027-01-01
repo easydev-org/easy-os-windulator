@@ -1047,6 +1047,20 @@ Order (cheapest / most informative first):
   (the delay-load module-diagnostic helper for `user32.dll`), i.e. a remaining
   delay-import resolution failure inside `msedge.dll`; the controller
   completion callback is still pending.
+- **P7 (delay-load shlwapi #437 IsOS + synthetic DLL path normalization, 2027-01-01)**:
+  the `msedge.dll +0x62b4034` stop was the delay-load path calling
+  `GetProcAddress(shlwapi, MAKEINTRESOURCE(437))` (`IsOS`) and getting NULL.
+  Reasons/fixes:
+  - `synthetic_module_name` can hold a full Windows path
+    (`C:\Windows\System32\shlwapi.dll`) while the built-in symbol tables are
+    keyed by the bare lowercase name (`shlwapi.dll`), so ordinal lookups missed
+    the table.  `k32_get_proc_address` now normalizes the DLL name
+    (`synth_dll_key`) for both by-name and by-ordinal branches.
+  - `shlwapi.dll` ordinal `#437` (`IsOS`) and the named `IsOS` are implemented
+    (`shlw_is_os`: TRUE for documented OS_* values, FALSE otherwise).
+  `ordprobe2` confirms `GetProcAddress(shlwapi, #437)` is non-NULL and
+  `IsOS(0x500) == 1`.  With this the browser subprocess progresses past
+  `0x62b4034` to `msedge.dll +0x33a3419` (`ud2` in the crash-handler path).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

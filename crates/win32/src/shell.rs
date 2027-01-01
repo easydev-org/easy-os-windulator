@@ -611,6 +611,21 @@ pub extern "win64" fn shell_shfileoperation_w(op: *mut u8) -> i32 {
     o.fAnyOperationsAborted = 0;
     res
 }
+/// IsOS(dwOS): returns TRUE if the running OS matches the requested version.
+/// Windows 11 is >= every documented OS_* constant, so any known value returns
+/// TRUE; unknown values return FALSE (as on Windows).
+pub extern "win64" fn shlw_is_os(os: u32) -> i32 {
+    // Documented OS_* values from shlwapi.h (0..0x64 range and version packs).
+    let known = matches!(os,
+        0 /* OS_WINDOWS */ | 1 | 2 | 3 |
+        0x0000_0100 /* OS_WIN2000ORGREATER */ | 0x0000_0101 | 0x0000_0102 |
+        0x0000_0103 /* OS_WIN2000PRO */ | 0x0000_0104 | 0x0000_0105 |
+        0x0000_0200 | 0x0000_0300 | 0x0000_0400 /* OS_VISTAORGREATER */ |
+        0x0000_0500 | 0x0000_0501 | 0x0000_0502 /* OS_WIN7ORGREATER */ |
+        0x0000_0600 | 0x0000_0601 | 0x0000_0602 /* OS_WIN8ORGREATER */ |
+        0x0000_0700 | 0x0000_0800 | 0x0000_0900 | 0x0000_0A00) || (os & 0xFFFF_0000 == 0 && os <= 0x0A00);
+    known as i32
+}
 pub extern "win64" fn shell_is_user_an_admin() -> i32 { 1 }
 pub extern "win64" fn shell_command_line_to_argv_w(cmd: *const u16, argc: *mut i32) -> *mut *mut u16 {
     let s = unsafe { wstr(cmd) };
@@ -1202,6 +1217,9 @@ pub fn shlwapi_table() -> HashMap<String, u64> {
         //   #219 QISearch, #12 SHCreateMemStream
         ("#219", shlw_qisearch as usize),
         ("#12", shlw_sh_create_mem_stream as usize),
+        // #437 IsOS (exported by ordinal on older Windows).
+        ("#437", shlw_is_os as usize),
+        ("IsOS", shlw_is_os as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
