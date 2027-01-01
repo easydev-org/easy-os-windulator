@@ -1304,7 +1304,13 @@ extern "win64" fn k32_sleep_condition_variable_srw_impl(cv: *mut c_void, srw: *m
                 let (ng, _) = hub.1.wait_timeout(g, d - now).unwrap();
                 g = ng;
             }
-            None => { g = hub.1.wait(g).unwrap(); }
+            None => {
+                // Bounded wait: hosts may wake the condvar, but a timeout keeps
+                // the wait responsive to external events (matches Windows only
+                // in that the caller re-tests its predicate).
+                let (ng, _) = hub.1.wait_timeout(g, windulator_sys::time::Duration::from_millis(20)).unwrap();
+                g = ng;
+            }
         }
     }
     drop(g);

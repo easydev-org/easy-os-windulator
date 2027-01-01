@@ -1141,6 +1141,20 @@ Order (cheapest / most informative first):
   creating a new port no longer clobbers the previously tracked port.  The
   subprocess still ends at `msedge.dll +0x7dd206` / `+0x90e8075` (no change
   in crash site); this is a correctness fix for Edge's per-object ports.
+- **P7 (bounded wait in SleepConditionVariableSRW + call-chain, 2027-01-01)**:
+  - `SleepConditionVariableSRW` with `INFINITE` timeout previously waited
+    forever on the global wait condvar; a lost `WakeConditionVariable` could
+    block a thread holding a CS/SRW lock indefinitely (concurrency/timing
+    source for the intermittent `0x7dd206` vs `0x90e8075` stops).  Infinite
+    waits now use a 20 ms bounded wait, re-checking the generation counter.
+  - Call-chain of `0x7dd206` (from SEH stack scan): `0x7dd1b0` (vtable slot 9)
+    ← `0x181aca0` (vtable `0x121c5e20` slot 1, called with `rcx=[rsi+0x168]`,
+    `rdx=rsi-8`) ← `0x1c4ca90` (`0x1c4cb73` virtual call slot 1) ← `0x1bec450`
+    ← `0x319b290` (locale resource + config 0x164) ← `0x14c4d60` ← `0x1485170`.
+    The `rdx=rsi-8` interface passed into the slot-1 call is the object whose
+    vtable is 0 in the crashing case.
+  - Status unchanged: subprocess stops at `msedge.dll +0x7dd206` or
+    `+0x90e8075`; controller completion callback still not delivered.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
