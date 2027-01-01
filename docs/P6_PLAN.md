@@ -1517,6 +1517,23 @@ Order (cheapest / most informative first):
   next observed stop is `msedge.dll +0x8d5f128` (CHECK in the
   `0x190319cd0` / `0x190319d30` path that looks up a global by name via
   `GetProcAddress`-style table lookup returning NULL).
+- **P7 (GPU sandbox launch fixed, 2027-01-01)**: the GPU process launch
+  progressed through three error codes:
+  - 49 (`SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN`): `IsValidAcl` was an
+    auto-stub; implemented `IsValidAcl`, `BuildTrusteeWithSidW/A`,
+    `SetEntriesInAclW/A` (EXPLICIT_ACCESS -> ACL, GRANT/SET -> allow,
+    DENY -> deny, REVOKE skip), `AddMandatoryAce` (type 0x11),
+    `AddConditionalAce` (size-probe semantics).  Also
+    `CreateProcessAsUserW` now traces its result.
+  - 47 (`SBOX_ERROR_CANNOT_INIT_JOB`): `SetInformationJobObject` only handled
+    classes 2 and 9; the sandbox sets `JobObjectBasicUIRestrictions` (4),
+    `JobObjectAssociateCompletionPortInformation` (7),
+    `JobObjectEndOfJobTimeInformation` (6), `JobObjectBasicAndIoAccountingInformation`
+    (8), `JobObjectSecurityLimitInformation` (5) too - accept those.
+  Result: the browser now launches a `--type=gpu-process` child (1 per run,
+  previously 0) and no `GPU process launch failed` message appears; the
+  network utility, crashpad handler and gpu process all start.  Controller
+  callback still `ctl=0`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

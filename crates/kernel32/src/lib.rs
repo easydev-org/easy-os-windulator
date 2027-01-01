@@ -1392,13 +1392,15 @@ fn create_job(name: Option<String>) -> HANDLE {
 }
 extern "win64" fn k32_create_job_object_a(sa: *mut c_void, name: LPCSTR) -> HANDLE {
     let n = if name.is_null() { None } else { Some(unsafe { cstr_to_string(name) }) };
-    let h = create_job(n);
+    let h = create_job(n.clone());
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() { eprintln!("[sbox] CreateJobObjectA name={:?} -> {:#x}", n, h as u64); }
     if unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
     h
 }
 extern "win64" fn k32_create_job_object_w(sa: *mut c_void, name: LPCWSTR) -> HANDLE {
     let n = if name.is_null() { None } else { Some(unsafe { wstr_to_string(name) }) };
-    let h = create_job(n);
+    let h = create_job(n.clone());
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() { eprintln!("[sbox] CreateJobObjectW name={:?} -> {:#x}", n, h as u64); }
     if unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
     h
 }
@@ -1524,6 +1526,9 @@ extern "win64" fn k32_query_information_job_object(job: HANDLE, class: u32, info
 }
 extern "win64" fn k32_set_information_job_object(job: HANDLE, class: u32, info: *mut c_void, len: u32) -> BOOL {
     let jv = job as u64;
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] SetInformationJobObject job={:#x} class={} len={}", jv, class, len);
+    }
     let mut g = jobs().lock().unwrap();
     let Some(j) = g.get_mut(&jv) else { set_last_error(6); return FALSE; };
     if class == 2 && len >= 24 {
@@ -1533,6 +1538,16 @@ extern "win64" fn k32_set_information_job_object(job: HANDLE, class: u32, info: 
         j.active_limit = if flags & 0x8 != 0 { limit } else { 0 };
         TRUE
     } else if class == 9 { // JobObjectExtendedLimitInformation
+        TRUE
+    } else if class == 4 { // JobObjectBasicUIRestrictions (DWORD flags)
+        TRUE
+    } else if class == 7 { // JobObjectAssociateCompletionPortInformation
+        TRUE
+    } else if class == 8 { // JobObjectBasicAndIoAccountingInformation
+        TRUE
+    } else if class == 6 { // JobObjectEndOfJobTimeInformation
+        TRUE
+    } else if class == 5 { // JobObjectSecurityLimitInformation
         TRUE
     } else { set_last_error(87); FALSE }
 }

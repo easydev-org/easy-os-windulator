@@ -2178,6 +2178,151 @@ fn adv_add_ace_common(acl: *mut u8, _rev: u32, ace_type: u8, flags: u32, mask: u
     }
     1
 }
+/// P7: IsValidAcl — Chromium's AccessControlList::FromPACL checks the ACL
+/// header; an auto-stub returning TRUE without checking was harmless, but the
+/// sandbox's SetEntriesInAcl path needed real ACL builders (below).
+extern "win64" fn adv_is_valid_acl(acl: *mut u8) -> i32 {
+    if acl.is_null() { return 0; }
+    unsafe {
+        let rev = *acl;
+        let size = core::ptr::read_unaligned(acl.add(2) as *const u16);
+        let count = core::ptr::read_unaligned(acl.add(4) as *const u16);
+        ((2..=4).contains(&rev) && size >= 8 && size <= 0x7fff && count < 0x1000) as i32
+    }
+}
+/// BuildTrusteeWithSidW(pTrustee, pSid): TRUSTEE_W layout on x64:
+/// pMultipleTrustee(0), MultipleTrusteeOperation(8), TrusteeForm(0xc),
+/// TrusteeType(0x10), ptstrName(0x18) — 0x20 bytes.
+extern "win64" fn adv_build_trustee_with_sid(trustee: *mut u8, sid: *mut u8) -> () {
+    if trustee.is_null() { return; }
+    unsafe {
+        core::ptr::write_bytes(trustee, 0, 0x20);
+        core::ptr::write_unaligned(trustee.add(0xc) as *mut u32, 0 /* TRUSTEE_IS_SID */);
+        core::ptr::write_unaligned(trustee.add(0x10) as *mut u32, 0 /* TRUSTEE_IS_UNKNOWN */);
+        core::ptr::write_unaligned(trustee.add(0x18) as *mut *mut u8, sid);
+    }
+}
+/// Add a raw ACE (type, flags, mask, sid) into an ACL; returns 1 on success.
+fn acl_add_ace_raw(acl: *mut u8, ace_type: u8, flags: u8, mask: u32, sid: *mut u8) -> i32 {
+    if acl.is_null() { return 0; }
+    unsafe {
+        let acl_size = core::ptr::read_unaligned(acl.add(2) as *const u16) as usize;
+        let count = core::ptr::read_unaligned(acl.add(4) as *const u16);
+        let sid_len = if sid.is_null() { 0 } else { adv_get_length_sid(sid) as usize };
+        let ace_len = 8 + sid_len;
+        let mut used = 8usize;
+        for _ in 0..count {
+            if used + 4 > acl_size { return 0; }
+            let sz = core::ptr::read_unaligned(acl.add(used + 2) as *const u16) as usize;
+            if sz < 4 { return 0; }
+            used += sz;
+        }
+        if used + ace_len > acl_size { return 0; }
+        *acl.add(used) = ace_type;
+        *acl.add(used + 1) = flags;
+        core::ptr::write_unaligned(acl.add(used + 2) as *mut u16, ace_len as u16);
+        core::ptr::write_unaligned(acl.add(used + 4) as *mut u32, mask);
+        if !sid.is_null() { core::ptr::copy_nonoverlapping(sid, acl.add(used + 8), sid_len); }
+        core::ptr::write_unaligned(acl.add(4) as *mut u16, count.wrapping_add(1));
+    }
+    1
+}
+/// AddMandatoryAce(acl, rev, flags, policy, label_sid): SYSTEM_MANDATORY_LABEL_ACE
+/// (type 0x11) with mask = policy.
+extern "win64" fn adv_add_mandatory_ace(acl: *mut u8, _rev: u32, flags: u32, policy: u32, sid: *mut u8) -> i32 {
+    acl_add_ace_raw(acl, 0x11, flags as u8, policy, sid)
+}
+/// AddConditionalAce(pAcl, dwAceRevision, AceFlags, AceType, AccessMask, pSid,
+/// ConditionStr, ReturnLength): size-probe semantics: if the ACL has no room,
+/// set ERROR_INSUFFICIENT_BUFFER and *ReturnLength = needed total.
+extern "win64" fn adv_add_conditional_ace(acl: *mut u8, _rev: u32, flags: u32, ace_type: u32, mask: u32, sid: *mut u8, cond: *const u16, ret_len: *mut u32) -> i32 {
+    if acl.is_null() { return 0; }
+    let sid_len = if sid.is_null() { 0 } else { (unsafe { adv_get_length_sid(sid) }) as usize };
+    let cond_bytes = if cond.is_null() { 0 } else { unsafe { let mut n = 0usize; while *cond.add(n) != 0 { n += 1; } (n + 1) * 2 } };
+    let ace_len = 8 + sid_len + cond_bytes;
+    unsafe {
+        let acl_size = core::ptr::read_unaligned(acl.add(2) as *const u16) as usize;
+        let count = core::ptr::read_unaligned(acl.add(4) as *const u16);
+        let mut used = 8usize;
+        for _ in 0..count {
+            if used + 4 > acl_size { break; }
+            let sz = core::ptr::read_unaligned(acl.add(used + 2) as *const u16) as usize;
+            if sz < 4 { break; }
+            used += sz;
+        }
+        if used + ace_len > acl_size {
+            if !ret_len.is_null() { *ret_len = (used + ace_len) as u32; }
+            crate::set_last_error_win(122 /* ERROR_INSUFFICIENT_BUFFER */);
+            return 0;
+        }
+        if !acl_add_ace_raw(acl, ace_type as u8, flags as u8, mask, sid) != 0 {
+            if !ret_len.is_null() { *ret_len = (used + ace_len) as u32; }
+            return 1;
+        }
+        if !ret_len.is_null() { *ret_len = (used + ace_len) as u32; }
+        1
+    }
+}
+/// SetEntriesInAclW(cCount, pList, OldAcl, NewAcl): build a new ACL from
+/// EXPLICIT_ACCESS_W entries (GRANT_ACCESS=1/SET_ACCESS=2 -> allow,
+/// DENY_ACCESS=3 -> deny, REVOKE_ACCESS=4 -> skip).  NewAcl is LocalAlloc'd.
+extern "win64" fn adv_set_entries_in_acl_w(count: u32, list: *const u8, old_acl: *mut u8, out: *mut *mut u8) -> u32 {
+    if out.is_null() { return 87; }
+    let mut total = 8usize;
+    let old_valid = !old_acl.is_null() && unsafe { adv_is_valid_acl(old_acl) != 0 };
+    if old_valid {
+        let sz = unsafe { core::ptr::read_unaligned(old_acl.add(2) as *const u16) } as usize;
+        total = sz.max(8);
+    }
+    // First pass: compute extra ACE bytes.
+    let mut extra = 0usize;
+    for i in 0..count as usize {
+        let ea = unsafe { list.add(i * 0x30) };
+        let mode = unsafe { core::ptr::read_unaligned(ea.add(4) as *const u32) };
+        if mode == 4 { continue; } // REVOKE_ACCESS
+        let trustee = unsafe { ea.add(0x10) };
+        let form = unsafe { core::ptr::read_unaligned(trustee.add(0xc) as *const u32) };
+        let pt = unsafe { core::ptr::read_unaligned(trustee.add(0x18) as *const *mut u8) };
+        let sid_len = if pt.is_null() { 0 } else if form == 0 { (unsafe { adv_get_length_sid(pt) }) as usize } else { 20 };
+        extra += 8 + sid_len;
+    }
+    total += extra;
+    let new_acl = unsafe { local_alloc_bridge(total) } as *mut u8;
+    if new_acl.is_null() { return 8; }
+    unsafe {
+        core::ptr::write_bytes(new_acl, 0, total);
+        *new_acl = 2; // ACL_REVISION
+        core::ptr::write_unaligned(new_acl.add(2) as *mut u16, total as u16);
+        if old_valid {
+            let osz = core::ptr::read_unaligned(old_acl.add(2) as *const u16) as usize;
+            core::ptr::copy_nonoverlapping(old_acl, new_acl, osz);
+            core::ptr::write_unaligned(new_acl.add(2) as *mut u16, total as u16);
+        }
+    }
+    for i in 0..count as usize {
+        let ea = unsafe { list.add(i * 0x30) };
+        let perms = unsafe { core::ptr::read_unaligned(ea as *const u32) };
+        let mode = unsafe { core::ptr::read_unaligned(ea.add(4) as *const u32) };
+        let inherit = unsafe { core::ptr::read_unaligned(ea.add(8) as *const u32) };
+        if mode == 4 { continue; }
+        let trustee = unsafe { ea.add(0x10) };
+        let form = unsafe { core::ptr::read_unaligned(trustee.add(0xc) as *const u32) };
+        let pt = unsafe { core::ptr::read_unaligned(trustee.add(0x18) as *const *mut u8) };
+        let ace_type = if mode == 3 { 1u8 /* ACCESS_DENIED_ACE_TYPE */ } else { 0u8 /* ACCESS_ALLOWED */ };
+        let sid: *mut u8 = if pt.is_null() { core::ptr::null_mut() } else if form == 0 { pt } else {
+            // Name trustee: build a synthetic user SID inline after the ACL? Use a static SID.
+            static NAME_SID: [u8; 16] = [1, 2, 0,0,0,0,0,5, 32,0,0,0, 0x20,0x02,0,0];
+            NAME_SID.as_ptr() as *mut u8
+        };
+        let flags = ((inherit & 3) << 4) as u8; // OBJECT_INHERIT/CONTAINER_INHERIT -> ACE flags 0x10/0x20
+        let _ = acl_add_ace_raw(new_acl, ace_type, flags, perms, sid);
+    }
+    unsafe { *out = new_acl; }
+    0
+}
+extern "win64" fn adv_set_entries_in_acl_a(count: u32, list: *const u8, old_acl: *mut u8, out: *mut *mut u8) -> u32 {
+    adv_set_entries_in_acl_w(count, list, old_acl, out)
+}
 extern "win64" fn adv_initialize_security_descriptor(sd: *mut u8, rev: u32) -> i32 {
     if sd.is_null() { return 0; }
     unsafe { core::ptr::write_bytes(sd, 0, 0x28); *sd = rev as u8; }
@@ -4035,7 +4180,14 @@ extern "win64" fn adv_create_process_as_user_w(
     _token: HANDLE, app: *const u16, cmd: *mut u16, _pa: *mut c_void, _ta: *mut c_void,
     inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8,
 ) -> i32 {
-    unsafe { __windulator_create_process_w(app, cmd, inherit, flags, env, cwd, si, pi) }
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] CreateProcessAsUserW token={:#x} inherit={} flags={:#x}", _token as u64, inherit, flags);
+    }
+    let r = unsafe { __windulator_create_process_w(app, cmd, inherit, flags, env, cwd, si, pi) };
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] CreateProcessAsUserW -> {}", r);
+    }
+    r
 }
 /// CreateProcessWithTokenW(hToken, dwLogonFlags, app, cmd, dwCreationFlags,
 /// env, cwd, si, pi): 9-argument variant (no inherit-handles flag).
@@ -5401,6 +5553,13 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("AddAccessAllowedAceEx", adv_add_access_allowed_ace_ex as usize),
         ("AddAccessDeniedAce", adv_add_access_denied_ace as usize),
         ("AddAce", adv_add_ace as usize),
+        ("IsValidAcl", adv_is_valid_acl as usize),
+        ("BuildTrusteeWithSidW", adv_build_trustee_with_sid as usize),
+        ("BuildTrusteeWithSidA", adv_build_trustee_with_sid as usize),
+        ("SetEntriesInAclW", adv_set_entries_in_acl_w as usize),
+        ("SetEntriesInAclA", adv_set_entries_in_acl_a as usize),
+        ("AddMandatoryAce", adv_add_mandatory_ace as usize),
+        ("AddConditionalAce", adv_add_conditional_ace as usize),
         ("InitializeSecurityDescriptor", adv_initialize_security_descriptor as usize),
         ("SetSecurityDescriptorDacl", adv_set_security_descriptor_dacl as usize),
         ("SetSecurityDescriptorOwner", adv_set_security_descriptor_owner as usize),
