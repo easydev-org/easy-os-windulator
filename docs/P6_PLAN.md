@@ -1248,6 +1248,18 @@ Order (cheapest / most informative first):
   crash is timing dependent: in other runs `Q=[P]` has a real vtable
   (`msedge.dll +0x186b5398`, slot0 `+0x12e127b0`, slot1 `+0x17e0640`,
   slot2 `+0x1864b060`).
+- **P7 (host-side offset probe, 2027-01-01)**: added `WINDULATOR_PROBE=<hex
+  RVAs>` (comma separated, msedge.dll only).  For each RVA the loader decodes
+  whole instructions at the function entry, allocates a thunk within ±2GB,
+  writes `jmp rel32` + NOPs at the entry, and the thunk logs
+  rcx/rdx/r8/r9/rsp + `rcx[0..4]` / `[rcx+0x20]` / `rdx[0..2]` / return
+  address, restores all registers, executes the original instructions and
+  jumps back.  This replaces the unreliable gdb multi-process breakpoints.
+  Probe result with `WINDULATOR_PROBE=181aca0`: the function is hit twice;
+  in both hits `rdx` is a valid object (vtable `msedge.dll +0x186b6398`, the
+  same vtable that appears as `Q` in some non-crashing runs), and with the
+  probe installed the process then faults at `msedge.dll +0x7de406`
+  (function `0x7dde60`: `mov rax,[rbx]; mov rax,[rax+8]` with `rbx=1`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -392,6 +392,11 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
     };
     manager().lock().unwrap().modules.push(info.clone());
     refresh_peb_ldr();
+    // P7: optional host-side probe.  When `WINDULATOR_PROBE=<hex-offset>[,...]`
+    // is set, patch a 12-byte absolute jump at `base+offset` to a logging
+    // thunk so a specific function entry (e.g. msedge.dll +0x7dd1b0) can be
+    // observed without a debugger.  Only "msedge.dll" is instrumented.
+    if lower == "msedge.dll" { install_offsets_probe(&img); }
     // Register unwind tables so SEH works inside the DLL.
     crate::seh::register_pe_tables(img.base, img.size as u64);
     crate::tls::register_image(img.base, img.size as u64);
@@ -568,4 +573,177 @@ extern "win64" fn missing_stub_handler(idx: u32) -> u64 {
         eprintln!("[windulator] missing DLL import called (via dllmgr): {label}");
     }
     0
+}
+
+
+// ---- P7: host-side offset probes (no debugger needed) ------------------------
+// Usage: WINDULATOR_PROBE=7dd1b0,181aca0 (comma separated hex RVAs, msedge.dll).
+// Each entry is replaced by `jmp [rip+0]; dq thunk` (14 bytes); the thunk logs
+// rcx/rdx/r8/r9 + memory hints, then executes the original 14 bytes and jumps
+// back to site+14.  Only use on functions whose first 14 bytes are position
+// independent (push/sub/lea reg,reg are fine).
+#[inline(never)]
+#[no_mangle]
+pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64 {
+    if regs.is_null() { return 0; }
+    let rsp = unsafe { *regs };
+    let rcx = unsafe { *regs.add(1) };
+    let rdx = unsafe { *regs.add(2) };
+    let r8 = unsafe { *regs.add(3) };
+    let r9 = unsafe { *regs.add(4) };
+    let mut extra = String::new();
+    unsafe {
+        if rcx > 0x10000 && rcx < 0x0000_7fff_ffff_ffff {
+            let p = rcx as *const u64;
+            extra.push_str(&format!(" rcx[0..4]={:x?}", [*p, *p.add(1), *p.add(2), *p.add(3)]));
+            let p20 = *p.add(4);
+            if p20 > 0x10000 && p20 < 0x0000_7fff_ffff_ffff {
+                let q = p20 as *const u64;
+                extra.push_str(&format!(" [rcx+0x20]={:x}->{:x?}", p20, [*q, *q.add(1)]));
+            }
+        }
+        if rdx > 0x10000 && rdx < 0x0000_7fff_ffff_ffff {
+            let p = rdx as *const u64;
+            extra.push_str(&format!(" rdx[0..2]={:x?}", [*p, *p.add(1)]));
+        }
+        let ret = *(rsp as *const u64);
+        extra.push_str(&format!(" ret={:x} rsp={:x}", ret, rsp));
+    }
+    eprintln!("[probe] site={:x} rcx={:x} rdx={:x} r8={:x} r9={:x}{}", site, rcx, rdx, r8, r9, extra);
+    0
+}
+
+/// Minimal x86-64 instruction length decoder (enough for typical prologues).
+fn x64_insn_len(b: &[u8]) -> usize {
+    let mut i = 0usize;
+    // legacy prefixes
+    while i < b.len() && matches!(b[i], 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65) { i += 1; }
+    let mut rex = 0u8;
+    if i < b.len() && (b[i] & 0xF0) == 0x40 { rex = b[i]; i += 1; }
+    if i >= b.len() { return i; }
+    let op = b[i]; i += 1;
+    let has_rex_w = rex & 8 != 0;
+    // 2-byte opcodes
+    if op == 0x0F {
+        if i >= b.len() { return i; }
+        let op2 = b[i]; i += 1;
+        match op2 {
+            0x1F | 0x18 => { // nop/prefetch: modrm (+sib/disp)
+                return i + modrm_len(&b[i..], 0, false);
+            }
+            0x80..=0x8F => { // jcc rel32
+                return i + 4;
+            }
+            _ => {
+                let l = modrm_len(&b[i..], 0, false);
+                return i + l;
+            }
+        }
+    }
+    match op {
+        0x50..=0x5F | 0x90 | 0x98 | 0x99 | 0xC3 | 0xCC | 0xF8 | 0xF9 | 0xFC | 0xFD => i,
+        0x68 => i + 4,          // push imm32
+        0x6A => i + 1,          // push imm8
+        0xB0..=0xB7 => i + 1,   // mov r8, imm8
+        0xB8..=0xBF => i + if has_rex_w { 8 } else { 4 },
+        0xE8 | 0xE9 => i + 4,
+        0xEB | 0xE0..=0xE3 | 0x70..=0x7F => i + 1,
+        _ => {
+            let l = modrm_len(&b[i..], imm_size_for(op), has_rex_w);
+            i + l
+        }
+    }
+}
+fn imm_size_for(op: u8) -> i32 {
+    match op {
+        0x80 | 0x82 | 0x83 | 0xC0 | 0xC1 | 0xC6 | 0x6B => 1,
+        0xC7 => 4,
+        0x81 | 0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D | 0xB8..=0xBF => 4,
+        0x69 => 4,
+        0xF6 => 1,
+        0xF7 => 4,
+        _ => 0,
+    }
+}
+fn modrm_len(b: &[u8], _imm: i32, _rex_w: bool) -> usize {
+    if b.is_empty() { return 0; }
+    let m = b[0];
+    let modb = m >> 6;
+    let rm = m & 7;
+    let mut l = 1usize;
+    if modb != 3 {
+        if rm == 4 { l += 1; } // SIB
+        if modb == 0 { if rm == 5 { l += 4; } }
+        else if modb == 1 { l += 1; }
+        else if modb == 2 { l += 4; }
+    }
+    l
+}
+
+fn install_offsets_probe(img: &windulator_loader::MappedImage) {
+    let Ok(spec) = std::env::var("WINDULATOR_PROBE") else { return };
+    let offsets: Vec<u64> = spec.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect();
+    if offsets.is_empty() { return; }
+    let page_size = 0x1000usize;
+    for off in offsets.iter() {
+        let site = img.base + *off;
+        if *off + 0x80 >= img.size as u64 { continue; }
+        unsafe {
+            // Read enough original bytes and decode whole instructions until >= 5 bytes.
+            let orig_area: [u8; 32] = core::ptr::read_volatile(site as *const [u8; 32]);
+            let mut n = 0usize;
+            while n < 5 && n < 24 {
+                let l = x64_insn_len(&orig_area[n..]);
+                if l == 0 { break; }
+                n += l;
+            }
+            if n < 5 || n > 24 { continue; }
+            // Allocate a thunk within ±2GB of the site (for a 5-byte rel32 jmp).
+            let mut thunk = 0usize;
+            let mut delta: i64 = 0x10000;
+            while delta < 0x7000_0000 {
+                for sign in [1i64, -1i64] {
+                    let hint = (site as i64 + sign * delta) as usize;
+                    let p = windulator_sys::libc::mmap(hint as *mut u8, page_size, 7, 0x22, -1, 0);
+                    if !p.is_null() && p as usize != !0usize {
+                        let addr = p as usize;
+                        if (addr as i64 - site as i64).abs() < 0x7fff_0000 { thunk = addr; break; }
+                        let _ = windulator_sys::libc::munmap(p, page_size);
+                    }
+                }
+                if thunk != 0 { break; }
+                delta *= 2;
+            }
+            if thunk == 0 { eprintln!("[probe] no thunk space near {:#x}", site); continue; }
+            // thunk: push r11 ; movabs r11,site ; push r11 ; push r9/r8/rdx/rcx ;
+            //        movabs r10,log ; call r10 ; add rsp,0x30 ; pop r11 ;
+            //        <orig n bytes> ; movabs r11, site+n ; jmp r11
+            // Thunk (Win64 ABI: rsp%16==0 before call):
+            //   mov rax, rsp ; push rax ; push rcx ; push rdx ; push r8 ; push r9
+            //   movabs rcx, site ; mov rdx, rsp
+            //   movabs r10, probe_log ; call r10 ; add rsp, 40
+            //   <orig n bytes> ; movabs r11, site+n ; jmp r11
+            let mut code: Vec<u8> = Vec::new();
+            code.extend_from_slice(&[0x48, 0x89, 0xE0]);                 // mov rax, rsp
+            code.extend_from_slice(&[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51]); // push rax,rcx,rdx,r8,r9
+            code.push(0x48); code.push(0xB9); code.extend_from_slice(&(site as u64).to_le_bytes()); // mov rcx, site
+            code.extend_from_slice(&[0x48, 0x89, 0xE2]);                 // mov rdx, rsp
+            code.push(0x49); code.push(0xBA); code.extend_from_slice(&(windulator_probe_log as u64).to_le_bytes());
+            code.extend_from_slice(&[0x41, 0xFF, 0xD2]);                 // call r10
+            code.extend_from_slice(&[0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58]); // pop r9,r8,rdx,rcx,rax
+            code.extend_from_slice(&orig_area[..n]);
+            code.push(0x49); code.push(0xBB); code.extend_from_slice(&(site + n as u64).to_le_bytes());
+            code.extend_from_slice(&[0x41, 0xFF, 0xE3]);
+            core::ptr::copy_nonoverlapping(code.as_ptr(), thunk as *mut u8, code.len());
+            // Patch site: e9 rel32 ; nops to n
+            let pstart = (site as usize) & !(page_size - 1);
+            let _ = windulator_sys::mem_protect(pstart, page_size * 2, 1 | 2 | 4);
+            let rel = (thunk as i64 - (site as i64 + 5)) as i32;
+            let mut patch = vec![0x90u8; n];
+            patch[0] = 0xE9;
+            patch[1..5].copy_from_slice(&rel.to_le_bytes());
+            core::ptr::copy_nonoverlapping(patch.as_ptr(), site as *mut u8, n);
+            eprintln!("[probe] installed at {:#x} n={} thunk={:#x}", site, n, thunk);
+        }
+    }
 }
