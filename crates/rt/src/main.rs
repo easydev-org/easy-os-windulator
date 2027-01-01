@@ -564,6 +564,26 @@ fn main() {
     // ImagePathName (0x60) and CommandLine (0x70) UNICODE_STRINGs.
     let pp = build_process_parameters(img.base, &args[1..]);
     unsafe { *(teb.peb_addr as *mut u64).add(0x20 / 8) = pp; }
+    // PEB+0x110 = LoaderLock: a zeroed RTL_CRITICAL_SECTION (OwningThread=0,
+    // i.e. not held).  Chromium's loader-lock check (msedge_elf.dll RVA
+    // 0x29d48c) dereferences peb->LoaderLock->OwningThread and compares it
+    // with TEB->ClientId.UniqueThread; a NULL LoaderLock crashed it.
+    unsafe {
+        let cs = mmap(std::ptr::null_mut(), 0x1000, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+        if cs != !0usize as *mut u8 && !cs.is_null() {
+            *(teb.peb_addr as *mut u64).add(0x110 / 8) = cs as u64;
+        }
+        // PEB OS version fields (Win11-class): OSMajorVersion@0x118,
+        // OSMinorVersion@0x11c, OSBuildNumber@0x120 (USHORT), OSCSD@0x122,
+        // OSPlatformId@0x124 (VER_PLATFORM_WIN32_NT=2), ImageSubsystem@0x128.
+        let peb = teb.peb_addr as *mut u8;
+        *(peb.add(0x118) as *mut u32) = 10;
+        *(peb.add(0x11c) as *mut u32) = 0;
+        *(peb.add(0x120) as *mut u16) = 22631;
+        *(peb.add(0x122) as *mut u16) = 0;
+        *(peb.add(0x124) as *mut u32) = 2;
+        *(peb.add(0x128) as *mut u32) = 2;
+    }
 
     // Initialize the CRT locale tables (localeconv pointers) and argv/env
     // before any guest code (including TLS callbacks) can call into the CRT.

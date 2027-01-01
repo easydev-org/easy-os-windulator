@@ -1982,6 +1982,44 @@ extern "win64" fn adv_get_acl_information(acl: *mut u8, _cls: u32, info: *mut u8
     }
     1
 }
+/// BuildExplicitAccessWithNameW(pExplicitAccess, pTrusteeName, AccessPermissions,
+/// AccessMode, Inheritance): fill EXPLICIT_ACCESS_W (0x18 bytes header).
+extern "win64" fn adv_build_explicit_access_with_name_w(ea: *mut u8, name: *const u16, perms: u32, mode: u32, inherit: u32) -> i32 {
+    if ea.is_null() { return 0; }
+    unsafe {
+        // EXPLICIT_ACCESS_W: grfAccessPermissions(0), grfAccessMode(4), grfInheritance(8),
+        // Trustee(0x10): pMultipleTrustee(0x10), MultipleTrusteeOperation(0x18), TrusteeForm(0x1c), TrusteeType(0x20), ptstrName(0x28)
+        core::ptr::write_bytes(ea, 0, 0x40);
+        core::ptr::write_unaligned(ea as *mut u32, perms);
+        core::ptr::write_unaligned(ea.add(4) as *mut u32, mode);
+        core::ptr::write_unaligned(ea.add(8) as *mut u32, inherit);
+        core::ptr::write_unaligned(ea.add(0x1c) as *mut u32, 1 /* TRUSTEE_IS_NAME */);
+        core::ptr::write_unaligned(ea.add(0x20) as *mut u32, 1 /* TRUSTEE_IS_USER */);
+        core::ptr::write_unaligned(ea.add(0x28) as *mut *const u16, name);
+    }
+    1
+}
+/// BuildSecurityDescriptorW(pOwner, pGroup, cAccess, pAccess, cAudit, pAudit,
+/// pOldSD, pSizeNewSD, pNewSD): returns a Win32 error code (0 = success) and a
+/// minimal self-relative SECURITY_DESCRIPTOR backed by LocalAlloc.
+extern "win64" fn adv_build_security_descriptor_w(
+    _owner: *mut c_void, _group: *mut c_void, _c_access: u32, _access: *mut c_void,
+    _c_audit: u32, _audit: *mut c_void, _old_sd: *mut c_void,
+    out_size: *mut u32, out_sd: *mut *mut c_void,
+) -> i32 {
+    if out_sd.is_null() { return 87; }
+    let len = 0x40usize;
+    let buf = unsafe { local_alloc_bridge(len) } as *mut u8;
+    if buf.is_null() { return 8; }
+    unsafe {
+        core::ptr::write_bytes(buf, 0, len);
+        *buf = 1;
+        core::ptr::write_unaligned(buf.add(2) as *mut u16, 0x8004);
+    }
+    unsafe { *out_sd = buf as *mut c_void; }
+    if !out_size.is_null() { unsafe { *out_size = len as u32; } }
+    0
+}
 extern "win64" fn adv_free_sid(sid: *mut c_void) -> *mut c_void { sid }
 extern "win64" fn adv_allocate_and_initialize_sid(
     authority: u8, subs: u64, n: u32, d1: u32, d2: u32, d3: u32, d4: u32, d5: u32, d6: u32, d7: u32, out: *mut *mut u8,
@@ -2863,7 +2901,7 @@ extern "win64" fn adv_allocate_locally_unique_id(out: *mut [u32; 2]) -> i32 {
 extern "win64" fn adv_report_event_w(_h: HANDLE, _type: u16, _cat: u16, _id: u32, _strings: u32, _slen: u32, _data: *const u8, _dlen: u32, _raw: *const u8) -> BOOL { TRUE }
 
 
-extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; fn windulator_vk_tramp(); }
+extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; fn windulator_vk_tramp(); fn __windulator_create_process_w(app: *const u16, cmd: *const u16, inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8) -> i32; }
 /// P6.2: address of the Vulkan Win64->SysV trampoline (defined in vulkan.rs).
 pub(crate) fn vk_tramp_addr() -> usize { unsafe { windulator_vk_tramp as usize } }
 /// Rust wrapper around the kernel32 C bridge: allocate a LocalAlloc block.
@@ -3667,6 +3705,23 @@ extern "win64" fn k32_get_file_version_info_size_ex_w(_flags: u32, f: LPCWSTR, h
 }
 extern "win64" fn k32_get_file_version_info_ex_w(_flags: u32, f: LPCWSTR, h: u32, len: u32, data: *mut u8) -> BOOL {
     if crate::shell::version_get_info_w(f, h, len, data as *mut c_void) != 0 { TRUE } else { FALSE }
+}
+/// CreateProcessAsUserW(token, app, cmd, pa, ta, inherit, flags, env, cwd,
+/// si, pi): no user token switching; delegate to the normal CreateProcess path
+/// (with the token handle in the first parameter slot).
+extern "win64" fn adv_create_process_as_user_w(
+    _token: HANDLE, app: *const u16, cmd: *mut u16, _pa: *mut c_void, _ta: *mut c_void,
+    inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8,
+) -> i32 {
+    unsafe { __windulator_create_process_w(app, cmd, inherit, flags, env, cwd, si, pi) }
+}
+/// CreateProcessWithTokenW(hToken, dwLogonFlags, app, cmd, dwCreationFlags,
+/// env, cwd, si, pi): 9-argument variant (no inherit-handles flag).
+extern "win64" fn adv_create_process_with_token_w(
+    _token: HANDLE, _logon: u32, app: *const u16, cmd: *mut u16,
+    flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8,
+) -> i32 {
+    unsafe { __windulator_create_process_w(app, cmd, 0, flags, env, cwd, si, pi) }
 }
 extern "win64" fn adv_event_register(_prov: *mut c_void, _cb: usize, _ctx: *mut c_void, _reg: *mut u64) -> i32 {
     if !_reg.is_null() { unsafe { *_reg = 1; } }
@@ -4876,6 +4931,12 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("ConvertStringSecurityDescriptorToSecurityDescriptorW", adv_convert_string_security_descriptor_w as usize),
         ("ConvertStringSecurityDescriptorToSecurityDescriptorA", adv_convert_string_security_descriptor_w as usize),
         ("InitializeAcl", adv_initialize_acl as usize),
+        ("CreateProcessAsUserW", adv_create_process_as_user_w as usize),
+        ("CreateProcessWithTokenW", adv_create_process_with_token_w as usize),
+        ("BuildExplicitAccessWithNameW", adv_build_explicit_access_with_name_w as usize),
+        ("BuildExplicitAccessWithNameA", adv_build_explicit_access_with_name_w as usize),
+        ("BuildSecurityDescriptorW", adv_build_security_descriptor_w as usize),
+        ("BuildSecurityDescriptorA", adv_build_security_descriptor_w as usize),
         ("AddAccessAllowedAce", adv_add_access_allowed_ace as usize),
         ("AddAccessAllowedAceEx", adv_add_access_allowed_ace_ex as usize),
         ("AddAccessDeniedAce", adv_add_access_denied_ace as usize),

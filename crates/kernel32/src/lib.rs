@@ -1847,7 +1847,10 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
     }
     // File-mapping handles: duplicate the mapping object under a new handle id
     // (views and named lookups stay attached to the object).
-    if let Some(m) = fmap_table().lock().unwrap().get(&v).cloned() {
+    // NB: bind the cloned entry in a separate statement so the mutex guard is
+    // dropped before re-locking (an `if let` temporary lives for the whole body).
+    let dup_fmap = { fmap_table().lock().unwrap().get(&v).cloned() };
+    if let Some(m) = dup_fmap {
         let nh = FMAP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         fmap_table().lock().unwrap().insert(nh, m);
         register_handle(nh, HandleKind::Fmap, inh != 0);
@@ -2049,6 +2052,21 @@ unsafe fn sa_inherit(sa: *const c_void) -> bool {
 extern "win64" fn k32_create_file_a(path: LPCSTR, access: DWORD, share: DWORD, sa: *mut c_void, disp: DWORD, flags: DWORD, _tmpl: HANDLE) -> HANDLE {
     let _ = (share, flags);
     let p = unsafe { cstr_to_string(path) };
+    let low = p.to_ascii_lowercase();
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() && low.contains("pipe") {
+        eprintln!("[pipe] CreateFileA({:?}) access={:#x}", p, access);
+    }
+    if low.starts_with("\\\\.\\pipe\\") || low.starts_with("//./pipe/") {
+        let bare: String = low.trim_start_matches("\\\\.\\pipe\\").trim_start_matches("//./pipe/").to_string();
+        if let Some(fd) = windulator_win32::win32k::pipe_connect(&bare) {
+            let h = fd as u64 + 0x10000;
+            files_m().lock().unwrap().insert(h, fd);
+            register_handle(h, HandleKind::File, false);
+            return h as HANDLE;
+        }
+        set_last_error(2);
+        return INVALID_HANDLE_VALUE;
+    }
     let h = open_win_file(&p, access, disp);
     if h != INVALID_HANDLE_VALUE && !h.is_null() && unsafe { sa_inherit(sa) } { set_handle_inherit(h as u64, true); }
     h
@@ -2059,6 +2077,9 @@ extern "win64" fn k32_create_file_w(path: LPCWSTR, access: DWORD, share: DWORD, 
     // P4.3: named pipe client open: \\.\pipe\name -> connect to the unix
     // socket the server created.
     let low = p.to_ascii_lowercase();
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() && low.contains("pipe") {
+        eprintln!("[pipe] CreateFileW({:?}) access={:#x}", p, access);
+    }
     if low.starts_with("\\\\.\\pipe\\") || low.starts_with("//./pipe/") {
         let bare: String = low.trim_start_matches("\\\\.\\pipe\\").trim_start_matches("//./pipe/").to_string();
         if let Some(fd) = windulator_win32::win32k::pipe_connect(&bare) {
@@ -2132,6 +2153,37 @@ fn file_fd(h: HANDLE) -> Option<i32> {
     // live in ntdll's own handle table; consult it through the C bridge.
     let fd = unsafe { __windulator_nt_fd_of(h) };
     if fd >= 0 { Some(fd) } else { None }
+}
+/// TransactNamedPipe(hNamedPipe, lpvWriteBuf, nWrite, lpvReadBuf, nRead,
+/// lpBytesRead, lpOverlapped): write the request and wait for the reply on the
+/// pipe fd (blocking read until the peer replies; for message-mode pipes one
+/// reply message is read).
+extern "win64" fn k32_transact_named_pipe(h: HANDLE, wbuf: *mut c_void, wlen: DWORD, rbuf: *mut c_void, rlen: DWORD, read: *mut DWORD, _ov: *mut c_void) -> BOOL {
+    let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
+    if wbuf.is_null() { set_last_error(87); return FALSE; }
+    let mut done = 0usize;
+    while done < wlen as usize {
+        let r = unsafe { windulator_sys::libc::write(fd, (wbuf as *const u8).add(done), wlen as usize - done) };
+        if r <= 0 { set_last_error(109 /* ERROR_BROKEN_PIPE */); return FALSE; }
+        done += r as usize;
+    }
+    if rbuf.is_null() || rlen == 0 { if !read.is_null() { unsafe { *read = 0; } } return TRUE; }
+    let r = unsafe { windulator_sys::libc::read(fd, rbuf as *mut u8, rlen as usize) };
+    if r < 0 { set_last_error(109); return FALSE; }
+    if !read.is_null() { unsafe { *read = r as DWORD; } }
+    if r == 0 { set_last_error(109); return FALSE; }
+    TRUE
+}
+extern "win64" fn k32_call_named_pipe_w(name: *const u16, inbuf: *mut c_void, inlen: DWORD, outbuf: *mut c_void, outlen: DWORD, read: *mut DWORD, timeout: DWORD) -> BOOL {
+    let _ = timeout;
+    if name.is_null() { set_last_error(87); return FALSE; }
+    let p = unsafe { wstr_to_string(name) };
+    let low = p.to_ascii_lowercase();
+    let bare = low.trim_start_matches("\\\\.\\pipe\\").trim_start_matches("//./pipe/").to_string();
+    let Some(fd) = windulator_win32::win32k::pipe_connect(&bare) else { set_last_error(2); return FALSE; };
+    let _ = fd;
+    set_last_error(6);
+    FALSE
 }
 extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWORD, ov: *mut c_void) -> BOOL {
     if buf.is_null() { return FALSE; }
@@ -2812,7 +2864,41 @@ fn synthetic_base(name: &str) -> u64 {
         _ => 0x7ff8_1000_0000u64 + ((g.len() as u64) + 1) * 0x10000,
     };
     g.push((base, name.to_string()));
+    drop(g);
+    ensure_synthetic_pe_image(base);
     base
+}
+/// Map a minimal MZ/PE32+ header page at a synthetic DLL base so callers that
+/// inspect the module headers (GetModuleHandle -> read e_lfanew / PE signature
+/// / machine / optional header magic, e.g. Chromium's PE-image helpers) do not
+/// crash on an unmapped address.
+fn ensure_synthetic_pe_image(base: u64) {
+    static DONE: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+    let done = DONE.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if !done.lock().unwrap().insert(base) { return; }
+    unsafe {
+        let p = windulator_sys::libc::mmap(base as *mut u8, 0x10000, 3 /* RW */, 0x32 /* PRIVATE|ANON|FIXED */, -1, 0);
+        if p == !0usize as *mut u8 || p.is_null() || p as u64 != base { return; }
+        let b = base as *mut u8;
+        core::ptr::write_bytes(b, 0, 0x10000);
+        // DOS header: MZ + e_lfanew at 0x3c = 0x80.
+        *b = b'M'; *b.add(1) = b'Z';
+        *(b.add(0x3c) as *mut u32) = 0x80;
+        let pe = b.add(0x80);
+        *pe = b'P'; *pe.add(1) = b'E'; *pe.add(2) = 0; *pe.add(3) = 0;
+        // IMAGE_FILE_HEADER (20 bytes): Machine=AMD64, NumberOfSections=0,
+        // SizeOfOptionalHeader=0xF0, Characteristics=DLL|EXECUTABLE_IMAGE.
+        *(pe.add(4) as *mut u16) = 0x8664;
+        *(pe.add(6) as *mut u16) = 0;
+        *(pe.add(20) as *mut u16) = 0xF0;
+        *(pe.add(22) as *mut u16) = 0x2022;
+        // IMAGE_OPTIONAL_HEADER64: Magic=0x20B, SizeOfImage at +56.
+        let opt = pe.add(24);
+        *(opt as *mut u16) = 0x20B;
+        *(opt.add(56) as *mut u32) = 0x10000;
+        *(opt.add(60) as *mut u32) = 0;
+        *(opt.add(108) as *mut u32) = 16; // NumberOfRvaAndSizes
+    }
 }
 /// Name of the synthetic DLL associated with a base, if any.
 pub fn synthetic_module_name(base: u64) -> Option<String> {
@@ -3268,7 +3354,10 @@ pub fn install_teb_thread() -> u64 {
         // full 0x2000 TEB page and place the PEB in the following page.
         let teb = windulator_sys::libc::mmap(core::ptr::null_mut(), 0x4000, 3, 0x22, -1, 0);
         if teb == !0usize as *mut u8 || teb.is_null() { return 0; }
-        let peb = teb.add(0x2000);
+        // Threads share the process PEB (so gs:[0x60] on a worker thread sees
+        // the same ImageBase/Ldr/LoaderLock/version fields as the main thread).
+        let primary = windulator_win32::dllmgr::primary_peb();
+        let peb = if primary != 0 { primary as *mut u8 } else { teb.add(0x2000) };
         // TEB.NtTib: StackBase@0x08 (high address), StackLimit@0x10.
         // CoreCLR relies on these for stack-overflow / GC stack bounds.
         let mut stack_base = 0u64;
@@ -3296,7 +3385,7 @@ pub fn install_teb_thread() -> u64 {
         *(teb.add(0x40) as *mut u64) = windulator_sys::process::id() as u64;
         *(teb.add(0x48) as *mut u64) = gettid() as u64;
         *(teb.add(0x60) as *mut u64) = peb as u64;
-        *(peb.add(0x10) as *mut u64) = 0x140000000;
+        if primary == 0 { *(peb.add(0x10) as *mut u64) = 0x140000000; }
         syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, teb as usize);
         windulator_win32::tls::install_thread_tls(teb as u64);
         windulator_win32::tls::run_callbacks(2);
@@ -3339,6 +3428,15 @@ fn exit_current_os_thread(code: u32) -> ! {
 }
 /// C-ABI helper (win32 ipc): register an accepted named-pipe fd under handle
 /// `h` so ReadFile/WriteFile/CloseHandle operate on it.
+#[no_mangle]
+/// C-ABI bridge for the advapi32 CreateProcessAsUserW/WithTokenW wrappers.
+#[no_mangle]
+pub extern "C" fn __windulator_create_process_w(app: *const u16, cmd: *const u16, inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8) -> i32 {
+    let a = if app.is_null() { None } else { Some(unsafe { wstr_to_string(app) }) };
+    let c = if cmd.is_null() { None } else { Some(unsafe { wstr_to_string(cmd) }) };
+    let d = if cwd.is_null() { None } else { Some(unsafe { wstr_to_string(cwd) }) };
+    create_process_common(a, c, inherit, flags, env as *const u8, true, d, si as *const u8, pi)
+}
 #[no_mangle]
 pub extern "C" fn __windulator_register_file(h: u64, fd: i32) {
     files_m().lock().unwrap().insert(h, fd);
@@ -4543,6 +4641,9 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("IsProcessorFeaturePresent", k32_is_processor_feature_present as usize),
         ("CreateFileA", k32_create_file_a as usize),
         ("CreateFileW", k32_create_file_w as usize),
+        ("TransactNamedPipe", k32_transact_named_pipe as usize),
+        ("CallNamedPipeW", k32_call_named_pipe_w as usize),
+        ("CallNamedPipeA", k32_call_named_pipe_w as usize),
         ("ReadFile", k32_read_file as usize),
         ("GetFileAttributesA", k32_get_file_attributes_a as usize),
         ("GetFileAttributesW", k32_get_file_attributes_w as usize),

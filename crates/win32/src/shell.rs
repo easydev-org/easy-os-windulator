@@ -719,6 +719,100 @@ fn read_version_resource(path: &str) -> Option<Vec<u8>> {
     Some(data[off..off + size].to_vec())
 }
 
+/// Synthetic VS_VERSION_INFO for the built-in system DLLs (kernelbase.dll,
+/// ntdll.dll, ...): they are not real files on the host, but Chromium's
+/// base::win::GetVersion reads their file version resource (and treats a
+/// missing resource as fatal).
+fn synthetic_version_resource(path: &str) -> Option<Vec<u8>> {
+    let base = path.replace('\\', "/");
+    let base = base.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let known = matches!(base.as_str(),
+        "kernelbase.dll" | "kernel32.dll" | "ntdll.dll" | "user32.dll" | "gdi32.dll"
+        | "shell32.dll" | "shlwapi.dll" | "ole32.dll" | "advapi32.dll" | "msvcrt.dll"
+        | "ucrtbase.dll" | "version.dll" | "winmm.dll" | "oleaut32.dll" | "rpcrt4.dll"
+        | "imm32.dll" | "uxtheme.dll" | "dwmapi.dll" | "comctl32.dll" | "comdlg32.dll");
+    if !known { return None; }
+    let build = 22631u16;
+    let mut val = Vec::with_capacity(52);
+    val.extend_from_slice(&0xFEEF04BDu32.to_le_bytes());
+    val.extend_from_slice(&0x0001_0000u32.to_le_bytes());            // dwStrucVersion 1.0
+    val.extend_from_slice(&((10u32 << 16) | 0).to_le_bytes());       // dwFileVersionMS 10.0
+    val.extend_from_slice(&(((build as u32) << 16) | 0).to_le_bytes()); // dwFileVersionLS 22631.0
+    val.extend_from_slice(&((10u32 << 16) | 0).to_le_bytes());       // dwProductVersionMS
+    val.extend_from_slice(&(((build as u32) << 16) | 0).to_le_bytes()); // dwProductVersionLS
+    val.extend_from_slice(&0x3Fu32.to_le_bytes());                   // dwFileFlagsMask
+    val.extend_from_slice(&0u32.to_le_bytes());                      // dwFileFlags
+    val.extend_from_slice(&0x40004u32.to_le_bytes());                // dwFileOS VOS_NT_WINDOWS32
+    val.extend_from_slice(&2u32.to_le_bytes());                      // dwFileType VFT_DLL
+    val.extend_from_slice(&0u32.to_le_bytes());                      // dwFileSubtype
+    val.extend_from_slice(&0u32.to_le_bytes());                      // dwFileDateMS
+    val.extend_from_slice(&0u32.to_le_bytes());                      // dwFileDateLS
+    fn str_block(key: &str, value: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0u16.to_le_bytes());
+        let vlen = value.encode_utf16().count() as u16 + 1;
+        v.extend_from_slice(&vlen.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        for u in key.encode_utf16() { v.extend_from_slice(&u.to_le_bytes()); }
+        v.extend_from_slice(&0u16.to_le_bytes());
+        while v.len() % 4 != 0 { v.push(0); }
+        for u in value.encode_utf16() { v.extend_from_slice(&u.to_le_bytes()); }
+        v.extend_from_slice(&0u16.to_le_bytes());
+        let len = v.len() as u16;
+        v[0..2].copy_from_slice(&len.to_le_bytes());
+        v
+    }
+    fn container(key: &str, children: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        for u in key.encode_utf16() { v.extend_from_slice(&u.to_le_bytes()); }
+        v.extend_from_slice(&0u16.to_le_bytes());
+        while v.len() % 4 != 0 { v.push(0); }
+        v.extend_from_slice(children);
+        let len = v.len() as u16;
+        v[0..2].copy_from_slice(&len.to_le_bytes());
+        v
+    }
+    let ver_str = format!("10.0.{build}.0");
+    let mut table_children = Vec::new();
+    table_children.extend(str_block("CompanyName", "Microsoft Corporation"));
+    table_children.extend(str_block("FileDescription", base.as_str()));
+    table_children.extend(str_block("FileVersion", &ver_str));
+    table_children.extend(str_block("InternalName", base.split('.').next().unwrap_or("")));
+    table_children.extend(str_block("OriginalFilename", base.as_str()));
+    table_children.extend(str_block("ProductName", "Microsoft Windows Operating System"));
+    table_children.extend(str_block("ProductVersion", &ver_str));
+    let table = container("040904B0", &table_children);
+    let sfi = container("StringFileInfo", &table);
+    let mut trans = Vec::new();
+    trans.extend_from_slice(&0u16.to_le_bytes());
+    trans.extend_from_slice(&4u16.to_le_bytes());
+    trans.extend_from_slice(&0u16.to_le_bytes());
+    for u in "Translation".encode_utf16() { trans.extend_from_slice(&u.to_le_bytes()); }
+    trans.extend_from_slice(&0u16.to_le_bytes());
+    while trans.len() % 4 != 0 { trans.push(0); }
+    trans.extend_from_slice(&0x0409u16.to_le_bytes());
+    trans.extend_from_slice(&0x04B0u16.to_le_bytes());
+    let tlen = trans.len() as u16;
+    trans[0..2].copy_from_slice(&tlen.to_le_bytes());
+    let vfi = container("VarFileInfo", &trans);
+    let mut root = Vec::new();
+    root.extend_from_slice(&0u16.to_le_bytes());
+    root.extend_from_slice(&52u16.to_le_bytes());
+    root.extend_from_slice(&0u16.to_le_bytes());
+    for u in "VS_VERSION_INFO".encode_utf16() { root.extend_from_slice(&u.to_le_bytes()); }
+    root.extend_from_slice(&0u16.to_le_bytes());
+    while root.len() % 4 != 0 { root.push(0); }
+    root.extend_from_slice(&val);
+    root.extend_from_slice(&sfi);
+    root.extend_from_slice(&vfi);
+    let rlen = root.len() as u16;
+    root[0..2].copy_from_slice(&rlen.to_le_bytes());
+    Some(root)
+}
+
 fn file_version_size(path: &str) -> u32 {
     match read_version_resource(path) {
         Some(v) => v.len() as u32,
@@ -731,7 +825,8 @@ pub extern "win64" fn version_get_size_w(file: *const u16, handle: *mut u32) -> 
     let p = unsafe { wstr(file) };
     let host = windulator_desktop::host_path(&p);
     let path = if std::path::Path::new(&host).is_file() { host } else { win_to_host(&p) };
-    let sz = file_version_size(&path);
+    let mut sz = file_version_size(&path);
+    if sz == 0 { if let Some(v) = synthetic_version_resource(&p) { sz = v.len() as u32; } }
     if !handle.is_null() { unsafe { *handle = 0; } }
     sz
 }
@@ -740,7 +835,8 @@ pub extern "win64" fn version_get_size_a(file: *const u8, handle: *mut u32) -> u
     let p = unsafe { cstr(file) };
     let host = windulator_desktop::host_path(&p);
     let path = if std::path::Path::new(&host).is_file() { host } else { win_to_host(&p) };
-    let sz = file_version_size(&path);
+    let mut sz = file_version_size(&path);
+    if sz == 0 { if let Some(v) = synthetic_version_resource(&p) { sz = v.len() as u32; } }
     if !handle.is_null() { unsafe { *handle = 0; } }
     sz
 }
@@ -749,7 +845,7 @@ pub extern "win64" fn version_get_info_w(file: *const u16, _handle: u32, size: u
     let p = unsafe { wstr(file) };
     let host = windulator_desktop::host_path(&p);
     let path = if std::path::Path::new(&host).is_file() { host } else { win_to_host(&p) };
-    let Some(res) = read_version_resource(&path) else { return 0; };
+    let Some(res) = read_version_resource(&path).or_else(|| synthetic_version_resource(&p)) else { return 0; };
     let n = res.len().min(size as usize);
     unsafe { core::ptr::copy_nonoverlapping(res.as_ptr(), data as *mut u8, n); }
     // VerQueryValueW receives the buffer filled by GetFileVersionInfoW; key the
@@ -762,7 +858,7 @@ pub extern "win64" fn version_get_info_a(file: *const u8, _handle: u32, size: u3
     let p = unsafe { cstr(file) };
     let host = windulator_desktop::host_path(&p);
     let path = if std::path::Path::new(&host).is_file() { host } else { win_to_host(&p) };
-    let Some(res) = read_version_resource(&path) else { return 0; };
+    let Some(res) = read_version_resource(&path).or_else(|| synthetic_version_resource(&p)) else { return 0; };
     let n = res.len().min(size as usize);
     unsafe { core::ptr::copy_nonoverlapping(res.as_ptr(), data as *mut u8, n); }
     versions().lock().unwrap().insert(data as usize, VersionInfo { data: res });
@@ -826,6 +922,9 @@ fn query_raw(raw: *const u8, key: &str, buf: *mut *mut c_void, len: *mut u32) ->
             out
         };
         let root = match parse(0, total) { Some(b) => b, None => return 0 };
+        if std::env::var_os("WINDULATOR_TRACE_VER").is_some() {
+            eprintln!("[ver] query {:?} root key={:?} len={} vlen={} val={} total={}", key, root.key, root.len, root.vlen, root.val, total);
+        }
         if key.is_empty() || key == "\\" {
             *buf = raw.add(root.val) as *mut c_void;
             *len = if root.vlen > 0 { root.vlen as u32 } else { 52 };
@@ -836,7 +935,14 @@ fn query_raw(raw: *const u8, key: &str, buf: *mut *mut c_void, len: *mut u32) ->
         let parts: Vec<&str> = key.split('\\').filter(|p| !p.is_empty()).collect();
         if parts.len() < 2 { return 0; }
         let l1 = siblings(first_child(&root), total);
+        if std::env::var_os("WINDULATOR_TRACE_VER").is_some() {
+            eprintln!("[ver] l1 = {:?}", l1.iter().map(|b| (&b.key, b.len, b.vlen, b.val)).collect::<Vec<_>>());
+        }
         let Some(top) = l1.iter().find(|b| b.key.eq_ignore_ascii_case(parts[0])) else { return 0; };
+        let l2 = siblings(first_child(top), top.end);
+        if std::env::var_os("WINDULATOR_TRACE_VER").is_some() {
+            eprintln!("[ver] l2 = {:?}", l2.iter().map(|b| (&b.key, b.len, b.vlen, b.val)).collect::<Vec<_>>());
+        }
         let l2 = siblings(first_child(top), top.end);
         if parts.len() == 1 {
             *buf = raw.add(top.val) as *mut c_void;

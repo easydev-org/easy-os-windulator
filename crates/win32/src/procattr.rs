@@ -17,15 +17,32 @@ fn lists() -> &'static Mutex<HashMap<usize, Vec<Attr>>> { LISTS.get_or_init(|| M
 /// p == NULL returns the required size; the second call initializes the list.
 extern "win64" fn init_list(p: *mut c_void, count: u32, _flags: u32, size: *mut usize) -> i32 {
     let need = 0x40 + 0x30 * count as usize;
-    if !size.is_null() { unsafe { *size = need; } }
-    if p.is_null() { return 0; } // caller must retry with the returned size
+    if size.is_null() {
+        crate::set_last_error_win(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    if p.is_null() {
+        // Size query: Windows returns FALSE with ERROR_INSUFFICIENT_BUFFER and
+        // writes the required size (callers check GetLastError()).
+        unsafe { *size = need; }
+        crate::set_last_error_win(122 /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    if unsafe { *size } < need {
+        unsafe { *size = need; }
+        crate::set_last_error_win(122);
+        return 0;
+    }
     lists().lock().unwrap().insert(p as usize, Vec::new());
     1
 }
 extern "win64" fn update_attr(p: *mut c_void, flags: u32, attr: usize, val: *mut c_void, size: usize, prev: *mut c_void, retsize: *mut usize) -> i32 {
-    if p.is_null() { return 0; }
+    if p.is_null() {
+        crate::set_last_error_win(87);
+        return 0;
+    }
     let mut g = lists().lock().unwrap();
-    let Some(v) = g.get_mut(&(p as usize)) else { return 0; };
+    let Some(v) = g.get_mut(&(p as usize)) else { crate::set_last_error_win(87); return 0; };
     if !prev.is_null() {
         if let Some(old) = v.iter().find(|a| a.attr == attr) { unsafe { core::ptr::copy_nonoverlapping(old.value.as_ptr(), prev as *mut u8, old.value.len().min(size)); } }
     }

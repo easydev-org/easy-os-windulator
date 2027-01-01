@@ -45,6 +45,7 @@ extern "win64" fn ipc_create_named_pipe_w(name: *const u16, _open_mode: u32, _pi
     let Some(bare) = pipe_name_of(&s) else { crate::set_last_error_win(87); return u64::MAX; };
     let path = pipe_path(&bare);
     // Unix domain listener via std::os::unix::net (host sockets, allowed in sys only).
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] CreateNamedPipeW({}) -> {}", s, path); }
     let listener = match windulator_sys::unix_listen(&path) { Some(l) => l, None => { crate::set_last_error_win(231 /* ERROR_PIPE_BUSY */); return u64::MAX; } };
     let h = PIPE_NEXT.fetch_add(1, Ordering::SeqCst);
     PIPE_LISTENERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap().insert(h, (listener, path));
@@ -57,6 +58,7 @@ fn pipe_listeners() -> &'static std::sync::Mutex<std::collections::HashMap<u64, 
 /// listener fd is replaced by the accepted connection fd, so ReadFile/
 /// WriteFile on the same HANDLE talk to the client.
 extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] ConnectNamedPipe({:#x})", h); }
     let entry = pipe_listeners().lock().unwrap().remove(&h);
     let Some((lfd, path)) = entry else { crate::set_last_error_win(6); return 0; };
     let cfd = windulator_sys::unix_accept(lfd);
@@ -98,6 +100,7 @@ pub(crate) fn pipe_socket_path(bare: &str) -> String { pipe_path(bare) }
 /// Client side: connect to the named pipe `bare` (after \\.\pipe\); returns fd.
 pub(crate) fn pipe_connect(bare: &str) -> Option<i32> {
     // Retry briefly: the listener may be bound a moment after WaitNamedPipe.
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] pipe_connect({}) -> {}", bare, pipe_path(bare)); }
     for _ in 0..200 {
         if let Some(fd) = windulator_sys::unix_connect(&pipe_path(bare)) { return Some(fd); }
         windulator_sys::thread::sleep(windulator_sys::time::Duration::from_millis(2));

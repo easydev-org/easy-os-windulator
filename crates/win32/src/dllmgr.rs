@@ -214,6 +214,8 @@ pub fn export_of(hmodule: u64, name: Option<&str>, ordinal: u16) -> Option<u64> 
 /// modules can be appended to PEB->Ldr.
 static PEB_ADDR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn set_peb(addr: u64) { PEB_ADDR.store(addr, std::sync::atomic::Ordering::SeqCst); }
+/// The process PEB captured at startup (threads share the process PEB).
+pub fn primary_peb() -> u64 { PEB_ADDR.load(std::sync::atomic::Ordering::SeqCst) }
 fn refresh_peb_ldr() {
     let peb = PEB_ADDR.load(std::sync::atomic::Ordering::SeqCst);
     if peb == 0 { return; }

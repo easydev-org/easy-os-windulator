@@ -141,7 +141,28 @@ pub unsafe extern "win64" fn crt_nt_create_file(
     let oa = &*object_attributes;
     let name = read_unicode(oa.object_name);
     let path = win_to_host(&name);
-    if std::env::var_os("WINDULATOR_TRACE_NT").is_some() && (name.contains("ImportAfter") || name.contains("Current")) { eprintln!("[nt] create name={:?}", name); }
+    if (std::env::var_os("WINDULATOR_TRACE_NT").is_some() && (name.contains("ImportAfter") || name.contains("Current")))
+        || (std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() && name.to_ascii_lowercase().contains("pipe")) {
+        eprintln!("[nt] create name={:?}", name);
+    }
+    // Named-pipe client open via NtCreateFile/NtOpenFile (e.g. \??\pipe\... or
+    // \Device\NamedPipe\...): connect to the listener socket like CreateFileW.
+    {
+        let low = name.to_ascii_lowercase();
+        let bare = if let Some(rest) = low.strip_prefix("\\??\\pipe\\") { Some(rest.to_string()) }
+            else if let Some(rest) = low.strip_prefix("\\device\\namedpipe\\") { Some(rest.to_string()) }
+            else { None };
+        if let Some(bare) = bare {
+            if let Some(fd) = crate::win32k::pipe_connect(&bare) {
+                let h = NTDLL_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                files().lock().unwrap().insert(h, fd);
+                if !file_handle.is_null() { *file_handle = h as *mut c_void; }
+                if !io_status_block.is_null() { (*io_status_block).status = 0; (*io_status_block).information = 1; }
+                return STATUS_SUCCESS;
+            }
+            return 0xC000_0034u32; // STATUS_OBJECT_NAME_NOT_FOUND
+        }
+    }
     let mut flags = 0i32;
     let read_access = desired_access & 0x8000_0000 != 0 || desired_access & 0x1 != 0;
     let write_access = desired_access & 0x4000_0000 != 0 || desired_access & 0x2 != 0;
