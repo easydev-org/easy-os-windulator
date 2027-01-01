@@ -1560,6 +1560,7 @@ pub unsafe extern "win64" fn crt_rtl_free_unicode_string(s: *mut UnicodeString) 
 // The host scheduler lives in kernel32; ntdll exposes the NT-shaped entry
 // points (arguments, NTSTATUS, CONTEXT layout) as thin adapters.
 extern "C" {
+    fn __windulator_object_type_name(h: *mut c_void, buf: *mut u16, max: u32) -> u32;
     fn __windulator_crt_malloc(n: usize) -> *mut u8;
     fn __windulator_crt_free(p: *mut u8);
     fn __windulator_m16_suspend(h: *mut c_void) -> u32;
@@ -1870,6 +1871,84 @@ pub extern "win64" fn crt_rtl_get_current_peb() -> *mut c_void {
     p as *mut c_void
 }
 
+extern "win64" fn crt_nt_query_section(handle: *mut c_void, class: u32, info: *mut c_void, length: u32, ret_len: *mut u32) -> u32 {
+    // SectionBasicInformation (0): { LARGE_INTEGER SectionSize; ULONG SectionAttributes; }
+    // SectionImageInformation (1): 0x30 bytes of zeros (not an image).
+    if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+        eprintln!("[obj] NtQuerySection h={:#x} class={} len={}", handle as u64, class, length);
+    }
+    const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
+    match class {
+        0 => {
+            if length < 0x10 { if !ret_len.is_null() { unsafe { *ret_len = 0x10; } } return STATUS_INFO_LENGTH_MISMATCH; }
+            if !info.is_null() {
+                unsafe {
+                    let p = info as *mut u8;
+                    core::ptr::write_bytes(p, 0, 0x10);
+                    *(p as *mut u64) = 0x10000; // SectionSize
+                    *(p.add(8) as *mut u32) = 0x0800_0000; // SEC_COMMIT | PAGE_READWRITE
+                }
+            }
+            if !ret_len.is_null() { unsafe { *ret_len = 0x10; } }
+            0
+        }
+        1 => {
+            if length < 0x30 { if !ret_len.is_null() { unsafe { *ret_len = 0x30; } } return STATUS_INFO_LENGTH_MISMATCH; }
+            if !info.is_null() { unsafe { core::ptr::write_bytes(info as *mut u8, 0, 0x30); } }
+            if !ret_len.is_null() { unsafe { *ret_len = 0x30; } }
+            0
+        }
+        _ => 0xc000_0002,
+    }
+}
+
+extern "win64" fn crt_nt_query_object(handle: *mut c_void, class: u32, info: *mut c_void, length: u32, ret_len: *mut u32) -> u32 {
+    const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
+    let p = info as *mut u8;
+    match class {
+        2 => { // ObjectTypeInformation
+            let mut wbuf = [0u16; 64];
+            let n = unsafe { __windulator_object_type_name(handle, wbuf.as_mut_ptr(), 64) } as usize;
+            let name_bytes = n * 2;
+            let total = 0x68 + name_bytes + 2;
+            if length < total as u32 {
+                if !ret_len.is_null() { unsafe { *ret_len = total as u32; } }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if p.is_null() { return STATUS_INFO_LENGTH_MISMATCH; }
+            unsafe {
+                core::ptr::write_bytes(p, 0, total);
+                // OBJECT_TYPE_INFORMATION: UNICODE_STRING TypeName at offset 0.
+                *(p as *mut u16) = name_bytes as u16;
+                *(p.add(2) as *mut u16) = (name_bytes + 2) as u16;
+                *(p.add(8) as *mut u64) = p.add(0x68) as u64;
+                core::ptr::copy_nonoverlapping(wbuf.as_ptr() as *const u8, p.add(0x68), name_bytes);
+            }
+            if !ret_len.is_null() { unsafe { *ret_len = total as u32; } }
+            0
+        }
+        1 => { // ObjectNameInformation: empty name
+            if length < 16 { if !ret_len.is_null() { unsafe { *ret_len = 16; } } return STATUS_INFO_LENGTH_MISMATCH; }
+            if !p.is_null() { unsafe { core::ptr::write_bytes(p, 0, 16); } }
+            if !ret_len.is_null() { unsafe { *ret_len = 16; } }
+            0
+        }
+        0 => { // ObjectBasicInformation (PUBLIC_OBJECT_BASIC_INFORMATION, 0x38 bytes)
+            if length < 0x38 { if !ret_len.is_null() { unsafe { *ret_len = 0x38; } } return STATUS_INFO_LENGTH_MISMATCH; }
+            if !p.is_null() {
+                unsafe {
+                    core::ptr::write_bytes(p, 0, 0x38);
+                    *(p.add(0x28) as *mut u32) = 0x001f_0003; // granted access
+                    *(p.add(0x2c) as *mut u32) = 1;           // HandleCount
+                }
+            }
+            if !ret_len.is_null() { unsafe { *ret_len = 0x38; } }
+            0
+        }
+        _ => 0xc000_0002, // STATUS_NOT_IMPLEMENTED
+    }
+}
+
 extern "win64" fn crt_nt_query_system_information(class: u32, info: *mut c_void, length: u32, ret_len: *mut u32) -> u32 {
     // CoreCLR queries SystemLeapSecondInformation (206) at DateTime init and
     // SystemKernelDebuggerInformation (35) during startup.
@@ -1963,6 +2042,8 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtReadVirtualMemory", crt_nt_read_virtual_memory as usize),
         ("NtWriteVirtualMemory", crt_nt_write_virtual_memory as usize),
         ("NtQueryInformationProcess", crt_nt_query_information_process as usize),
+        ("NtQueryObject", crt_nt_query_object as usize),
+        ("NtQuerySection", crt_nt_query_section as usize),
         ("NtSetInformationProcess", crt_nt_set_information_process as usize),
         ("LdrRegisterDllNotification", crt_ldr_register_dll_notification as usize),
         ("LdrUnregisterDllNotification", crt_ldr_unregister_dll_notification as usize),

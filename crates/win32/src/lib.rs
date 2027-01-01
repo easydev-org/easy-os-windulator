@@ -2417,6 +2417,9 @@ fn scan_dir_entries(dir: &str) -> Vec<(String, bool, u64)> {
     out
 }
 extern "win64" fn k32_read_directory_changes_w(h: HANDLE, buf: *mut u8, len: DWORD, _watch: BOOL, _filter: DWORD, ret: *mut DWORD, _ov: *mut c_void, _routine: usize) -> BOOL {
+    if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+        eprintln!("[rdc] ReadDirectoryChangesW h={:#x} buf={:#x} len={} ov={:#x}", h as u64, buf as u64, len, _ov as u64);
+    }
     extern "C" { fn __windulator_file_final_path_w(h: *mut c_void, buf: *mut u16, size: u32) -> u32; }
     if buf.is_null() || len < 16 { crate::set_last_error_win(122); return FALSE; }
     let mut pathw = [0u16; 512];

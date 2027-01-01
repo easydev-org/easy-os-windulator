@@ -61,6 +61,9 @@ unsafe fn overlapped_complete(ov: *mut c_void, bytes: u32, ok: bool) {
 /// completion port, queues a completion packet (key, ov, bytes, status).
 unsafe fn overlapped_complete_h(h: u64, ov: *mut c_void, bytes: u32, ok: bool) {
     overlapped_complete(ov, bytes, ok);
+    if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+        eprintln!("[iocp] complete_h h={:#x} ov={:#x} bytes={} ok={}", h, ov as u64, bytes, ok);
+    }
     crate::iocp_post_for(h, ov as u64, bytes, if ok { 0 } else { 0xC000_0001 });
 }
 extern "win64" fn k32_write_file(
@@ -1112,6 +1115,15 @@ pub(crate) extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     // Protected handles cannot be closed.
     if v == 0 { set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     handle_meta().lock().unwrap().remove(&v);
+    // P7: Windows closes the completion-port association with the handle;
+    // otherwise a later handle that reuses the same numeric value inherits the
+    // old port/key and completion packets go to the wrong port (this produced
+    // FilePathWatcher's CHECK(watcher_entry_it != end) at msedge.dll
+    // +0x8d5d5d1 after a watched directory handle was closed and reused).
+    crate::iocp_unassociate(v);
+    if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() && fmap_table().lock().map(|g| g.contains_key(&v)).unwrap_or(false) {
+        eprintln!("[obj] CloseHandle fmap h={:#x} tid={}", v, windulator_sys::thread_id());
+    }
     // File/pipe handles: close the underlying host fd.
     let fd = files_m().lock().unwrap().remove(&v);
     windulator_win32::ntdll::reset_dir_state_handle(v as usize);
@@ -1902,6 +1914,9 @@ extern "win64" fn k32_get_exit_code_thread(h: HANDLE, code: *mut DWORD) -> BOOL 
 extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDLE, dst: *mut HANDLE, _access: DWORD, inh: BOOL, _opts: DWORD) -> BOOL {
     if dst.is_null() { return FALSE; }
     let v = src as u64;
+    if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+        eprintln!("[obj] DuplicateHandle src={:#x} proc={:#x} proc2={:#x} access={:#x} opts={:#x} tid={} pid={}", v, _proc as u64, _proc2 as u64, _access, _opts, windulator_sys::thread_id(), windulator_sys::process::id());
+    }
     // Duplicate file/pipe handles by duplicating the underlying fd.
     let fd = files_m().lock().unwrap().get(&v).copied();
     if let Some(fd) = fd {
@@ -1920,7 +1935,40 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
     // dropped before re-locking (an `if let` temporary lives for the whole body).
     let dup_fmap = { fmap_table().lock().unwrap().get(&v).cloned() };
     if let Some(m) = dup_fmap {
-        let nh = FMAP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Requested access (0 = same access).  Chromium's
+        // PlatformSharedMemoryRegion::CheckPlatformHandlePermissionsCorrespondToMode
+        // probes write access by DuplicateHandle(FILE_MAP_WRITE) and expects
+        // failure for a read-only section.
+        let same = _opts & 2 /* DUPLICATE_SAME_ACCESS */ != 0 || _access == 0;
+        if !same && (_access & !m.access) != 0 {
+            if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+                eprintln!("[obj] DuplicateHandle fmap {:#x} access={:#x} denied (granted={:#x})", v, _access, m.access);
+            }
+            set_last_error(5 /* ERROR_ACCESS_DENIED */);
+            return FALSE;
+        }
+        let nh = fmap_next().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+            eprintln!("[obj] pid={} DuplicateHandle fmap {:#x} -> {:#x}", windulator_sys::process::id(), v, nh);
+        }
+        let eff_access = if _opts & 2 != 0 || _access == 0 { m.access } else { _access & m.access };
+        if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+            eprintln!("[obj] fmap {:#x} prot={:#x} granted={:#x} req={:#x} eff={:#x}", v, m.prot, m.access, _access, eff_access);
+        }
+        let target_pid = if _proc2 == (!0u64 as HANDLE) || _proc2 as u64 == SELF_PROC_HANDLE {
+            windulator_sys::process::id()
+        } else { proc_handle_pid(_proc2 as u64).unwrap_or(windulator_sys::process::id()) };
+        record_section_access_for(target_pid, nh, eff_access);
+        if target_pid != windulator_sys::process::id() {
+            // Cross-process duplicate: the handle is valid in the target
+            // process (which has its own table), not in ours.
+            if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+                eprintln!("[obj] cross-proc DuplicateHandle {:#x} -> pid {} handle {:#x}", v, target_pid, nh);
+            }
+            register_handle(nh, HandleKind::Fmap, inh != 0);
+            unsafe { *dst = nh as HANDLE; }
+            return TRUE;
+        }
         fmap_table().lock().unwrap().insert(nh, m);
         register_handle(nh, HandleKind::Fmap, inh != 0);
         unsafe { *dst = nh as HANDLE; }
@@ -1943,9 +1991,40 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         unsafe { *dst = alias as HANDLE; }
         return TRUE;
     }
+    // P7: inherited section handles (child processes get the raw handle value
+    // via the inherited-handle table without a local FileMap entry).  The
+    // section is read-only in the child unless proven writable, so a
+    // DuplicateHandle requesting FILE_MAP_WRITE (Chromium's
+    // CheckPlatformHandlePermissionsCorrespondToMode probe) must fail.
+    if (0x3000_0000..0x4000_0000).contains(&v) {
+        // Inherited/cross-process section handle: not in our local fmap_table
+        // (created in the parent).  Look up its granted access from the shared
+        // registry; deny requests for rights the section does not have.
+        let granted = lookup_section_access(v).unwrap_or(0x001f_0007);
+        let same = _opts & 2 != 0 || _access == 0;
+        if !same && (_access & !granted) != 0 {
+            if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+                eprintln!("[obj] DuplicateHandle inherited section {:#x} access={:#x} denied (granted={:#x})", v, _access, granted);
+            }
+            set_last_error(5);
+            return FALSE;
+        }
+        let nh = fmap_next().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let eff = if same { granted } else { _access & granted };
+        record_section_access(nh, eff);
+        if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+            eprintln!("[obj] DuplicateHandle inherited section {:#x} access={:#x} -> {:#x}", v, _access, nh);
+        }
+        register_handle(nh, HandleKind::Fmap, inh != 0);
+        unsafe { *dst = nh as HANDLE; }
+        return TRUE;
+    }
     let kind = if sync_types().lock().unwrap().contains_key(&v) { HandleKind::Sync } else { HandleKind::Other };
     register_handle(v, kind, inh != 0);
     unsafe { *dst = src; }
+    if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+        eprintln!("[obj] DuplicateHandle generic src={:#x} -> *dst={:#x} (same)", v, src as u64);
+    }
     TRUE
 }
 extern "win64" fn k32_set_handle_information(h: HANDLE, mask: DWORD, flags: DWORD) -> BOOL {
@@ -2259,7 +2338,9 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
     if buf.is_null() { return FALSE; }
     let fd = match file_fd(h) { Some(f) => f, None => { set_last_error(6); return FALSE; } };
     if !ov.is_null() {
-        
+        if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+            eprintln!("[iocp] ReadFile(ov) h={:#x} n={} ov={:#x}", h as u64, n, ov as u64);
+        }
         let off = unsafe { overlapped_offset(ov) };
         let r = unsafe { pread(fd, buf as *mut u8, n as usize, off) };
         let ok = r >= 0;
@@ -2425,6 +2506,11 @@ struct FileMap {
     prot: DWORD,          // PAGE_READONLY / PAGE_READWRITE / PAGE_WRITECOPY
     name: Option<String>,
     shared: std::sync::Arc<MapBacking>,
+    /// P7: granted mapping access (FILE_MAP_READ=1, FILE_MAP_WRITE=2,
+    /// SECTION_QUERY=0x800 etc.) — DuplicateHandle checks requested access
+    /// against it (Chromium's PlatformSharedMemoryRegion probes write access
+    /// with DuplicateHandle(FILE_MAP_WRITE) and expects failure for RO).
+    access: u32,
 }
 /// Backing storage for anonymous mappings (and the size for file mappings).
 /// File-backed maps read/write the host fd; anonymous maps use a host page.
@@ -2438,7 +2524,58 @@ unsafe impl Send for MapBacking {}
 unsafe impl Sync for MapBacking {}
 static FMAPS: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, FileMap>>> = std::sync::OnceLock::new();
 static FMAP_NAMES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
-static FMAP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3000_0000);
+/// Per-process unique base: section handle values must not collide between
+/// processes because Chromium passes raw handle values across processes and we
+/// keep a global access registry keyed by handle value.
+fn fmap_next() -> &'static std::sync::atomic::AtomicU64 {
+    static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| {
+        let pid = windulator_sys::process::id() as u64;
+        let base = 0x3000_0000u64 + (pid % 0x1000) * 0x1_0000;
+        std::sync::atomic::AtomicU64::new(base)
+    })
+}
+/// P7: cross-process section access registry.  Child processes receive section
+/// handle values via handle duplication over IPC (the handle is created in the
+/// parent's table); the child must know whether the section is read-only or
+/// writable because Chromium's PlatformSharedMemoryRegion probes write access
+/// with DuplicateHandle(FILE_MAP_WRITE) and expects failure for RO sections.
+fn section_access_registry_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let mut p = std::path::PathBuf::from(home);
+    p.push("tmp");
+    p.push(".windulator_sections");
+    Some(p)
+}
+/// Registry lines: `<handle> <access>`; handle values are globally unique
+/// across processes (see fmap_next), so cross-process section handles passed
+/// by Chromium resolve to the access granted when the duplicate was created.
+fn record_section_access_for(_pid: u32, h: u64, access: u32) {
+    if let Some(path) = section_access_registry_path() {
+        use windulator_sys::fs::Write;
+        let ps = path.to_string_lossy().into_owned();
+        if let Ok(mut f) = windulator_sys::fs::OpenOptions::new().create(true).append(true).open(&ps) {
+            let _ = writeln!(f, "{} {}", h, access);
+        }
+    }
+}
+fn record_section_access(h: u64, access: u32) {
+    record_section_access_for(windulator_sys::process::id(), h, access);
+}
+fn lookup_section_access(h: u64) -> Option<u32> {
+    let path = section_access_registry_path()?;
+    let text = windulator_sys::fs::read_to_string(path.to_string_lossy().into_owned()).ok()?;
+    let mut found = None;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(hs), Some(as_)) = (it.next(), it.next()) {
+            if let (Ok(hv), Ok(av)) = (hs.parse::<u64>(), as_.parse::<u32>()) {
+                if hv == h { found = Some(av); }
+            }
+        }
+    }
+    found
+}
 fn fmap_table() -> &'static std::sync::Mutex<HashMap<u64, FileMap>> {
     FMAPS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -2471,9 +2608,30 @@ fn create_file_mapping_common(hfile: HANDLE, prot: DWORD, maxhi: DWORD, maxlo: D
         }
     }
     if size == 0 { size = 0x10000; }
-    let h = FMAP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let h = fmap_next().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+        eprintln!("[obj] pid={} CreateFileMapping hfile={:#x} name={:?} -> h={:#x}", windulator_sys::process::id(), hfile as u64, name, h);
+    }
     let shared = std::sync::Arc::new(MapBacking { anon: std::sync::Mutex::new(HashMap::new()) });
-    let fmap = FileMap { fd, size, prot, name: name.clone(), shared };
+    // Granted access derived from the page protection.
+    let access: u32 = match prot {
+        0x01 | 0x02 => 1,          // PAGE_READONLY / PAGE_READWRITE? see below
+        _ => 1 | 2 | 4 | 0x800 | 0x0010_0000,
+    };
+    // PAGE_READONLY=0x02, PAGE_READWRITE=0x04, PAGE_WRITECOPY=0x08.
+    // A writable section also grants the access-control rights that
+    // CreateFileMapping gives the creator (READ_CONTROL, WRITE_DAC,
+    // WRITE_OWNER, DELETE = 0x0001_0000 | 0x0004_0000 | 0x0008_0000 |
+    // 0x0002_0000).  Chromium's CreateFileMappingWithReducedPermissions
+    // duplicates the handle requesting
+    // FILE_MAP_READ|FILE_MAP_WRITE|SECTION_QUERY|READ_CONTROL (0x20007) and
+    // treats failure as "could not reduce permissions".
+    let access = if prot == 0x04 || prot == 0x08 {
+        1 | 2 | 4 | 0x800 | 0x0010_0000 | 0x0004_0000 | 0x0008_0000 | 0x0002_0000
+    } else { 1 | 0x800 | 0x0010_0000 };
+    let _ = access;
+    let fmap = FileMap { fd, size, prot, name: name.clone(), shared, access };
+    record_section_access(h, access);
     fmap_table().lock().unwrap().insert(h, fmap);
     register_handle(h, HandleKind::Fmap, false);
     if let Some(n) = name { fmap_names().lock().unwrap().insert(n, h); }
@@ -5051,9 +5209,17 @@ static IOCP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Map a Win32 handle to the port id it is associated with (for file handles).
 static IOCP_ASSOC: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (u64, u64)>>> = std::sync::OnceLock::new();
 fn iocp_assoc() -> &'static std::sync::Mutex<HashMap<u64, (u64, u64)>> { IOCP_ASSOC.get_or_init(|| std::sync::Mutex::new(HashMap::new())) }
+/// Remove the completion-port association for a handle (called on CloseHandle,
+/// per Windows semantics: closing the handle ends its association).
+pub(crate) fn iocp_unassociate(h: u64) {
+    iocp_assoc().lock().unwrap().remove(&h);
+}
 /// Push a completion packet for `h` if it is associated with a port.
 pub(crate) fn iocp_post_for(h: u64, ov: u64, bytes: u32, status: u64) {
     if let Some(&(port, key)) = iocp_assoc().lock().unwrap().get(&h) {
+        if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+            eprintln!("[iocp] post h={:#x} port={:#x} key={:#x} ov={:#x} bytes={} status={:#x}", h, port, key, ov, bytes, status);
+        }
         let (m, cv) = iocp();
         let mut st = m.lock().unwrap();
         st.queues.entry(port).or_default().push_back(IocpPacket { key, ov, status, bytes });
@@ -5065,10 +5231,16 @@ extern "win64" fn k32_create_io_completion_port(file: HANDLE, existing: *mut c_v
     let mut st = m.lock().unwrap();
     if !existing.is_null() {
         // Associate the file handle with the existing port + completion key.
+        if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+            eprintln!("[iocp] assoc h={:#x} port={:#x} key={:#x}", file as u64, existing as u64, key as u64);
+        }
         iocp_assoc().lock().unwrap().insert(file as u64, (existing as u64, key as u64));
         return existing as HANDLE;
     }
     let id = IOCP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+        eprintln!("[iocp] new port={:#x} file={:#x} key={:#x} tid={}", id, file as u64, key as u64, windulator_sys::thread_id());
+    }
     if st.port == 0 { st.port = id; }
     if !file.is_null() && (file as u64) != 0xffff_ffff_ffff_ffff {
         // CreateIoCompletionPort(newfile, NULL, key, n) creates the port and
@@ -5082,6 +5254,9 @@ extern "win64" fn k32_post_queued_completion_status(port: HANDLE, bytes: u32, ke
     let (m, cv) = iocp();
     let mut st = m.lock().unwrap();
     let pid = port as u64;
+    if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+        eprintln!("[iocp] pqcs port={:#x} key={:#x} ov={:#x} bytes={}", pid, key as u64, ov as u64, bytes);
+    }
     st.queues.entry(pid).or_default().push_back(IocpPacket { key: key as u64, ov: ov as u64, status: 0, bytes });
     cv.notify_all();
     TRUE
@@ -5119,6 +5294,9 @@ fn iocp_pop(port: u64, timeout_ms: u32) -> Option<IocpPacket> {
 extern "win64" fn k32_get_queued_completion_status_impl(port: HANDLE, bytes: *mut u32, key: *mut usize, ov: *mut *mut c_void, timeout: u32) -> BOOL {
     match iocp_pop(port as u64, timeout) {
         Some(p) => {
+            if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+                eprintln!("[iocp] gqcs port={:#x} -> key={:#x} ov={:#x} bytes={} status={:#x}", port as u64, p.key, p.ov, p.bytes, p.status);
+            }
             unsafe {
                 if !bytes.is_null() { *bytes = p.bytes; }
                 if !key.is_null() { *key = p.key as usize; }
@@ -5666,6 +5844,45 @@ pub extern "C" fn __windulator_write_file(h: *mut c_void, buf: *const c_void, n:
 pub extern "C" fn __windulator_read_file(h: *mut c_void, buf: *mut c_void, n: u32, r: *mut u32, ov: *mut c_void) -> i32 {
     k32_read_file(h, buf, n, r, ov)
 }
+/// P7: NtQueryObject bridge — returns the NT object type name for a handle
+/// (Section for file mappings, File for files, Event/Mutant/Semaphore for sync
+/// objects, Thread/Process for threads/processes).  Writes UTF-16 to `buf`
+/// (up to `max` chars) and returns the character count.
+#[no_mangle]
+pub extern "C" fn __windulator_object_type_name(h: *mut c_void, buf: *mut u16, max: u32) -> u32 {
+    let v = h as u64;
+    // file-mapping ids start at 0x3000_0000 and are allocated monotonically,
+    // so any handle in that range is a Section even if the entry was moved
+    // (DuplicateHandle re-keys the mapping under a fresh id).
+    let is_fmap = v >= 0x3000_0000 && v < 0x4000_0000;
+    let name: &str = if is_fmap || fmap_table().lock().map(|g| g.contains_key(&v)).unwrap_or(false) {
+        "Section"
+    } else if files_m().lock().map(|g| g.contains_key(&v)).unwrap_or(false) {
+        "File"
+    } else if sync_threads().lock().map(|g| g.contains_key(&v)).unwrap_or(false) {
+        "Thread"
+    } else if procs().lock().map(|g| g.by_handle.contains_key(&v)).unwrap_or(false) {
+        "Process"
+    } else if sync_events().lock().map(|g| g.contains_key(&v)).unwrap_or(false) {
+        "Event"
+    } else if sync_sems().lock().map(|g| g.contains_key(&v)).unwrap_or(false) {
+        "Semaphore"
+    } else if mutex_m().lock().map(|g| g.contains_key(&v)).unwrap_or(false) {
+        "Mutant"
+    } else if (0x5000..0x6000).contains(&v) {
+        "IoCompletion"
+    } else {
+        "File"
+    };
+    if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+        eprintln!("[obj] pid={} tid={} NtQueryObject h={:#x} -> {:?}", windulator_sys::process::id(), windulator_sys::thread_id(), v, name);
+    }
+    let w: Vec<u16> = name.encode_utf16().collect();
+    let n = w.len().min(max as usize);
+    if !buf.is_null() && n > 0 { unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), buf, n); } }
+    n as u32
+}
+
 #[no_mangle]
 pub extern "C" fn __windulator_file_final_path_w(h: *mut c_void, buf: *mut u16, size: u32) -> u32 {
     let Some(fd) = file_fd(h) else { return 0; };

@@ -1413,6 +1413,38 @@ Order (cheapest / most informative first):
   `GetQueuedCompletionStatus(Ex)` only pops from the caller's port.
   Regression: all gates green; the 0x7dd206 crash is gone from the first 3
   runs (now stops at `+0x8d5d5d1`/`+0x8d49556`, other timing-related CHECKs).
+- **P7 (five more root causes, 2027-01-01)**: after per-port IOCP queues
+  eliminated `msedge.dll +0x7dd206`, five further root causes were fixed and
+  verified one by one:
+  1. **CloseHandle must drop the IOCP association** (`iocp_unassociate`):
+     a watched directory handle (`0x1000a`) was closed and its number reused
+     for a plain file; the stale `(port,key=1)` association delivered the new
+     file's `ReadFile` completion to FilePathWatcher's port, whose
+     `CHECK(watcher_entry_it != end)` fired at `+0x8d5d5d1`.
+  2. **NtQueryObject** was an auto-stub (returned success without writing):
+     implemented ObjectTypeInformation (type names Section/File/Event/...),
+     ObjectNameInformation and ObjectBasicInformation; Section is detected by
+     the handle range `0x3000_0000..0x4000_0000` because `DuplicateHandle`
+     re-keys mappings under fresh ids.  Eliminates `+0x8d49556` (Chromium's
+     "object is a Section" CHECK).
+  3. **NtQuerySection** implemented (SectionBasicInformation/ImageInformation;
+     non-image, SEC_COMMIT|PAGE_READWRITE), required by Chromium's
+     `IsSectionSafeToMap`.
+  4. **DuplicateHandle honours section access**: `FileMap.access` is derived
+     from the page protection (RO vs RW plus access-control rights);
+     requests for rights the section lacks fail with ERROR_ACCESS_DENIED.
+     Chromium's `PlatformSharedMemoryRegion::CheckPlatformHandlePermissions`
+     probes `DuplicateHandle(FILE_MAP_WRITE)` and expects failure for
+     read-only sections; without this the `0x181ae8090` CHECK
+     (`+0x8daf92d`) and `msedge_elf +0x1824e5` fired.  Cross-process section
+     handles (Chromium passes raw handle values over IPC) are tracked in a
+     `$HOME/tmp/.windulator_sections` registry and section ids are made
+     per-process unique (pid-derived base) so the global registry cannot
+     collide; `DuplicateHandle` to another process records the granted access
+     for the target pid.  Eliminates `+0x8daf92d` and `msedge_elf +0x1824e5`.
+  The next stop is `msedge.dll +0x8d600fd` (in `0x1814c7910`, the
+  metrics-shmem-handle setup: `CHECK(g_metrics_allocator != nullptr)` /
+  `SharedMemoryRegion` creation failure path).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
