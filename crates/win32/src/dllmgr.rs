@@ -582,6 +582,13 @@ extern "win64" fn missing_stub_handler(idx: u32) -> u64 {
 // rcx/rdx/r8/r9 + memory hints, then executes the original 14 bytes and jumps
 // back to site+14.  Only use on functions whose first 14 bytes are position
 // independent (push/sub/lea reg,reg are fine).
+/// Per-site record of the last observed `[rcx+0x20]` value so we can report
+/// transitions (who changes it, from what to what).
+static PROBE_LAST20: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, u64), (u64, u64)>>> = std::sync::OnceLock::new();
+fn probe_last20() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64), (u64, u64)>> {
+    PROBE_LAST20.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 #[inline(never)]
 #[no_mangle]
 pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64 {
@@ -613,6 +620,16 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
             let p = rcx as *const u64;
             extra.push_str(&format!(" rcx[0..4]={:x?}", [*p, *p.add(1), *p.add(2), *p.add(3)]));
             let p20 = *p.add(4);
+            {
+                let mut g = probe_last20().lock().unwrap();
+                let e = g.entry((site, rcx)).or_insert((0, 0));
+                if e.0 != p20 || e.1 != 0 && e.1 != p20 {
+                    if e.0 != 0 {
+                        eprintln!("[probe] TRANSITION site={:x} rcx={:x} +0x20: {:#x} -> {:#x}", site, rcx, e.0, p20);
+                    }
+                    e.0 = p20;
+                }
+            }
             if readable(p20, 0x10) {
                 let q = p20 as *const u64;
                 extra.push_str(&format!(" [rcx+0x20]={:x}->{:x?}", p20, [*q, *q.add(1)]));

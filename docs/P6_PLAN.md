@@ -1317,6 +1317,20 @@ Order (cheapest / most informative first):
   initialization - consistent with a thread-start ordering/synchronization
   difference (our `CreateThread` runs the start routine immediately on the
   spawned host thread with no Win32 thread-pool handoff semantics).
+- **P7 (0x7dd1b0 rcx is a stack helper; chain alternates, 2027-01-01)**: probe
+  data across many threads (265758/265766/265784) shows rcx at `0x7dd1b0` is
+  always a **caller-stack object** (addresses ...6c88 / ...6958 / ...bc28 /
+  ...b8f8, each in a different stack), whose `[rcx]` is a heap id
+  (`0x105920`, `0x220940`, `0x104d20`, `0x719380`) and whose `[rcx+0x20]`
+  points to a second stack helper.  Depending on the caller, the wrapper
+  chain ends in a valid interface (vtable `0x121fc398`, slot0 `0x180e127b0`)
+  or in the default-initialised sentinel `[0x7fffffffffffffff, 1]`
+  (`base::TimeDelta::Max` style).  The `+0x168` field is either `0x164`
+  (a small flag-like value, not a pointer) or the `0x...a6444` object.
+  Everything observed is consistent with an object graph that is partially
+  constructed when a worker thread runs; the writer of `+0x20` has not been
+  captured because the store is behind a mid-function (non-entry) instruction
+  and the host-side probe can only safely patch function entries.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
