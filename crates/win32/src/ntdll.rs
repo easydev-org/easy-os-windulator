@@ -1359,6 +1359,19 @@ pub extern "win64" fn crt_rtl_nt_status_to_dos_error(status: u32) -> u32 {
         _ => 317,
     }
 }
+/// RtlGetDeviceFamilyInfoEnum(deviceFamily*, deviceForm*, deviceFamilyVersion*):
+/// Windows 11 desktop → DeviceFamily = 3 (Desktop), DeviceForm = 0,
+/// deviceFamilyVersion = 0x00000000000A0000-ish (major<<48 | minor<<32).
+/// Note: the signature is `(u64 *deviceFamilyVersion, u32 *deviceForm, u32 *deviceFamily)`
+/// in the public headers — the first parameter is the version OUT, the third
+/// is the family OUT.  We fill whatever combination the caller passes.
+pub unsafe extern "win64" fn crt_rtl_get_device_family_info_enum(a: *mut u64, form: *mut u32, family: *mut u32) -> u32 {
+    // Public API: RtlGetDeviceFamilyInfoEnum(ULL *deviceFamilyVersion, UINT *deviceForm, UINT *deviceFamily)
+    if !a.is_null() { *a = 0x000A_0000_0000_0000u64; }
+    if !form.is_null() { *form = 0; }
+    if !family.is_null() { *family = 3; }
+    STATUS_SUCCESS
+}
 #[no_mangle]
 pub unsafe extern "win64" fn crt_rtl_get_version(info: *mut u8) -> u32 {
     if info.is_null() { return STATUS_INVALID_PARAMETER; }
@@ -1531,6 +1544,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("RtlFreeAnsiString", crt_rtl_free_unicode_string as usize),
         ("RtlNtStatusToDosError", crt_rtl_nt_status_to_dos_error as usize),
         ("RtlGetVersion", crt_rtl_get_version as usize),
+        ("RtlGetDeviceFamilyInfoEnum", crt_rtl_get_device_family_info_enum as usize),
         ("RtlZeroMemory", crt_rtl_zero_memory as usize),
         ("RtlCopyMemory", crt_rtl_copy_memory as usize),
         ("RtlMoveMemory", crt_rtl_move_memory as usize),

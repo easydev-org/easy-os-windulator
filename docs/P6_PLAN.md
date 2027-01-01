@@ -868,6 +868,20 @@ Order (cheapest / most informative first):
   the runtime is **not** wired into the gate (kept as an explicit GAP:
   `WebView2: loader real (nuget 1.0.4443.33), GAP no Edge WebView2 runtime
   registered`).
+- **P7 (WebView2 runtime: Win32 gaps, 2027-01-01)**: with the genuine nuget
+  `WebView2Loader.dll` staged, a fixed-version Edge runtime
+  (`Microsoft.WebView2.FixedVersionRuntime.159.0.4402.78.x64`, downloaded for
+  experiments in `/tmp`) gets as far as loading
+  `EBWebView/x64/EmbeddedBrowserWebView.dll` (8.8 MB); the loader then hits
+  `RtlGetDeviceFamilyInfoEnum` (now implemented in ntdll: Windows 11 desktop,
+  DeviceFamily=3, version 0x000A…), and proceeds into
+  `EmbeddedBrowserWebView.dll`'s CRT startup where it traps with `ud2`
+  (its `__isa_available` init does `add eax,-5; cmp eax,8` on a value our
+  `GetEnabledXStateFeatures`/CPU detection path doesn't yet match, so the
+  init returns a status outside 5..13 and hits the `ud2` guard at RVA
+  0x357fa0).  So the next gap is the CRT CPU/XState feature reporting
+  (`GetEnabledXStateFeatures`, `__isa_available`) rather than a missing
+  WebView2 API.  Runtime stays out of the gate (documented GAP).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
