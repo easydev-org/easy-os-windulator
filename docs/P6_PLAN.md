@@ -1193,6 +1193,22 @@ Order (cheapest / most informative first):
     frame-pointer or RSP start) and stores return addresses that fall inside
     loaded PE images, with a simple hash.
   Crash site unchanged: `msedge.dll +0x7dd206` or `+0x90e8075`.
+- **P7 (IDWriteFactory2 vtable slot layout, 2027-01-01)**: the persistent
+  `msedge.dll +0x90e8075` stop was `int3` at `0x90e8074`, the CHECK after
+  `gfx::InitializeDirectWrite` (`0x14d6e3d`) called `0x1814d7430`, which
+  QueryInterfaces the factory to **IDWriteFactory2** (`0439fc60-ca44-4994-8dee-
+  3a9af7b732ec`) and calls slot 26 (`+0xd0`, `GetSystemFontFallback`).  Our
+  `IDWriteFactory2` vtable had `GetSystemFontFallback` at slot 25 and
+  `E_NOTIMPL` at 26, so the call returned a failure with `*out == NULL` and the
+  CHECK fired.  Corrected order (per dwrite_1/2.h, 31 slots):
+  24 `GetEudcFontCollection`, 25 `IDWriteFactory1::CreateCustomRenderingParams`,
+  26 `GetSystemFontFallback`, 27 `CreateFontFallbackBuilder`,
+  28 `TranslateColorGlyphRun`, 29 `IDWriteFactory2::CreateCustomRenderingParams`,
+  30 `IDWriteFactory2::CreateGlyphRunAnalysis`; implemented
+  `GetEudcFontCollection` and `CreateFontFallbackBuilder` (with a minimal
+  `IDWriteFontFallbackBuilder`: AddMapping/AddMappingWithFallback/CreateFontFallback).
+  After the fix the subprocess no longer stops at `+0x90e8075` (6/6 runs);
+  the remaining stop is `msedge.dll +0x7dd206`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

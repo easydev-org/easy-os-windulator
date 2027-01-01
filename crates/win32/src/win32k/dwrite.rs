@@ -769,7 +769,8 @@ extern "win64" fn fac_create_text_analyzer(this: *mut DwObj, out: *mut *mut DwOb
 extern "win64" fn vt_factory() -> *const usize {
     static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VT.get_or_init(|| {
-        let mut v: Vec<usize> = vec![0; 28];
+        // IDWriteFactory2 vtable has 31 slots (IUnknown + IDWriteFactory 24 + Factory1 2 + Factory2 5).
+        let mut v: Vec<usize> = vec![0; 31];
         v[0] = common_qi as usize; v[1] = common_add_ref as usize; v[2] = common_release as usize;
         // Official IDWriteFactory vtable order (dwrite.h):
         //  3 GetSystemFontCollection        4 CreateCustomFontCollection
@@ -804,13 +805,21 @@ extern "win64" fn vt_factory() -> *const usize {
         v[21] = fac_create_text_analyzer as usize; // CreateTextAnalyzer
         v[22] = fac_s22 as usize; // CreateNumberSubstitution
         v[23] = fac_create_glyph_run_analysis as usize;
-        // IDWriteFactory1/2 extras: 24 GetEudcFontCollection,
-        // 25 GetSystemFontFallback (Factory2), 26 CreateFontFallbackBuilder,
-        // 27 TranslateColorGlyphRun.
-        v[24] = fac_s24 as usize;
-        v[25] = fac_get_system_font_fallback as usize;
-        v[26] = fac_s26 as usize;
-        v[27] = fac_s27 as usize;
+        // IDWriteFactory1/2 extras (verified against dwrite_1/2.h vtable order):
+        //   24 GetEudcFontCollection
+        //   25 IDWriteFactory1::CreateCustomRenderingParams (overload)
+        //   26 GetSystemFontFallback            (IDWriteFactory2 slot 0xd0 = 26*8)
+        //   27 CreateFontFallbackBuilder
+        //   28 TranslateColorGlyphRun
+        //   29 CreateCustomRenderingParams (Factory2 overload)
+        //   30 CreateGlyphRunAnalysis (Factory2 overload)
+        v[24] = fac_get_eudc_font_collection as usize;
+        v[25] = fac_s25 as usize;
+        v[26] = fac_get_system_font_fallback as usize; // IDWriteFactory2 slot 26 (0xd0)
+        v[27] = fac_create_font_fallback_builder as usize;
+        v[28] = fac_s28 as usize;
+        v[29] = fac_s29 as usize;
+        v[30] = fac_s30 as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -833,7 +842,39 @@ macro_rules! fac_slot {
 fac_slot!(fac_s4, 4); fac_slot!(fac_s5, 5); fac_slot!(fac_s6, 6); fac_slot!(fac_s8, 8);
 fac_slot!(fac_s12, 12); fac_slot!(fac_s13, 13); fac_slot!(fac_s14, 14);
 fac_slot!(fac_s20, 20); fac_slot!(fac_s21, 21); fac_slot!(fac_s22, 22);
-fac_slot!(fac_s24, 24); fac_slot!(fac_s26, 26); fac_slot!(fac_s27, 27);
+extern "win64" fn fac_s25(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> i32 { e_notimpl() }
+extern "win64" fn fac_s28(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 { e_notimpl() }
+extern "win64" fn fac_s29(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 { e_notimpl() }
+extern "win64" fn fac_s30(_a: u64, _b: u64, _c: u64, _d: u64) -> i32 { e_notimpl() }
+/// IDWriteFactory1::GetEudcFontCollection(out, checkForUpdates): return the
+/// same software collection (EUDC-specific coverage is not modeled).
+extern "win64" fn fac_get_eudc_font_collection(this: *mut DwObj, out: *mut *mut DwObj, _updates: i32) -> i32 {
+    fac_get_system_font_collection(this, out, 0)
+}
+/// IDWriteFactory2::CreateFontFallbackBuilder(out): a minimal builder object
+/// (AddMapping/AddMappingWithFallback return S_OK with no mappings).
+extern "win64" fn fac_create_font_fallback_builder(_this: *mut DwObj, out: *mut *mut DwObj) -> i32 {
+    if out.is_null() { return e_invalidarg(); }
+    unsafe { *out = new_obj(vt_fallback_builder(), K_DW_FALLBACK, core::ptr::null(), Box::into_raw(Box::new(0u8)) as *mut u8); }
+    0
+}
+extern "win64" fn vt_fallback_builder() -> *const usize {
+    static VT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VT.get_or_init(|| {
+        // IDWriteFontFallbackBuilder: IUnknown(0-2), AddMapping(3),
+        // AddMappingWithFallback(4), CreateFontFallback(5).
+        let v: Vec<usize> = vec![
+            common_qi as usize, common_add_ref as usize, common_release as usize,
+            fb_add_mapping as usize, fb_add_mapping2 as usize, fb_create_fallback as usize,
+        ];
+        Box::leak(v.into_boxed_slice()).as_ptr() as usize
+    }) as *const usize
+}
+extern "win64" fn fb_add_mapping(_this: *mut DwObj, _ranges: *const c_void, _n: u32, _fam: *const u16, _coll: *mut c_void, _scale: f32) -> i32 { 0 }
+extern "win64" fn fb_add_mapping2(_this: *mut DwObj, _ranges: *const c_void, _n: u32, _fallback: *mut c_void) -> i32 { 0 }
+extern "win64" fn fb_create_fallback(this: *mut DwObj, _locale: *const u16, _base: *mut c_void, _out: *mut *mut DwObj) -> i32 {
+    fac_get_system_font_fallback(this, _out)
+}
 // P3: WPF's FontFamily..cctor (MS.Internal.FontCache.DWriteFactory) calls the
 // factory's font-loader registration slots while building its IDWriteFactory
 // wrappers:
