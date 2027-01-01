@@ -4696,7 +4696,13 @@ extern "win64" fn ole_get_active_object(_riid: *const u8, _reserved: *mut c_void
     0x8004_01e3u32 as i32 // MK_E_UNAVAILABLE
 }
 extern "win64" fn ole_set_error_info(_hr: i32, _pe: *mut c_void) -> i32 { 0 }
-extern "win64" fn ole_get_error_info(_hr: i32, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
+extern "win64" fn ole_get_error_info(_hr: i32, out: *mut *mut c_void) -> i32 {
+    // No IErrorInfo is stored; Windows returns S_FALSE (1) and sets *out=NULL.
+    // Returning S_OK with a NULL out pointer makes callers treat NULL as a
+    // valid object and crash.
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    1 // S_FALSE
+}
 extern "win64" fn ole_sys_realloc_string(_pb: *mut *mut u8, _psz: *const u16) -> i32 { 0 }
 extern "win64" fn ole_unimplemented(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> i32 { 0x8000_4005u32 as i32 }
 

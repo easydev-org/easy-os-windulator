@@ -1070,6 +1070,11 @@ Order (cheapest / most informative first):
     a wider set of `oleaut32` ordinals (`19/23/24/25/185/314` ...) maps to the
     `E_NOTIMPL` placeholder instead of being unresolved.
   The browser subprocess now reaches `msedge.dll +0x90e8075` (`ud2`).
+- **P7 (GetErrorInfo semantics, 2027-01-01)**: `oleaut32!GetErrorInfo` returned
+  S_OK (0) while setting `*ppv = NULL`; callers take a non-NULL output as an
+  `IErrorInfo` and dereference it (crash at `msedge.dll +0x7dd206`).  It now
+  returns S_FALSE (1) with `*ppv = NULL`, matching Windows when no error
+  object is stored.  The subprocess continues to `msedge.dll +0x90e8075`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
