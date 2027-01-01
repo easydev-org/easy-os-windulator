@@ -1276,6 +1276,17 @@ Order (cheapest / most informative first):
   +0x7de406` (in `0x7dde60`: `mov rax,[rbx]; mov rax,[rax+8]` with `rbx=1`),
   i.e. the `0x7dd206` fault is timing-dependent and `0x7de406` is a second,
   related uninitialized-object fault in the same call path.
+- **P7 (probe identifies the object shapes at 0x7dd1b0, 2027-01-01)**: with
+  `WINDULATOR_PROBE=181aca0,7dd1b0`, the
+  `rcx+0x20 -> [0x...86b6398]` chain is the secondary interface at offset
+  `+0x120` (vtable `msedge.dll +0x121fc398`, installed by ctor `0x181bee360`
+  at `+0x120`), while the `[7fffffffffffffff, 1]` qword pair is the
+  `0x121c5e20` helper object (`0x181571180`/`0x181bec970` ctor).  Also observed
+  an `0x181aca0` call with `rcx=0`, `rdx[0..2]=[0x121c5e20 vtable, 0]` — the
+  helper object whose `+0x20` is zero, which is the state that produces the
+  `0x7dd206` access violation.  The secondary interface at `+0x120` has
+  vtable `0x121fc398`; the `+0x128` subobject has `0x121fbef8`, `+0x188`
+  has `0x121fbec0`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
