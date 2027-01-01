@@ -81,6 +81,14 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
     if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] ConnectNamedPipe({:#x})", h); }
     let entry = pipe_listeners().lock().unwrap().remove(&h);
     let Some((lfd, path)) = entry else { crate::set_last_error_win(6); return 0; };
+    // Windows semantics: if a client has ALREADY connected before this call,
+    // ConnectNamedPipe fails with ERROR_PIPE_CONNECTED (535) and the pipe is
+    // connected.  Chromium's PlatformChannel::CreateChannel relies on this:
+    //   CHECK(!ConnectNamedPipe(local, nullptr)); PCHECK(GetLastError() == ERROR_PIPE_CONNECTED);
+    // A zero-timeout poll on the listening socket tells us whether a pending
+    // connection exists right now.
+    let mut pfd = [0i32, 1 /* POLLIN */, 0];
+    let already = unsafe { windulator_sys::libc::poll(pfd.as_mut_ptr() as *mut core::ffi::c_void, 1, 0) > 0 && (pfd[2] & 1) != 0 };
     let cfd = windulator_sys::unix_accept(lfd);
     let _ = windulator_sys::unix_close(lfd);
     match cfd {
@@ -90,7 +98,12 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
             crate::kernel_register_file(h, cfd);
             pipe_conns().lock().unwrap().insert(h, cfd);
             let _ = path;
-            1
+            if already {
+                crate::set_last_error_win(535); // ERROR_PIPE_CONNECTED
+                0
+            } else {
+                1
+            }
         }
         None => { crate::set_last_error_win(6); 0 }
     }

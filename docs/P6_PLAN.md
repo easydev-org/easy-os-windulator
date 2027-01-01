@@ -1219,6 +1219,17 @@ Order (cheapest / most informative first):
   `CharLowerBuffW/CharUpperBuffW/CharLowerBuffA/CharUpperBuffA`.  The `+0xcc3929`
   crash is gone; the next stop (when it occurs) is `msedge.dll +0x8ef00ef`
   (`mojo/public/cpp/platform/platform_channel.cc` CHECK).
+- **P7 (ConnectNamedPipe ERROR_PIPE_CONNECTED, 2027-01-01)**: Chromium's
+  `mojo::PlatformChannel::CreateChannel` creates a named pipe then opens the
+  client end with `CreateFileW` and expects `ConnectNamedPipe` to **fail** with
+  `ERROR_PIPE_CONNECTED` (535) because a client already connected (its
+  `CHECK(!ConnectNamedPipe(...)); PCHECK(GetLastError() ==
+  ERROR_PIPE_CONNECTED);`).  We returned 1 (success) instead, so the PCHECK at
+  `msedge.dll +0x8ef00ef` (mojo/public/cpp/platform/platform_channel.cc)
+  fired.  `ConnectNamedPipe` now polls the listening socket: if a client is
+  already pending it accepts it and returns 0 with last error 535, otherwise
+  returns 1.  After the fix the `+0x8ef00ef` stop disappears; the subprocess
+  now consistently ends at `msedge.dll +0x7dd206`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
