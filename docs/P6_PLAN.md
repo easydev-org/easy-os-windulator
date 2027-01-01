@@ -1402,6 +1402,17 @@ Order (cheapest / most informative first):
   time/delay value (or a null `this`) as a polymorphic object and dereferences
   its vtable.  Both crash sites therefore belong to the same "default state
   used before configuration" family in Edge's internal task/timer machinery.
+- **P7 (per-port IOCP queues, 2027-01-01)**: IOCP completion packets were
+  stored in ONE global queue and `GetQueuedCompletionStatus(port)` ignored the
+  port id, so a waiter on port A could dequeue a completion whose
+  `OVERLAPPED*` belonged to port B (Chromium allocates one port per browser
+  object; the observed `rbx=1` at `0x7de406` is a foreign/reused overlapped
+  pointer).  Implemented per-port queues
+  (`IocpState { queues: HashMap<port, VecDeque<IocpPacket>> }`), `PostQueuedCompletionStatus`
+  / `iocp_post_for` enqueue to the packet's own port, and
+  `GetQueuedCompletionStatus(Ex)` only pops from the caller's port.
+  Regression: all gates green; the 0x7dd206 crash is gone from the first 3
+  runs (now stops at `+0x8d5d5d1`/`+0x8d49556`, other timing-related CHECKs).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -5029,14 +5029,26 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
 
 
 // ---- I/O completion ports (needed by CoreCLR PortableThreadPool) ------------
+// Windows semantics: each port has its OWN completion queue, and
+// GetQueuedCompletionStatus(port) only dequeues packets posted to that port.
+// Chromium/Edge create one port per internal object; posting packets to a
+// global queue and handing them to whichever port waits mixes up objects
+// (overlapped pointers that belong to another port) - which shows up as the
+// 0x7dd206 / 0x7de406 crashes (rbx=1 from a foreign packet).
 #[derive(Clone, Copy)]
 struct IocpPacket { key: u64, ov: u64, status: u64, bytes: u32 }
-struct IocpState { queue: std::collections::VecDeque<IocpPacket>, port: u64 }
+struct IocpState {
+    /// Per-port pending completion packets.
+    queues: HashMap<u64, std::collections::VecDeque<IocpPacket>>,
+    /// Legacy single-port id (kept for compatibility; packets are keyed by port).
+    port: u64,
+}
 static IOCP: std::sync::OnceLock<(std::sync::Mutex<IocpState>, std::sync::Condvar)> = std::sync::OnceLock::new();
 fn iocp() -> &'static (std::sync::Mutex<IocpState>, std::sync::Condvar) {
-    IOCP.get_or_init(|| (std::sync::Mutex::new(IocpState { queue: std::collections::VecDeque::new(), port: 0 }), std::sync::Condvar::new()))
+    IOCP.get_or_init(|| (std::sync::Mutex::new(IocpState { queues: HashMap::new(), port: 0 }), std::sync::Condvar::new()))
 }
 static IOCP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5000);
+/// Map a Win32 handle to the port id it is associated with (for file handles).
 static IOCP_ASSOC: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (u64, u64)>>> = std::sync::OnceLock::new();
 fn iocp_assoc() -> &'static std::sync::Mutex<HashMap<u64, (u64, u64)>> { IOCP_ASSOC.get_or_init(|| std::sync::Mutex::new(HashMap::new())) }
 /// Push a completion packet for `h` if it is associated with a port.
@@ -5044,11 +5056,7 @@ pub(crate) fn iocp_post_for(h: u64, ov: u64, bytes: u32, status: u64) {
     if let Some(&(port, key)) = iocp_assoc().lock().unwrap().get(&h) {
         let (m, cv) = iocp();
         let mut st = m.lock().unwrap();
-        let _ = port;
-        // P7: several IOCPs can coexist (each Edge completion object creates
-        // its own port).  Completion packets are delivered to whoever waits,
-        // independent of which port id was created last.
-        st.queue.push_back(IocpPacket { key, ov, status, bytes });
+        st.queues.entry(port).or_default().push_back(IocpPacket { key, ov, status, bytes });
         cv.notify_all();
     }
 }
@@ -5062,8 +5070,6 @@ extern "win64" fn k32_create_io_completion_port(file: HANDLE, existing: *mut c_v
     }
     let id = IOCP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if st.port == 0 { st.port = id; }
-    // Register every port id: Edge creates one completion port per internal
-    // object and waits on its own port.
     if !file.is_null() && (file as u64) != 0xffff_ffff_ffff_ffff {
         // CreateIoCompletionPort(newfile, NULL, key, n) creates the port and
         // associates the file with it.
@@ -5075,12 +5081,13 @@ extern "win64" fn k32_create_io_completion_port(file: HANDLE, existing: *mut c_v
 extern "win64" fn k32_post_queued_completion_status(port: HANDLE, bytes: u32, key: usize, ov: *mut c_void) -> BOOL {
     let (m, cv) = iocp();
     let mut st = m.lock().unwrap();
-    let _ = port;
-    st.queue.push_back(IocpPacket { key: key as u64, ov: ov as u64, status: 0, bytes });
+    let pid = port as u64;
+    st.queues.entry(pid).or_default().push_back(IocpPacket { key: key as u64, ov: ov as u64, status: 0, bytes });
     cv.notify_all();
     TRUE
 }
-fn iocp_pop(timeout_ms: u32) -> Option<IocpPacket> {
+/// Pop one packet from `port`'s queue (blocking up to `timeout_ms`).
+fn iocp_pop(port: u64, timeout_ms: u32) -> Option<IocpPacket> {
     let (m, cv) = iocp();
     let mut st = m.lock().unwrap();
     let deadline = if timeout_ms == 0xffff_ffff || timeout_ms == 0xffff_fffe {
@@ -5089,7 +5096,9 @@ fn iocp_pop(timeout_ms: u32) -> Option<IocpPacket> {
         Some(windulator_sys::time::Instant::now() + windulator_sys::time::Duration::from_millis(timeout_ms as u64))
     };
     loop {
-        if let Some(p) = st.queue.pop_front() { return Some(p); }
+        if let Some(q) = st.queues.get_mut(&port) {
+            if let Some(p) = q.pop_front() { return Some(p); }
+        }
         match deadline {
             None => { st = cv.wait(st).unwrap(); }
             Some(dl) => {
@@ -5097,15 +5106,18 @@ fn iocp_pop(timeout_ms: u32) -> Option<IocpPacket> {
                 if now >= dl { return None; }
                 let (g, res) = cv.wait_timeout(st, dl - now).unwrap();
                 st = g;
-                if res.timed_out() && st.queue.is_empty() { return None; }
+                if res.timed_out() {
+                    // one last look before giving up
+                    if let Some(q) = st.queues.get_mut(&port) { if let Some(p) = q.pop_front() { return Some(p); } }
+                    return None;
+                }
             }
         }
     }
 }
 #[inline(never)]
 extern "win64" fn k32_get_queued_completion_status_impl(port: HANDLE, bytes: *mut u32, key: *mut usize, ov: *mut *mut c_void, timeout: u32) -> BOOL {
-    let _ = port;
-    match iocp_pop(timeout) {
+    match iocp_pop(port as u64, timeout) {
         Some(p) => {
             unsafe {
                 if !bytes.is_null() { *bytes = p.bytes; }
@@ -5121,7 +5133,7 @@ extern "win64" fn k32_get_queued_completion_status_impl(port: HANDLE, bytes: *mu
 extern "win64" fn k32_get_queued_completion_status_ex_impl(port: HANDLE, entries: *mut u8, count: u32, removed: *mut u32, timeout: u32, _alertable: BOOL) -> BOOL {
     let _ = port;
     if entries.is_null() || count == 0 { set_last_error(87); return FALSE; }
-    let first = match iocp_pop(timeout) {
+    let first = match iocp_pop(port as u64, timeout) {
         Some(p) => p,
         None => { set_last_error(258); return FALSE; }
     };
@@ -5140,7 +5152,7 @@ extern "win64" fn k32_get_queued_completion_status_ex_impl(port: HANDLE, entries
         n += 1;
         if n < count {
             let (m, _) = iocp();
-            cur = m.lock().unwrap().queue.pop_front();
+            cur = m.lock().unwrap().queues.get_mut(&(port as u64)).and_then(|q| q.pop_front());
         } else { cur = None; }
     }
     if !removed.is_null() { unsafe { *removed = n; } }
