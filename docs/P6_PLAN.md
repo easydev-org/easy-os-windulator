@@ -997,6 +997,26 @@ Order (cheapest / most informative first):
   stays alive waiting for the Mojo named-pipe connection (timeout instead of
   SIGILL), and the probe's `CreateCoreWebView2Controller` still returns S_OK
   with the completion handler pending.
+- **P7 (WebView2 browser subprocess startup chain, 2027-01-01)**: with the
+  handler keeping a reference on env, `get_BrowserVersionString` returns
+  `159.0.4402.78` and `CreateCoreWebView2Controller` returns `S_OK` and starts
+  the browser process.  The subprocess (`msedgewebview2.exe`) now passes:
+  LoaderLock check (`PEB+0x110` zeroed RTL_CRITICAL_SECTION; worker threads
+  share the process PEB), crashpad IPC auth (`BuildSecurityDescriptorW` now
+  returns a Win32 error code 0 on success, `BuildExplicitAccessWithNameW`),
+  crashpad pipe registration (`TransactNamedPipe` implemented; `CreateFileW`
+  client pipe connect), `CreateProcessAsUserW` (delegates to CreateProcess),
+  file version resource for builtin DLLs (synthetic VS_VERSION_INFO with
+  `dwStrucVersion`, 10.0.22631.0) and PE header page at synthetic DLL bases
+  (`GetModuleHandleW` for ntdll/kernelbase no longer returns unmapped memory).
+  Also fixed: `DuplicateHandle` on `FileMap` handles (crash/deadlock and
+  premature mapping removal that broke `MapViewOfFile`), class atoms for
+  `CreateWindowExW`, ACL/SID helpers, `InitializeAcl` argument order,
+  `InitializeProcThreadAttributeList` size/error semantics, `shcore.dll`
+  `CommandLineToArgvW`.  Remaining: the browser subprocess hits a
+  `string_view::substr` CHECK in `main_dll_loader_win.cc` (msedgewebview2.exe
+  RVA 0x1babf1) during its main DLL loading, so the controller completion
+  callback is still not delivered.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
