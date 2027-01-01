@@ -1202,6 +1202,24 @@ pub unsafe extern "win64" fn crt_rtl_unicode_string_to_ansi_string(
     (*dst).maximum_length = (b.len() + 1) as u16;
     STATUS_SUCCESS
 }
+/// RtlFormatCurrentUserKeyPath(UNICODE_STRING *CurrentUserKeyPath):
+/// allocates and formats `\Registry\User\S-1-5-21-0-0-0-1000` as a counted
+/// Unicode string (the caller frees it with RtlFreeUnicodeString).  WebView2/Edge
+/// CRT startup calls this while probing the current user's registry hive.
+#[no_mangle]
+pub unsafe extern "win64" fn crt_rtl_format_current_user_key_path(out: *mut UnicodeString) -> u32 {
+    if out.is_null() { return STATUS_INVALID_PARAMETER; }
+    let path: Vec<u16> = "\\Registry\\User\\S-1-5-21-0-0-0-1000".encode_utf16().collect();
+    let bytes = path.len() * 2;
+    let buf = __windulator_crt_malloc(bytes + 2) as *mut u16;
+    if buf.is_null() { return STATUS_NO_MEMORY; }
+    core::ptr::copy_nonoverlapping(path.as_ptr(), buf, path.len());
+    *buf.add(path.len()) = 0;
+    (*out).length = bytes as u16;
+    (*out).maximum_length = (bytes + 2) as u16;
+    (*out).buffer = buf;
+    STATUS_SUCCESS
+}
 #[no_mangle]
 pub unsafe extern "win64" fn crt_rtl_free_unicode_string(s: *mut UnicodeString) {
     if s.is_null() { return; }
@@ -1359,17 +1377,17 @@ pub extern "win64" fn crt_rtl_nt_status_to_dos_error(status: u32) -> u32 {
         _ => 317,
     }
 }
-/// RtlGetDeviceFamilyInfoEnum(deviceFamily*, deviceForm*, deviceFamilyVersion*):
-/// Windows 11 desktop → DeviceFamily = 3 (Desktop), DeviceForm = 0,
-/// deviceFamilyVersion = 0x00000000000A0000-ish (major<<48 | minor<<32).
-/// Note: the signature is `(u64 *deviceFamilyVersion, u32 *deviceForm, u32 *deviceFamily)`
-/// in the public headers — the first parameter is the version OUT, the third
-/// is the family OUT.  We fill whatever combination the caller passes.
-pub unsafe extern "win64" fn crt_rtl_get_device_family_info_enum(a: *mut u64, form: *mut u32, family: *mut u32) -> u32 {
-    // Public API: RtlGetDeviceFamilyInfoEnum(ULL *deviceFamilyVersion, UINT *deviceForm, UINT *deviceFamily)
-    if !a.is_null() { *a = 0x000A_0000_0000_0000u64; }
-    if !form.is_null() { *form = 0; }
+/// RtlGetDeviceFamilyInfoEnum(version*, family*, form*).
+/// Windows 11 desktop values (as used by Edge/WebView2 CRT startup):
+/// version = 0x000A_0000_0000_0000 (10.0), family = 3 (Desktop),
+/// form = 0x2E (DeviceForm_PC).  Note the actual out-pointer order is
+/// (ULL *deviceFamilyVersion, UINT *deviceFamily, UINT *deviceForm) — verified
+/// against EmbeddedBrowserWebView.dll 159.0.4402.78 (RVA 0x2131df-0x213206):
+/// rcx=NULL, rdx=&family, r8=&form, then it checks *(rdx)==3 and *(r8)==0x2E.
+pub unsafe extern "win64" fn crt_rtl_get_device_family_info_enum(version: *mut u64, family: *mut u32, form: *mut u32) -> u32 {
+    if !version.is_null() { *version = 0x000A_0000_0000_0000u64; }
     if !family.is_null() { *family = 3; }
+    if !form.is_null() { *form = 0x2E; }
     STATUS_SUCCESS
 }
 #[no_mangle]
@@ -1541,6 +1559,7 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("RtlUnicodeStringToAnsiString", crt_rtl_unicode_string_to_ansi_string as usize),
         ("RtlCreateUnicodeString", crt_rtl_create_unicode_string as usize),
         ("RtlFreeUnicodeString", crt_rtl_free_unicode_string as usize),
+        ("RtlFormatCurrentUserKeyPath", crt_rtl_format_current_user_key_path as usize),
         ("RtlFreeAnsiString", crt_rtl_free_unicode_string as usize),
         ("RtlNtStatusToDosError", crt_rtl_nt_status_to_dos_error as usize),
         ("RtlGetVersion", crt_rtl_get_version as usize),

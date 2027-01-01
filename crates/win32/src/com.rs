@@ -112,6 +112,39 @@ extern "win64" fn bi_release(this: *mut c_void) -> u32 {
     prev - 1
 }
 
+/// TEB->ReservedForOle (x64 TEB +0x1758) points at a per-thread SOleTlsData
+/// whose `dwFlags` (+0x14) describes the COM apartment: OLETLS_APARTMENTTHREADED
+/// = 0x80 for STA, OLETLS_MULTITHREADED mask 0x140 for MTA.  Edge/WebView2's
+/// EmbeddedBrowserWebView checks these bits (RVA 0x6125c0) and fails with
+/// CO_E_NOTINITIALIZED (0x800401f0) when the pointer is missing.
+const TEB_RESERVED_FOR_OLE: usize = 0x1758;
+const OLETLS_APARTMENTTHREADED: u32 = 0x80;
+const OLETLS_MULTITHREADED: u32 = 0x140;
+fn current_teb() -> *mut u8 {
+    let p: u64;
+    unsafe { core::arch::asm!("mov {}, gs:[0x30]", out(reg) p); }
+    p as *mut u8
+}
+unsafe fn ole_tls(create: bool) -> *mut u32 {
+    let teb = current_teb();
+    if teb.is_null() { return core::ptr::null_mut(); }
+    let slot = teb.add(TEB_RESERVED_FOR_OLE) as *mut *mut u8;
+    let mut p = *slot;
+    if p.is_null() && create {
+        let layout = std::alloc::Layout::from_size_align(0x40, 8).unwrap();
+        p = std::alloc::alloc_zeroed(layout);
+        if p.is_null() { return core::ptr::null_mut(); }
+        *slot = p;
+    }
+    if p.is_null() { return core::ptr::null_mut(); }
+    p.add(0x14) as *mut u32
+}
+fn set_ole_flags(flags: u32) {
+    unsafe {
+        let f = ole_tls(true);
+        if !f.is_null() { *f = flags; }
+    }
+}
 pub extern "win64" fn co_initialize_ex(_reserved: *mut c_void, coinit: u32) -> i32 {
     // P5.8: real Windows rejects a second CoInitializeEx with a different
     // apartment mode on the same thread with RPC_E_CHANGED_MODE (0x80010106).
@@ -120,10 +153,18 @@ pub extern "win64" fn co_initialize_ex(_reserved: *mut c_void, coinit: u32) -> i
     let prev = MODE.swap(m, Ordering::SeqCst);
     if prev != 0 && prev != m { MODE.store(prev, Ordering::SeqCst); return 0x8001_0106u32 as i32; }
     APT.fetch_add(1, Ordering::SeqCst);
+    // STA when COINIT_APARTMENTTHREADED (0x2) is set, otherwise MTA.
+    let flags = if m & 0x2 != 0 { OLETLS_APARTMENTTHREADED } else { OLETLS_MULTITHREADED };
+    set_ole_flags(flags);
     0 // S_OK
 }
 pub extern "win64" fn co_initialize(_reserved: *mut c_void) -> i32 { co_initialize_ex(_reserved, 2) }
-pub extern "win64" fn co_uninitialize() { APT.fetch_sub(1, Ordering::SeqCst); }
+pub extern "win64" fn co_uninitialize() {
+    APT.fetch_sub(1, Ordering::SeqCst);
+    if APT.load(Ordering::SeqCst) == 0 {
+        unsafe { let f = ole_tls(false); if !f.is_null() { *f = 0; } }
+    }
+}
 /// True when COM has been initialized on this process (OleGetClipboard and
 /// friends fail with E_INVALIDARG on real Windows without CoInitializeEx).
 pub(crate) fn com_is_initialized() -> bool { APT.load(Ordering::SeqCst) > 0 }

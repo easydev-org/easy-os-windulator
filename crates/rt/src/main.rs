@@ -118,11 +118,13 @@ pub struct WindowsTeb {
 
 pub fn install_teb(stack_base: u64, stack_limit: u64) -> WindowsTeb {
     unsafe {
-        let teb = mmap(std::ptr::null_mut(), 0x2000, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+        // Windows 11 TEB is 0x1878 bytes (ReservedForOle at +0x1758), so map
+        // a full 0x2000 page for the TEB and put the PEB in the next page.
+        let teb = mmap(std::ptr::null_mut(), 0x4000, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
         if teb == !0usize as *mut u8 || teb.is_null() {
             panic!("windulator: failed to map TEB");
         }
-        let peb = teb.add(0x1000);
+        let peb = teb.add(0x2000);
         let teb_addr = teb as u64;
         let peb_addr = peb as u64;
         // TEB: NT_TIB (self at +0x30, stack base/limit), PEB pointer at +0x60,

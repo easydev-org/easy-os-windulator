@@ -465,6 +465,22 @@ extern "win64" fn k32_get_proc_address(hmodule: HMODULE, lp_proc_name: LPCSTR) -
         let ord = raw as u16;
         let h = if hmodule.is_null() { windulator_win32::dllmgr::main_base() } else { hmodule as u64 };
         if let Some(a) = windulator_win32::dllmgr::export_of(h, None, ord) { return a as LPVOID; }
+        // Built-in (synthetic) modules: ordinal exports are stored as "#<ord>"
+        // keys in the DLL's symbol table (e.g. shlwapi #219 QISearch).
+        if let Some(dll) = synthetic_module_name(h) {
+            let key = format!("#{ord}");
+            if dll == "kernel32.dll" || dll == "kernelbase.dll" {
+                let t = windulator_win32::kernel32_extra_table();
+                if let Some(a) = t.get(&key) { return *a as LPVOID; }
+            }
+            if dll == "msvcrt.dll" || dll == "ucrtbase.dll" {
+                let t = windulator_msvcrt::symbol_table();
+                if let Some(a) = t.get(&key) { return *a as LPVOID; }
+            }
+            if let Some(t) = windulator_win32::symbol_tables().get(&dll) {
+                if let Some(a) = t.get(&key) { return *a as LPVOID; }
+            }
+        }
         set_last_error(ERROR_PROC_NOT_FOUND);
         return core::ptr::null_mut();
     }
@@ -2747,8 +2763,14 @@ fn k32_load_library_w_str(n: &str) -> HMODULE {
         None => {
             // Built-in table only (kernel32, user32 stub, ...)
             let lower = n.to_ascii_lowercase();
-            if lower.ends_with(".dll") || lower.contains("api-ms-win") || lower == "ntdll" {
-                synthetic_base(&lower) as HMODULE
+            // Windows LoadLibrary appends ".dll" when the name has no extension
+            // (Edge/WebView2 calls LoadLibraryW(L"bcryptprimitives") and then
+            // GetProcAddress("ProcessPrng")).
+            let normalized = if !lower.ends_with(".dll") && !lower.contains('.') {
+                format!("{lower}.dll")
+            } else { lower.clone() };
+            if normalized.ends_with(".dll") || normalized.contains("api-ms-win") || normalized == "ntdll" {
+                synthetic_base(&normalized) as HMODULE
             } else {
                 set_last_error(ERROR_MOD_NOT_FOUND);
                 core::ptr::null_mut()
@@ -3229,9 +3251,11 @@ const ARCH_SET_GS: i64 = 0x1001;
 
 pub fn install_teb_thread() -> u64 {
     unsafe {
-        let teb = windulator_sys::libc::mmap(core::ptr::null_mut(), 0x2000, 3, 0x22, -1, 0);
+        // Windows 11 TEB is 0x1878 bytes (ReservedForOle at +0x1758); map a
+        // full 0x2000 TEB page and place the PEB in the following page.
+        let teb = windulator_sys::libc::mmap(core::ptr::null_mut(), 0x4000, 3, 0x22, -1, 0);
         if teb == !0usize as *mut u8 || teb.is_null() { return 0; }
-        let peb = teb.add(0x1000);
+        let peb = teb.add(0x2000);
         // TEB.NtTib: StackBase@0x08 (high address), StackLimit@0x10.
         // CoreCLR relies on these for stack-overflow / GC stack bounds.
         let mut stack_base = 0u64;

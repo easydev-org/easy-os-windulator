@@ -4684,6 +4684,7 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("SetThreadToken", adv_set_thread_token as usize),
         ("RevertToSelf", adv_revert_to_self as usize),
         ("SetKernelObjectSecurity", adv_set_kernel_object_security as usize),
+        ("EventSetInformation", k32_event_set_information as usize),
     ]);
     for (k, v) in scm::table() { adv.insert(k, v); }
     dlls.insert("advapi32.dll".into(), adv);

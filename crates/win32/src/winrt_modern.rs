@@ -2614,6 +2614,7 @@ const RO_MTA: u32 = 1; // RO_INIT_MULTITHREADED
 const RO_STA: u32 = 2; // RO_INIT_SINGLETHREADED
 pub(crate) extern "win64" fn ro_initialize(init_type: u32) -> i32 {
     let want = match init_type { 0 => RO_MTA, 1 => RO_STA, _ => return 0x8007_0057u32 as i32 };
+    if std::env::var_os("WINDULATOR_TRACE_WINRT").is_some() { eprintln!("[winrt] RoInitialize type={}", init_type); }
     let prev = RO_INIT.swap(want, std::sync::atomic::Ordering::SeqCst);
     if prev == want { return 1; } // S_FALSE: already initialized with the same type
     if prev != RO_NONE { RO_INIT.store(prev, std::sync::atomic::Ordering::SeqCst); return 0x8001_0106u32 as i32; }
@@ -2627,6 +2628,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
     // on entry — a non-NULL value is cleared to NULL and E_INVALIDARG
     // (0x80070057) is returned; then the runtime class lookup
     // (REGDB_E_CLASSNOTREG 0x80040154 for unknown classes).
+    if std::env::var_os("WINDULATOR_TRACE_WINRT").is_some() { eprintln!("[winrt] RoGetActivationFactory {} ro_init={}", hs_read(class as *mut Hs), RO_INIT.load(std::sync::atomic::Ordering::SeqCst)); }
     if RO_INIT.load(std::sync::atomic::Ordering::SeqCst) == RO_NONE { return 0x8004_01f0u32 as i32; }
     if !unsafe { *out }.is_null() { unsafe { *out = core::ptr::null_mut(); } return 0x8007_0057u32 as i32; }
     if class.is_null() { return 0x8007_0057u32 as i32; /* E_INVALIDARG */ }
@@ -2660,7 +2662,7 @@ pub(crate) extern "win64" fn ro_get_activation_factory(class: *mut c_void, iid: 
 }
 pub(crate) extern "win64" fn ro_activate_instance(class: *mut c_void, out: *mut *mut c_void) -> i32 {
     if out.is_null() { return 0x8007_0057u32 as i32; }
-    if RO_INIT.load(std::sync::atomic::Ordering::SeqCst) == RO_NONE { unsafe { *out = core::ptr::null_mut(); } return 0x8004_01f0u32 as i32; }
+    if RO_INIT.load(std::sync::atomic::Ordering::SeqCst) == RO_NONE { if std::env::var_os("WINDULATOR_TRACE_WINRT").is_some() { eprintln!("[winrt] RoActivateInstance no-init"); } unsafe { *out = core::ptr::null_mut(); } return 0x8004_01f0u32 as i32; }
     if class.is_null() { unsafe { *out = core::ptr::null_mut(); } return 0x8007_0057u32 as i32; }
     let name = hs_read(class as *mut Hs);
     match name.as_str() {

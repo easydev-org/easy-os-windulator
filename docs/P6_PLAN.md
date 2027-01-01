@@ -885,6 +885,34 @@ Order (cheapest / most informative first):
   path itself (the `ud2` is the MSVC `__fastfail` for an unsupported ISA).  So the next gap is the CRT CPU/XState feature reporting
   (`GetEnabledXStateFeatures`, `__isa_available`) rather than a missing
   WebView2 API.  Runtime stays out of the gate (documented GAP).
+- **P7 (real WebView2 runtime boots: ICoreWebView2Environment created, 2027-01-01)**:
+  with the nuget `WebView2Loader.dll` and the Edge
+  FixedVersionRuntime 159.0.4402.78 (`EBWebView/x64/EmbeddedBrowserWebView.dll`),
+  `CreateCoreWebView2EnvironmentWithOptions` now returns `S_OK`, the async
+  handler is invoked with `hr=00000000` and a non-NULL
+  `ICoreWebView2Environment` (`handler hr=0 env=...`), and `CreateCoreWebView2
+  EnvironmentWithOptions` returns `create-env hr=00000000` (probe
+  `tests/modern/winrt/webview2_env_probe.c`).  The fixes that got the real
+  browser DLL to run (all verified against its disassembly):
+  - `RtlGetDeviceFamilyInfoEnum(version*, family*, form*)`: family=3 (Desktop),
+    form=0x2E (DeviceForm_PC) — this was the `eax=-5` → `ud2` guard;
+  - `RtlFormatCurrentUserKeyPath`: allocates `\Registry\User\S-1-5-21-0-0-0-1000`;
+  - `LoadLibraryW` appends `.dll` when the name has no extension
+    (`bcryptprimitives` → `ProcessPrng`), avoiding Chromium's observer_list
+    `__fastfail`;
+  - TEB is now a full Windows-11-sized 0x2000 page with the PEB in the next
+    page (`TEB+0x1758` = `ReservedForOle` is real memory); `CoInitializeEx`
+    allocates the per-thread `SOleTlsData` and sets its apartment flags
+    (`OLETLS_APARTMENTTHREADED` 0x80 / `OLETLS_MULTITHREADED` 0x140) — this
+    was the `CO_E_NOTINITIALIZED` (0x800401f0) callback;
+  - `SHLWAPI.dll` ordinal exports `#219 QISearch` (table-driven QI over
+    `QITAB{piid,dwOffset}`: AddRef + return the sub-object pointer; IUnknown →
+    first entry) and `#12 SHCreateMemStream` (IStream over memory); built-in
+    synthetic modules resolve ordinal exports via `#<n>` table keys, and
+    delay-loads now resolve (`0xc06d007f` gone);
+  - the runtime folder needs `icudtl.dat` beside `EBWebView` (documented as part
+    of the FixedVersionRuntime asset).  `get_BrowserVersionString` still
+    blocks waiting for the browser process IPC (not yet implemented).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

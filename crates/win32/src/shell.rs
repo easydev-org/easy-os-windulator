@@ -987,6 +987,64 @@ pub extern "win64" fn shell_get_file_info_w(path: *const u16, flags: u32, info: 
     1
 }
 
+/// QISearch (shlwapi ordinal 219): table-driven QueryInterface.  The table
+/// (QITAB { const GUID *piid; int offset; } on 64-bit with 8-byte alignment -
+/// the caller passes `const QITAB *`, first field piid; a NULL piid ends it)
+/// is scanned for an IID equal to *riid; when found, the object's
+/// QueryInterface(that, riid, ppv) is invoked.
+pub extern "win64" fn shlw_qisearch(that: *mut c_void, pqit: *const u8, riid: *const u8, ppv: *mut *mut c_void) -> i32 {
+    if that.is_null() || pqit.is_null() || riid.is_null() || ppv.is_null() { return 0x8000_4003u32 as i32; }
+    let want = unsafe { core::slice::from_raw_parts(riid, 16) };
+    // IID_IUnknown {00000000-0000-0000-c000-000000000046}: use the first entry.
+    const IID_IUNKNOWN: [u8; 16] = [0,0,0,0, 0,0, 0,0, 0xc0,0, 0,0,0,0,0,0x46];
+    let mut p = pqit;
+    let mut found: Option<*mut u8> = None;
+    let mut first_iface: Option<*mut u8> = None;
+    loop {
+        // QITAB { const GUID *piid; int dwOffset; } — dwOffset locates the
+        // interface sub-object pointer inside `that`.  QISearch does NOT call
+        // QueryInterface: it matches the table, returns that pointer and calls
+        // IUnknown::AddRef on it (which is why wrappers can delegate their QI
+        // to QISearch without recursion).
+        let piid = unsafe { *(p as *const *const u8) };
+        if piid.is_null() { break; }
+        let off = unsafe { *(p.add(8) as *const i32) };
+        let iface = unsafe { (that as *mut u8).offset(off as isize) };
+        if first_iface.is_none() { first_iface = Some(iface); }
+        let cand = unsafe { core::slice::from_raw_parts(piid, 16) };
+        if cand == want { found = Some(iface); break; }
+        p = unsafe { p.add(16) };
+    }
+    let iface = match found.or_else(|| if want == IID_IUNKNOWN { first_iface } else { None }) {
+        Some(i) => i,
+        None => return 0x8000_4002u32 as i32, // E_NOINTERFACE
+    };
+    let vt = unsafe { *(iface as *const *const usize) };
+    if vt.is_null() { return 0x8000_4003u32 as i32; }
+    let addref: extern "win64" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(*vt.add(1)) };
+    addref(iface as *mut c_void);
+    unsafe { *ppv = iface as *mut c_void; }
+    0 // S_OK
+}
+/// SHCreateMemStream (shlwapi ordinal 12): create an IStream over a memory
+/// buffer.  Returns a stream object or NULL.
+pub extern "win64" fn shlw_sh_create_mem_stream(data: *const u8, size: u32) -> *mut c_void {
+    let mut out: *mut c_void = core::ptr::null_mut();
+    let hr = crate::storage::create_stream_on_hglobal(core::ptr::null_mut(), 0, &mut out);
+    if hr < 0 || out.is_null() { return core::ptr::null_mut(); }
+    // Fill the stream from the caller's buffer via IStream::Write (slot 4).
+    if !data.is_null() && size > 0 {
+        let vt = unsafe { *(out as *const *const usize) };
+        let write: extern "win64" fn(*mut c_void, *const u8, u32, *mut u32) -> i32 = unsafe { core::mem::transmute(*vt.add(4)) };
+        let mut written = 0u32;
+        write(out, data, size, &mut written);
+        // rewind to the start (IStream::Seek slot 5: pos, origin=0)
+        let seek: extern "win64" fn(*mut c_void, i64, u32, *mut u64) -> i32 = unsafe { core::mem::transmute(*vt.add(5)) };
+        let mut np = 0u64;
+        seek(out, 0, 0, &mut np);
+    }
+    out
+}
 pub fn shlwapi_table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
         ("PathCombineW", shlw_path_combine_w as usize),
@@ -1015,6 +1073,12 @@ pub fn shlwapi_table() -> HashMap<String, u64> {
         ("StrStrIW", shlw_strstr_i_w as usize),
         ("StrCmpIW", shlw_str_cmp_i_w as usize),
         ("StrCmpNIW", shlw_str_cmp_n_i_w as usize),
+        ("QISearch", shlw_qisearch as usize),
+        ("SHCreateMemStream", shlw_sh_create_mem_stream as usize),
+        // Ordinal-only exports used by Edge/WebView2 delay imports:
+        //   #219 QISearch, #12 SHCreateMemStream
+        ("#219", shlw_qisearch as usize),
+        ("#12", shlw_sh_create_mem_stream as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()
 }
