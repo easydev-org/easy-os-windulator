@@ -133,7 +133,7 @@ pub fn install_teb(stack_base: u64, stack_limit: u64) -> WindowsTeb {
         *(teb.add(0x10) as *mut u64) = stack_limit;
         *(teb.add(0x30) as *mut u64) = teb_addr;
         *(teb.add(0x40) as *mut u64) = windulator_sys::process::id() as u64;
-        *(teb.add(0x48) as *mut u64) = windulator_sys::process::id() as u64;
+        *(teb.add(0x48) as *mut u64) = windulator_sys::thread_id() as u64;
         *(teb.add(0x60) as *mut u64) = peb_addr;
         // PEB minimal: ImageBaseAddress at +0x10, BeingDebugged (+2) = 0.
         *(peb.add(0x10) as *mut u64) = 0x140000000;

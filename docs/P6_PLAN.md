@@ -913,6 +913,18 @@ Order (cheapest / most informative first):
   - the runtime folder needs `icudtl.dat` beside `EBWebView` (documented as part
     of the FixedVersionRuntime asset).  `get_BrowserVersionString` still
     blocks waiting for the browser process IPC (not yet implemented).
+- **P7 (WebView2 thread-affinity block on env methods, 2027-01-01)**: the real
+  Edge runtime now runs far enough that `ICoreWebView2Environment` is created,
+  but `get_BrowserVersionString` and `CreateCoreWebView2Controller` return
+  `0x802A000C` (`UI_E_WRONG_THREAD`).  Disassembly of
+  `EmbeddedBrowserWebView.dll` (RVA 0x4b8d0/0x4c8d0) shows the guard:
+  `if (*(u64*)(env + 0x1c8) != 0) { if (!current_thread_context_matches()) return
+  UI_E_WRONG_THREAD; }` — the comparison helper (RVA 0x3ef04) loads
+  `gs:[0x58][_tls_index] + 0x2a8` (the module's per-thread WebView2 context) and
+  calls its vtable slot 8.  In windulator that per-thread slot is still NULL,
+  so the thread-affinity check fails before any real WebView2 work happens.
+  Also fixed the main-thread `TEB.ClientId.UniqueThread` (+0x48) to carry the
+  real thread id (`windulator_sys::thread_id()`) instead of the process id.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
