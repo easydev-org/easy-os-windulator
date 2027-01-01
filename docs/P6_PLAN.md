@@ -1083,6 +1083,16 @@ Order (cheapest / most informative first):
   `mov 0x8(%rax)` faults.  The enclosing object's vtable is at
   `msedge.dll +0x121c5e20` (slot 9 = `0x7dd1b0`); referenced from
   `0x181571188` and `0x181bec989`.
+- **P7 (this+0x20 crash chain, 2027-01-01)**: `WINDULATOR_SEH_DEBUG` now dumps
+  the `[this+0x20]` chain for the `0x7dd1b0` crash: `this+0x20` points to a
+  wrapper whose first word holds a stack-address pair (`[wrapper] -> stack
+  object`), whose own first word (vtable) is 0, so `mov 0x8(%rax)` faults.
+  The vtable `0x180121c5e20` has no RTTI (COL is 0) and the object is
+  constructed in `0x181571180` / `0x181bec970` (allocations of 0x30 and 0x48
+  bytes via the class factory in `0x181bec500`), so it is an Edge-internal
+  C++ object created during the WinRT/power-notification init phase.
+  Still open: which Win32/WinRT initialization should have populated the
+  nested pointer.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

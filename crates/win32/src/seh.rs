@@ -1139,7 +1139,24 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
         }
         if ctx.rcx > 0x10000 && ctx.rcx < 0x0000_7fff_ffff_ffff {
             let q = ctx.rcx as *const u64;
-            eprintln!("[seh]   rcx mem: {:x} {:x} {:x} {:x}", *q, *q.add(1), *q.add(2), *q.add(3));
+            eprintln!("[seh]   rcx mem[0..0x48]: {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
+                *q, *q.add(1), *q.add(2), *q.add(3), *q.add(4), *q.add(5), *q.add(6), *q.add(7), *q.add(8));
+            if *q.add(4) > 0x10000 && *q.add(4) < 0x0000_7fff_ffff_ffff {
+                let w = *q.add(4) as *const u64;
+                eprintln!("[seh]   [rcx+0x20] mem[0..0x20]: {:x} {:x} {:x} {:x}", *w, *w.add(1), *w.add(2), *w.add(3));
+            }
+            // For msedge.dll +0x7dd206: dump this->0x20 chain: this=[rsi], [this+0x20], [*[this+0x20]], ...
+            let this = ctx.rsi as *const u64;
+            let x = *this.add(4);
+            if x > 0x10000 && x < 0x0000_7fff_ffff_ffff {
+                let xp = x as *const u64;
+                eprintln!("[seh]   [this+0x20]={:#x} -> {:x} {:x} {:x} {:x}", x, *xp, *xp.add(1), *xp.add(2), *xp.add(3));
+                let y = *xp;
+                if y > 0x10000 && y < 0x0000_7fff_ffff_ffff {
+                    let yp = y as *const u64;
+                    eprintln!("[seh]   **chain y={:#x} -> {:x} {:x} {:x} {:x}", y, *yp, *yp.add(1), *yp.add(2), *yp.add(3));
+                }
+            }
         }
         if ctx.rdx > 0x10000 && ctx.rdx < 0x0000_7fff_ffff_ffff {
             let q = ctx.rdx as *const u64;
