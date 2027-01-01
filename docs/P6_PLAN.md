@@ -1287,6 +1287,15 @@ Order (cheapest / most informative first):
   `0x7dd206` access violation.  The secondary interface at `+0x120` has
   vtable `0x121fc398`; the `+0x128` subobject has `0x121fbef8`, `+0x188`
   has `0x121fbec0`.
+- **P7 (probe: dereference rdx/r8, 2027-01-01)**: probe log now also prints
+  `rdx[0..2] -> [*rdx]` and `r8[0..2] -> [*r8]`.  At `0x181ad90` (the helper
+  swap routine) `r8[1]` is the `helper+0x20` value seen by the caller and
+  differs per call (`0x...105920`, `0x...104d20`, `0x...71d780`, `0x...485f60`,
+  `0x...dd0800`), confirming the helper slot is continuously swapped/cleared
+  across threads; `[rcx+0x168]` alternates between 0 and the
+  `0x...a6444` function pointer object.  Mid-function probes are unsafe
+  (replacing bytes at `0x1c4cb73` breaks control flow) — only function entries
+  may be instrumented.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
