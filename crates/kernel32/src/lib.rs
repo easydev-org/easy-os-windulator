@@ -2897,6 +2897,29 @@ extern "win64" fn k32_need_current_directory_for_exe_path(_name: LPCWSTR) -> BOO
 /// P6.1: libuv's uv_pipe_open -> uv__set_pipe_handle calls
 /// SetNamedPipeHandleState(pipe, &mode=PIPE_READMODE_BYTE|PIPE_WAIT, NULL, NULL)
 /// on pipe handles; accept it for host pipe fds.
+/// P7: QueryProcessCycleTime / QueryThreadCycleTime / QueryIdleProcessorCycleTime:
+/// Chromium's CPU-time sampler divides by the process cycle counter and
+/// requires the call to succeed (an auto-stub returning FALSE tripped
+/// msedge.dll +0x8d50fca).  Report a monotonic pseudo-cycle count derived
+/// from the host clock.
+extern "win64" fn k32_query_process_cycle_time(_h: HANDLE, cycles: *mut u64) -> BOOL {
+    if cycles.is_null() { return FALSE; }
+    let ns = windulator_sys::clock_realtime_ns() as u64;
+    unsafe { *cycles = ns.saturating_mul(3); }
+    TRUE
+}
+extern "win64" fn k32_query_thread_cycle_time(_h: HANDLE, cycles: *mut u64) -> BOOL {
+    if cycles.is_null() { return FALSE; }
+    let ns = windulator_sys::clock_realtime_ns() as u64;
+    unsafe { *cycles = ns.saturating_mul(3); }
+    TRUE
+}
+extern "win64" fn k32_query_idle_processor_cycle_time(len: *mut DWORD, buf: *mut u64) -> BOOL {
+    if len.is_null() { return FALSE; }
+    let n = unsafe { *len } as usize;
+    if !buf.is_null() { for i in 0..n { unsafe { *buf.add(i) = windulator_sys::clock_realtime_ns() as u64 * 3; } } }
+    TRUE
+}
 extern "win64" fn k32_get_named_pipe_server_process_id(h: HANDLE, pid: *mut DWORD) -> BOOL {
     if pid.is_null() { return FALSE; }
     let v = h as u64;
@@ -4799,9 +4822,15 @@ fn create_process_common(
     if let Some(fd) = hin { if let Some(s) = windulator_sys::process::stdio_from_fd(fd) { cmd.stdin(s); } }
     if let Some(fd) = hout { if let Some(s) = windulator_sys::process::stdio_from_fd(fd) { cmd.stdout(s); } }
     if let Some(fd) = herr { if let Some(s) = windulator_sys::process::stdio_from_fd(fd) { cmd.stderr(s); } }
+    if std::env::var_os("WINDULATOR_TRACE_PROC").is_some() {
+        eprintln!("[proc] CreateProcess pid={} exe={:?} args={:?} inherit={} flags={:#x}", windulator_sys::process::id(), exe_host, child_args, inherit, flags);
+    }
     match cmd.spawn() {
         Ok(child) => {
             let pid = child.id();
+            if std::env::var_os("WINDULATOR_TRACE_PROC").is_some() {
+                eprintln!("[proc]   spawned pid={}", pid);
+            }
             let mut g = procs().lock().unwrap();
             let h = g.next_handle; g.next_handle += 1;
             g.by_handle.insert(h, ProcEntry { child, pid, exited: false, exit_code: None, close_count: 0 });
@@ -4818,7 +4847,7 @@ fn create_process_common(
             TRUE
         }
         Err(e) => {
-            if std::env::var_os("WINDULATOR_VERBOSE").is_some() { eprintln!("[windulator] CreateProcess spawn {rt} {exe_host} failed: {e}"); }
+            if std::env::var_os("WINDULATOR_VERBOSE").is_some() || std::env::var_os("WINDULATOR_TRACE_PROC").is_some() { eprintln!("[windulator] CreateProcess spawn {rt} {exe_host} failed: {e}"); }
             set_last_error(2);
             FALSE
         }
@@ -5064,6 +5093,9 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("GetNamedPipeServerProcessId", k32_get_named_pipe_server_process_id as usize),
         ("GetNamedPipeClientProcessId", k32_get_named_pipe_client_process_id as usize),
         ("GetNamedPipeInfo", k32_get_named_pipe_info as usize),
+        ("QueryProcessCycleTime", k32_query_process_cycle_time as usize),
+        ("QueryThreadCycleTime", k32_query_thread_cycle_time as usize),
+        ("QueryIdleProcessorCycleTime", k32_query_idle_processor_cycle_time as usize),
         ("NeedCurrentDirectoryForExePathW", k32_need_current_directory_for_exe_path as usize),
         ("NeedCurrentDirectoryForExePathA", k32_need_current_directory_for_exe_path as usize),
         ("WaitNamedPipeA", k32_wait_named_pipe_a as usize),

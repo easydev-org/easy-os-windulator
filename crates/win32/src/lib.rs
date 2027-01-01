@@ -1709,6 +1709,9 @@ extern "win64" fn adv_open_process_token(_proc: usize, _access: u32, out: *mut u
 /// TokenIntegrityLevel (25: TOKEN_MANDATORY_LABEL with Medium IL SID
 /// S-1-16-8192), TokenSessionId (12), TokenType (10: TokenPrimary=1).
 extern "win64" fn adv_get_token_information(tok: usize, class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] GetTokenInformation tok={:#x} class={} buf={:?} len={}", tok, class, buf, len);
+    }
     let _ = tok;
     fn sid_bytes(auth: [u8; 6], subs: &[u32]) -> Vec<u8> {
         let mut v = vec![1u8, subs.len() as u8];
@@ -1735,10 +1738,132 @@ extern "win64" fn adv_get_token_information(tok: usize, class: u32, buf: *mut u8
             unsafe { *(buf as *mut u32) = 1; }
             1
         }
-        10 => { // TokenType
+        8 => { // TokenType (8)
             if !ret.is_null() { unsafe { *ret = 4; } }
             if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
             unsafe { *(buf as *mut u32) = 1; } // TokenPrimary
+            1
+        }
+        10 => { // TokenStatistics (TOKEN_STATISTICS, 56 bytes on x64)
+            if !ret.is_null() { unsafe { *ret = 56; } }
+            if buf.is_null() || len < 56 { crate::set_last_error_win(122); return 0; }
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 56);
+                *(buf.add(0) as *mut u64) = 0x7001; // TokenId LUID
+                *(buf.add(8) as *mut u64) = 0x7001; // AuthenticationId
+                *(buf.add(24) as *mut u32) = 1;     // TokenType = TokenPrimary
+                *(buf.add(28) as *mut u32) = 2;     // ImpersonationLevel = SecurityImpersonation
+            }
+            1
+        }
+        4 => { // TokenOwner
+            let sid = sid_bytes([0,0,0,0,0,5], &[21, 3621754260, 3154987266, 3154987266, 1001]);
+            let need = 16 + sid.len() as u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            let sidp = unsafe { buf.add(16) };
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 16);
+                *(buf as *mut *mut u8) = sidp;
+                core::ptr::copy_nonoverlapping(sid.as_ptr(), sidp, sid.len());
+            }
+            1
+        }
+        5 => { // TokenPrimaryGroup
+            let sid = sid_bytes([0,0,0,0,0,5], &[21, 3621754260, 3154987266, 3154987266, 1001]);
+            let need = 16 + sid.len() as u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            let sidp = unsafe { buf.add(16) };
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 16);
+                *(buf as *mut *mut u8) = sidp;
+                core::ptr::copy_nonoverlapping(sid.as_ptr(), sidp, sid.len());
+            }
+            1
+        }
+        6 => { // TokenDefaultDacl: TOKEN_DEFAULT_DACL { PACL DefaultDacl; } (8 bytes)
+            // Minimal valid ACL: revision 2, size 8, 0 ACEs.
+            let need = 8u32 + 8u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            unsafe {
+                core::ptr::write_bytes(buf, 0, need as usize);
+                let acl = buf.add(8);
+                *(buf as *mut *mut u8) = acl;
+                *acl = 2; // AclRevision
+                *(acl.add(2) as *mut u16) = 8; // AclSize
+                *(acl.add(4) as *mut u16) = 0; // AceCount
+                *(acl.add(6) as *mut u16) = 0; // Sbz2
+            }
+            1
+        }
+        7 => { // TokenSource: TOKEN_SOURCE { CHAR SourceName[8]; LUID SourceIdentifier; } = 16 bytes
+            if !ret.is_null() { unsafe { *ret = 16; } }
+            if buf.is_null() || len < 16 { crate::set_last_error_win(122); return 0; }
+            unsafe { core::ptr::write_bytes(buf, 0, 16); core::ptr::copy_nonoverlapping(b"WINDULAT".as_ptr(), buf, 8); *(buf.add(8) as *mut u64) = 0x7001; }
+            1
+        }
+        21 => { // TokenHasRestrictions: BOOL
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = 0; }
+            1
+        }
+        26 => { // TokenUIAccess: BOOL
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = 0; }
+            1
+        }
+        27 => { // TokenMandatoryPolicy: DWORD
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = 1; } // TOKEN_MANDATORY_POLICY_NO_WRITE_UP
+            1
+        }
+        28 => { // TokenLogonSid: TOKEN_GROUPS { GroupCount(4)+pad(4); SID_AND_ATTRIBUTES Groups[] } with S-1-5-5-X-Y
+            let g = sid_bytes([0,0,0,0,0,5], &[5, 1001, 1001]);
+            let need = 8 + 16 + g.len();
+            if !ret.is_null() { unsafe { *ret = need as u32; } }
+            if buf.is_null() || len < need as u32 { crate::set_last_error_win(122); return 0; }
+            unsafe {
+                core::ptr::write_bytes(buf, 0, 8 + 16);
+                *(buf as *mut u32) = 1;
+                let p = buf.add(8 + 16);
+                *(buf.add(8) as *mut *mut u8) = p;
+                *(buf.add(8 + 8) as *mut u32) = 0xc0000000; // SE_GROUP_ENABLED|SE_GROUP_LOGON_ID
+                core::ptr::copy_nonoverlapping(g.as_ptr(), p, g.len());
+            }
+            1
+        }
+        3 => { // TokenPrivileges: TOKEN_PRIVILEGES { DWORD PrivilegeCount; LUID_AND_ATTRIBUTES[1] }
+            // sizeof(TOKEN_PRIVILEGES) on x64 is 24 (count@0, pad, LUID@8, attrs@16).
+            // Chromium's RemoveAllPrivileges rejects a buffer smaller than
+            // sizeof(TOKEN_PRIVILEGES), which made the sandbox's GPU process
+            // launch fail with SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN (49).
+            let need = 24u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            unsafe { core::ptr::write_bytes(buf, 0, need as usize); }
+            1
+        }
+        9 => { // TokenImpersonationLevel
+            if !ret.is_null() { unsafe { *ret = 4; } }
+            if buf.is_null() || len < 4 { crate::set_last_error_win(122); return 0; }
+            unsafe { *(buf as *mut u32) = 2; }
+            1
+        }
+        11 => { // TokenRestrictedSids: TOKEN_GROUPS, empty
+            if !ret.is_null() { unsafe { *ret = 8; } }
+            if buf.is_null() || len < 8 { crate::set_last_error_win(122); return 0; }
+            unsafe { core::ptr::write_bytes(buf, 0, 8); }
+            1
+        }
+        22 => { // TokenAccessInformation: TOKEN_ACCESS_INFORMATION (0x50 bytes)
+            if !ret.is_null() { unsafe { *ret = 0x50; } }
+            if buf.is_null() || len < 0x50 { crate::set_last_error_win(122); return 0; }
+            unsafe { core::ptr::write_bytes(buf, 0, 0x50); }
             1
         }
         1 => { // TokenUser: TOKEN_USER { SID_AND_ATTRIBUTES { Sid ptr (8); Attributes (4) } } = 16 bytes + SID
@@ -1825,9 +1950,41 @@ extern "win64" fn adv_get_token_information(tok: usize, class: u32, buf: *mut u8
             unsafe { *(buf as *mut u32) = if appcontainer_active() { 1 } else { 0 }; }
             1
         }
+        // TokenUserClaimAttributes(33), TokenDeviceClaimAttributes(34),
+        // TokenSecurityAttributes(39): empty claim-attribute collections.
+        // Chromium's GetTokenInfo() probes with (NULL, 0): the call must fail
+        // with ERROR_INSUFFICIENT_BUFFER and report a NONZERO size, otherwise
+        // the sandbox token setup fails (GPU launch error_code=49).
+        33 | 34 | 35 | 36 => {
+            let need = 8u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            unsafe { core::ptr::write_bytes(buf, 0, need as usize); }
+            1
+        }
+        39 => { // TokenSecurityAttributes: TOKEN_SECURITY_ATTRIBUTES_INFORMATION
+            // x64: Version(WORD)@0, Reserved(WORD)@2, AttributeCount(DWORD)@4,
+            // pAttributeV1(ptr)@8 -> 16 bytes.  Chromium's FindSecurityAttribute
+            // checks Version == TOKEN_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1 (1)
+            // and requires a buffer >= 16 bytes; a zeroed 8-byte buffer tripped
+            // the DCHECK at msedge.dll +0x8d4d3cc.
+            let need = 16u32;
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            unsafe {
+                core::ptr::write_bytes(buf, 0, need as usize);
+                *(buf as *mut u16) = 1; // Version = V1
+                *(buf.add(4) as *mut u32) = 0; // AttributeCount
+                *(buf.add(8) as *mut u64) = 0; // pAttributeV1
+            }
+            1
+        }
         _ => {
-            if !ret.is_null() { unsafe { *ret = len; } }
-            if !buf.is_null() && len > 0 { unsafe { for i in 0..len as usize { *buf.add(i) = 0; } } }
+            // Unknown classes: behave like Windows on the size probe.
+            let need = if len > 0 { len } else { 16 };
+            if !ret.is_null() { unsafe { *ret = need; } }
+            if buf.is_null() || len < need { crate::set_last_error_win(122); return 0; }
+            unsafe { for i in 0..len as usize { *buf.add(i) = 0; } }
             1
         }
     }
@@ -1838,7 +1995,12 @@ fn appcontainer_active() -> bool {
     std::env::var_os("WINDULATOR_APPCONTAINER").map(|v| v != "0").unwrap_or(false)
         || std::env::var("WINDULATOR_PACKAGE_FAMILY").map(|s| !s.is_empty()).unwrap_or(false)
 }
-extern "win64" fn adv_set_token_information(_tok: usize, _class: u32, _buf: *mut u8, _len: u32) -> i32 { 1 }
+extern "win64" fn adv_set_token_information(_tok: usize, _class: u32, _buf: *mut u8, _len: u32) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] SetTokenInformation tok={:#x} class={} len={}", _tok, _class, _len);
+    }
+    1
+}
 extern "win64" fn adv_get_user_name_a(buf: *mut u8, len: *mut u32) -> i32 {
     let s = b"user";
     if !len.is_null() { unsafe { *len = s.len() as u32; } }
@@ -2215,9 +2377,28 @@ extern "win64" fn adv_lookup_account_name_a(name: *const u8, dom: *const u8, sid
     1
 }
 extern "win64" fn adv_duplicate_token(_tok: usize, _level: u32, out: *mut usize) -> i32 { if !out.is_null() { unsafe { *out = 0x7002; } } 1 }
+/// DuplicateTokenEx(hExistingToken, dwDesiredAccess, lpTokenAttributes,
+/// ImpersonationLevel, TokenType, phNewToken) -> BOOL.  Chromium's sandbox
+/// (StartSandboxedProcess, GPU process launch) duplicates the process token
+/// before restricting it; without this export it was an auto-stub that
+/// returned success without writing the output handle, so the sandbox failed
+/// with SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN (error_code=49).
+extern "win64" fn adv_duplicate_token_ex(
+    _tok: usize, _access: u32, _attr: *mut c_void, _imp: u32, _ty: u32, out: *mut usize,
+) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] DuplicateTokenEx tok={:#x} access={:#x}", _tok, _access);
+    }
+    if out.is_null() { return 0; }
+    unsafe { *out = 0x7003; }
+    1
+}
 /// CreateRestrictedToken(ExistingTokenHandle, Flags, DisableSidCount, SidsToDisable,
 /// DeletePrivilegeCount, PrivilegesToDelete, RestrictedSidCount, SidsToRestrict, NewTokenHandle)
 extern "win64" fn adv_create_restricted_token(_tok: usize, _flags: u32, _nd: u32, _sd: *mut c_void, _np: u32, _pd: *mut c_void, _nr: u32, _sr: *mut c_void, out: *mut usize) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_SBOX").is_some() {
+        eprintln!("[sbox] CreateRestrictedToken tok={:#x} flags={:#x} nd={} np={} nr={}", _tok, _flags, _nd, _np, _nr);
+    }
     if out.is_null() { return 0; }
     unsafe { *out = 0x7002; }
     1
@@ -5244,6 +5425,7 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("LookupAccountSidA", adv_lookup_account_sid_a as usize),
         ("LookupAccountNameA", adv_lookup_account_name_a as usize),
         ("DuplicateToken", adv_duplicate_token as usize),
+        ("DuplicateTokenEx", adv_duplicate_token_ex as usize),
         ("AccessCheck", adv_access_check as usize),
         ("GetSecurityInfo", adv_get_security_info as usize),
         ("SystemFunction036", adv_system_function_036 as usize),

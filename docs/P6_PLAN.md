@@ -1492,6 +1492,31 @@ Order (cheapest / most informative first):
   `GetNamedPipeServerProcessId` / `GetNamedPipeClientProcessId` /
   `GetNamedPipeInfo`; `CreateNamedPipeW` writes a `.pid` sidecar next to the
   socket and `CreateFileW` registers the (server, client) pid pair.
+- **P7 (cycle-time + token APIs for the GPU sandbox, 2027-01-01)**: after the
+  mojo pipe connected, the next blockers were:
+  - `QueryProcessCycleTime` was an auto-stub (returned FALSE): Chromium's CPU
+    sampler divided by it -> `msedge.dll +0x8d50fca` DCHECK.  Implemented
+    `QueryProcessCycleTime` / `QueryThreadCycleTime` /
+    `QueryIdleProcessorCycleTime` (monotonic pseudo cycles from the host
+    clock).
+  - GPU process launch failed with `error_code=49` =
+    `SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN`.  `DuplicateTokenEx` was an
+    auto-stub (no output write) and several `GetTokenInformation` classes had
+    wrong layouts: `TokenType` is class 8 (not 10), `TokenPrivileges` must be
+    24 bytes (x64), and unknown/claim classes (33/34/35/36/39) must answer the
+    size probe (`buf=NULL,len=0`) with FALSE + ERROR_INSUFFICIENT_BUFFER and a
+    NONZERO size.  Implemented `DuplicateTokenEx`, added TokenStatistics /
+    TokenOwner / TokenPrimaryGroup / TokenDefaultDacl / TokenSource /
+    TokenLogonSid / TokenRestrictedSids / TokenImpersonationLevel /
+    TokenAccessInformation, fixed TokenPrivileges and TokenType.
+  - `TokenSecurityAttributes` (39) must return
+    `TOKEN_SECURITY_ATTRIBUTES_INFORMATION` with `Version=1` (V1) and
+    AttributeCount=0 in 16 bytes; a zeroed 8-byte buffer tripped the DCHECK at
+    `msedge.dll +0x8d4d3cc`.
+  After these fixes the GPU/utility launches get past the token setup; the
+  next observed stop is `msedge.dll +0x8d5f128` (CHECK in the
+  `0x190319cd0` / `0x190319d30` path that looks up a global by name via
+  `GetProcAddress`-style table lookup returning NULL).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
