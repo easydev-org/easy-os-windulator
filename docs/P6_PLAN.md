@@ -925,6 +925,18 @@ Order (cheapest / most informative first):
   so the thread-affinity check fails before any real WebView2 work happens.
   Also fixed the main-thread `TEB.ClientId.UniqueThread` (+0x48) to carry the
   real thread id (`windulator_sys::thread_id()`) instead of the process id.
+- **P7 (per-thread WebView2 context lifetime, 2027-01-01)**: the
+  `UI_E_WRONG_THREAD` guard compares `env+0x1c8` (thread-context id) against the
+  per-thread context at `gs:[0x58][_tls_index] + 0x2a8`.  GDB watchpoints showed
+  that context *is* lazily created during DLL/loader startup (RVA 0x3982a,
+  object vtable 0x6c0150, refcount 1), but its destructor (RVA 0x41d00 ->
+  0x399b0) runs while the environment is being created and executes
+  `movq $0, gs:[0x58][idx]+0x2a8`: the environment releases the shared reference
+  at `env+0x1d8` (RVA 0x49c3b-0x49c58, refcount 1 -> 0), so the TLS slot becomes
+  NULL and the later `get_BrowserVersionString`/`CreateCoreWebView2Controller`
+  thread-affinity check fails.  Next: find why the refcount drops (real Windows
+  must keep the context alive, likely via a thread-exit/token holder or the
+  object graph), or ensure the environment keeps its context reference.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
