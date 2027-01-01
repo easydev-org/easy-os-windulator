@@ -876,10 +876,9 @@ Order (cheapest / most informative first):
   `RtlGetDeviceFamilyInfoEnum` (now implemented in ntdll: Windows 11 desktop,
   DeviceFamily=3, version 0x000A…), and proceeds into
   `EmbeddedBrowserWebView.dll`'s CRT startup where it traps with `ud2`
-  (its `__isa_available` init does `add eax,-5; cmp eax,8` on a value our
-  `GetEnabledXStateFeatures`/CPU detection path doesn't yet match, so the
-  init returns a status outside 5..13 and hits the `ud2` guard at RVA
-  0x357fa0).  So the next gap is the CRT CPU/XState feature reporting
+  (its CRT feature-dispatch epilogue does `add eax,-5; cmp eax,8; jbe ...;
+  int3; ud2` on a value our CPU/XState detection path returns as `eax=-5`
+  (`0xfffffffb`), outside 5..13, so it hits the `ud2` guard at RVA 0x357fa0).  So the next gap is the CRT CPU/XState feature reporting
   (`GetEnabledXStateFeatures`, `__isa_available`) rather than a missing
   WebView2 API.  Runtime stays out of the gate (documented GAP).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
