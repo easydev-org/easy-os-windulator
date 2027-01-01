@@ -596,7 +596,7 @@ fn main() {
     // TLS callbacks run with DLL_PROCESS_ATTACH before the entry point.
     windulator_win32::tls::run_callbacks(1);
     if std::env::var_os("WINDULATOR_TRACE_PID").is_some() {
-        let cmd = std::env::args().nth(1).unwrap_or_default();
+        let cmd = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
         eprintln!("[windulator] pid={} img={} cmd={}", windulator_sys::process::id(), img.base, cmd);
     }
     // Call the PE entry point once with the Microsoft x64 ABI (as Windows does
