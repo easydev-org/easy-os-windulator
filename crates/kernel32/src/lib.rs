@@ -1212,7 +1212,12 @@ extern "win64" fn k32_init_once_begin(init: *mut c_void, flags: u32, pending: *m
         unsafe { *pending = 1; if !context.is_null() { *context = core::ptr::null_mut(); } }
         return TRUE;
     }
-    spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) == 2);
+    spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) != 1);
+    if a.load(core::sync::atomic::Ordering::Acquire) != 2 {
+        // The initializing thread's callback failed and reset the state.
+        set_last_error(21); // ERROR_NOT_READY
+        return FALSE;
+    }
     unsafe { *pending = 0; if !context.is_null() { *context = *init_once_ctx().lock().unwrap().get(&(init as usize)).unwrap_or(&0) as *mut c_void; } }
     TRUE
 }
@@ -1244,13 +1249,27 @@ extern "win64" fn k32_init_once_execute_once(
     if cur == 0 && a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() {
         let mut ctx: *mut c_void = core::ptr::null_mut();
         let rc = unsafe { cb(init, param, &mut ctx) };
-        init_once_ctx().lock().unwrap().insert(init as usize, ctx as usize);
-        a.store(2, core::sync::atomic::Ordering::Release);
-        notify_waiters();
-        if !context.is_null() { unsafe { *context = ctx; } }
+        if rc != 0 {
+            init_once_ctx().lock().unwrap().insert(init as usize, ctx as usize);
+            a.store(2, core::sync::atomic::Ordering::Release);
+            notify_waiters();
+            if !context.is_null() { unsafe { *context = ctx; } }
+        } else {
+            // Callback failed: per Windows semantics INIT_ONCE reverts to the
+            // uninitialized state so a later caller retries; waiters see
+            // ERROR_NOT_READY rather than a bogus "done with NULL context".
+            init_once_ctx().lock().unwrap().remove(&(init as usize));
+            a.store(0, core::sync::atomic::Ordering::Release);
+            notify_waiters();
+            set_last_error(21); // ERROR_NOT_READY
+        }
         return if rc != 0 { 1 } else { 0 };
     }
-    spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) == 2);
+    spin_until(|| a.load(core::sync::atomic::Ordering::Acquire) != 1);
+    if a.load(core::sync::atomic::Ordering::Acquire) != 2 {
+        set_last_error(21);
+        return 0;
+    }
     if !context.is_null() { unsafe { *context = *init_once_ctx().lock().unwrap().get(&(init as usize)).unwrap_or(&0) as *mut c_void; } }
     TRUE
 }

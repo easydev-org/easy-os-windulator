@@ -1155,6 +1155,14 @@ Order (cheapest / most informative first):
     vtable is 0 in the crashing case.
   - Status unchanged: subprocess stops at `msedge.dll +0x7dd206` or
     `+0x90e8075`; controller completion callback still not delivered.
+- **P7 (INIT_ONCE failure semantics, 2027-01-01)**: `InitOnceExecuteOnce` /
+  `InitOnceBeginInitialize` previously stored state 2 (done) and returned
+  TRUE with a NULL context even when the init callback returned FALSE; Windows
+  reverts the INIT_ONCE to the uninitialized state and waiters fail with
+  ERROR_NOT_READY so a later caller retries.  Fixed.  Also added the stack
+  trace note for `msedge.dll +0x90e8075` (frames are .rdata pointers because
+  that ud2 is reached through an indirect jump, so RSP is not a normal call
+  frame).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
