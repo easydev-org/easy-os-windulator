@@ -1305,6 +1305,18 @@ Order (cheapest / most informative first):
   `[0x7fffffffffffffff, 1]` rather than a valid `0x121fc398` secondary-interface
   pointer.  Probe `0x1c4ca90` is hit 4 times with `r8` pointing to a stack
   object whose vtable is `0x121fbef8` (`[r8] = [0x...e117c0, 0x1c4ca90]`).
+- **P7 (probe tid tagging, 2027-01-01)**: the probe log now includes the host
+  tid.  Evidence for `0x7dd1b0`: thread 221898 (a different thread from the
+  main probe hits 221889) calls it with `rcx=...104d20`,
+  `[rcx+0x20]=...104df0 -> [0x7fffffffffffffff, 1]` (the sentinel "Max" pair)
+  and `[rcx+0x168]=...000164 -> [0,0]`, then the process dies at
+  `0x7de406`/`0x7dd206`.  The sentinel `0x7fffffffffffffff` appears 123k times
+  as `movabs` in msedge.dll (base::TimeDelta::Max-style defaults), so the
+  object seen is a **default-initialized (not yet configured) delayed-job**
+  rather than a corrupted one: a worker thread runs a job before/without its
+  initialization - consistent with a thread-start ordering/synchronization
+  difference (our `CreateThread` runs the start routine immediately on the
+  spawned host thread with no Win32 thread-pool handoff semantics).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -656,7 +656,7 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
             extra.push_str(&format!(" ret={:x} rsp={:x}", ret, rsp));
         }
     }
-    eprintln!("[probe] site={:x} rcx={:x} rdx={:x} r8={:x} r9={:x}{}", site, rcx, rdx, r8, r9, extra);
+    eprintln!("[probe] tid={} site={:x} rcx={:x} rdx={:x} r8={:x} r9={:x}{}", windulator_sys::thread_id(), site, rcx, rdx, r8, r9, extra);
     0
 }
 
