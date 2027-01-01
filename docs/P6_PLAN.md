@@ -1172,6 +1172,14 @@ Order (cheapest / most informative first):
   (`0x181aca0`) with `rdx = this-8`; that `this-8` interface has a zero
   vtable in the crashing run, so the construction/initialization of the
   subobject at `this-8` (or the helper at `this+0x168`) is what is missing.
+- **P7 (0x7dd206 class factory, 2027-01-01)**: the MI class with vtable
+  `0x121fbfb0` is allocated by factory `0x181bee2a0` (0x2a0 bytes) and
+  constructed by `0x181bee360`; its secondary vtables are installed at
+  `+0x120`, `+0x128`, `+0x188`.  `0x181ad90` moves the pointer at
+  `helper+0x20` out and zeroes it (`xchg`-style swap); the crash therefore
+  depends on a later writer restoring the wrapper pointer, which is why the
+  fault is timing-dependent (in some runs the chain at `this+0x20` is valid:
+  Q has a real vtable `msedge.dll +0x186b5398` with real slots).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
