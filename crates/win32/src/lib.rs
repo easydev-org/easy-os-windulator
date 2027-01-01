@@ -2571,6 +2571,20 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("lstrlenW", k32_lstrlen_w as usize),
         ("GlobalSize", k32_global_size as usize),
         ("GetUserDefaultLangID", k32_get_user_default_lang_id as usize),
+        ("GetSystemPowerStatus", k32_get_system_power_status as usize),
+        ("GetProcessMitigationPolicy", k32_get_process_mitigation_policy as usize),
+        ("SetProcessMitigationPolicy", k32_set_process_mitigation_policy as usize),
+        ("RegisterPowerSettingNotification", k32_register_power_setting_notification as usize),
+        ("RegisterSuspendResumeNotification", k32_register_suspend_resume_notification as usize),
+        ("UnregisterPowerSettingNotification", k32_unregister_power_setting_notification as usize),
+        ("UnregisterSuspendResumeNotification", k32_unregister_suspend_resume_notification as usize),
+        ("GetUserGeoID", k32_get_user_geo_id as usize),
+        ("GetGeoInfoW", k32_get_geo_info_w as usize),
+        ("PrefetchVirtualMemory", k32_prefetch_virtual_memory as usize),
+        ("HeapSetInformation", k32_heap_set_information as usize),
+        ("SetThreadInformation", k32_set_thread_information as usize),
+        ("SetProcessShutdownParameters", k32_set_process_shutdown_parameters as usize),
+        ("WerRegisterCustomMetadata", k32_wer_register_custom_metadata as usize),
         ("GetSystemDefaultLangID", k32_get_system_default_lang_id as usize),
         ("SetPriorityClass", k32_set_priority_class as usize),
         ("GetPriorityClass", k32_get_priority_class as usize),
@@ -4571,6 +4585,110 @@ extern "win64" fn k32_global_size(h: u64) -> usize {
     unsafe { core::ptr::read_unaligned((h as *const u8).sub(16) as *const usize) }
 }
 extern "win64" fn k32_get_user_default_lang_id() -> u16 { 0x0409 }
+// ---- P7: power / notification / geography / mitigation / misc APIs ----------
+// Previously these were auto-stubs: they returned 0 (success) or FALSE without
+// writing their output structures, so the Edge browser subprocess consumed
+// uninitialized memory (observed right before the msedge.dll +0x7dd206 crash).
+
+/// SYSTEM_POWER_STATUS (12 bytes): ACLineStatus, BatteryFlag, BatteryLifePercent,
+/// SystemStatusFlag, BatteryLifeTime, BatteryFullLifeTime.
+#[repr(C)]
+struct SystemPowerStatus { ac_line: u8, battery_flag: u8, battery_life_percent: u8, system_status_flag: u8, battery_life_time: u32, battery_full_life_time: u32 }
+extern "win64" fn k32_get_system_power_status(out: *mut SystemPowerStatus) -> BOOL {
+    if out.is_null() { set_last_error_win(87); return FALSE; }
+    // Always on AC, 100% battery (desktop semantics).
+    unsafe { *out = SystemPowerStatus { ac_line: 1, battery_flag: 128 /* BATTERY_FLAG_NO_BATTERY */, battery_life_percent: 255 /* unknown */, system_status_flag: 0, battery_life_time: 0xffff_ffff, battery_full_life_time: 0xffff_ffff }; }
+    TRUE
+}
+/// GetProcessMitigationPolicy(hProcess, MitigationPolicy, lpBuffer, dwLength):
+/// fills the output with "off / not configured" defaults for the common
+/// policies (ProcessDEP=0, ProcessASLR=1, ProcessControlFlowGuard=2,
+/// ProcessSignature=6, ProcessExtensionPointDisable=7, ProcessFontDisable=8,
+/// ProcessImageLoad=9, ProcessDynamicCode=4, ProcessStrictHandleCheck=3).
+extern "win64" fn k32_get_process_mitigation_policy(_p: HANDLE, policy: u32, buf: *mut u8, len: u32) -> BOOL {
+    if buf.is_null() { set_last_error_win(87); return FALSE; }
+    unsafe {
+        match policy {
+            0 => { // PROCESS_MITIGATION_DEP_POLICY (8 bytes): flags (Enable) + Permanent
+                if len < 8 { set_last_error_win(122); return FALSE; }
+                core::ptr::write_bytes(buf, 0, 8);
+                *(buf as *mut u32) = 1; // DEP enabled
+            }
+            1 => { // PROCESS_MITIGATION_ASLR_POLICY (4 bytes): flags (EnableBottomUpRandomization|EnableForceRelocateImages|EnableHighEntropy)
+                if len < 4 { set_last_error_win(122); return FALSE; }
+                core::ptr::write_bytes(buf, 0, 4);
+                *(buf as *mut u32) = 0b111; // enabled
+            }
+            2 => { // PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY (4 bytes)
+                if len < 4 { set_last_error_win(122); return FALSE; }
+                core::ptr::write_bytes(buf, 0, 4);
+            }
+            4 => { // PROCESS_MITIGATION_DYNAMIC_CODE_POLICY (4 bytes)
+                if len < 4 { set_last_error_win(122); return FALSE; }
+                core::ptr::write_bytes(buf, 0, 4);
+            }
+            6 => { // PROCESS_MITIGATION_SIGNATURE_POLICY (4 bytes)
+                if len < 4 { set_last_error_win(122); return FALSE; }
+                core::ptr::write_bytes(buf, 0, 4);
+            }
+            8 => { // PROCESS_MITIGATION_FONT_DISABLE_POLICY (4 bytes)
+                if len < 4 { set_last_error_win(122); return FALSE; }
+                core::ptr::write_bytes(buf, 0, 4);
+            }
+            _ => { core::ptr::write_bytes(buf, 0, len as usize); }
+        }
+    }
+    TRUE
+}
+extern "win64" fn k32_set_process_mitigation_policy(_policy: u32, _buf: *const u8, _len: u32) -> BOOL { TRUE }
+/// RegisterPowerSettingNotification(hRecipient, PowerSettingGuid, Flags):
+/// notifications are not delivered, but a valid pseudo-handle is returned.
+pub(crate) extern "win64" fn k32_register_power_setting_notification(_h: HANDLE, _guid: *const u8, _flags: u32) -> HANDLE {
+    let id = NOTIFY_HANDLE_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    id as HANDLE
+}
+static NOTIFY_HANDLE_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x7000_4100);
+pub(crate) extern "win64" fn k32_register_suspend_resume_notification(_h: HANDLE, _flags: u32) -> HANDLE {
+    let id = NOTIFY_HANDLE_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    id as HANDLE
+}
+pub(crate) extern "win64" fn k32_unregister_power_setting_notification(_h: HANDLE) -> BOOL { TRUE }
+pub(crate) extern "win64" fn k32_unregister_suspend_resume_notification(_h: HANDLE) -> BOOL { TRUE }
+/// advapi32!RegisterTraceGuidsW(requestAddress, requestContext, controlGuid,
+/// guidCount, traceGuidReg, mofImagePath, mofResourceName, registrationHandle):
+/// no ETW provider; write a pseudo-registration handle and return success.
+extern "win64" fn adv_unregister_trace_guids(_handle: usize) {}
+extern "win64" fn adv_register_trace_guids_w(_req: usize, _ctx: *mut c_void, _ctrl: *const u8, _count: u32, _regs: *mut c_void, _mof: LPCWSTR, _res: LPCWSTR, handle: *mut usize) -> u32 {
+    if !handle.is_null() { unsafe { *handle = NOTIFY_HANDLE_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } }
+    // ERROR_SUCCESS (0) means the provider was registered.
+    0
+}
+/// userenv!RegisterGPNotification(hEvent, bMachine)
+extern "win64" fn userenv_register_gp_notification(_ev: HANDLE, _machine: BOOL) -> BOOL { TRUE }
+extern "win64" fn userenv_unregister_gp_notification(_ev: HANDLE) -> BOOL { TRUE }
+/// kernel32!GetUserGeoID(GeoClass): return a fixed country/region (US = 244).
+extern "win64" fn k32_get_user_geo_id(_geo_class: i32) -> i32 { 244 }
+/// kernel32!GetGeoInfoW(GeoID, Type, GeoData, cchData, LangId): write the
+/// requested geo string (US) into the caller buffer.
+extern "win64" fn k32_get_geo_info_w(_geo_id: i32, typ: i32, data: *mut u16, cch: i32, _lang: u16) -> i32 {
+    if data.is_null() || cch <= 0 { set_last_error_win(87); return 0; }
+    // GEO_ISO2=4 -> "US", GEO_NAME=2 -> "United States", others -> "US".
+    let s: &str = match typ { 4 => "US", 2 => "United States", 6 => "USA", _ => "US" };
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    let n = w.len().min(cch as usize);
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), data, n); }
+    if w.len() > cch as usize { set_last_error_win(122); }
+    w.len() as i32
+}
+extern "win64" fn k32_prefetch_virtual_memory(_p: HANDLE, _addr: *mut c_void, _ranges: *mut c_void, _cnt: usize) -> BOOL { TRUE }
+extern "win64" fn k32_heap_set_information(_heap: HANDLE, _cls: i32, _info: *mut c_void, _len: usize) -> BOOL { TRUE }
+extern "win64" fn k32_set_thread_information(_t: HANDLE, _cls: i32, _info: *mut c_void, _len: u32) -> BOOL { TRUE }
+extern "win64" fn k32_set_process_shutdown_parameters(_prio: u32, _flags: u32) -> BOOL { TRUE }
+extern "win64" fn k32_wer_register_custom_metadata(_key: LPCWSTR, _val: LPCWSTR) -> i32 { 0 /* S_OK */ }
+extern "win64" fn k32_createdump_placeholder() {}
+/// user32!FindWindowExW(hwndParent, hwndChildAfter, lpszClass, lpszWindow):
+/// no such window.
+pub(crate) extern "win64" fn u32_find_window_ex_w(_parent: HANDLE, _after: HANDLE, _cls: LPCWSTR, _win: LPCWSTR) -> HANDLE { core::ptr::null_mut() }
 extern "win64" fn k32_get_system_default_lang_id() -> u16 { 0x0409 }
 extern "win64" fn k32_set_priority_class(_proc: HANDLE, _class: u32) -> BOOL { TRUE }
 extern "win64" fn k32_get_priority_class(_proc: HANDLE) -> u32 { 0x20 /* NORMAL_PRIORITY_CLASS */ }
@@ -4963,7 +5081,7 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("RoRegisterActivationFactories", combase_ro_register_activatable_class as usize),
     ]));
     dlls.insert("bcryptprimitives.dll".into(), table(vec![("ProcessPrng", k32_process_prng as usize)]));
-    dlls.insert("userenv.dll".into(), table(vec![("GetUserProfileDirectoryW", k32_get_user_profile_directory_w as usize)]));
+    dlls.insert("userenv.dll".into(), table(vec![("GetUserProfileDirectoryW", k32_get_user_profile_directory_w as usize), ("RegisterGPNotification", userenv_register_gp_notification as usize), ("UnregisterGPNotification", userenv_unregister_gp_notification as usize)]));
     dlls.insert("bcrypt.dll".into(), table(vec![
         ("BCryptGenRandom", bcrypt_gen_random as usize),
         ("BCryptOpenAlgorithmProvider", bcrypt_open_algorithm_provider as usize),
@@ -5142,6 +5260,8 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("RevertToSelf", adv_revert_to_self as usize),
         ("SetKernelObjectSecurity", adv_set_kernel_object_security as usize),
         ("EventSetInformation", k32_event_set_information as usize),
+        ("RegisterTraceGuidsW", adv_register_trace_guids_w as usize),
+        ("UnregisterTraceGuids", adv_unregister_trace_guids as usize),
     ]);
     for (k, v) in scm::table() { adv.insert(k, v); }
     dlls.insert("advapi32.dll".into(), adv);

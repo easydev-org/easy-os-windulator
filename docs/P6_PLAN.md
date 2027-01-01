@@ -1106,6 +1106,33 @@ Order (cheapest / most informative first):
   paths are normalized (`\Registry\User\SID\...` -> `HKCU\...`,
   `\Registry\Machine\...` -> `HKLM\...`).  After this the subprocess still
   stops at either `msedge.dll +0x7dd206` or `+0x90e8075`.
+- **P7 (power/notification/geo/mitigation APIs + call-chain analysis, 2027-01-01)**:
+  - Implemented the remaining auto-stubs that returned success/FALSE without
+    writing out params right before the crash: `GetSystemPowerStatus`
+    (ACLineStatus=1, BatteryFlag=128, BatteryLifePercent=255, unknown
+    endurance), `GetProcessMitigationPolicy` (DEP=1, ASLR=0b111, others 0) /
+    `SetProcessMitigationPolicy`, `RegisterPowerSettingNotification` /
+    `RegisterSuspendResumeNotification` + Unregister (pseudo handles),
+    `RegisterTraceGuidsW` / `UnregisterTraceGuids` (advapi32),
+    `RegisterGPNotification` / `UnregisterGPNotification` (userenv),
+    `GetUserGeoID` (244=US), `GetGeoInfoW` (`US`/`United States`),
+    `PrefetchVirtualMemory`, `HeapSetInformation`, `SetThreadInformation`,
+    `SetProcessShutdownParameters`, `WerRegisterCustomMetadata`, and
+    `FindWindowExW` in user32 (was only `FindWindowW`).
+  - Call-chain analysis of the `0x7dd206` fault: `0x18181aca0` (vtable
+    `0x121c5e20` slot 1) calls the swap helper `0x18181ad90`, sets
+    `this+0x20` to a stack-resident wrapper whose first field is the `rdx`
+    argument, then calls slot 9 (`0x7dd1b0`) via the `jmp rax` delay thunk.
+    Inside `0x7dd1b0`: `P=[this+0x20]; Q=[P]; vt=[Q]; slot1=[vt+8]`.
+    At the crash `Q` is an all-zero stack object (its vtable is 0), i.e. the
+    caller passed an unconstructed interface/callback into slot 1.  The class
+    (vtable `0x121c5e20`) is created by factory `0x181bec500` (type 1, 0x30
+    bytes, ctor `0x181bec970` which also creates an IO completion port and
+    stores it at `this+0x28`).
+  - SEH_DEBUG: dump of code bytes at RIP, the vcall chain
+    (`VCALL P/Q/vtable/slots`), and stack regions around RSP for `0x7dd206`.
+  - Status: subprocess still stops at `msedge.dll +0x7dd206` or `+0x90e8075`;
+    the controller completion callback still does not fire (`ctl=NULL`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

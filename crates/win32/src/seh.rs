@@ -1117,6 +1117,12 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
     if debug {
         eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
             ctx.rip, ctx.rsp, ctx.rax, ctx.rbx, ctx.rcx, ctx.rdx, ctx.rbp, ctx.rsi, ctx.rdi, ctx.r12, ctx.r13, ctx.r14, ctx.r15);
+        {
+            let b = ctx.rip as *const u8;
+            let mut bs = [0u8; 16];
+            for i in 0..16 { bs[i] = *b.add(i); }
+            eprintln!("[seh]   code@{:#x}: {:02x?}", ctx.rip, bs);
+        }
         if ctx.rbx > 0x10000 {
             let rb = ctx.rbx as *const u8;
             let mut v = [0u8; 24];
@@ -1145,16 +1151,50 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                 let w = *q.add(4) as *const u64;
                 eprintln!("[seh]   [rcx+0x20] mem[0..0x20]: {:x} {:x} {:x} {:x}", *w, *w.add(1), *w.add(2), *w.add(3));
             }
-            // For msedge.dll +0x7dd206: dump this->0x20 chain: this=[rsi], [this+0x20], [*[this+0x20]], ...
+            // For msedge.dll +0x7dd206: at crash rax=0, rcx=[this+0x20], and
+            // [this+0x20] = [rcx] ... dump the actual chain used by the code:
+            //   mov 0x20(%rsi),%rax ; mov (%rax),%rcx ; mov (%rcx),%rax ; mov 0x8(%rax)
             let this = ctx.rsi as *const u64;
-            let x = *this.add(4);
-            if x > 0x10000 && x < 0x0000_7fff_ffff_ffff {
-                let xp = x as *const u64;
-                eprintln!("[seh]   [this+0x20]={:#x} -> {:x} {:x} {:x} {:x}", x, *xp, *xp.add(1), *xp.add(2), *xp.add(3));
-                let y = *xp;
-                if y > 0x10000 && y < 0x0000_7fff_ffff_ffff {
-                    let yp = y as *const u64;
-                    eprintln!("[seh]   **chain y={:#x} -> {:x} {:x} {:x} {:x}", y, *yp, *yp.add(1), *yp.add(2), *yp.add(3));
+            let w = *this.add(4);
+            eprintln!("[seh]   CHAIN this={:#x} this+0x20={:#x} rcx_at_crash={:#x}", ctx.rsi, w, ctx.rcx);
+            if w > 0x10000 && w < 0x0000_7fff_ffff_ffff {
+                let wp = w as *const u64;
+                eprintln!("[seh]   CHAIN [this+0x20]: {:x} {:x} {:x} {:x}", *wp, *wp.add(1), *wp.add(2), *wp.add(3));
+            }
+            if ctx.rcx > 0x10000 && ctx.rcx < 0x0000_7fff_ffff_ffff {
+                let cp = ctx.rcx as *const u64;
+                eprintln!("[seh]   CHAIN [rcx]: {:x} {:x} {:x} {:x}", *cp, *cp.add(1), *cp.add(2), *cp.add(3));
+            }
+            // Dump the wrapper/object region for 0x7dd206 analysis.
+            let at_vcall = { let b = ctx.rip as *const u8; *b == 0x48 && *b.add(1) == 0x8b && *b.add(2) == 0x40 && *b.add(3) == 0x08 };
+            if at_vcall {
+                let dump = |a: u64, label: &str, n: usize| {
+                    if a > 0x10000 && a < 0x0000_7fff_ffff_ffff {
+                        let q = a as *const u64;
+                        let mut v = [0u64; 16];
+                        for i in 0..n.min(16) { v[i] = *q.add(i); }
+                        eprintln!("[seh]   {} @{:#x}: {:x?}", label, a, &v[..n.min(16)]);
+                    }
+                };
+                dump(ctx.rsp + 0x180, "stack", 16);
+                dump(ctx.rsp + 0x200, "stack2", 16);
+                dump(ctx.rsp + 0x280, "stack3", 16);
+                dump(ctx.rsp + 0x300, "stack4", 16);
+                dump(ctx.rbx, "rbx", 8);
+            }
+            // Follow the actual virtual-call chain: P=[this+0x20]; Q=[P]; vt=[Q]; slot1=[vt+8].
+            let p0 = *this.add(4);
+            if p0 > 0x10000 && p0 < 0x0000_7fff_ffff_ffff {
+                let pp = p0 as *const u64;
+                let q = *pp;
+                if q > 0x10000 && q < 0x0000_7fff_ffff_ffff {
+                    let qp = q as *const u64;
+                    let vt = *qp;
+                    eprintln!("[seh]   VCALL P={:#x} Q={:#x} vtable={:#x} Q0..4={:x} {:x} {:x} {:x}", p0, q, vt, *qp, *qp.add(1), *qp.add(2), *qp.add(3));
+                    if vt > 0x10000 && vt < 0x0000_7fff_ffff_ffff {
+                        let vp = vt as *const u64;
+                        eprintln!("[seh]   VCALL vtable slot0={:#x} slot1={:#x} slot2={:#x}", *vp, *vp.add(1), *vp.add(2));
+                    }
                 }
             }
         }
