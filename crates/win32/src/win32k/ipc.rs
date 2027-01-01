@@ -87,8 +87,11 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
     //   CHECK(!ConnectNamedPipe(local, nullptr)); PCHECK(GetLastError() == ERROR_PIPE_CONNECTED);
     // A zero-timeout poll on the listening socket tells us whether a pending
     // connection exists right now.
-    let mut pfd = [0i32, 1 /* POLLIN */, 0];
-    let already = unsafe { windulator_sys::libc::poll(pfd.as_mut_ptr() as *mut core::ffi::c_void, 1, 0) > 0 && (pfd[2] & 1) != 0 };
+    // struct pollfd { int fd; short events; short revents; } -> 8 bytes.
+    #[repr(C)]
+    struct PollFd { fd: i32, events: i16, revents: i16 }
+    let mut pfd = PollFd { fd: lfd, events: 1 /* POLLIN */, revents: 0 };
+    let already = unsafe { windulator_sys::libc::poll(&mut pfd as *mut PollFd as *mut core::ffi::c_void, 1, 0) > 0 && (pfd.revents & 1) != 0 };
     let cfd = windulator_sys::unix_accept(lfd);
     let _ = windulator_sys::unix_close(lfd);
     match cfd {

@@ -1230,6 +1230,13 @@ Order (cheapest / most informative first):
   already pending it accepts it and returns 0 with last error 535, otherwise
   returns 1.  After the fix the `+0x8ef00ef` stop disappears; the subprocess
   now consistently ends at `msedge.dll +0x7dd206`.
+- **P7 (ConnectNamedPipe pollfd fix, 2027-01-01)**: the first version of the
+  "already connected" check built the pollfd array as `[i32; 3]` (wrong layout,
+  listening fd not passed), so the branch never fired and `+0x8ef00ef` still
+  happened intermittently.  Replaced with a `#[repr(C)] struct { fd, events,
+  revents }` and the listener fd; `+0x8ef00ef` is now gone (4/4 runs stop only
+  at `msedge.dll +0x7dd206`).  Also added an extra `WINDULATOR_SEH_DEBUG`
+  stack dump at `rsp+0x140` (`stack0`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

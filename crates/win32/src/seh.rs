@@ -1176,6 +1176,7 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
                         eprintln!("[seh]   {} @{:#x}: {:x?}", label, a, &v[..n.min(16)]);
                     }
                 };
+                dump(ctx.rsp + 0x140, "stack0", 8);
                 dump(ctx.rsp + 0x180, "stack", 16);
                 dump(ctx.rsp + 0x200, "stack2", 16);
                 dump(ctx.rsp + 0x280, "stack3", 16);
