@@ -1296,6 +1296,15 @@ Order (cheapest / most informative first):
   `0x...a6444` function pointer object.  Mid-function probes are unsafe
   (replacing bytes at `0x1c4cb73` breaks control flow) — only function entries
   may be instrumented.
+- **P7 (0x7dd1b0 probe at factory/helper, 2027-01-01)**: the probe at
+  `0x7dd1b0` shows the header fields of the helper object before the rcx+0x20
+  dereference: `[rcx]=0x105920/0x104d20`, `[rcx+0x20]=...1059f0->[7fffffffffffffff,1]`,
+  `[rcx+0x168]=0x76c00000164->[0,0]`, `[rcx-8]=0`, `rdx=[rcx, 0x5001/5002]`,
+  `r8[0]=0x121c5e20` and `[r8]=[0x1c4ca90, 0x1c4ca90]`.  So at the moment of
+  the crash the helper's `+0x20` already holds the sentinel pair
+  `[0x7fffffffffffffff, 1]` rather than a valid `0x121fc398` secondary-interface
+  pointer.  Probe `0x1c4ca90` is hit 4 times with `r8` pointing to a stack
+  object whose vtable is `0x121fbef8` (`[r8] = [0x...e117c0, 0x1c4ca90]`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
