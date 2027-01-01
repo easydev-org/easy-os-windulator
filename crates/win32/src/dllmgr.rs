@@ -586,6 +586,14 @@ extern "win64" fn missing_stub_handler(idx: u32) -> u64 {
 #[no_mangle]
 pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64 {
     if regs.is_null() { return 0; }
+    // Limit per-site verbosity to 8 messages (later hits are counted silently).
+    {
+        static COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u32>>> = std::sync::OnceLock::new();
+        let mut g = COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap();
+        let e = g.entry(site).or_insert(0);
+        *e += 1;
+        if *e > 8 { return 0; }
+    }
     let rsp = unsafe { *regs };
     let rcx = unsafe { *regs.add(1) };
     let rdx = unsafe { *regs.add(2) };
