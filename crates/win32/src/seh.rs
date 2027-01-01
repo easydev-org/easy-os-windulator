@@ -1116,6 +1116,26 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
     if debug {
         eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x} rax={:#x} rbx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
             ctx.rip, ctx.rsp, ctx.rax, ctx.rbx, ctx.rbp, ctx.rsi, ctx.rdi, ctx.r12, ctx.r13, ctx.r14, ctx.r15);
+        if ctx.rbx > 0x10000 {
+            let rb = ctx.rbx as *const u8;
+            let mut v = [0u8; 24];
+            for i in 0..24 { v[i] = *rb.add(i); }
+            eprintln!("[seh]   rbx bytes = {:02x?}", v);
+            let flag = *rb.add(0x17) as i8;
+            if flag >= 0 {
+                // short string: data inline at rbx
+                let len = flag as usize;
+                let mut s = String::new();
+                for i in 0..len.min(22) { s.push(*rb.add(i) as char); }
+                eprintln!("[seh]   rbx short string (len={}): {:?}", len, s);
+            } else {
+                let ptr = *(rb as *const *const u8);
+                let len = *(rb.add(8) as *const u64);
+                let mut s = String::new();
+                for i in 0..(len.min(200) as usize) { s.push(*ptr.add(i) as char); }
+                eprintln!("[seh]   rbx long string (len={}): {:?}", len, s);
+            }
+        }
         if ctx.rsi > 0x10000 {
             let q = ctx.rsi as *const u64;
             let v = |i: usize| *q.add(i);
@@ -1206,7 +1226,7 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
         }
     }
     let modinfo = crate::dllmgr::find_module_by_addr(ctx.rip).map(|m| format!("{} + {:#x}", m.path, ctx.rip.wrapping_sub(m.base))).unwrap_or_else(|| "?".into());
-    eprintln!("[windulator] unhandled hardware exception {code:#x} at rip={:#x} ({})", ctx.rip, modinfo);
+    eprintln!("[windulator] unhandled hardware exception {code:#x} at rip={:#x} ({}) pid={}", ctx.rip, modinfo, windulator_sys::process::id());
     if std::env::var_os("WINDULATOR_DUMP_CONTEXT").is_some() {
         // Try to symbolize the faulting RIP against the loaded PE modules by
         // reading the mapped image at ctx.rip (the module base is the PE

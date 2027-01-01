@@ -42,14 +42,34 @@ static PIPE_NEXT: AtomicU64 = AtomicU64::new(0x90000);
 /// defaultTimeout, sa) -> HANDLE (a listening socket bound to the pipe path).
 extern "win64" fn ipc_create_named_pipe_w(name: *const u16, _open_mode: u32, _pipe_mode: u32, _max: u32, _out: u32, _in: u32, _timeout: u32, _sa: *mut c_void) -> u64 {
     let s = win64_wstr(name);
-    let Some(bare) = pipe_name_of(&s) else { crate::set_last_error_win(87); return u64::MAX; };
+    let Some(bare) = pipe_name_of(&s) else {
+        if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] pid={} CreateNamedPipeW BAD NAME {:?} -> 87", windulator_sys::process::id(), s); }
+        crate::set_last_error_win(87); return u64::MAX;
+    };
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] pid={} CNPW bare={:?} mode={:x} pipe={:x} max={}", windulator_sys::process::id(), bare, _open_mode, _pipe_mode, _max); }
     let path = pipe_path(&bare);
     // Unix domain listener via std::os::unix::net (host sockets, allowed in sys only).
-    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] CreateNamedPipeW({}) -> {}", s, path); }
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] pid={} CreateNamedPipeW({}) -> {}", windulator_sys::process::id(), s, path); }
     let listener = match windulator_sys::unix_listen(&path) { Some(l) => l, None => { crate::set_last_error_win(231 /* ERROR_PIPE_BUSY */); return u64::MAX; } };
     let h = PIPE_NEXT.fetch_add(1, Ordering::SeqCst);
-    PIPE_LISTENERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap().insert(h, (listener, path));
+    // Inheritable listener handle is passed to the crashpad handler child,
+    // which calls GetFileInformationByHandleEx(FileNameInfo) on it.
+    let inherit = if _sa.is_null() { false } else { unsafe { *(_sa as *const u8).add(16) != 0 } };
+    PIPE_LISTENERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap().insert(h, (listener, path.clone()));
+    crate::kernel_register_pipe(h, listener, inherit, &bare);
     h
+}
+/// Bare pipe name for a live listener handle (used for FILE_NAME_INFO).
+pub(crate) fn pipe_listener_name(h: u64) -> Option<String> {
+    pipe_listeners().lock().ok()?.get(&h).map(|(_, p)| p.clone())
+}
+pub(crate) fn pipe_is_listener(h: u64) -> bool {
+    let r = pipe_listeners().lock().ok();
+    let ok = r.as_ref().map(|g| g.contains_key(&h)).unwrap_or(false);
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        eprintln!("[pipe] is_listener({:#x})={} keys={:?}", h, ok, r.map(|g| g.keys().copied().collect::<Vec<_>>()));
+    }
+    ok
 }
 static PIPE_LISTENERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (i32, String)>>> = std::sync::OnceLock::new();
 fn pipe_listeners() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (i32, String)>> { PIPE_LISTENERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())) }

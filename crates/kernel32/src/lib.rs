@@ -133,6 +133,28 @@ extern "win64" fn k32_get_current_thread_id() -> DWORD {
     unsafe { gettid() as u32 }
 }
 
+/// GetCurrentThreadStackLimits(low*, high*): current thread stack bounds from
+/// the TEB (NtTib.StackLimit@0x10 / StackBase@0x08), falling back to the
+/// current stack pointer when the TEB is unavailable.
+extern "win64" fn k32_get_current_thread_stack_limits(low: *mut usize, high: *mut usize) -> () {
+    if low.is_null() || high.is_null() { return; }
+    unsafe {
+        // gs:[0x30] = TEB self pointer (NT_TIB); +0x08 StackBase, +0x10 StackLimit.
+        let teb: u64;
+        core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb);
+        let (base, limit) = if teb != 0 {
+            (*( (teb + 0x08) as *const u64), *((teb + 0x10) as *const u64))
+        } else { (0u64, 0u64) };
+        if base != 0 && limit != 0 && limit < base {
+            *low = limit as usize; *high = base as usize;
+        } else {
+            let sp: usize;
+            core::arch::asm!("mov {}, rsp", out(reg) sp);
+            *low = sp.saturating_sub(0x100000) & !0xfff;
+            *high = (sp + 0xfff) & !0xfff;
+        }
+    }
+}
 extern "win64" fn k32_get_tick_count() -> DWORD { monotonic_ms() as DWORD }
 extern "win64" fn k32_process_id_to_session_id(_pid: u32, out: *mut u32) -> BOOL {
     if !out.is_null() { unsafe { *out = 1; } }
@@ -677,6 +699,8 @@ fn sync_types() -> &'static std::sync::Mutex<Map2<u64, u32>> { SYNC_TYPES_M.get_
 fn sync_events() -> &'static std::sync::Mutex<Map2<u64, bool>> { SYNC_EVENTS_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
 fn sync_threads() -> &'static std::sync::Mutex<Map2<u64, ThreadState>> { SYNC_THREADS_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
 fn files_m() -> &'static std::sync::Mutex<Map2<u64, i32>> { FILES_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
+static PIPE_NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, String>>> = std::sync::OnceLock::new();
+fn pipe_names() -> &'static std::sync::Mutex<std::collections::HashMap<u64, String>> { PIPE_NAMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())) }
 fn named_events_m() -> &'static std::sync::Mutex<Map2<String, u64>> { NAMED_EVENTS_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
 fn module_handles_m() -> &'static std::sync::Mutex<Map2<String, u64>> { MODULE_HANDLES_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
 fn windulator_module_cache_m() -> &'static std::sync::Mutex<Map2<String, u64>> { WINDULATOR_MODULE_CACHE_M.get_or_init(|| std::sync::Mutex::new(Map2::new())) }
@@ -2062,6 +2086,7 @@ extern "win64" fn k32_create_file_a(path: LPCSTR, access: DWORD, share: DWORD, s
             let h = fd as u64 + 0x10000;
             files_m().lock().unwrap().insert(h, fd);
             register_handle(h, HandleKind::File, false);
+            if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] CreateFileW pipe -> handle {:#x} fd {}", h, fd); }
             return h as HANDLE;
         }
         set_last_error(2);
@@ -3438,6 +3463,14 @@ pub extern "C" fn __windulator_create_process_w(app: *const u16, cmd: *const u16
     create_process_common(a, c, inherit, flags, env as *const u8, true, d, si as *const u8, pi)
 }
 #[no_mangle]
+#[no_mangle]
+pub extern "C" fn __windulator_register_pipe(h: u64, fd: i32, inherit: i32, name: *const u8, name_len: u32) {
+    files_m().lock().unwrap().insert(h, fd);
+    register_handle(h, HandleKind::File, inherit != 0);
+    let n = if name.is_null() { String::new() } else { core::str::from_utf8(unsafe { core::slice::from_raw_parts(name, name_len as usize) }).unwrap_or("").to_string() };
+    if !n.is_empty() { PIPE_NAMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap().insert(h, n); }
+}
+#[no_mangle]
 pub extern "C" fn __windulator_register_file(h: u64, fd: i32) {
     files_m().lock().unwrap().insert(h, fd);
     register_handle(h, HandleKind::File, false);
@@ -3846,7 +3879,29 @@ extern "win64" fn k32_set_end_of_file(h: HANDLE) -> BOOL {
 }
 extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, info: *mut c_void, len: DWORD) -> BOOL {
     if info.is_null() { return FALSE; }
-    let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        eprintln!("[gfi] pid={} h={:#x} cls={} len={} in_files={} fd={:?}", windulator_sys::process::id(), h as u64, cls, len, files_m().lock().unwrap().contains_key(&(h as u64)), file_fd(h));
+    }
+    if let Some(name) = pipe_names().lock().unwrap().get(&(h as u64)).cloned() {
+        let p = info as *mut u8;
+        match cls {
+            0 => { if len < 40 { set_last_error(122); return FALSE; } unsafe { core::ptr::write_bytes(p, 0, 40); } }
+            1 => { if len < 24 { set_last_error(122); return FALSE; } unsafe { core::ptr::write_bytes(p, 0, 24); } }
+            2 => {
+                // FILE_NAME_INFO: FileNameLength (bytes) + L"\<pipe-name>"
+                let w: Vec<u16> = format!("\\{name}").encode_utf16().collect();
+                let bytes = w.len() * 2;
+                if (len as usize) < 4 + bytes { set_last_error(122); return FALSE; }
+                unsafe { *(p as *mut u32) = bytes as u32; core::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p.add(4), bytes); }
+            }
+            5 | 9 => { if len < 8 { set_last_error(122); return FALSE; } unsafe { *(p as *mut u32) = 0; *(p.add(4) as *mut u32) = 0; } }
+            _ => { set_last_error(87); return FALSE; }
+        }
+        return TRUE;
+    }
+    let Some(fd) = file_fd(h) else {
+        set_last_error(6); return FALSE;
+    };
     
     let mut st = [0u8; 144];
     if unsafe { fstat(fd, st.as_mut_ptr()) } != 0 { set_last_error(6); return FALSE; }
@@ -3891,7 +3946,15 @@ extern "win64" fn k32_get_file_information_by_handle_ex(h: HANDLE, cls: i32, inf
             }
             TRUE
         }
-        6 => { // FileBasicInfo alias? (actually FileBasicInfo is 0; 6 = FileEndOfFileInfo query)
+        2 => { // FileNameInfo: FileNameLength (bytes) + UTF-16 name
+            let mut bufw = [0u16; 512];
+            let n = __windulator_file_final_path_w(h, bufw.as_mut_ptr(), 512);
+            let bytes = (n * 2) as usize;
+            if (len as usize) < 4 + bytes { set_last_error(122); return FALSE; }
+            unsafe { *(p as *mut u32) = bytes as u32; core::ptr::copy_nonoverlapping(bufw.as_ptr() as *const u8, p.add(4), bytes); }
+            TRUE
+        }
+        6 => { // FileEndOfFileInfo (8 bytes)
             if len < 8 { return FALSE; }
             unsafe { *(p as *mut i64) = size as i64; }
             TRUE
@@ -4883,6 +4946,7 @@ pub fn export_table() -> Vec<(&'static str, usize)> {
         ("ExitProcess", k32_exit_process as usize),
         ("GetCurrentProcessId", k32_get_current_process_id as usize),
         ("GetCurrentThreadId", k32_get_current_thread_id as usize),
+        ("GetCurrentThreadStackLimits", k32_get_current_thread_stack_limits as usize),
         ("GetTickCount", k32_get_tick_count as usize),
         ("QueryPerformanceCounter", k32_query_performance_counter as usize),
         ("GetSystemTime", k32_get_system_time as usize),

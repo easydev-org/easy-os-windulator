@@ -592,6 +592,10 @@ fn main() {
     windulator_kernel32::import_inherited();
     // TLS callbacks run with DLL_PROCESS_ATTACH before the entry point.
     windulator_win32::tls::run_callbacks(1);
+    if std::env::var_os("WINDULATOR_TRACE_PID").is_some() {
+        let cmd = std::env::args().nth(1).unwrap_or_default();
+        eprintln!("[windulator] pid={} img={} cmd={}", windulator_sys::process::id(), img.base, cmd);
+    }
     // Call the PE entry point once with the Microsoft x64 ABI (as Windows does
     // for an EXE image; CRT startup is part of the image's entry code).
     let entry: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(img.entry) };

@@ -1029,6 +1029,24 @@ Order (cheapest / most informative first):
   browser-options handshake, not a missing Win32 API.  A `WINDULATOR_SEH_DEBUG`
   stack trace was added to `seh.rs` to see the guest call chain
   (`msedge.dll+0x2979c4` -> `+0x1555e12` -> `+0x2b6aaf` ...).
+- **P7 (browser subprocess: named-pipe handle registration + stack limits, 2027-01-01)**:
+  - `CreateNamedPipeW` now registers the listener handle with kernel32
+    (`kernel_register_pipe`): it is inheritable (passed via
+    `WINDULATOR_INHERITED_HANDLES`) and `GetFileInformationByHandleEx(FileNameInfo)`
+    returns `\<pipe-name>`, so crashpad's `exception_handler_server` no longer
+    FATALs with `GetFileInformationByHandleEx: Error (0x6)` or
+    `CreateNamedPipe Error (0x57)`.
+  - `GetCurrentThreadStackLimits` implemented (reads TEB NtTib stack base/limit)
+    — this was the auto-stub that made `msedge.dll +0x8d8fb88` take its `ud2`
+    path (the guard `if (GetCurrentThreadStackLimits(...))` after
+    DuplicateHandle/GetCurrentProcess/GetCurrentThread in the Chromium
+    thread-stack check).
+  - diagnostics: `WINDULATOR_TRACE_PID` prints pid + image + command line;
+    unhandled-exception lines include the pid.
+  The subprocess now loads `msedge.dll` and stops at `msedge.dll +0x62b4034`
+  (the delay-load module-diagnostic helper for `user32.dll`), i.e. a remaining
+  delay-import resolution failure inside `msedge.dll`; the controller
+  completion callback is still pending.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
