@@ -1113,7 +1113,19 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
     ctx.rbx = r[2]; ctx.rbp = r[3]; ctx.rsi = r[4]; ctx.rdi = r[5];
     ctx.r12 = r[6]; ctx.r13 = r[7]; ctx.r14 = r[8]; ctx.r15 = r[9];
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
-    if debug { eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x}", ctx.rip, ctx.rsp); }
+    if debug {
+        eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x} rax={:#x} rbx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+            ctx.rip, ctx.rsp, ctx.rax, ctx.rbx, ctx.rbp, ctx.rsi, ctx.rdi, ctx.r12, ctx.r13, ctx.r14, ctx.r15);
+        if ctx.rsi > 0x10000 {
+            let q = ctx.rsi as *const u64;
+            let v = |i: usize| *q.add(i);
+            eprintln!("[seh]   [rsi+0x00..0x48] = {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
+                v(0), v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8));
+            eprintln!("[seh]   rsi+0x30={:x} rsi+0x38={:x} rsi+0x40={:x}", v(0x30/8), v(0x38/8), v(0x40/8));
+            // dump raw memory outline: first few qwords
+            for i in 0..14 { if i*8 < 0x70 { let b = ctx.rsi as *const u64; eprintln!("[seh]   mem[{:#x}]={:#x}", i*8, *b.add(i)); } }
+        }
+    }
     reset_stale_consolidate(ctx.rsp);
     ORIG_EXC.with(|c| *c.borrow_mut() = Some((ctx, er)));
     // Vectored handlers first, then frame dispatch.

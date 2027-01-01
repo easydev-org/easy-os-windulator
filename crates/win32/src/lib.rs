@@ -1860,7 +1860,9 @@ extern "win64" fn adv_convert_string_security_descriptor_w(
 }
 /// ---- ACL / security descriptor builders (advapi32) -------------------------
 /// ACL header (winnt.h): Revision(1) Sbz1(1) AclSize(2) AceCount(2) Sbz2(2).
-extern "win64" fn adv_initialize_acl(acl: *mut u8, rev: u32, size: u32) -> i32 {
+/// InitializeAcl(pAcl, nAclLength, dwAclRevision) — note the argument order:
+/// length is the *second* parameter and revision the third (winnt.h).
+extern "win64" fn adv_initialize_acl(acl: *mut u8, size: u32, rev: u32) -> i32 {
     if acl.is_null() || size < 8 { return 0; }
     unsafe {
         *acl = rev as u8;
