@@ -1061,6 +1061,15 @@ Order (cheapest / most informative first):
   `ordprobe2` confirms `GetProcAddress(shlwapi, #437)` is non-NULL and
   `IsOS(0x500) == 1`.  With this the browser subprocess progresses past
   `0x62b4034` to `msedge.dll +0x33a3419` (`ud2` in the crash-handler path).
+- **P7 (2017-01-01 later round: thread descriptions + OLEAUT ordinals, 2027-01-01)**:
+  - `SetThreadDescription` now stores the name; `GetThreadDescription` returns a
+    LocalAlloc UTF-16 buffer (empty when unset) — its absence made Chromium's
+    `std::wstring` construction crash with `msedge.dll +0x33a3419` (`ud2`).
+  - `SHCreateAssociationRegistration` returns `E_NOTIMPL`.
+  - `oleaut32` ordinal `#35` = `GetActiveObject` returns `MK_E_UNAVAILABLE`;
+    a wider set of `oleaut32` ordinals (`19/23/24/25/185/314` ...) maps to the
+    `E_NOTIMPL` placeholder instead of being unresolved.
+  The browser subprocess now reaches `msedge.dll +0x90e8075` (`ud2`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

@@ -2600,6 +2600,7 @@ pub fn kernel32_extra_table() -> HashMap<String, u64> {
         ("RtlDllShutdownInProgress", k32_rtl_dll_shutdown_in_progress as usize),
         ("QueueUserAPC2", k32_queue_user_apc2 as usize),
         ("SetThreadDescription", k32_set_thread_description as usize),
+        ("GetThreadDescription", k32_get_thread_description as usize),
         ("EventSetInformation", k32_event_set_information as usize),
         ("GetUserPreferredUILanguages", k32_get_user_preferred_ui_languages as usize),
         ("VirtualAllocExNuma", k32_virtual_alloc_ex_numa as usize),
@@ -3599,7 +3600,33 @@ extern "win64" fn k32_queue_user_apc2(_t: HANDLE, _f: usize, _p: *mut c_void, _f
     // which the host implements with signal-based thread suspension.
     FALSE
 }
-extern "win64" fn k32_set_thread_description(_t: HANDLE, _d: *const u16) -> i32 { 0 }
+extern "win64" fn k32_set_thread_description(t: HANDLE, d: *const u16) -> i32 {
+    if !d.is_null() {
+        let s = unsafe { wstr(d) };
+        let tid = if t.is_null() || t as u64 == 0xffff_ffff_ffff_fffe { windulator_sys::thread_id() } else { (t as u64) as u32 };
+        thread_descriptions().lock().unwrap().insert(tid, s);
+    }
+    0
+}
+fn thread_descriptions() -> &'static std::sync::Mutex<std::collections::HashMap<u32, String>> {
+    static TD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, String>>> = std::sync::OnceLock::new();
+    TD.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+/// GetThreadDescription(hThread, ppszThreadDescription): returns a LocalAlloc
+/// buffer with the description set by SetThreadDescription (empty string if
+/// none).  Callers (Chromium's thread-name reader) require a non-NULL out
+/// pointer on S_OK.
+extern "win64" fn k32_get_thread_description(t: HANDLE, out: *mut *mut u16) -> i32 {
+    if out.is_null() { return 0x8007_0057u32 as i32; }
+    let tid = if t.is_null() || t as u64 == 0xffff_ffff_ffff_fffe { windulator_sys::thread_id() } else { (t as u64) as u32 };
+    let s = thread_descriptions().lock().unwrap().get(&tid).cloned().unwrap_or_default();
+    let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    // LocalAlloc (caller frees with LocalFree).
+    let p = unsafe { crate::local_alloc_bridge(w.len() * 2) } as *mut u16;
+    if p.is_null() { return 0x8007_0008u32 as i32; }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); *out = p; }
+    0
+}
 extern "win64" fn k32_event_set_information(_reg: *mut c_void, _cls: i32, _info: *mut c_void, _len: u32) -> u32 { 0 }
 extern "win64" fn k32_get_user_preferred_ui_languages(_flags: u32, num: *mut u32, buf: *mut u16, size: *mut u32) -> BOOL {
     // BOOL GetUserPreferredUILanguages(DWORD flags, PULONG num, PWSTR buffer, PULONG size)
@@ -4664,6 +4691,10 @@ extern "win64" fn ole_variant_copy(dst: *mut u8, src: *const u8) -> i32 {
     unsafe { core::ptr::copy_nonoverlapping(src, dst, 24); }
     0
 }
+extern "win64" fn ole_get_active_object(_riid: *const u8, _reserved: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    0x8004_01e3u32 as i32 // MK_E_UNAVAILABLE
+}
 extern "win64" fn ole_set_error_info(_hr: i32, _pe: *mut c_void) -> i32 { 0 }
 extern "win64" fn ole_get_error_info(_hr: i32, out: *mut *mut c_void) -> i32 { if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } } 0 }
 extern "win64" fn ole_sys_realloc_string(_pb: *mut *mut u8, _psz: *const u16) -> i32 { 0 }
@@ -5143,9 +5174,13 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
                         (149, "SysStringByteLen"), (150, "SysAllocStringByteLen")] {
         if let Some(a) = ole.get(name).copied() { ole.insert(format!("#{ord}"), a); }
     }
-    for ord in [12u16, 16, 17, 18, 20, 26, 37, 41, 44, 77, 147, 162, 164, 183, 200, 201, 202, 228, 323, 411] {
+    for ord in [12u16, 16, 17, 18, 19, 20, 23, 24, 25, 26, 35, 37, 41, 44, 77, 147, 162, 164, 183, 185, 200, 201, 202, 228, 314, 323, 411] {
         ole.entry(format!("#{ord}")).or_insert(ole_unimplemented as u64);
     }
+    // #35 GetActiveObject(riid, reserved, ppunk): never E_NOTIMPL — Windows
+    // returns MK_E_UNAVAILABLE (0x800401E3) when no object is registered.
+    ole.insert("#35".into(), ole_get_active_object as u64);
+    ole.entry("GetActiveObject".into()).or_insert(ole_get_active_object as u64);
     for ord in [200u16, 201] {
         if let Some(a) = ole.get(if ord == 200 { "GetErrorInfo" } else { "SetErrorInfo" }).copied() { ole.insert(format!("#{ord}"), a); }
     }

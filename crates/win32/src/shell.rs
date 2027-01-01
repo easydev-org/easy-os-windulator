@@ -1009,6 +1009,14 @@ extern "win64" fn shell_get_current_process_explicit_app_user_model_id(out: *mut
     if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
     0x8007_0490u32 as i32
 }
+/// SHCreateAssociationRegistration(riid, ppv): no association registration is
+/// modeled; return E_NOTIMPL so callers fall back (Chromium probes it for the
+/// default-browser registration path).
+extern "win64" fn shell_shcreate_association_registration(riid: *const u8, ppv: *mut *mut c_void) -> i32 {
+    if std::env::var_os("WINDULATOR_TRACE_GETPROC").is_some() { eprintln!("[assoc] SHCreateAssociationRegistration riid={:?} ppv={:?}", riid, ppv); }
+    if !ppv.is_null() { unsafe { *ppv = core::ptr::null_mut(); } }
+    0x8000_4001u32 as i32 // E_NOTIMPL
+}
 extern "win64" fn shell_shgetpropertystore_for_window(_hwnd: *mut c_void, _riid: *const u8, ppv: *mut *mut c_void) -> i32 {
     if !ppv.is_null() { unsafe { *ppv = core::ptr::null_mut(); } }
     0x8000_4001u32 as i32 // E_NOTIMPL
@@ -1032,6 +1040,7 @@ pub fn shell32_table() -> HashMap<String, u64> {
         ("#680", shell_is_user_an_admin as usize), // SHELL32 ordinal 680 = IsUserAnAdmin
         ("CommandLineToArgvW", shell_command_line_to_argv_w as usize),
         ("SHGetPropertyStoreForWindow", shell_shgetpropertystore_for_window as usize),
+        ("SHCreateAssociationRegistration", shell_shcreate_association_registration as usize),
         ("GetCurrentProcessExplicitAppUserModelID", shell_get_current_process_explicit_app_user_model_id as usize),
         ("ExtractIconW", shell_extract_icon_w as usize),
         ("SHGetFileInfoW", shell_get_file_info_w as usize),
