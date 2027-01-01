@@ -1331,6 +1331,21 @@ Order (cheapest / most informative first):
   constructed when a worker thread runs; the writer of `+0x20` has not been
   captured because the store is behind a mid-function (non-entry) instruction
   and the host-side probe can only safely patch function entries.
+- **P7 (0x181aca0 / 0x181ad90 semantics, 2027-01-01)**: disassembly shows
+  `0x181aca0(helper, iface)` is a **tagged-pointer swap** helper:
+  `0x181ad90(dst, &helper+0x20, &local)` does
+  `old = [&helper+0x20]; [dst] = old; [&helper+0x20] = 0;` then stores the
+  tagged local pair (`[rsp+0x20] -> &local2`, `local2 = {iface, 0}`) back into
+  `helper+0x20`, and `0x181aca0` then calls `helper->vtable[9]` (`0x7dd1b0`)
+  with `rcx = helper`.  `0x7dd1b0` dereferences `P=[helper+0x20]; Q=[P];
+  vtable=[Q]; slot1=[vtable+8]`.  In the failing runs the pair ends up
+  `[0x7fffffffffffffff, 1]`, which matches a `base::TimeTicks::Max()`-style
+  default header (chromium "delayed_run_time = Max" for immediate/delayed
+  tasks) rather than an object vtable -- i.e. the code treats a task/state
+  struct as a polymorphic object, or the local pair is being consumed after
+  the type was replaced.  This is a Chromium-side state/ordering dependency,
+  not a missing Win32 export; our entry-only probe cannot capture the
+  mid-function stores and gdb is unusable in this environment.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
