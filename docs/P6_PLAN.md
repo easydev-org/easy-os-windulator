@@ -1356,6 +1356,24 @@ Order (cheapest / most informative first):
   no longer crashes at `0x7dd206` - it ran to `ctl` timeout without hitting
   the store.  Probe installation is cheap; the store path needs more runs or a
   different site (e.g. `0x181aca0`'s write) to catch the sentinel writer.
+- **P7 (store probe hits at 0x181add6, 2027-01-01)**: with
+  `WINDULATOR_PROBE=181ad90 WINDULATOR_PROBE_STORE=181ada7,181add6` both probes
+  fire in the same run:
+  ```
+  [probe] tid=336695 site=...181ad90 rcx=... (stack helper) rdx=0x329c001b7be0 (heap)
+          rcx[0..4]=[heap-id,0,0,heap-id] rcx[3]=helper+0x20
+  [store] tid=336695 addr=0x329c001b7be0 old=0x0 new=0x72419bffdc70
+  ```
+  i.e. `0x181ad90` (`0x181add6: mov [rdx], r8`) writes the **caller-stack helper
+  address** (`0x...dc70`) into the heap slot `0x329c001b7be0` (the object's
+  `+0x20`); the previous value was 0.  So `helper+0x20` (heap) is populated
+  with a stack pointer to the tagged local pair `{helper, tag}`; the sentinel
+  `[0x7fffffffffffffff, 1]` seen in the failing runs is the *content* of that
+  stack-local pair when the delayed-task header has not been configured yet
+  (`base::TimeTicks::Max()` style).  The writer is thus confirmed: `0x181ad90`
+  (called from `0x181aca0`) writes the stack pointer; the missing piece is the
+  configuration of the stack pair (`TimeTicks::Max` vs an interface) before
+  `0x7dd1b0` dereferences it.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
