@@ -1163,6 +1163,15 @@ Order (cheapest / most informative first):
   trace note for `msedge.dll +0x90e8075` (frames are .rdata pointers because
   that ud2 is reached through an indirect jump, so RSP is not a normal call
   frame).
+- **P7 (0x7dd206 object layout, 2027-01-01)**: `0x1c4ca90` is a virtual method
+  (slot 0) of a large (~0x1e8-byte) multiple-inheritance object whose primary
+  vtable is `msedge.dll +0x121fbfb0` with secondary vtables at `+0x120`
+  (`0x121fc398`), `+0x128` (`0x121fbef8`) and `+0x188` (`0x121fbec0`),
+  constructed at `0x181bee370` and `0x182700af0`.  At `0x1c4cb61` it loads
+  `rcx = [this+0x168]` (a vtable `0x121c5e20` helper) and calls its slot 1
+  (`0x181aca0`) with `rdx = this-8`; that `this-8` interface has a zero
+  vtable in the crashing run, so the construction/initialization of the
+  subobject at `this-8` (or the helper at `this+0x168`) is what is missing.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
