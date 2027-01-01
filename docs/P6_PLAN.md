@@ -1374,6 +1374,22 @@ Order (cheapest / most informative first):
   (called from `0x181aca0`) writes the stack pointer; the missing piece is the
   configuration of the stack pair (`TimeTicks::Max` vs an interface) before
   `0x7dd1b0` dereferences it.
+- **P7 (0x181aca0 tagged-pair disassembly, 2027-01-01)**: full disassembly of
+  `0x181aca0` shows the stack-local tagged pair is written at
+  `0x181acec: mov [rcx], rdi` (rdi = rdx = the interface argument),
+  `0x181ace8: mov [rcx+8], 0`, `0x181acf3: setne [rcx+9]` (tag = helper+0x20
+  != 0); then `0x181ad32` calls `0x181ad90(&old, &helper+0x20, &local2)` which
+  stores `&local1` into `helper+0x20` (the store confirmed at `0x181add6`), and
+  `0x181ad41` calls `[rsi->vtable+0x48]` (slot 9; for the crashing class that
+  is `0x7dd1b0`) with `rcx = rsi` (the stack helper).  Key deduction: the
+  entry probe at `0x181aca0` shows the `rdx` interface is **valid**
+  (vtable `0x121fc398`), so the sentinel object `[0x7fffffffffffffff, 1]` seen
+  at `0x7dd1b0` is **not** the local1 pair built by `0x181aca0` (that pair holds
+  the valid interface).  `0x7dd1b0` is reached from other call sites/classes
+  through `call rax` (the shared `jmp rax` thunk `0x1949f89e8`) with a helper
+  whose `[this+0x20]` is a heap object holding `{TimeTicks::Max(), 1}` -- i.e.
+  the failing task object is constructed elsewhere (default-initialized) and
+  never configured; locating that constructor/caller is the remaining work.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
