@@ -91,7 +91,7 @@ fn pipe_listeners() -> &'static std::sync::Mutex<std::collections::HashMap<u64, 
 /// listener fd is replaced by the accepted connection fd, so ReadFile/
 /// WriteFile on the same HANDLE talk to the client.
 extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] ConnectNamedPipe({:#x})", h); }
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] ConnectNamedPipe({:#x}) ov={:#x} pid={}", h, _ov as u64, windulator_sys::process::id()); }
     let entry = pipe_listeners().lock().unwrap().remove(&h);
     let Some((lfd, path)) = entry else { crate::set_last_error_win(6); return 0; };
     // Windows semantics: if a client has ALREADY connected before this call,
@@ -122,6 +122,14 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
             // so ReadFile/WriteFile trace and FileNameInfo work on it.
             let bare_name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".sock").to_string();
             if !bare_name.is_empty() { crate::kernel_set_pipe_name(h, &bare_name); }
+            // P7: an OVERLAPPED ConnectNamedPipe completes asynchronously:
+            // signal the OVERLAPPED event + post to the handle's IOCP (the
+            // host's EmbeddedBrowserWebView waits for this completion).
+            if !_ov.is_null() {
+                crate::kernel_pipe_connected(h, _ov, true);
+                crate::set_last_error_win(997 /* ERROR_IO_PENDING */);
+                return 0;
+            }
             let _ = path;
             if already {
                 crate::set_last_error_win(535); // ERROR_PIPE_CONNECTED

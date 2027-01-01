@@ -64,6 +64,10 @@ unsafe fn overlapped_complete_h(h: u64, ov: *mut c_void, bytes: u32, ok: bool) {
     if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
         eprintln!("[iocp] complete_h h={:#x} ov={:#x} bytes={} ok={}", h, ov as u64, bytes, ok);
     }
+    if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
+        let ev = unsafe { *((ov as *const u8).add(24) as *const u64) };
+        eprintln!("[iocp] complete_h ov event={:#x} (assoc={:?})", ev, crate::iocp_assoc().lock().unwrap().get(&h));
+    }
     crate::iocp_post_for(h, ov as u64, bytes, if ok { 0 } else { 0xC000_0001 });
 }
 extern "win64" fn k32_write_file(
@@ -1995,6 +1999,15 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         let nh = nfd as u64 + 0x10000;
         files_m().lock().unwrap().insert(nh, nfd);
         register_handle(nh, HandleKind::File, inh != 0);
+        // P7: a duplicated pipe handle keeps the pipe name (FileNameInfo) and
+        // the IOCP association of the source handle (EmbeddedBrowserWebView
+        // duplicates its pipe and associates the copy with its port).
+        if let Some(pn) = pipe_names().lock().unwrap().get(&v).cloned() {
+            pipe_names().lock().unwrap().insert(nh, pn);
+        }
+        if let Some(&assoc) = crate::iocp_assoc().lock().unwrap().get(&v) {
+            crate::iocp_assoc().lock().unwrap().insert(nh, assoc);
+        }
         unsafe { *dst = nh as HANDLE; }
         return TRUE;
     }
@@ -2130,6 +2143,12 @@ extern "win64" fn k32_get_handle_information(h: HANDLE, flags: *mut DWORD) -> BO
 extern "win64" fn k32_get_overlapped_result(h: HANDLE, ov: *mut c_void, transferred: *mut DWORD, wait: BOOL) -> BOOL {
     let _ = h;
     if ov.is_null() { set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        let st = unsafe { *(ov as *const u64) };
+        let by = unsafe { *((ov as *const u8).add(8) as *const u64) };
+        let ev = unsafe { *((ov as *const u8).add(24) as *const u64) };
+        eprintln!("[pipe] GetOverlappedResult pid={} h={:#x} wait={} ov={:#x} status={:#x} bytes={} ev={:#x}", windulator_sys::process::id(), h as u64, wait, ov as u64, st, by, ev);
+    }
     unsafe {
         let p = ov as *const u8;
         let evh = *(p.add(24) as *const u64) as HANDLE;
@@ -2417,7 +2436,7 @@ extern "win64" fn k32_call_named_pipe_w(name: *const u16, inbuf: *mut c_void, in
 extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWORD, ov: *mut c_void) -> BOOL {
     if buf.is_null() { return FALSE; }
     let fd = match file_fd(h) { Some(f) => f, None => { set_last_error(6); return FALSE; } };
-    let pipe_trace = std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() && pipe_names().lock().map(|g| g.contains_key(&(h as u64))).unwrap_or(false);
+    let pipe_trace = std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() && (pipe_names().lock().map(|g| g.contains_key(&(h as u64))).unwrap_or(false) || std::env::var_os("WINDULATOR_TRACE_PIPE_ALL").is_some());
     if !ov.is_null() {
         if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
             eprintln!("[iocp] ReadFile(ov) h={:#x} n={} ov={:#x}", h as u64, n, ov as u64);
@@ -2454,7 +2473,7 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
         return TRUE;
     }
     let r = unsafe { windulator_sys::libc::read(fd, buf as *mut u8, n as usize) };
-    if pipe_trace { eprintln!("[pipe] ReadFile pid={} h={:#x} n={} -> {} tid={}", windulator_sys::process::id(), h as u64, n, r, windulator_sys::thread_id()); }
+    if pipe_trace { eprintln!("[pipe] ReadFile pid={} h={:#x} fd={} n={} -> {} tid={}", windulator_sys::process::id(), h as u64, fd, n, r, windulator_sys::thread_id()); }
     if r < 0 { set_last_error(2); return FALSE; }
     if !read.is_null() { unsafe { *read = r as DWORD; } }
     TRUE
@@ -3999,6 +4018,18 @@ pub extern "C" fn __windulator_create_process_w(app: *const u16, cmd: *const u16
     create_process_common(a, c, inherit, flags, env as *const u8, true, d, si as *const u8, pi)
 }
 #[no_mangle]
+#[no_mangle]
+/// P7: complete an OVERLAPPED ConnectNamedPipe when a client connects: set the
+/// OVERLAPPED status/bytes/event and post a completion packet to the handle's
+/// IOCP (EmbeddedBrowserWebView's host side uses overlapped ConnectNamedPipe).
+#[no_mangle]
+pub extern "C" fn __windulator_pipe_connected(h: u64, ov: *mut c_void, ok: i32) {
+    if !ov.is_null() {
+        unsafe { overlapped_complete_h(h, ov, 0, ok != 0); }
+    } else {
+        crate::iocp_post_for(h, 0, 0, if ok != 0 { 0 } else { 0xC000_0001 });
+    }
+}
 #[no_mangle]
 pub extern "C" fn __windulator_register_pipe(h: u64, fd: i32, inherit: i32, name: *const u8, name_len: u32) {
     files_m().lock().unwrap().insert(h, fd);
@@ -5572,7 +5603,7 @@ fn iocp() -> &'static (std::sync::Mutex<IocpState>, std::sync::Condvar) {
 static IOCP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x5000);
 /// Map a Win32 handle to the port id it is associated with (for file handles).
 static IOCP_ASSOC: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, (u64, u64)>>> = std::sync::OnceLock::new();
-fn iocp_assoc() -> &'static std::sync::Mutex<HashMap<u64, (u64, u64)>> { IOCP_ASSOC.get_or_init(|| std::sync::Mutex::new(HashMap::new())) }
+pub(crate) fn iocp_assoc() -> &'static std::sync::Mutex<HashMap<u64, (u64, u64)>> { IOCP_ASSOC.get_or_init(|| std::sync::Mutex::new(HashMap::new())) }
 /// Remove the completion-port association for a handle (called on CloseHandle,
 /// per Windows semantics: closing the handle ends its association).
 pub(crate) fn iocp_unassociate(h: u64) {

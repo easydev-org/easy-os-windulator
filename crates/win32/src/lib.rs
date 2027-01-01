@@ -3361,7 +3361,10 @@ pub(crate) fn kernel_register_pipe(h: u64, fd: i32, inherit: bool, name: &str) {
 pub(crate) fn kernel_set_pipe_name(h: u64, name: &str) {
     unsafe { __windulator_set_pipe_name(h, name.as_ptr(), name.len() as u32); }
 }
-extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; fn windulator_vk_tramp(); fn __windulator_create_process_w(app: *const u16, cmd: *const u16, inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8) -> i32; fn __windulator_register_pipe(h: u64, fd: i32, inherit: i32, name: *const u8, name_len: u32); fn __windulator_set_pipe_name(h: u64, name: *const u8, name_len: u32); fn madvise(addr: *mut u8, len: usize, adv: i32) -> i32; }
+pub(crate) fn kernel_pipe_connected(h: u64, ov: *mut c_void, ok: bool) {
+    unsafe { __windulator_pipe_connected(h, ov, if ok { 1 } else { 0 }); }
+}
+extern "C" { fn __windulator_set_last_error(e: u32); fn __windulator_register_file(h: u64, fd: i32); fn __windulator_handle_path(h: *mut c_void, buf: *mut u8, cap: u32) -> i32; fn __windulator_local_alloc(bytes: usize) -> *mut c_void; fn __windulator_crt_malloc(n: usize) -> *mut u8; fn __windulator_crt_free(p: *mut u8); fn __windulator_crt_realloc(p: *mut u8, n: usize) -> *mut u8; fn windulator_vk_tramp(); fn __windulator_create_process_w(app: *const u16, cmd: *const u16, inherit: i32, flags: u32, env: *mut c_void, cwd: *const u16, si: *mut c_void, pi: *mut u8) -> i32; fn __windulator_register_pipe(h: u64, fd: i32, inherit: i32, name: *const u8, name_len: u32); fn __windulator_set_pipe_name(h: u64, name: *const u8, name_len: u32); fn __windulator_pipe_connected(h: u64, ov: *mut c_void, ok: i32); fn madvise(addr: *mut u8, len: usize, adv: i32) -> i32; }
 /// P6.2: address of the Vulkan Win64->SysV trampoline (defined in vulkan.rs).
 pub(crate) fn vk_tramp_addr() -> usize { unsafe { windulator_vk_tramp as usize } }
 /// Rust wrapper around the kernel32 C bridge: allocate a LocalAlloc block.
