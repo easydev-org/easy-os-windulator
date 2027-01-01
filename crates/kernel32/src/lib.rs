@@ -1845,6 +1845,15 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         unsafe { *dst = nh as HANDLE; }
         return TRUE;
     }
+    // File-mapping handles: duplicate the mapping object under a new handle id
+    // (views and named lookups stay attached to the object).
+    if let Some(m) = fmap_table().lock().unwrap().get(&v).cloned() {
+        let nh = FMAP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        fmap_table().lock().unwrap().insert(nh, m);
+        register_handle(nh, HandleKind::Fmap, inh != 0);
+        unsafe { *dst = nh as HANDLE; }
+        return TRUE;
+    }
     if v == PSEUDO_CURRENT_THREAD {
         let (_ctl, h) = ensure_current_thread_ctl();
         register_handle(h, HandleKind::Sync, inh != 0);
@@ -2287,6 +2296,7 @@ extern "win64" fn k32_move_file_ex_a(old: LPCSTR, new: LPCSTR, _flags: DWORD) ->
     match windulator_sys::fs::rename(o, n) { Ok(_) => TRUE, Err(_) => { set_last_error(2); FALSE } }
 }
 // ---- M8: real file mappings + views ---------------------------------------
+#[derive(Clone)]
 struct FileMap {
     fd: Option<i32>,      // Some: backed by a file; None: anonymous
     size: usize,
@@ -2382,6 +2392,9 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
         match g.get(&hv) {
             Some(m) => (m.fd, m.size, m.prot, m.shared.clone()),
             None => {
+                if std::env::var_os("WINDULATOR_TRACE_FMAP").is_some() {
+                    eprintln!("[fmap] MapViewOfFile: no mapping for handle {:#x}; have {:?}", hv, g.keys().collect::<Vec<_>>());
+                }
                 set_last_error(6); return core::ptr::null_mut();
             }
         }

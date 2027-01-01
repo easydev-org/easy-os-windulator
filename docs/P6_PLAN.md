@@ -981,6 +981,22 @@ Order (cheapest / most informative first):
   (ACL_SIZE_INFORMATION).  Probe: `msedgewebview2.exe` child now gets past the
   ACL setup without an `InitializeAcl` auto-stub hit; the remaining failure is
   the `msedge_elf.dll` 0x1824e5 CRT-init `ud2`.
+- **P7 (browser subprocess root cause: DuplicateHandle dropped FileMap handles, 2027-01-01)**:
+  fixed the last two blockers of the `msedgewebview2.exe` child startup:
+  - `DuplicateHandle` did not register `FileMap` handles: it returned the *same*
+    handle value, so the subsequent `CloseHandle` removed the mapping object and
+    `MapViewOfFile(0x30000000)` failed (`no mapping for handle`), leaving the
+    CRT init object at `+0x10 = 0` and hitting `ud2` at `msedge_elf.dll`
+    +0x1824e5. `DuplicateHandle` now creates a new `FileMap` table entry sharing
+    the same `MapBacking` (mapping objects keep living until the last handle
+    closes).
+  - `shcore.dll!CommandLineToArgvW` was an auto-stub (the auth-check path in
+    `msedge_elf.dll` uses it); the real implementation is now registered for
+    `shcore.dll` as well as `shell32.dll`.
+  After these fixes `msedgewebview2.exe` no longer crashes: it initializes and
+  stays alive waiting for the Mojo named-pipe connection (timeout instead of
+  SIGILL), and the probe's `CreateCoreWebView2Controller` still returns S_OK
+  with the completion handler pending.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

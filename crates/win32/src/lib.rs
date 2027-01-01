@@ -5050,6 +5050,7 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("GetScaleFactorForMonitor", shcore_get_scale_factor_for_monitor as usize),
         ("GetDpiForMonitor", shcore_get_dpi_for_monitor as usize),
         ("SetCurrentProcessExplicitAppUserModelID", shell_set_app_user_model_id_ok as usize),
+        ("CommandLineToArgvW", crate::shell::shell_command_line_to_argv_w as usize),
     ]);
     for (n, f) in win32k::shcore_dpi_exports() { shcore.insert(n.to_string(), f as u64); }
     dlls.insert("shcore.dll".into(), shcore);
