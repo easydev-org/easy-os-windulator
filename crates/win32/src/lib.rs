@@ -1756,6 +1756,126 @@ extern "win64" fn adv_get_user_name_a(buf: *mut u8, len: *mut u32) -> i32 {
     if !buf.is_null() { unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len()); } }
     1
 }
+/// Build a SID (revision 1) for a well-known SID type into `buf`.
+///   WinNullSid(0), WinWorldSid(1) S-1-1-0, WinLocalSid(2) S-1-2-0,
+///   WinNtAuthoritySid(7), WinDialupSid(8) S-1-5-1, WinNetworkSid(9) S-1-5-2,
+///   WinBatchSid(10) S-1-5-3, WinInteractiveSid(11) S-1-5-4,
+///   WinServiceSid(12) S-1-5-6, WinAnonymousSid(13) S-1-5-7,
+///   WinAuthenticatedUserSid(17) S-1-5-11, WinRestrictedCodeSid(18) S-1-5-12,
+///   WinLocalSystemSid(22) S-1-5-18, WinLocalServiceSid(23) S-1-5-19,
+///   WinNetworkServiceSid(24) S-1-5-20,
+///   WinBuiltinDomainSid(25) S-1-5-32,
+///   WinBuiltinAdministratorsSid(26) S-1-5-32-544,
+///   WinBuiltinUsersSid(27) S-1-5-32-545, WinBuiltinGuestsSid(28) S-1-5-32-546.
+fn build_well_known_sid(kind: u32, sid: *mut u8, size: *mut u32) -> (bool, usize) {
+    // Sub-authorities in little-endian order.
+    let subs: &[u32] = match kind {
+        0 => &[],                       // WinNullSid S-1-0-0 -> authority 0, no subs (valid SID S-1-0)
+        1 => &[0],                      // S-1-1-0
+        2 => &[0],                      // S-1-2-0 (authority 2)
+        7 => &[],                       // S-1-5 (nt authority)
+        8 => &[1], 9 => &[2], 10 => &[3], 11 => &[4], 12 => &[6], 13 => &[7],
+        17 => &[11], 18 => &[12],
+        22 => &[18], 23 => &[19], 24 => &[20],
+        25 => &[32], 26 => &[32, 544], 27 => &[32, 545], 28 => &[32, 546],
+        _ => return (false, 0),
+    };
+    let authority: [u8; 6] = match kind {
+        1 => [0,0,0,0,0,1],
+        2 => [0,0,0,0,0,2],
+        _ => [0,0,0,0,0,5],
+    };
+    let len = 8 + subs.len() * 4;
+    let need = len;
+    if size.is_null() || sid.is_null() || (unsafe { *size } as usize) < need {
+        if !size.is_null() { unsafe { *size = need as u32; } }
+        return (false, need);
+    }
+    unsafe {
+        core::ptr::write_bytes(sid, 0, len);
+        *sid = 1; // revision
+        *sid.add(1) = subs.len() as u8;
+        // big-endian authority
+        for i in 0..6 { *sid.add(2 + i) = authority[i]; }
+        for (i, s) in subs.iter().enumerate() {
+            let p = sid.add(8 + i * 4);
+            core::ptr::copy_nonoverlapping(s.to_le_bytes().as_ptr(), p, 4);
+        }
+    }
+    (true, need)
+}
+extern "win64" fn adv_create_well_known_sid(kind: u32, _domain: *mut c_void, sid: *mut u8, size: *mut u32) -> i32 {
+    let (ok, _) = build_well_known_sid(kind, sid, size);
+    if ok { 1 } else { set_last_error_win(122 /* ERROR_INSUFFICIENT_BUFFER */); 0 }
+}
+extern "win64" fn adv_cr_sid_len(subs: u8) -> u32 { 8 + subs as u32 * 4 }
+extern "win64" fn adv_sid_to_string_sid(sid: *mut u8) -> *mut u16 {
+    if sid.is_null() { return core::ptr::null_mut(); }
+    let rev = unsafe { *sid };
+    let cnt = unsafe { *sid.add(1) } as usize;
+    let mut authority: u64 = 0;
+    for i in 0..6 { authority = (authority << 8) | unsafe { *sid.add(2 + i) } as u64; }
+    let mut out = format!("S-{rev}-{authority}");
+    for i in 0..cnt {
+        let ptr = unsafe { sid.add(8 + i * 4) as *const u32 };
+        let sub = u32::from_le(unsafe { core::ptr::read_unaligned(ptr) });
+        out.push_str(&format!("-{sub}"));
+    }
+    let w: Vec<u16> = out.encode_utf16().chain(Some(0)).collect();
+    // Allocated with LocalAlloc (the caller frees SID strings with LocalFree).
+    let p = unsafe { local_alloc_bridge(w.len() * 2) } as *mut u16;
+    if p.is_null() { return core::ptr::null_mut(); }
+    unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len()); }
+    p
+}
+extern "win64" fn adv_convert_sid_to_string_sid(sid: *mut u8, out: *mut *mut u16) -> i32 {
+    if out.is_null() { return 0; }
+    let s = adv_sid_to_string_sid(sid);
+    if s.is_null() { unsafe { *out = core::ptr::null_mut(); } return 0; }
+    unsafe { *out = s; }
+    1
+}
+/// ConvertStringSecurityDescriptorToSecurityDescriptorW(StringSecurityDescriptor,
+/// SDDLRevision, pSecurityDescriptor, SecurityDescriptorSize): return a
+/// minimal self-relative SECURITY_DESCRIPTOR (control SE_SELF_RELATIVE=0x8000).
+/// Minimal valid layout: revision 1, control SE_SELF_RELATIVE|SE_DACL_PRESENT.
+extern "win64" fn adv_convert_string_security_descriptor_w(
+    _sddl: *const u16, _rev: u32, out: *mut *mut c_void, size: *mut u32,
+) -> i32 {
+    let len: usize = 0x40;
+    let p = unsafe { local_alloc_bridge(0) } as *mut u8;
+    let _ = p;
+    // Allocate with crt/local alloc; SECURITY_DESCRIPTOR is freed by LocalFree.
+    let buf = unsafe { local_alloc_bridge(len) } as *mut u8;
+    if buf.is_null() { return 0; }
+    unsafe {
+        core::ptr::write_bytes(buf, 0, len);
+        *buf = 1; // Revision
+        // Control: SE_SELF_RELATIVE (0x8000) | SE_DACL_PRESENT (0x4) — 2 bytes at +2
+        core::ptr::write_unaligned(buf.add(2) as *mut u16, 0x8004);
+    }
+    if !out.is_null() { unsafe { *out = buf as *mut c_void; } }
+    if !size.is_null() { unsafe { *size = len as u32; } }
+    1
+}
+extern "win64" fn adv_free_sid(sid: *mut c_void) -> *mut c_void { sid }
+extern "win64" fn adv_allocate_and_initialize_sid(
+    authority: u8, subs: u64, n: u32, d1: u32, d2: u32, d3: u32, d4: u32, d5: u32, d6: u32, d7: u32, out: *mut *mut u8,
+) -> i32 {
+    if out.is_null() { return 0; }
+    let len = 8 + n as usize * 4;
+    let layout = std::alloc::Layout::from_size_align(len, 8).unwrap();
+    let p = unsafe { std::alloc::alloc_zeroed(layout) };
+    if p.is_null() { return 0; }
+    unsafe {
+        *p = 1; *p.add(1) = n as u8;
+        for i in 0..6 { *p.add(2 + i) = if i == 5 { authority } else { 0 }; }
+        let vals = [d1, d2, d3, d4, d5, d6, d7, 0];
+        for i in 0..n as usize { core::ptr::copy_nonoverlapping(vals[i].to_le_bytes().as_ptr(), p.add(8 + i * 4), 4); }
+        *out = p;
+    }
+    1
+}
 extern "win64" fn adv_check_token_membership(_tok: usize, _sid: *mut c_void, out: *mut i32) -> i32 { if !out.is_null() { unsafe { *out = 0; } } 1 }
 extern "win64" fn adv_equal_sid(a: *const c_void, b: *const c_void) -> i32 {
     if a.is_null() || b.is_null() { return 0; }
@@ -4629,6 +4749,15 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("SetTokenInformation", adv_set_token_information as usize),
         ("GetUserNameA", adv_get_user_name_a as usize),
         ("CheckTokenMembership", adv_check_token_membership as usize),
+        ("ConvertStringSecurityDescriptorToSecurityDescriptorW", adv_convert_string_security_descriptor_w as usize),
+        ("ConvertStringSecurityDescriptorToSecurityDescriptorA", adv_convert_string_security_descriptor_w as usize),
+        ("CreateWellKnownSid", adv_create_well_known_sid as usize),
+        ("GetSidLengthRequired", adv_cr_sid_len as usize),
+        ("IsValidSid", adv_is_valid_sid as usize),
+        ("SidToStringSidW", adv_convert_sid_to_string_sid as usize),
+        ("ConvertSidToStringSidW", adv_convert_sid_to_string_sid as usize),
+        ("FreeSid", adv_free_sid as usize),
+        ("AllocateAndInitializeSid", adv_allocate_and_initialize_sid as usize),
         ("EqualSid", adv_equal_sid as usize),
         ("GetLengthSid", adv_get_length_sid as usize),
         ("CopySid", adv_copy_sid as usize),

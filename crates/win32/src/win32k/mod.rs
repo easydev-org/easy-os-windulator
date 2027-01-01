@@ -137,6 +137,10 @@ struct SavedDc {
 
 struct K {
     classes: HashMap<String, Class>,
+    /// Atom -> class name (RegisterClass returns a 16-bit atom; CreateWindowEx
+    /// accepts either a name pointer or an atom).
+    atom_classes: HashMap<u16, String>,
+    next_atom: u16,
     windows: HashMap<u64, Window>,
     order: Vec<u64>,        // z-order, top-level
     next_hwnd: u64,
@@ -210,7 +214,8 @@ pub fn script_pull() -> Option<String> {
 impl K {
     fn new() -> K {
         let mut kl = K {
-            classes: HashMap::new(), windows: HashMap::new(), order: Vec::new(),
+            classes: HashMap::new(), atom_classes: HashMap::new(), next_atom: 0xC001,
+            windows: HashMap::new(), order: Vec::new(),
             next_hwnd: 0x10000, queue: VecDeque::new(), quit: false, quit_code: 0,
             gdi: HashMap::new(), dcs: HashMap::new(), next_obj: 0x2000, next_dc: 0x3000,
             cursor: (0, 0), focus: 0, capture: 0, timers: Vec::new(), next_timer: 1, tick: 0,
@@ -246,6 +251,15 @@ impl K {
         let p = self.new_obj(GdiObj { kind: 2, color: 0x000000, width: 1, face: String::new() });
         let f = self.new_obj(GdiObj { kind: 3, color: 16, width: 0, face: "system".into() });
         (b, p, f)
+    }
+    fn register_class_atom(&mut self, name: &str) -> u16 {
+        // Re-registering the same class name returns the same atom (Windows
+        // semantics if the class already exists).
+        for (a, n) in &self.atom_classes { if n == name { return *a; } }
+        let a = self.next_atom;
+        self.next_atom = self.next_atom.wrapping_add(1).max(0xC001);
+        self.atom_classes.insert(a, name.to_string());
+        a
     }
     fn class_proc(&self, class: &str) -> u64 {
         self.classes.get(&class.to_ascii_lowercase()).map(|c| c.proc).unwrap_or(0)
@@ -736,8 +750,9 @@ extern "win64" fn u32_register_class_w(cls: *const u8) -> u16 {
     let name = win64_wstr(wc.lpszClassName).to_ascii_lowercase();
     if name.is_empty() { return 0; }
     let mut g = k().lock().unwrap();
-    g.classes.insert(name, Class { name: win64_wstr(wc.lpszClassName), proc: wc.lpfnWndProc, class_extra: wc.cbClsExtra, wnd_extra: wc.cbWndExtra });
-    1
+    let disp = win64_wstr(wc.lpszClassName);
+    g.classes.insert(name.clone(), Class { name: disp.clone(), proc: wc.lpfnWndProc, class_extra: wc.cbClsExtra, wnd_extra: wc.cbWndExtra });
+    g.register_class_atom(&name)
 }
 extern "win64" fn u32_register_class_a(cls: *const u8) -> u16 {
     // WNDCLASSA x64: style@0, lpfnWndProc@8, cbClsExtra@16, cbWndExtra@20,
@@ -761,8 +776,10 @@ extern "win64" fn u32_register_class_ex_a(cls: *const u8) -> u16 {
     let name_p = unsafe { *(cls.add(64) as *const *const u8) };
     let name = win64_cstr(name_p).to_ascii_lowercase();
     if name.is_empty() { return 0; }
-    k().lock().unwrap().classes.insert(name, Class { name: win64_cstr(name_p), proc: wc.lpfnWndProc, class_extra: wc.cbClsExtra, wnd_extra: wc.cbWndExtra });
-    1
+    let mut g = k().lock().unwrap();
+    let disp = win64_cstr(name_p);
+    g.classes.insert(name.clone(), Class { name: disp, proc: wc.lpfnWndProc, class_extra: wc.cbClsExtra, wnd_extra: wc.cbWndExtra });
+    g.register_class_atom(&name)
 }
 extern "win64" fn u32_unregister_class_a(cls: *const u8, _hinst: u64) -> i32 {
     let name = win64_cstr(cls).to_ascii_lowercase();
@@ -779,19 +796,35 @@ extern "win64" fn u32_register_class_w_old(cls: *const u8) -> u16 {
     if name.is_empty() { return 0; }
     let cb_wnd = unsafe { *(cls.add(0x14) as *const i32) };
     let cb_cls = unsafe { *(cls.add(0x10) as *const i32) };
-    k().lock().unwrap().classes.insert(name, Class { name: win64_wstr(name_p), proc, class_extra: cb_cls, wnd_extra: cb_wnd });
-    1
+    let mut g = k().lock().unwrap();
+    let disp = win64_wstr(name_p);
+    g.classes.insert(name.clone(), Class { name: disp, proc, class_extra: cb_cls, wnd_extra: cb_wnd });
+    g.register_class_atom(&name)
 }
 extern "win64" fn u32_unregister_class_w(cls: *const u16, _hinst: u64) -> i32 {
     let name = win64_wstr(cls).to_ascii_lowercase();
     k().lock().unwrap().classes.remove(&name); 1
 }
 
+/// Resolve a class name argument (pointer to string or a 16-bit class atom,
+/// where the whole pointer value is < 0x10000).
+fn class_name_from_arg(p: *const u16, atom_classes: &HashMap<u16, String>) -> String {
+    let a = p as usize;
+    if a != 0 && a < 0x10000 {
+        return atom_classes.get(&(a as u16)).cloned().unwrap_or_default();
+    }
+    win64_wstr(p)
+}
 extern "win64" fn u32_create_window_ex_w(
     exstyle: u32, class: *const u16, title: *const u16, style: u32,
     x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: u64, _inst: u64, param: *mut c_void,
 ) -> HWND {
-    let cls = win64_wstr(class);
+    let a = class as usize;
+    let cls = if a != 0 && a < 0x10000 {
+        // Class atom: Unknown atom -> 0 (Windows fails CreateWindow with NULL).
+        k().lock().unwrap().atom_classes.get(&(a as u16)).cloned().unwrap_or_default()
+    } else { win64_wstr(class) };
+    if cls.is_empty() { crate::set_last_error_win(1400); return core::ptr::null_mut(); }
     let cls_l = cls.to_ascii_lowercase();
     let title = win64_wstr(title);
     create_window_common(exstyle, &cls, cls_l, &title, style, x, y, w, h, parent as u64, menu, param, true)
@@ -800,7 +833,11 @@ extern "win64" fn u32_create_window_ex_a(
     exstyle: u32, class: *const u8, title: *const u8, style: u32,
     x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: u64, _inst: u64, param: *mut c_void,
 ) -> HWND {
-    let cls = win64_cstr(class);
+    let a = class as usize;
+    let cls = if a != 0 && a < 0x10000 {
+        k().lock().unwrap().atom_classes.get(&(a as u16)).cloned().unwrap_or_default()
+    } else { win64_cstr(class) };
+    if cls.is_empty() { crate::set_last_error_win(1400); return core::ptr::null_mut(); }
     let cls_l = cls.to_ascii_lowercase();
     let title = win64_cstr(title);
     create_window_common(exstyle, &cls, cls_l, &title, style, x, y, w, h, parent as u64, menu, param, false)
@@ -1709,6 +1746,7 @@ extern "win64" fn u32_invalidate_rect(hwnd: HWND, _rc: *const c_void, erase: i32
     if let Some(w) = g.windows.get_mut(&h) { w.dirty = true; }
     1
 }
+extern "win64" fn u32_get_shell_window() -> HWND { core::ptr::null_mut() }
 extern "win64" fn u32_get_desktop_window() -> HWND { 0x100 as HWND }
 extern "win64" fn u32_get_foreground_window() -> HWND {
     let fg = crate::win32k::input::foreground_get();
@@ -3568,6 +3606,7 @@ pub fn user32_table() -> HashMap<String, u64> {
         ("EnableWindow", u32_enable_window as usize),
         ("InvalidateRect", u32_invalidate_rect as usize),
         ("GetDesktopWindow", u32_get_desktop_window as usize),
+        ("GetShellWindow", u32_get_shell_window as usize),
         ("GetForegroundWindow", u32_get_foreground_window as usize),
         ("SetFocus", u32_set_focus as usize),
         ("SetActiveWindow", u32_set_active_window as usize),

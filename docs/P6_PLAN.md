@@ -937,6 +937,28 @@ Order (cheapest / most informative first):
   thread-affinity check fails.  Next: find why the refcount drops (real Windows
   must keep the context alive, likely via a thread-exit/token holder or the
   object graph), or ensure the environment keeps its context reference.
+- **P7 (WebView2 environment methods + controller creation, 2027-01-01)**: after
+  the handler keeps a reference on the environment (`AddRef`),
+  `ICoreWebView2Environment::get_BrowserVersionString` succeeds and returns the
+  real fixed-version runtime string `159.0.4402.78`, and
+  `CreateCoreWebView2Controller(HWND, handler)` returns `S_OK` and reaches the
+  browser process spawn (`msedgewebview2.exe --embedded-browser-webview=1
+  --mojo-named-platform-channel-pipe=...`).  Win32 additions that the
+  controller path required (each verified against the real DLL):
+  `GetCurrentProcessExplicitAppUserModelID` (1-arg `PWSTR*`, returns
+  `APPMODEL_ERROR_NO_APPUSERMODELID`), `SHGetPropertyStoreForWindow`
+  (`E_NOTIMPL`), `ConvertStringSecurityDescriptorToSecurityDescriptorW` (minimal
+  self-relative SD), `SHGetPropertyStoreForWindow`, SID helpers
+  (`CreateWellKnownSid`/`SidToStringSidW`/`ConvertSidToStringSidW` using
+  LocalAlloc, `GetSidLengthRequired`, `FreeSid`, `AllocateAndInitializeSid`),
+  SHELL32 ordinal `#680` (`IsUserAnAdmin`), `GetShellWindow`, and **class
+  atom support**: `RegisterClassExW/A` now return a unique atom (0xC001+ with
+  an atom→class map) and `CreateWindowExW/A` accept a class atom pointer
+  (Chromium creates its `Chrome_WidgetWin_0` child with the atom).  The probe
+  `tests/modern/winrt/webview2_env_probe.c` covers env creation; a new
+  `webview2_ctl_probe.c` covers the version query + controller request.  The
+  remaining gap is inside the spawned `msedge_elf.dll` (it hits `ud2` at RVA
+  0x1824e5), and the controller completion handler has not been observed yet.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

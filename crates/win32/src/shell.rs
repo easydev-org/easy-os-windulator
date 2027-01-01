@@ -879,6 +879,20 @@ extern "win64" fn shell_def_extract_icon_w(_file: *const u16, _idx: i32, _large:
     // S_FALSE: no icon extracted (caller falls back to a default icon).
     1
 }
+/// SHGetPropertyStoreForWindow(hwnd, riid, ppv): no window property store is
+/// modeled, so report E_NOTIMPL (callers like WebView2's controller fall back).
+/// GetCurrentProcessExplicitAppUserModelID(PWSTR *AppID): no explicit
+/// AppUserModelID was set for the process -> APPMODEL_ERROR_NO_APPUSERMODELID
+/// (0x80070490), *AppID = NULL (WebView2's controller fallback path).
+extern "win64" fn shell_get_current_process_explicit_app_user_model_id(out: *mut *mut u16) -> i32 {
+    if !out.is_null() { unsafe { *out = core::ptr::null_mut(); } }
+    0x8007_0490u32 as i32
+}
+extern "win64" fn shell_shgetpropertystore_for_window(_hwnd: *mut c_void, _riid: *const u8, ppv: *mut *mut c_void) -> i32 {
+    if !ppv.is_null() { unsafe { *ppv = core::ptr::null_mut(); } }
+    0x8000_4001u32 as i32 // E_NOTIMPL
+}
+
 pub fn shell32_table() -> HashMap<String, u64> {
     let entries: Vec<(&str, usize)> = vec![
         ("SHGetFolderPathW", shell_shgetfolderpath_w as usize),
@@ -894,7 +908,10 @@ pub fn shell32_table() -> HashMap<String, u64> {
         ("SHFileOperationW", shell_shfileoperation_w as usize),
         ("SHFileOperationA", shell_shfileoperation_w as usize),
         ("IsUserAnAdmin", shell_is_user_an_admin as usize),
+        ("#680", shell_is_user_an_admin as usize), // SHELL32 ordinal 680 = IsUserAnAdmin
         ("CommandLineToArgvW", shell_command_line_to_argv_w as usize),
+        ("SHGetPropertyStoreForWindow", shell_shgetpropertystore_for_window as usize),
+        ("GetCurrentProcessExplicitAppUserModelID", shell_get_current_process_explicit_app_user_model_id as usize),
         ("ExtractIconW", shell_extract_icon_w as usize),
         ("SHGetFileInfoW", shell_get_file_info_w as usize),
         ("SHGetStockIconInfo", shell_get_stock_icon_info as usize),
