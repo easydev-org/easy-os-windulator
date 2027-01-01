@@ -1958,7 +1958,10 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         let target_pid = if _proc2 == (!0u64 as HANDLE) || _proc2 as u64 == SELF_PROC_HANDLE {
             windulator_sys::process::id()
         } else { proc_handle_pid(_proc2 as u64).unwrap_or(windulator_sys::process::id()) };
-        record_section_access_for(target_pid, nh, eff_access);
+        let src_entry = lookup_section_entry(v);
+        let (bk_size, bk_path) = match &src_entry { Some((sz, _, bp)) => (*sz, bp.clone()), None => (m.size, String::new()) };
+        let _ = target_pid;
+        record_section_full(nh, eff_access, bk_size, &bk_path);
         if target_pid != windulator_sys::process::id() {
             // Cross-process duplicate: the handle is valid in the target
             // process (which has its own table), not in ours.
@@ -2011,7 +2014,11 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         }
         let nh = fmap_next().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let eff = if same { granted } else { _access & granted };
-        record_section_access(nh, eff);
+        if let Some((sz, _acc, bk)) = lookup_section_entry(v) {
+            record_section_full(nh, eff, sz, &bk);
+        } else {
+            record_section_access(nh, eff);
+        }
         if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
             eprintln!("[obj] DuplicateHandle inherited section {:#x} access={:#x} -> {:#x}", v, _access, nh);
         }
@@ -2551,11 +2558,17 @@ fn section_access_registry_path() -> Option<std::path::PathBuf> {
 /// across processes (see fmap_next), so cross-process section handles passed
 /// by Chromium resolve to the access granted when the duplicate was created.
 fn record_section_access_for(_pid: u32, h: u64, access: u32) {
+    record_section_full(h, access, 0, "");
+}
+/// Registry line: `<handle> <access> <size> <backing>`; backing is a host file
+/// path for file-backed sections or the shared anonymous backing file created
+/// at section creation, so another process can MapViewOfFile the same memory.
+fn record_section_full(h: u64, access: u32, size: usize, backing: &str) {
     if let Some(path) = section_access_registry_path() {
         use windulator_sys::fs::Write;
         let ps = path.to_string_lossy().into_owned();
         if let Ok(mut f) = windulator_sys::fs::OpenOptions::new().create(true).append(true).open(&ps) {
-            let _ = writeln!(f, "{} {}", h, access);
+            let _ = writeln!(f, "{} {} {} {}", h, access, size, if backing.is_empty() { "-" } else { backing });
         }
     }
 }
@@ -2563,14 +2576,20 @@ fn record_section_access(h: u64, access: u32) {
     record_section_access_for(windulator_sys::process::id(), h, access);
 }
 fn lookup_section_access(h: u64) -> Option<u32> {
+    lookup_section_entry(h).map(|e| e.1)
+}
+/// (size, access, backing) for a section handle created in this or another
+/// process (global registry).
+fn lookup_section_entry(h: u64) -> Option<(usize, u32, String)> {
     let path = section_access_registry_path()?;
     let text = windulator_sys::fs::read_to_string(path.to_string_lossy().into_owned()).ok()?;
     let mut found = None;
     for line in text.lines() {
         let mut it = line.split_whitespace();
-        if let (Some(hs), Some(as_)) = (it.next(), it.next()) {
-            if let (Ok(hv), Ok(av)) = (hs.parse::<u64>(), as_.parse::<u32>()) {
-                if hv == h { found = Some(av); }
+        if let (Some(hs), Some(as_), Some(ss)) = (it.next(), it.next(), it.next()) {
+            let bk = it.next().unwrap_or("-");
+            if let (Ok(hv), Ok(av), Ok(sv)) = (hs.parse::<u64>(), as_.parse::<u32>(), ss.parse::<usize>()) {
+                if hv == h { found = Some((sv, av, if bk == "-" { String::new() } else { bk.to_string() })); }
             }
         }
     }
@@ -2630,8 +2649,31 @@ fn create_file_mapping_common(hfile: HANDLE, prot: DWORD, maxhi: DWORD, maxlo: D
         1 | 2 | 4 | 0x800 | 0x0010_0000 | 0x0004_0000 | 0x0008_0000 | 0x0002_0000
     } else { 1 | 0x800 | 0x0010_0000 };
     let _ = access;
+    // P7: cross-process shared memory.  An anonymous section is backed by a
+    // host file under $HOME/tmp/.windulator_shm so another process that gets
+    // this section handle (Chromium passes raw handle values via IPC) can
+    // MapViewOfFile the same pages.
+    let backing: String = if let Some(f) = fd {
+        file_paths().lock().unwrap().get(&(hfile as u64)).cloned()
+            .or_else(|| windulator_sys::fd_path(f))
+            .unwrap_or_default()
+    } else {
+        let dir = section_access_registry_path().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut bp = String::new();
+        if let Some(dir) = dir {
+            let _ = windulator_sys::fs::create_dir_all(dir.to_string_lossy().into_owned());
+            let bpth = dir.join(format!("sec_{:x}_{:x}", windulator_sys::process::id(), h));
+            let bps = bpth.to_string_lossy().into_owned();
+            if let Ok(bfd) = windulator_sys::file_open(&bps, windulator_sys::OpenFlags { read: true, write: true, create: true, truncate: true, append: false, exclusive: false }, 0o644) {
+                let _ = unsafe { ftruncate(bfd, size as i64) };
+                let _ = windulator_sys::file_close(bfd);
+                bp = bps;
+            }
+        }
+        bp
+    };
     let fmap = FileMap { fd, size, prot, name: name.clone(), shared, access };
-    record_section_access(h, access);
+    record_section_full(h, access, size, &backing);
     fmap_table().lock().unwrap().insert(h, fmap);
     register_handle(h, HandleKind::Fmap, false);
     if let Some(n) = name { fmap_names().lock().unwrap().insert(n, h); }
@@ -2667,18 +2709,50 @@ extern "win64" fn k32_open_file_mapping_a(access: DWORD, _inh: BOOL, name: LPCST
 fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: SIZE_T, fixed: *mut u8) -> LPVOID {
     let _ = access;
     let hv = h as u64;
-    let (fd, total, prot, shared) = {
+    let mut cross_proc = false;
+    let (mut fd, total, prot, shared) = {
         let g = fmap_table().lock().unwrap();
         match g.get(&hv) {
             Some(m) => (m.fd, m.size, m.prot, m.shared.clone()),
             None => {
-                if std::env::var_os("WINDULATOR_TRACE_FMAP").is_some() {
-                    eprintln!("[fmap] MapViewOfFile: no mapping for handle {:#x}; have {:?}", hv, g.keys().collect::<Vec<_>>());
+                // P7: section created by another process (Chromium passes raw
+                // handle values over IPC).  Use the global registry entry to
+                // map the same backing memory.
+                if let Some((size, _acc, backing)) = lookup_section_entry(hv) {
+                    if !backing.is_empty() {
+                        if let Ok(bfd) = windulator_sys::file_open(&backing, windulator_sys::OpenFlags { read: true, write: true, create: false, truncate: false, append: false, exclusive: false }, 0o644) {
+                            cross_proc = true;
+                            (Some(bfd), size, 0x04u32, std::sync::Arc::new(MapBacking { anon: std::sync::Mutex::new(HashMap::new()) }))
+                        } else {
+                            if std::env::var_os("WINDULATOR_TRACE_FMAP").is_some() {
+                                eprintln!("[fmap] MapViewOfFile: cross-proc handle {:#x} backing open failed: {}", hv, backing);
+                            }
+                            set_last_error(6); return core::ptr::null_mut();
+                        }
+                    } else {
+                        set_last_error(6); return core::ptr::null_mut();
+                    }
+                } else {
+                    if std::env::var_os("WINDULATOR_TRACE_FMAP").is_some() {
+                        eprintln!("[fmap] MapViewOfFile: no mapping for handle {:#x}; have {:?}", hv, g.keys().collect::<Vec<_>>());
+                    }
+                    set_last_error(6); return core::ptr::null_mut();
                 }
-                set_last_error(6); return core::ptr::null_mut();
             }
         }
     };
+    // Anonymous section created in this process: if it has a shared backing
+    // file, map that instead of the private anon pages so cross-process views
+    // share memory.
+    if fd.is_none() && !cross_proc {
+        if let Some((_size, _acc, backing)) = lookup_section_entry(hv) {
+            if !backing.is_empty() {
+                if let Ok(bfd) = windulator_sys::file_open(&backing, windulator_sys::OpenFlags { read: true, write: true, create: false, truncate: false, append: false, exclusive: false }, 0o644) {
+                    fd = Some(bfd);
+                }
+            }
+        }
+    }
     let off = (((offhi as u64) << 32) | (offlo as u64)) as usize;
     if off >= total && total != 0 { set_last_error(87); return core::ptr::null_mut(); }
     let mut len = if size == 0 { total.saturating_sub(off) } else { size };
@@ -2770,6 +2844,9 @@ fn map_view_common(h: HANDLE, access: DWORD, offhi: DWORD, offlo: DWORD, size: S
         if ent.0.is_null() { set_last_error(8); return core::ptr::null_mut(); }
         unsafe { ent.0.add(off - key) }
     };
+    if std::env::var_os("WINDULATOR_TRACE_FMAP").is_some() {
+        eprintln!("[fmap] MapViewOfFile h={:#x} access={:#x} off={:#x} size={:#x} -> {:p} (cross={})", hv, access, off, len, base, cross_proc);
+    }
     views().lock().unwrap().insert(base as u64, (map_len, hv, fd.is_some()));
     base as LPVOID
 }
@@ -2917,6 +2994,29 @@ extern "win64" fn k32_file_time_to_system_time(ft: *const u64, st: *mut SYSTEMTI
         };
     }
     TRUE
+}
+/// P7: SystemTimeToTzSpecificLocalTime / TzSpecificLocalTimeToSystemTime (and
+/// Ex variants): the host timezone is UTC, so the conversion is a copy.
+/// Chromium's time formatting calls these; an auto-stub that leaves the output
+/// uninitialized produced garbage SYSTEMTIME values and tripped DCHECKs in
+/// calendar/interval math (msedge.dll +0x8d8d04e).
+extern "win64" fn k32_system_time_to_tz_specific_local_time(_tz: *mut c_void, st: *const SYSTEMTIME, out: *mut SYSTEMTIME) -> BOOL {
+    if st.is_null() || out.is_null() { return FALSE; }
+    unsafe { *out = *st; }
+    TRUE
+}
+extern "win64" fn k32_tz_specific_local_time_to_system_time(_tz: *mut c_void, st: *const SYSTEMTIME, out: *mut SYSTEMTIME) -> BOOL {
+    if st.is_null() || out.is_null() { return FALSE; }
+    unsafe { *out = *st; }
+    TRUE
+}
+/// TIME_ZONE_INFORMATION (172 bytes) layout: the Ex variants take a
+/// DYNAMIC_TIME_ZONE_INFORMATION pointer instead; we only copy the SYSTEMTIME.
+extern "win64" fn k32_system_time_to_tz_specific_local_time_ex(_tz: *mut c_void, st: *const SYSTEMTIME, out: *mut SYSTEMTIME) -> BOOL {
+    k32_system_time_to_tz_specific_local_time(_tz, st, out)
+}
+extern "win64" fn k32_tz_specific_local_time_to_system_time_ex(_tz: *mut c_void, st: *const SYSTEMTIME, out: *mut SYSTEMTIME) -> BOOL {
+    k32_tz_specific_local_time_to_system_time(_tz, st, out)
 }
 extern "win64" fn k32_system_time_to_file_time(st: *const SYSTEMTIME, ft: *mut u64) -> BOOL {
     if st.is_null() || ft.is_null() { return FALSE; }
@@ -4937,6 +5037,10 @@ pub fn extra_exports() -> Vec<(&'static str, usize)> {
         ("FileTimeToSystemTime", k32_file_time_to_system_time as usize),
         ("SystemTimeToFileTime", k32_system_time_to_file_time as usize),
         ("CompareFileTime", k32_compare_file_time as usize),
+        ("SystemTimeToTzSpecificLocalTime", k32_system_time_to_tz_specific_local_time as usize),
+        ("SystemTimeToTzSpecificLocalTimeEx", k32_system_time_to_tz_specific_local_time_ex as usize),
+        ("TzSpecificLocalTimeToSystemTime", k32_tz_specific_local_time_to_system_time as usize),
+        ("TzSpecificLocalTimeToSystemTimeEx", k32_tz_specific_local_time_to_system_time_ex as usize),
         ("GetTimeZoneInformation", k32_get_time_zone_information as usize),
         ("FormatMessageA", k32_format_message_a as usize),
         ("GetVersion", k32_get_version as usize),

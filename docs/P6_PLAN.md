@@ -1458,6 +1458,27 @@ Order (cheapest / most informative first):
   handle field parsed from the command line is empty or the SharedMemoryRegion
   creation/validation failed; the CHECK at `0x1814c7af3` then jumps to
   `0x8d600fc`/`0x8d600fd` (ud2).
+- **P7 (cross-process sections + timezone conversion, 2027-01-01)**:
+  1. **Cross-process SharedMemoryRegion**: Chromium passes raw Section handle
+     values between processes; the child's `MapViewOfFile` found no local
+     `fmap_table` entry and returned NULL, so the `metrics-shmem-handle`
+     setup failed and `0x1814c7910` CHECKed at `+0x8d600fd`.  Anonymous
+     sections now have a host backing file under
+     `$HOME/tmp/.windulator_shm`; the section registry records
+     `<handle> <access> <size> <backing>`; `MapViewOfFile` looks the handle up
+     in the registry and maps the same backing (cross-process views share
+     memory).  `DuplicateHandle` propagates size/backing to the new handle.
+     `+0x8d600fd` is gone.
+  2. **SystemTimeToTzSpecificLocalTime / TzSpecificLocalTimeToSystemTime (and
+     Ex variants)** were auto-stubs that returned TRUE without writing the
+     output SYSTEMTIME.  Chromium's calendar/interval math then read
+     uninitialized SYSTEMTIME values and tripped the range DCHECK at
+     `msedge.dll +0x8d8d04e` (`0x182b84d40`: `cmp r8, rdx; jge cold`).  The
+     host timezone is UTC, so these now copy the SYSTEMTIME.  With this fix
+     the browser subprocess **no longer crashes**: it runs on (password
+     manager, proxy config, crashpad messages) until the 30s test timeout.
+     The WebView2 controller completion callback still does not fire
+     (`ctl=0`) - next step is the browser/host IPC handshake.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
