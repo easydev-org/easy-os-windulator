@@ -1093,6 +1093,19 @@ Order (cheapest / most informative first):
   C++ object created during the WinRT/power-notification init phase.
   Still open: which Win32/WinRT initialization should have populated the
   nested pointer.
+- **P7 (real Nt* registry APIs, 2027-01-01)**: the browser subprocess was
+  calling the ntdll registry APIs (`NtOpenKeyEx`, `NtQueryValueKey`,
+  `NtCreateKey`, `NtSetValueKey`) that were auto-stubs returning
+  `STATUS_SUCCESS` (0) without writing their out parameters — callers then
+  used uninitialized handles/buffers.  Implemented in ntdll.rs (bridged to the
+  in-memory registry in lib.rs): `NtOpenKey`, `NtOpenKeyEx`,
+  `NtCreateKey`/`Transacted`, `NtOpenKeyTransacted(Ex)`, `NtQueryValueKey`
+  (Basic/Partial/Full classes), `NtSetValueKey`, `NtDeleteValueKey`,
+  `NtDeleteKey`, `NtQueryKey` (Basic/Name classes), `NtEnumerateKey`,
+  `NtEnumerateValueKey`, `NtFlushKey`, and the `RtlpNt*` wrappers.  Registry
+  paths are normalized (`\Registry\User\SID\...` -> `HKCU\...`,
+  `\Registry\Machine\...` -> `HKLM\...`).  After this the subprocess still
+  stops at either `msedge.dll +0x7dd206` or `+0x90e8075`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.

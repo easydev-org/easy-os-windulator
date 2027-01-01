@@ -465,6 +465,309 @@ pub unsafe extern "win64" fn crt_nt_close(handle: *mut c_void) -> u32 {
     STATUS_SUCCESS
 }
 
+// ---- Nt registry APIs ------------------------------------------------------
+//
+// These were previously auto-stubs returning STATUS_SUCCESS (0) without writing
+// their out params; callers then used uninitialized handles / buffers (observed
+// in the Edge browser subprocess: NtOpenKeyEx/NtQueryValueKey/NtCreateKey/
+// NtSetValueKey).  They now bridge to the in-memory registry in `crate::lib`.
+
+const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001A;
+
+unsafe fn reg_name_of(oa: *mut ObjectAttributes) -> String {
+    if oa.is_null() { return String::new(); }
+    let a = &*oa;
+    let name = read_unicode(a.object_name);
+    let root = a.root_directory as usize;
+    let base = if root == 0 { "HKCU".to_string() } else { crate::reg_root_path(root) };
+    if name.is_empty() { base }
+    else if name.starts_with("\\") || name.contains("\\Registry\\") || name.starts_with("HKEY") { name }
+    else { format!("{base}\\{name}") }
+}
+
+/// Convert a Win32-style registry path (e.g. `\Registry\User\S-1-5-21-...\Software`)
+/// to the in-memory table's HKCU/HKLM form.
+unsafe fn reg_norm_path(name: &str) -> String {
+    let n = name.replace('/', "\\");
+    let n = n.strip_prefix("\\").unwrap_or(&n);
+    let lower = n.to_ascii_lowercase();
+    if lower.starts_with("registry\\user\\") || lower == "registry\\user" {
+        // Map the current-user branch onto HKCU.
+        let rest = &n["Registry\\User\\".len().min(n.len())..];
+        // Strip the SID segment if present.
+        let mut it = rest.splitn(2, '\\');
+        let first = it.next().unwrap_or("");
+        let after = it.next().unwrap_or("");
+        if after.is_empty() { return "HKCU".to_string(); }
+        return format!("HKCU\\{after}");
+    }
+    if lower.starts_with("registry\\machine\\") || lower == "registry\\machine" {
+        let rest = &n["Registry\\Machine\\".len().min(n.len())..];
+        if rest.is_empty() { return "HKLM".to_string(); }
+        return format!("HKLM\\{rest}");
+    }
+    if lower.starts_with("hkey_local_machine") { return format!("HKLM{}", &n["HKEY_LOCAL_MACHINE".len()..]); }
+    if lower.starts_with("hkey_current_user") { return format!("HKCU{}", &n["HKEY_CURRENT_USER".len()..]); }
+    if lower.starts_with("hkey_classes_root") { return format!("HKCR{}", &n["HKEY_CLASSES_ROOT".len()..]); }
+    if lower.starts_with("hkey_users") { return format!("HKU{}", &n["HKEY_USERS".len()..]); }
+    n.to_string()
+}
+
+unsafe fn nt_open_key(handle: *mut *mut c_void, oa: *mut ObjectAttributes, create: bool, disp: *mut u32) -> u32 {
+    if handle.is_null() || oa.is_null() { return STATUS_INVALID_PARAMETER; }
+    let raw = reg_name_of(oa);
+    let full = reg_norm_path(&raw);
+    let mut id: usize = 0;
+    let st = crate::reg_nt_open_full(&full, create, &mut id as *mut usize);
+    if st == 0 {
+        *handle = id as *mut c_void;
+        if !disp.is_null() { *disp = if create { 1 } else { 1 }; }
+        return STATUS_SUCCESS;
+    }
+    if create { return STATUS_OBJECT_PATH_NOT_FOUND; }
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_open_key_ex(handle: *mut *mut c_void, _access: u32, oa: *mut ObjectAttributes, _options: u32) -> u32 {
+    nt_open_key(handle, oa, false, core::ptr::null_mut())
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_open_key(handle: *mut *mut c_void, _access: u32, oa: *mut ObjectAttributes) -> u32 {
+    nt_open_key(handle, oa, false, core::ptr::null_mut())
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_create_key(
+    handle: *mut *mut c_void, _access: u32, oa: *mut ObjectAttributes, _title: u32,
+    _class: *mut UnicodeString, _options: u32, disp: *mut u32,
+) -> u32 {
+    nt_open_key(handle, oa, true, disp)
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_create_key_transacted(
+    handle: *mut *mut c_void, _access: u32, oa: *mut ObjectAttributes, _title: u32,
+    _class: *mut UnicodeString, _options: u32, disp: *mut u32, _transaction: *mut c_void,
+) -> u32 {
+    nt_open_key(handle, oa, true, disp)
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_open_key_transacted(handle: *mut *mut c_void, _access: u32, oa: *mut ObjectAttributes, _options: u32, _tx: *mut c_void) -> u32 {
+    nt_open_key(handle, oa, false, core::ptr::null_mut())
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_open_key_transacted_ex(handle: *mut *mut c_void, _access: u32, oa: *mut ObjectAttributes, _options: u32, _tx: *mut c_void) -> u32 {
+    nt_open_key(handle, oa, false, core::ptr::null_mut())
+}
+
+/// NtQueryValueKey(KeyHandle, ValueName, KeyValueInformationClass,
+/// KeyValueInformation, Length, ResultLength): supports the partial/full
+/// information classes used by Chromium (2 = KeyValuePartialInformation).
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_query_value_key(
+    key: *mut c_void, value_name: *mut UnicodeString, class: u32,
+    info: *mut u8, length: u32, result_len: *mut u32,
+) -> u32 {
+    let name = read_unicode(value_name as *const UnicodeString);
+    let rid = key as usize;
+    if crate::reg_nt_key_path(rid).is_none() { return STATUS_INVALID_HANDLE; }
+    let Some((typ, data)) = crate::reg_nt_query_value(rid, &name) else { return STATUS_OBJECT_NAME_NOT_FOUND; };
+    // KEY_VALUE_PARTIAL_INFORMATION: TitleIndex(4), Type(4), DataLength(4), NameLen(4) + Data (+ Name for full)
+    let (header, extra) = match class {
+        0 /* KeyValueBasicInformation */ => (8usize, 0usize),
+        1 /* KeyValueFullInformation */ | 3 => (12usize, (name.encode_utf16().count() + 1) * 2),
+        _ /* 2 KeyValuePartialInformation, 4 */ => (12usize, 0usize),
+    };
+    let total = header + data.len() + extra;
+    if result_len.is_null() || info.is_null() || length == 0 {
+        if !result_len.is_null() { *result_len = total as u32; }
+        return if length as usize >= total { STATUS_SUCCESS } else { STATUS_INFO_LENGTH_MISMATCH };
+    }
+    if (length as usize) < total {
+        *result_len = total as u32;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    match class {
+        0 => {
+            core::ptr::write_bytes(info, 0, 8);
+            core::ptr::write_unaligned(info as *mut u32, typ);
+        }
+        1 | 3 => {
+            core::ptr::write_bytes(info, 0, 12);
+            core::ptr::write_unaligned(info as *mut u32, typ);
+            core::ptr::write_unaligned(info.add(4) as *mut u32, data.len() as u32);
+            core::ptr::write_unaligned(info.add(8) as *mut u32, name.encode_utf16().count() as u32);
+            core::ptr::copy_nonoverlapping(data.as_ptr(), info.add(12), data.len());
+            let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            core::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, info.add(12 + data.len()), w.len() * 2);
+        }
+        _ => {
+            core::ptr::write_bytes(info, 0, 4);
+            core::ptr::write_unaligned(info as *mut u32, typ);
+            core::ptr::write_unaligned(info.add(4) as *mut u32, data.len() as u32);
+            core::ptr::copy_nonoverlapping(data.as_ptr(), info.add(8), data.len());
+        }
+    }
+    *result_len = total as u32;
+    STATUS_SUCCESS
+}
+
+/// NtSetValueKey(KeyHandle, ValueName, TitleIndex, Type, Data, DataSize)
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_set_value_key(
+    key: *mut c_void, value_name: *mut UnicodeString, _title: u32, typ: u32,
+    data: *const u8, data_size: u32,
+) -> u32 {
+    let name = read_unicode(value_name as *const UnicodeString);
+    let rid = key as usize;
+    if crate::reg_nt_key_path(rid).is_none() { return STATUS_INVALID_HANDLE; }
+    let bytes = if data.is_null() || data_size == 0 { &[][..] } else { core::slice::from_raw_parts(data, data_size as usize) };
+    if crate::reg_nt_set_value(rid, &name, typ, bytes) { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
+}
+
+/// NtDeleteValueKey(KeyHandle, ValueName)
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_delete_value_key(key: *mut c_void, value_name: *mut UnicodeString) -> u32 {
+    let name = read_unicode(value_name as *const UnicodeString);
+    let rid = key as usize;
+    if crate::reg_nt_key_path(rid).is_none() { return STATUS_INVALID_HANDLE; }
+    if crate::reg_nt_query_value(rid, &name).is_some() {
+        crate::reg_nt_delete_value(rid, &name);
+        STATUS_SUCCESS
+    } else { STATUS_OBJECT_NAME_NOT_FOUND }
+}
+
+/// NtDeleteKey(KeyHandle)
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_delete_key(key: *mut c_void) -> u32 {
+    if crate::reg_nt_key_path(key as usize).is_some() { crate::reg_nt_delete_key_tree(key as usize); STATUS_SUCCESS }
+    else { STATUS_INVALID_HANDLE }
+}
+
+/// NtEnumerateKey(KeyHandle, Index, KeyInformationClass, KeyInformation, Length, ResultLength)
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_enumerate_key(
+    key: *mut c_void, index: u32, class: u32, info: *mut u8, length: u32, result_len: *mut u32,
+) -> u32 {
+    let rid = key as usize;
+    let Some(base) = crate::reg_nt_key_path(rid) else { return STATUS_INVALID_HANDLE; };
+    let subs = crate::reg_nt_subkeys(rid);
+    let Some(si) = subs.get(index as usize) else { return STATUS_NO_MORE_ENTRIES };
+    let name = si.strip_prefix(&format!("{base}\\")).unwrap_or(si);
+    let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let name_bytes = w.len() * 2;
+    // KEY_BASIC_INFORMATION: LastWriteTime(8), TitleIndex(4), NameLength(4), Name[]
+    // KEY_NODE_INFORMATION: LastWriteTime(8), TitleIndex(4), NameLength(4), ClassOffset(4), ClassLength(4), Name[]
+    let (hdr, class_extra) = match class { 1 => (16usize, 8usize), _ => (12usize, 0) };
+    let total = hdr + class_extra + name_bytes;
+    if !result_len.is_null() { *result_len = total as u32; }
+    if info.is_null() || length == 0 { return STATUS_INFO_LENGTH_MISMATCH; }
+    if (length as usize) < total { return STATUS_BUFFER_TOO_SMALL; }
+    core::ptr::write_bytes(info, 0, total);
+    core::ptr::write_unaligned(info.add(4) as *mut u32, 0);
+    core::ptr::write_unaligned(info.add(8) as *mut u32, name_bytes as u32);
+    let name_off = if class == 1 { 16usize } else { 12usize };
+    if class == 1 {
+        let cls = "".encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        core::ptr::write_unaligned(info.add(12) as *mut u32, name_off as u32 + name_bytes as u32);
+        core::ptr::write_unaligned(info.add(16) as *mut u32, 0u32);
+        let _ = cls;
+    }
+    core::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, info.add(name_off), name_bytes);
+    STATUS_SUCCESS
+}
+
+/// NtEnumerateValueKey(KeyHandle, Index, KeyValueInformationClass, KeyValueInformation, Length, ResultLength)
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_enumerate_value_key(
+    key: *mut c_void, index: u32, class: u32, info: *mut u8, length: u32, result_len: *mut u32,
+) -> u32 {
+    let rid = key as usize;
+    if crate::reg_nt_key_path(rid).is_none() { return STATUS_INVALID_HANDLE; }
+    let names = crate::reg_nt_value_names(rid);
+    let Some(name) = names.get(index as usize) else { return STATUS_NO_MORE_ENTRIES; };
+    let Some((typ, data)) = crate::reg_nt_query_value(rid, name) else { return STATUS_OBJECT_NAME_NOT_FOUND; };
+    let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let name_bytes = w.len() * 2;
+    // KEY_VALUE_BASIC_INFORMATION: TitleIndex(4), Type(4), NameLength(4), Name[]
+    // KEY_VALUE_FULL_INFORMATION: TitleIndex(4), Type(4), DataOffset(4), DataLength(4), NameLength(4), Name[], Data
+    let total = match class { 0 => 12 + name_bytes, _ => 16 + name_bytes + data.len() };
+    if !result_len.is_null() { *result_len = total as u32; }
+    if info.is_null() || length == 0 { return STATUS_INFO_LENGTH_MISMATCH; }
+    if (length as usize) < total { return STATUS_BUFFER_TOO_SMALL; }
+    core::ptr::write_bytes(info, 0, total);
+    core::ptr::write_unaligned(info as *mut u32, typ);
+    core::ptr::write_unaligned(info.add(4) as *mut u32, name_bytes as u32);
+    if class == 0 {
+        core::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, info.add(8), name_bytes);
+    } else {
+        core::ptr::write_unaligned(info.add(4) as *mut u32, typ);
+        core::ptr::write_unaligned(info.add(8) as *mut u32, (16 + name_bytes) as u32);
+        core::ptr::write_unaligned(info.add(12) as *mut u32, data.len() as u32);
+        core::ptr::write_unaligned(info.add(16) as *mut u32, name_bytes as u32);
+        core::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, info.add(20), name_bytes);
+        if !data.is_empty() { core::ptr::copy_nonoverlapping(data.as_ptr(), info.add(20 + name_bytes), data.len()); }
+    }
+    STATUS_SUCCESS
+}
+
+/// NtQueryKey(KeyHandle, KeyInformationClass, KeyInformation, Length, ResultLength)
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_query_key(
+    key: *mut c_void, class: u32, info: *mut u8, length: u32, result_len: *mut u32,
+) -> u32 {
+    let rid = key as usize;
+    let Some(path) = crate::reg_nt_key_path(rid) else { return STATUS_INVALID_HANDLE; };
+    let name = path.rsplit('\\').next().unwrap_or(&path);
+    let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let name_bytes = w.len() * 2;
+    match class {
+        0 /* KeyBasicInformation: LastWriteTime(8), TitleIndex(4), NameLength(4), Name */ => {
+            let total = 16 + name_bytes;
+            if !result_len.is_null() { *result_len = total as u32; }
+            if info.is_null() { return STATUS_INFO_LENGTH_MISMATCH; }
+            if (length as usize) < total { return STATUS_BUFFER_TOO_SMALL; }
+            core::ptr::write_bytes(info, 0, total);
+            core::ptr::write_unaligned(info.add(8) as *mut u32, name_bytes as u32);
+            core::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, info.add(16), name_bytes);
+        }
+        3 /* KeyNameInformation: NameLength(4), Name */ => {
+            let total = 4 + name_bytes;
+            if !result_len.is_null() { *result_len = total as u32; }
+            if info.is_null() { return STATUS_INFO_LENGTH_MISMATCH; }
+            if (length as usize) < total { return STATUS_BUFFER_TOO_SMALL; }
+            core::ptr::write_bytes(info, 0, total);
+            core::ptr::write_unaligned(info as *mut u32, name_bytes as u32);
+            core::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, info.add(4), name_bytes);
+        }
+        _ => { if !result_len.is_null() { *result_len = 0; } }
+    }
+    STATUS_SUCCESS
+}
+
+/// NtFlushKey
+#[no_mangle]
+pub unsafe extern "win64" fn crt_nt_flush_key(_key: *mut c_void) -> u32 { STATUS_SUCCESS }
+
+/// RtlpNtOpenKey / RtlpNtCreateKey / RtlpNtQueryValueKey / RtlpNtSetValueKey are
+/// the ntdll-native registry wrappers used by some tools (also exported here).
+#[no_mangle]
+pub unsafe extern "win64" fn crt_rtlp_nt_open_key(handle: *mut *mut c_void, _access: u32, oa: *mut ObjectAttributes, _options: u32) -> u32 {
+    nt_open_key(handle, oa, false, core::ptr::null_mut())
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_rtlp_nt_query_value_key(
+    key: *mut c_void, value_name: *mut UnicodeString, class: u32, info: *mut u8, length: u32, result_len: *mut u32,
+) -> u32 {
+    crt_nt_query_value_key(key, value_name, class, info, length, result_len)
+}
+#[no_mangle]
+pub unsafe extern "win64" fn crt_rtlp_nt_set_value_key(
+    key: *mut c_void, value_name: *mut UnicodeString, typ: u32, data: *const u8, data_size: u32,
+) -> u32 {
+    crt_nt_set_value_key(key, value_name, 0, typ, data, data_size)
+}
+
 #[no_mangle]
 /// P6.1: kernel32 CreatePipe/CreateFile handles are 0x10000 + host fd; accept
 /// them here too so libuv's NtQueryInformationFile(FileAccessInformation /
@@ -1605,6 +1908,23 @@ pub fn symbol_table() -> HashMap<String, u64> {
         ("NtResetEvent", crt_nt_reset_event as usize),
         ("NtClose", crt_nt_close as usize),
         ("NtRaiseException", crate::seh::crt_raise_exception as usize),
+        ("NtOpenKey", crt_nt_open_key as usize),
+        ("NtOpenKeyEx", crt_nt_open_key_ex as usize),
+        ("NtCreateKey", crt_nt_create_key as usize),
+        ("NtCreateKeyTransacted", crt_nt_create_key_transacted as usize),
+        ("NtOpenKeyTransacted", crt_nt_open_key_transacted as usize),
+        ("NtOpenKeyTransactedEx", crt_nt_open_key_transacted_ex as usize),
+        ("NtQueryValueKey", crt_nt_query_value_key as usize),
+        ("NtSetValueKey", crt_nt_set_value_key as usize),
+        ("NtDeleteValueKey", crt_nt_delete_value_key as usize),
+        ("NtDeleteKey", crt_nt_delete_key as usize),
+        ("NtEnumerateKey", crt_nt_enumerate_key as usize),
+        ("NtEnumerateValueKey", crt_nt_enumerate_value_key as usize),
+        ("NtQueryKey", crt_nt_query_key as usize),
+        ("NtFlushKey", crt_nt_flush_key as usize),
+        ("RtlpNtOpenKey", crt_rtlp_nt_open_key as usize),
+        ("RtlpNtQueryValueKey", crt_rtlp_nt_query_value_key as usize),
+        ("RtlpNtSetValueKey", crt_rtlp_nt_set_value_key as usize),
         ("RtlRaiseException", crate::seh::crt_rtl_raise_exception as usize),
     ];
     entries.into_iter().map(|(n, a)| (n.to_string(), a as u64)).collect()

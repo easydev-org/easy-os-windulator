@@ -1272,6 +1272,95 @@ static REG_KEYS: OnceLock<Mutex<HashMap<usize, RegKey>>> = OnceLock::new();
 static REG_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000);
 fn reg_keys() -> &'static Mutex<HashMap<usize, RegKey>> { REG_KEYS.get_or_init(|| Mutex::new(HashMap::new())) }
 
+/// Resolve an NT registry root (a handle id in our reg_keys map, or one of the
+/// predefined HKEY pseudohandles) to the full registry path prefix.
+pub(crate) fn reg_root_path(root: usize) -> String {
+    if let Some(k) = reg_keys().lock().unwrap().get(&root) { return k.path.clone(); }
+    match root as u32 {
+        0x80000001 => "HKCU".to_string(),
+        0x80000002 => "HKLM".to_string(),
+        0x80000000 => "HKCR".to_string(),
+        0x80000003 => "HKU".to_string(),
+        0x80000005 => "HKCC".to_string(),
+        _ => { if root == 0 { "HKCU".to_string() } else { "HKEY".to_string() } }
+    }
+}
+/// NT-style open/create of a registry key by full path, used by the ntdll
+/// Nt* registry APIs.  Returns 0 on success and writes the key id to `out`.
+pub(crate) fn reg_nt_open_full(full: &str, create: bool, out: *mut usize) -> i32 {
+    reg_load();
+    let mut g = reg_keys().lock().unwrap();
+    if let Some((id, _)) = g.iter().find(|(_, k)| k.path.eq_ignore_ascii_case(full)) {
+        if !out.is_null() { unsafe { *out = *id; } }
+        return 0;
+    }
+    if !create { return 2; /* not found */ }
+    // Create the full path and all intermediate segments.
+    let mut cur = String::new();
+    for seg in full.split('\\').filter(|s| !s.is_empty()) {
+        if cur.is_empty() { cur = seg.to_string(); }
+        else { cur = format!("{cur}\\{seg}"); }
+        if !g.values().any(|k| k.path.eq_ignore_ascii_case(&cur)) {
+            let id = REG_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            g.insert(id, RegKey { path: cur.clone(), values: HashMap::new() });
+        }
+    }
+    if let Some((id, _)) = g.iter().find(|(_, k)| k.path.eq_ignore_ascii_case(full)) {
+        if !out.is_null() { unsafe { *out = *id; } }
+        0
+    } else { 2 }
+}
+/// Look up a registry value in the in-memory table by key id and value name.
+/// `name` empty means the default value.  Returns None if absent.
+pub(crate) fn reg_nt_query_value(key: usize, name: &str) -> Option<(u32, Vec<u8>)> {
+    let g = reg_keys().lock().unwrap();
+    let k = g.get(&key)?;
+    k.values.get(name).cloned()
+}
+/// Set a registry value by key id and value name.
+pub(crate) fn reg_nt_set_value(key: usize, name: &str, typ: u32, data: &[u8]) -> bool {
+    let mut g = reg_keys().lock().unwrap();
+    if let Some(k) = g.get_mut(&key) {
+        k.values.insert(name.to_string(), (typ, data.to_vec()));
+        drop(g); reg_save();
+        true
+    } else { false }
+}
+/// Delete a registry value by key id.
+pub(crate) fn reg_nt_delete_value(key: usize, name: &str) {
+    let mut g = reg_keys().lock().unwrap();
+    if let Some(k) = g.get_mut(&key) { k.values.remove(name); }
+}
+/// Delete a registry key and its subtree.
+pub(crate) fn reg_nt_delete_key_tree(key: usize) {
+    let Some(base) = reg_nt_key_path(key) else { return };
+    let prefix = format!("{base}\\");
+    let mut g = reg_keys().lock().unwrap();
+    let ids: Vec<usize> = g.iter().filter(|(_, k)| k.path.eq_ignore_ascii_case(&base) || k.path.starts_with(&prefix)).map(|(id, _)| *id).collect();
+    for id in ids { g.remove(&id); }
+}
+/// Key path for an id (None if not a registry key).
+pub(crate) fn reg_nt_key_path(key: usize) -> Option<String> {
+    reg_keys().lock().unwrap().get(&key).map(|k| k.path.clone())
+}
+/// Value names of a key.
+pub(crate) fn reg_nt_value_names(key: usize) -> Vec<String> {
+    reg_keys().lock().unwrap().get(&key).map(|k| k.values.keys().cloned().collect()).unwrap_or_default()
+}
+/// Sub-key paths directly under a key.
+pub(crate) fn reg_nt_subkeys(key: usize) -> Vec<String> {
+    let Some(base) = reg_nt_key_path(key) else { return Vec::new() };
+    let prefix = format!("{base}\\");
+    let g = reg_keys().lock().unwrap();
+    let mut out = Vec::new();
+    for k in g.values() {
+        if let Some(rest) = k.path.strip_prefix(&prefix) {
+            if !rest.contains('\\') && !rest.is_empty() { out.push(k.path.clone()); }
+        }
+    }
+    out.sort();
+    out
+}
 extern "win64" fn adv_reg_open_key_ex_w(root: usize, sub: LPCWSTR, _opts: u32, _sam: u32, out: *mut usize) -> i32 {
     if out.is_null() { return 2; }
     reg_load();
