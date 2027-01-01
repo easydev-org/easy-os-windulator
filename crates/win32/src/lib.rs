@@ -1858,6 +1858,128 @@ extern "win64" fn adv_convert_string_security_descriptor_w(
     if !size.is_null() { unsafe { *size = len as u32; } }
     1
 }
+/// ---- ACL / security descriptor builders (advapi32) -------------------------
+/// ACL header (winnt.h): Revision(1) Sbz1(1) AclSize(2) AceCount(2) Sbz2(2).
+extern "win64" fn adv_initialize_acl(acl: *mut u8, rev: u32, size: u32) -> i32 {
+    if acl.is_null() || size < 8 { return 0; }
+    unsafe {
+        *acl = rev as u8;
+        *acl.add(1) = 0;
+        core::ptr::write_unaligned(acl.add(2) as *mut u16, size as u16);
+        core::ptr::write_unaligned(acl.add(4) as *mut u16, 0);
+        core::ptr::write_unaligned(acl.add(6) as *mut u16, 0);
+    }
+    1
+}
+/// Append an ACCESS_ALLOWED_ACE (type 0): header {AceType, AceFlags, AceSize(2)} + Mask(4) + Sid.
+extern "win64" fn adv_add_access_allowed_ace(acl: *mut u8, rev: u32, mask: u32, sid: *mut u8) -> i32 {
+    adv_add_ace_common(acl, rev, 0, 0, mask, sid)
+}
+extern "win64" fn adv_add_access_allowed_ace_ex(acl: *mut u8, rev: u32, flags: u32, mask: u32, sid: *mut u8) -> i32 {
+    adv_add_ace_common(acl, rev, 0, flags, mask, sid)
+}
+extern "win64" fn adv_add_access_denied_ace(acl: *mut u8, rev: u32, mask: u32, sid: *mut u8) -> i32 {
+    adv_add_ace_common(acl, rev, 1, 0, mask, sid)
+}
+/// AddAce(pAcl, dwAceRevision, dwStartingAceIndex, pAceList, nAceListLength)
+extern "win64" fn adv_add_ace(acl: *mut u8, _rev: u32, _index: u32, list: *mut u8, len: u32) -> i32 {
+    if acl.is_null() || list.is_null() { return 0; }
+    let acl_size = unsafe { core::ptr::read_unaligned(acl.add(2) as *const u16) } as usize;
+    let count = unsafe { core::ptr::read_unaligned(acl.add(4) as *const u16) };
+    // Append at end of used ACL: header(8) + total ace bytes. We can only
+    // append if the buffer has room (AclSize is the caller's capacity).
+    let mut used = 8usize;
+    for _ in 0..count {
+        if used + 4 > acl_size { return 0; }
+        let sz = unsafe { core::ptr::read_unaligned(acl.add(used + 2) as *const u16) } as usize;
+        if sz < 4 { return 0; }
+        used += sz;
+    }
+    if used + len as usize > acl_size { return 0; }
+    unsafe { core::ptr::copy_nonoverlapping(list, acl.add(used), len as usize); }
+    unsafe { core::ptr::write_unaligned(acl.add(4) as *mut u16, count.wrapping_add(1)); }
+    1
+}
+fn adv_add_ace_common(acl: *mut u8, _rev: u32, ace_type: u8, flags: u32, mask: u32, sid: *mut u8) -> i32 {
+    if acl.is_null() || sid.is_null() { return 0; }
+    let sid_len = adv_get_length_sid(sid) as usize;
+    let ace_len = 8 + sid_len;
+    let acl_size = unsafe { core::ptr::read_unaligned(acl.add(2) as *const u16) } as usize;
+    let count = unsafe { core::ptr::read_unaligned(acl.add(4) as *const u16) };
+    // find the current end of the ACE list
+    let mut used = 8usize;
+    for _ in 0..count {
+        if used + 4 > acl_size { return 0; }
+        let sz = unsafe { core::ptr::read_unaligned(acl.add(used + 2) as *const u16) } as usize;
+        if sz < 4 { return 0; }
+        used += sz;
+    }
+    if used + ace_len > acl_size { return 0; }
+    unsafe {
+        *acl.add(used) = ace_type;
+        *acl.add(used + 1) = flags as u8;
+        core::ptr::write_unaligned(acl.add(used + 2) as *mut u16, ace_len as u16);
+        core::ptr::write_unaligned(acl.add(used + 4) as *mut u32, mask);
+        core::ptr::copy_nonoverlapping(sid, acl.add(used + 8), sid_len);
+        core::ptr::write_unaligned(acl.add(4) as *mut u16, count.wrapping_add(1));
+    }
+    1
+}
+extern "win64" fn adv_initialize_security_descriptor(sd: *mut u8, rev: u32) -> i32 {
+    if sd.is_null() { return 0; }
+    unsafe { core::ptr::write_bytes(sd, 0, 0x28); *sd = rev as u8; }
+    1
+}
+/// SetSecurityDescriptorDacl(sd, bDaclPresent, pAcl, bDaclDefaulted): the
+/// pointer is stored as an absolute pointer (SE_SELF_RELATIVE not set).
+extern "win64" fn adv_set_security_descriptor_dacl(sd: *mut u8, present: i32, acl: *mut u8, _defaulted: i32) -> i32 {
+    if sd.is_null() { return 0; }
+    unsafe {
+        let ctrl = core::ptr::read_unaligned(sd.add(2) as *const u16);
+        let ctrl = if present != 0 { ctrl | 0x0004 /* SE_DACL_PRESENT */ } else { ctrl & !0x0004 };
+        core::ptr::write_unaligned(sd.add(2) as *mut u16, ctrl);
+        core::ptr::write_unaligned(sd.add(0x10) as *mut *mut u8, acl);
+    }
+    1
+}
+extern "win64" fn adv_set_security_descriptor_owner(sd: *mut u8, owner: *mut u8, _defaulted: i32) -> i32 {
+    if sd.is_null() { return 0; }
+    unsafe { core::ptr::write_unaligned(sd.add(4) as *mut *mut u8, owner); }
+    1
+}
+extern "win64" fn adv_set_security_descriptor_group(sd: *mut u8, group: *mut u8, _defaulted: i32) -> i32 {
+    if sd.is_null() { return 0; }
+    unsafe { core::ptr::write_unaligned(sd.add(8) as *mut *mut u8, group); }
+    1
+}
+extern "win64" fn adv_get_security_descriptor_length(sd: *mut u8) -> u32 {
+    if sd.is_null() { return 0; }
+    // Minimal SD (absolute pointers): fixed header + pointed-to parts are not
+    // contiguous; report the header size (0x28).
+    let _ = sd;
+    0x28
+}
+extern "win64" fn adv_initialize_sid(sid: *mut u8, authority: u8, subs: u8) -> i32 {
+    if sid.is_null() { return 0; }
+    unsafe {
+        *sid = 1; *sid.add(1) = subs;
+        for i in 0..6 { *sid.add(2 + i) = if i == 5 { authority } else { 0 }; }
+        core::ptr::write_bytes(sid.add(8), 0, subs as usize * 4);
+    }
+    1
+}
+extern "win64" fn adv_get_acl_information(acl: *mut u8, _cls: u32, info: *mut u8, len: u32) -> i32 {
+    if acl.is_null() || info.is_null() || len < 8 { return 0; }
+    unsafe {
+        // ACL_SIZE_INFORMATION { DWORD AceCount; DWORD AclBytesInUse; DWORD AclBytesFree; }
+        let count = core::ptr::read_unaligned(acl.add(4) as *const u16) as u32;
+        let size = core::ptr::read_unaligned(acl.add(2) as *const u16) as u32;
+        core::ptr::write_unaligned(info as *mut u32, count);
+        core::ptr::write_unaligned(info.add(4) as *mut u32, size);
+        core::ptr::write_unaligned(info.add(8) as *mut u32, 0);
+    }
+    1
+}
 extern "win64" fn adv_free_sid(sid: *mut c_void) -> *mut c_void { sid }
 extern "win64" fn adv_allocate_and_initialize_sid(
     authority: u8, subs: u64, n: u32, d1: u32, d2: u32, d3: u32, d4: u32, d5: u32, d6: u32, d7: u32, out: *mut *mut u8,
@@ -4751,6 +4873,18 @@ fn build_symbol_tables() -> HashMap<String, HashMap<String, u64>> {
         ("CheckTokenMembership", adv_check_token_membership as usize),
         ("ConvertStringSecurityDescriptorToSecurityDescriptorW", adv_convert_string_security_descriptor_w as usize),
         ("ConvertStringSecurityDescriptorToSecurityDescriptorA", adv_convert_string_security_descriptor_w as usize),
+        ("InitializeAcl", adv_initialize_acl as usize),
+        ("AddAccessAllowedAce", adv_add_access_allowed_ace as usize),
+        ("AddAccessAllowedAceEx", adv_add_access_allowed_ace_ex as usize),
+        ("AddAccessDeniedAce", adv_add_access_denied_ace as usize),
+        ("AddAce", adv_add_ace as usize),
+        ("InitializeSecurityDescriptor", adv_initialize_security_descriptor as usize),
+        ("SetSecurityDescriptorDacl", adv_set_security_descriptor_dacl as usize),
+        ("SetSecurityDescriptorOwner", adv_set_security_descriptor_owner as usize),
+        ("SetSecurityDescriptorGroup", adv_set_security_descriptor_group as usize),
+        ("GetSecurityDescriptorLength", adv_get_security_descriptor_length as usize),
+        ("InitializeSid", adv_initialize_sid as usize),
+        ("GetAclInformation", adv_get_acl_information as usize),
         ("CreateWellKnownSid", adv_create_well_known_sid as usize),
         ("GetSidLengthRequired", adv_cr_sid_len as usize),
         ("IsValidSid", adv_is_valid_sid as usize),

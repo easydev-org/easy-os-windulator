@@ -970,6 +970,17 @@ Order (cheapest / most informative first):
   INIT-block writer.  So a CRT initialization result is being rejected —
   likely a CPU-derived transform / memcpy-fusion check fed by one of the
   `0xd3xxx` helpers, to be traced next with the child process as the repro.
+- **P7 (ACL / security-descriptor builders, 2027-01-01)**: the browser
+  subprocess path also calls the ACL-family advapi32 APIs, which were
+  auto-stubs (InitializeAcl returned FALSE, so the IPC/security setup aborted).
+  Added real implementations: `InitializeAcl` (revision/size/0 ACEs),
+  `AddAccessAllowedAce`/`AddAccessAllowedAceEx`/`AddAccessDeniedAce`/`AddAce`
+  (append ACEs to an ACL up to its capacity), `InitializeSecurityDescriptor`
+  (revision 1, zeroed), `SetSecurityDescriptorDacl`/`Owner`/`Group`,
+  `GetSecurityDescriptorLength`, `InitializeSid` and `GetAclInformation`
+  (ACL_SIZE_INFORMATION).  Probe: `msedgewebview2.exe` child now gets past the
+  ACL setup without an `InitializeAcl` auto-stub hit; the remaining failure is
+  the `msedge_elf.dll` 0x1824e5 CRT-init `ud2`.
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
