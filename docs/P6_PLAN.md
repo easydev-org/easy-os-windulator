@@ -1237,6 +1237,17 @@ Order (cheapest / most informative first):
   revents }` and the listener fd; `+0x8ef00ef` is now gone (4/4 runs stop only
   at `msedge.dll +0x7dd206`).  Also added an extra `WINDULATOR_SEH_DEBUG`
   stack dump at `rsp+0x140` (`stack0`).
+- **P7 (vtable 0x121fbf00 vs 0x121fbfb0 ownership, 2027-01-01)**: the vtable
+  `0x121fbf00` used by the crashing frame (`0x1c4ca90` at slot 0) is never
+  installed by any `lea` in msedge.dll; the constructor at `0x181bee360`
+  installs `0x121fbfb0` at `+0`, `0x121fc398` at `+0x120`, `0x121fbef8` at
+  `+0x128`, `0x121fbec0` at `+0x188` (and `0x182700af0` the same set).  So
+  `0x121fbf00` is either an offset-adjusted view (base object inside an object
+  at +0x10 / -8) or a vtable copied at runtime; the class is ~0x2a0 bytes with
+  a secondary interface at `this-8` whose vptr is 0 in the crashing run.  The
+  crash is timing dependent: in other runs `Q=[P]` has a real vtable
+  (`msedge.dll +0x186b5398`, slot0 `+0x12e127b0`, slot1 `+0x17e0640`,
+  slot2 `+0x1864b060`).
 - **P0 (follow-up priority list, 2026-12-31) — DONE** (`0131aed`): fixed the
   `FILE_MAP_COPY` scope regression (mapping gate) and the bcrypt AES-CBC
   output-buffer check (framework gate); `tests/run_all.sh` green.
