@@ -618,6 +618,21 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
                 extra.push_str(&format!(" [rcx+0x20]={:x}->{:x?}", p20, [*q, *q.add(1)]));
             }
         }
+        if readable(rcx, 0x170) {
+            let p = rcx as *const u64;
+            let p168 = *p.add(0x168 / 8);
+            extra.push_str(&format!(" [rcx+0x168]={:x}", p168));
+            if readable(p168, 0x10) {
+                let q = p168 as *const u64;
+                extra.push_str(&format!(" ->{:x?}", [*q, *q.add(1)]));
+            }
+            let pm8 = *p.sub(1);
+            extra.push_str(&format!(" [rcx-8]={:x}", pm8));
+            if readable(pm8, 0x10) {
+                let q = pm8 as *const u64;
+                extra.push_str(&format!(" ->{:x?}", [*q, *q.add(1)]));
+            }
+        }
         if readable(rdx, 0x10) {
             let p = rdx as *const u64;
             extra.push_str(&format!(" rdx[0..2]={:x?}", [*p, *p.add(1)]));
