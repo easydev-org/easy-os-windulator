@@ -1114,8 +1114,8 @@ pub unsafe extern "win64" fn crt_seh_raise_hw(code: u32, flags: u32, nargs: u32,
     ctx.r12 = r[6]; ctx.r13 = r[7]; ctx.r14 = r[8]; ctx.r15 = r[9];
     let debug = std::env::var_os("WINDULATOR_SEH_DEBUG").is_some();
     if debug {
-        eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x} rax={:#x} rbx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
-            ctx.rip, ctx.rsp, ctx.rax, ctx.rbx, ctx.rbp, ctx.rsi, ctx.rdi, ctx.r12, ctx.r13, ctx.r14, ctx.r15);
+        eprintln!("[seh] hw exception {code:#x} rip={:#x} rsp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+            ctx.rip, ctx.rsp, ctx.rax, ctx.rbx, ctx.rcx, ctx.rdx, ctx.rbp, ctx.rsi, ctx.rdi, ctx.r12, ctx.r13, ctx.r14, ctx.r15);
         if ctx.rbx > 0x10000 {
             let rb = ctx.rbx as *const u8;
             let mut v = [0u8; 24];
