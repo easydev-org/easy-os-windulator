@@ -920,12 +920,18 @@ fn install_offsets_probe(img: &windulator_loader::MappedImage) {
             //   <orig n bytes> ; movabs r11, site+n ; jmp r11
             let mut code: Vec<u8> = Vec::new();
             code.extend_from_slice(&[0x48, 0x89, 0xE0]);                 // mov rax, rsp
-            code.extend_from_slice(&[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51]); // push rax,rcx,rdx,r8,r9
+            // Push in reverse so the stack layout matches probe_log's
+            // expected [rsp]=rsp, [rsp+8]=rcx, +16=rdx, +24=r8, +32=r9.
+            code.extend_from_slice(&[0x41, 0x51, 0x41, 0x50, 0x52, 0x51, 0x50]); // push r9,r8,rdx,rcx,rax
+            // Reserve the Win64 shadow space (and restore 16-byte stack
+            // alignment before the call).
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);           // sub rsp, 0x28
             code.push(0x48); code.push(0xB9); code.extend_from_slice(&(site as u64).to_le_bytes()); // mov rcx, site
             code.extend_from_slice(&[0x48, 0x89, 0xE2]);                 // mov rdx, rsp
             code.push(0x49); code.push(0xBA); code.extend_from_slice(&(windulator_probe_log as u64).to_le_bytes());
             code.extend_from_slice(&[0x41, 0xFF, 0xD2]);                 // call r10
-            code.extend_from_slice(&[0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58]); // pop r9,r8,rdx,rcx,rax
+            code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]);           // add rsp, 0x28
+            code.extend_from_slice(&[0x58, 0x59, 0x5A, 0x41, 0x58, 0x41, 0x59]); // pop rax,rcx,rdx,r8,r9
             // Copy the original instructions, relocating any relative
             // call/jmp/jcc within the prefix (their rel32 is thunk-relative).
             {
