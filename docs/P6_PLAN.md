@@ -1640,6 +1640,35 @@ Order (cheapest / most informative first):
     - `0x14f7ae0` (vtable `0x121fc1f0` slot 9, the *other* shutdown/dtor entry)
       is **not** hit in 416 samples (wv624_1) -> the close goes through
       `0x232acc0 -> task 0x1d6b9d0`, not through slot 9.
+  - **2027-01-03 round (the close is triggered while parsing host's 184-byte message, before 416)**:
+    - `wv626_4`: probe `0x232acc0` (the vtable-0x122a6f30 slot-1 method that
+      allocates the `ShutDownImpl` task `0x1d6b9d0`) fires right after the
+      browser reads the **184-byte** message from the host (the first message,
+      ordinal 7) and *before* it reads 416.  Backtrace:
+      `[0x1c4eb85, 0x1c4eb4a, 0x1c4eafc, 0x34d699e, 0x1c41f26, 0x142a802,
+      0x34bd3ff, 0x5d089f, 0x7dd9c7, 0x1c4d110]`, i.e. the call chain leaves
+      the frame parser `0x5d04a0 -> 0x5d089a -> 0x5d0d20` via the cold
+      error/no-handler path `0x34bd3ff`.
+    - `wv627_2` (single-purpose probes): right after the 184 read (line 222)
+      both `0x34bd3cf` (the no-handler branch: `rcx=[rbx+0x88]`,
+      `rax=[rbx+0x90]`, `call rax` with `r8=0x40`) and `0x34bd3ff` fire;
+      the subsequent 416 read is just the next host message arriving on a
+      channel that has already been scheduled for shutdown.
+    - `0x5d0d20` is the mojo message-frame parser: after framing it looks up
+      the handler at `[ChannelWin+0x28]` (`rbx=[rdi+0x28]`) — `rax=[rbx+0x90]`
+      must equal the expected dispatcher `0x142a6d0` and `r10=[rbx+0x88]` must
+      be non-null with `[r10+0xc]==3`; the actual dispatch is `0x5069a0`
+      (checks message length >= 0x18, `[[msg]+2]==0x14`, then calls the
+      interface handler).  When the lookup/dispatch returns false,
+      `0x5d1039 je 0x34bd3cf` runs the "no handler / disconnect" branch
+      (`call [rbx+0x90]` with `r8=0x40`), whose callee chain ends in
+      `0x142a802 -> 0x1c41f26 -> 0x34d699e -> 0x1c4eafc -> 0x1c4eb4a ->
+      0x1c4eb85 -> 0x232acc0` (post `ShutDownImpl`).
+    - Conclusion of this round: the browser tears the channel down because the
+      host's first (184-byte, ordinal-7) message does not match any bound
+      mojo interface handler in the browser process (dispatch at `0x5069a0`
+      returns false -> `0x34bd3cf`).  The 416 message is not the cause; it is
+      simply the next message the host had already written.
 - **P7 (WebView2 controller handshake, 2027-01-02 — in progress)**:
   Evidence gathered:
   - host mojo pipe works bidirectionally at first: host writes a 184-byte
