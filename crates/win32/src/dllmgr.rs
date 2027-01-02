@@ -606,6 +606,8 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
     let rdx = unsafe { *regs.add(2) };
     let r8 = unsafe { *regs.add(3) };
     let r9 = unsafe { *regs.add(4) };
+    let rsi = unsafe { *regs.add(5) };
+    let rdi = unsafe { *regs.add(6) };
     let mut extra = String::new();
     // Safe read: only dereference pointers inside a readable host mapping.
     unsafe fn readable(a: u64, len: usize) -> bool {
@@ -671,6 +673,11 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
         if readable(rsp, 8) {
             let ret = *(rsp as *const u64);
             extra.push_str(&format!(" ret={:x} rsp={:x}", ret, rsp));
+        }
+        extra.push_str(&format!(" rsi={:x} rdi={:x}", rsi, rdi));
+        if readable(rsi, 0x30) {
+            let p = rsi as *const u64;
+            extra.push_str(&format!(" rsi[0..4]={:x?}", [*p, *p.add(1), *p.add(2), *p.add(3)]));
         }
     }
     eprintln!("[probe] tid={} site={:x} rcx={:x} rdx={:x} r8={:x} r9={:x}{}", windulator_sys::thread_id(), site, rcx, rdx, r8, r9, extra);
@@ -930,20 +937,30 @@ fn install_offsets_probe(img: &windulator_loader::MappedImage) {
             //   movabs rcx, site ; mov rdx, rsp
             //   movabs r10, probe_log ; call r10 ; add rsp, 40
             //   <orig n bytes> ; movabs r11, site+n ; jmp r11
+            // The site is reached by a 5-byte jmp from the middle of a
+            // function body, so rsp%16 can be either 0 or 8.  Align explicitly:
+            //   push rbp ; mov rbp,rsp                 ; rsp0-8
+            //   push rdi,rsi,r9,r8,rdx,rcx,rax         ; 7 qwords -> regs array
+            //   mov rcx, site ; mov rdx, rsp           ; rdx = &regs
+            //   and rsp, -16 ; sub rsp, 0x20           ; aligned + shadow space
+            //   call probe_log
+            //   lea rsp, [rbp-64] ; pop regs ; mov rsp,rbp ; pop rbp
             let mut code: Vec<u8> = Vec::new();
-            code.extend_from_slice(&[0x48, 0x89, 0xE0]);                 // mov rax, rsp
-            // Push in reverse so the stack layout matches probe_log's
-            // expected [rsp]=rsp, [rsp+8]=rcx, +16=rdx, +24=r8, +32=r9.
+            code.extend_from_slice(&[0x55]);                             // push rbp
+            code.extend_from_slice(&[0x48, 0x89, 0xE5]);                 // mov rbp, rsp
+            code.extend_from_slice(&[0x57, 0x56]);                       // push rdi, rsi
             code.extend_from_slice(&[0x41, 0x51, 0x41, 0x50, 0x52, 0x51, 0x50]); // push r9,r8,rdx,rcx,rax
-            // Reserve the Win64 shadow space (and restore 16-byte stack
-            // alignment before the call).
-            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);           // sub rsp, 0x28
             code.push(0x48); code.push(0xB9); code.extend_from_slice(&(site as u64).to_le_bytes()); // mov rcx, site
             code.extend_from_slice(&[0x48, 0x89, 0xE2]);                 // mov rdx, rsp
+            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]);           // and rsp, -16
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]);           // sub rsp, 0x20
             code.push(0x49); code.push(0xBA); code.extend_from_slice(&(windulator_probe_log as u64).to_le_bytes());
             code.extend_from_slice(&[0x41, 0xFF, 0xD2]);                 // call r10
-            code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]);           // add rsp, 0x28
+            code.extend_from_slice(&[0x48, 0x8D, 0x65, 0xC8]);           // lea rsp, [rbp-0x38]
             code.extend_from_slice(&[0x58, 0x59, 0x5A, 0x41, 0x58, 0x41, 0x59]); // pop rax,rcx,rdx,r8,r9
+            code.extend_from_slice(&[0x5E, 0x5F]);                       // pop rsi, rdi
+            code.extend_from_slice(&[0x48, 0x89, 0xEC]);                 // mov rsp, rbp
+            code.extend_from_slice(&[0x5D]);                             // pop rbp
             // Copy the original instructions, relocating any relative
             // call/jmp/jcc within the prefix (their rel32 is thunk-relative).
             {
