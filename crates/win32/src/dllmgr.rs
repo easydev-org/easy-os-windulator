@@ -682,6 +682,14 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
             let p = rsi as *const u64;
             extra.push_str(&format!(" rsi[0..4]={:x?}", [*p, *p.add(1), *p.add(2), *p.add(3)]));
         }
+        if readable(rsi, 0xb0) {
+            let b = rsi as *const u8;
+            let f78 = unsafe { *b.add(0x78) };
+            let f79 = unsafe { *b.add(0x79) };
+            let a0 = unsafe { *b.add(0xa0) };
+            let a8 = unsafe { *b.add(0xa8) };
+            extra.push_str(&format!(" rsi.flags: 78={:#x} 79={:#x} a0={:#x} a8={:#x}", f78, f79, a0, a8));
+        }
     }
     eprintln!("[probe] tid={} site={:x} rcx={:x} rdx={:x} r8={:x} r9={:x}{}", windulator_sys::thread_id(), site, rcx, rdx, r8, r9, extra);
     0
