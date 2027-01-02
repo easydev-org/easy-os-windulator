@@ -1609,6 +1609,37 @@ Order (cheapest / most informative first):
   - The refcount at `ChannelWin+8` observed via probe: 3 after the 184 read
     and 4 after the 416 read (`rdi+8`), so the close is not a 0->-1
     `lock decl 0x8(%rdi)` underflow in 0x5d0966.
+  - **2027-01-02 later round (factory message dispatch never reaches a validator)**:
+    - `0x635270` (host `EmbeddedBrowserWebView.dll`) is the builder of the
+      416-byte `EmbeddedBrowserFactory` message: it creates the mojom message
+      with interface hash `0x14aba314`, writes `-1` (invalid handle/endpoint
+      sentinel) into the field at message+0x8 (`0x6352be`), serializes the
+      payload and sends it (`0x1cd899`).  Its callers are `0x6d998`, `0xa04cd`,
+      `0xb6e4d` (host mojo channel loops).
+    - `0x1e9550` is the host-side mojo channel read loop: `0x7d44b8` (ReadFile)
+      reads a message, `0x7d7570` (WriteFile) writes one; the 416 write at
+      `0x1e9796` is from this loop.
+    - On the browser side `msedge.dll+0xf00d9f6` validates `[msg+0x18]->+0xc ==
+      0x14aba314` and `0xf00d9d0` returns interface hash `0xbb7e6d31`; these
+      validators are installed by `0x10063eba`/`0x10063e9f` (in the code that
+      builds the *caller* of `EmbeddedBrowserFactory`).  In 416 samples the
+      probe on `0xf00d9f6` never fires -> the incoming 416 message is never
+      dispatched to the interface validator (most consistent with "no receiver
+      bound for that interface / message not an inbound request", i.e. the
+      channel is closed from the mojo dispatch layer before handler code runs).
+    - `0x1d6b9d0` is the deferred close task (`ShutDownImpl` body): it sets
+      `ChannelWin+0xa8 = 1`, logs `ShutDownImpl` (`channel_win.cc:182`), closes
+      the pipe handle at `+0x68` via `0x11f84a0` (CloseHandle wrapper) and calls
+      `0x1d6bb80` (unregister).  It is wrapped as a task by `0x232acc0`
+      (vtable slot 1 of `0x122a6f30`, `ChannelWin::ShutDownImpl`), allocated by
+      `0x232acdd` with callback `0x1d6b9d0` stored at task+0x20, then run by
+      the thread controller (`0x327137`).  Probe on `0x1d6b9d0` in
+      wv625_1 fires right after the 416 read with the `CloseHandle` in the
+      same thread (bt contains `0x5d090d`, `0x7dd5a5`), so the close is the
+      posted-task form of `ChannelWin::ShutDownImpl`.
+    - `0x14f7ae0` (vtable `0x121fc1f0` slot 9, the *other* shutdown/dtor entry)
+      is **not** hit in 416 samples (wv624_1) -> the close goes through
+      `0x232acc0 -> task 0x1d6b9d0`, not through slot 9.
 - **P7 (WebView2 controller handshake, 2027-01-02 — in progress)**:
   Evidence gathered:
   - host mojo pipe works bidirectionally at first: host writes a 184-byte
