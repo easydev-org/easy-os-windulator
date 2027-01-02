@@ -1669,6 +1669,32 @@ Order (cheapest / most informative first):
       mojo interface handler in the browser process (dispatch at `0x5069a0`
       returns false -> `0x34bd3cf`).  The 416 message is not the cause; it is
       simply the next message the host had already written.
+  - **2027-01-03 round 2 (184-byte ordinal-7 dispatch reaches the handler; probing it trips a bounds CHECK)**:
+    - `wv628_1`: probe `0x5069a0` (message dispatch entry) and `0x506b8a`
+      (ordinal switch, taken because the message's ordinal byte != 0x14) hit
+      right after the browser reads the host's 184-byte message.  So the
+      184 message IS dispatched to an interface handler (ordinal 7 ->
+      table `0x1259d9f0[7] = 0x34deb23` -> `0x507334` deserialize ->
+      `0x507c30` invoke).
+    - `wv629_4/5/13/21/23/24`: with probes at `0x506ce9` (test al after
+      `0x507334`), `0x507c30` (invoke) and `0x5069a0`, the deserialize
+      succeeds and the ordinal-7 handler at `0x507c30` is entered; the
+      process then hits `ud2` at `msedge.dll+0x34d2468`, reached from
+      `0x1b32618` (`cmp %rdx,%r9; jbe 0x34d2468` in the vector index helper
+      `0x1b32320`), with `r8d` = 0x67c0/0x71c0/0x4723 (varies per run) as
+      the out-of-bounds index.
+    - `0x507c30` dispatches by the ordinal byte to `[r8+offset]` on the
+      interface object (`[rcx]` -> vtable `0xe819840`); ordinal 7 -> offset
+      0x68; ordinal 20 -> offset 0x98; ordinal 22 -> 0xa8.
+    - The disconnect / `ShutDownImpl` path (`0x5d1039 je 0x34bd3cf` ->
+      `call [rbx+0x90]` = `0x142a6d0` with disconnect flag) is taken when the
+      dispatch call returns false.  Under normal runs (no probes) the
+      browser therefore either fails inside the ordinal-7 handler or returns
+      false from it, and the ChannelWin posts `0x232acc0` -> `0x1d6b9d0`.
+    - Note: the bounds-check `ud2` only fires when the invoke path is probed,
+      so it is a CHECK inside the same handler logic (likely a per-message
+      index/id into a vector that our environment leaves uninitialized or
+      wrong).
 - **P7 (WebView2 controller handshake, 2027-01-02 — in progress)**:
   Evidence gathered:
   - host mojo pipe works bidirectionally at first: host writes a 184-byte
