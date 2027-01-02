@@ -621,6 +621,12 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
         }
     }
     unsafe {
+        // P7: if rdi looks like a heap/struct pointer with a refcount at +8
+        // (e.g. 0x5d0966 lock decl 0x8(%rdi)), print it as rc.
+        if readable(rdi, 0x10) {
+            let rc = unsafe { *((rdi as *const u8).add(8) as *const u32) };
+            extra.push_str(&format!(" rdi+8={}", rc));
+        }
         if readable(rcx, 0x30) {
             let p = rcx as *const u64;
             extra.push_str(&format!(" rcx[0..4]={:x?}", [*p, *p.add(1), *p.add(2), *p.add(3)]));
