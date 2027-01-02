@@ -52,6 +52,9 @@ fn pid_file(path: &str) -> String { format!("{}.pid", path) }
 /// defaultTimeout, sa) -> HANDLE (a listening socket bound to the pipe path).
 extern "win64" fn ipc_create_named_pipe_w(name: *const u16, _open_mode: u32, _pipe_mode: u32, _max: u32, _out: u32, _in: u32, _timeout: u32, _sa: *mut c_void) -> u64 {
     let s = win64_wstr(name);
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        eprintln!("[pipe] CreateNamedPipeW pid={} name={:?} openmode={:#x} pipemode={:#x} max={} out={} in={}", windulator_sys::process::id(), s, _open_mode, _pipe_mode, _max, _out, _in);
+    }
     let Some(bare) = pipe_name_of(&s) else {
         if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] pid={} CreateNamedPipeW BAD NAME {:?} -> 87", windulator_sys::process::id(), s); }
         crate::set_last_error_win(87); return u64::MAX;
