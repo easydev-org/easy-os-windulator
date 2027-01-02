@@ -815,12 +815,39 @@ fn riprel_disp_off(b: &[u8]) -> Option<usize> {
 /// Log a mid-function store captured by `WINDULATOR_PROBE_STORE`.
 #[inline(never)]
 #[no_mangle]
-pub extern "win64" fn windulator_store_probe_log(addr: u64, val: u64) -> u64 {
+pub extern "win64" fn windulator_store_probe_log(addr: u64, val: u64, frame: u64) -> u64 {
     let old = if addr > 0x10000 && addr < 0x0000_7fff_ffff_ffff {
         let p = addr as *const u64;
         unsafe { *p }
     } else { 0 };
-    eprintln!("[store] tid={} addr={:#x} old={:#x} new={:#x}", windulator_sys::thread_id(), addr, old, val);
+    let mut bt = String::new();
+    if frame > 0x10000 && frame < 0x0000_7fff_ffff_ffff {
+        let mut a = frame + 8;
+        let mut chain: Vec<String> = Vec::new();
+        for _ in 0..512 {
+            if !windulator_sys::mem_range_ok(a as usize, 8, false) { break; }
+            let v = unsafe { *(a as *const u64) };
+            if v > 0x10000 {
+                if let Some(m) = crate::dllmgr::find_module_by_addr(v) {
+                    if crate::seh::is_pe_code(v) {
+                        let tag = format!("{}+{:#x}", m.name, v - m.base);
+                        if !chain.contains(&tag) { chain.push(tag); if chain.len() >= 10 { break; } }
+                    }
+                }
+            }
+            a += 8;
+        }
+        if !chain.is_empty() { bt = format!(" bt=[{}]", chain.join(",")); }
+    }
+    let mut regs = String::new();
+    if frame > 0x10000 && frame < 0x0000_7fff_ffff_ffff {
+        let rd = |off: i64| -> u64 {
+            let a = (frame as i64 + off) as u64;
+            if windulator_sys::mem_range_ok(a as usize, 8, false) { unsafe { *(a as *const u64) } } else { 0 }
+        };
+        regs = format!(" rsi={:#x} rdi={:#x} rax={:#x}", rd(-8), rd(-16), rd(-72));
+    }
+    eprintln!("[store] tid={} addr={:#x} old={:#x} new={:#x}{}{}", windulator_sys::thread_id(), addr, old, val, regs, bt);
     0
 }
 
@@ -869,23 +896,30 @@ fn install_store_probes(img: &windulator_loader::MappedImage) {
             }
             if thunk == 0 { continue; }
             let mut code: Vec<u8> = Vec::new();
-            // Save regs + flags.
-            code.extend_from_slice(&[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52]); // push rax,rcx,rdx,r8,r9,r10
-            code.extend_from_slice(&[0x41, 0x53]); // push r11
-            code.extend_from_slice(&[0x9C]);       // pushfq
-            // Align rsp for the call and keep the saved-rsp value.
-            code.extend_from_slice(&[0x4C, 0x89, 0xDC]); // mov r11, rsp (saved area)
-            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
-            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
-            code.extend_from_slice(&[0x4C, 0x89, 0x5C, 0x24, 0x18]); // mov [rsp+0x18], r11
-            // rcx = rdx (address), rdx = r8 (value)
-            code.extend_from_slice(&[0x48, 0x89, 0xD1]); // mov rcx, rdx
-            code.extend_from_slice(&[0x4C, 0x89, 0xC2]); // mov rdx, r8
+            // Frame with rbp so the stack can be realigned safely and the
+            // saved registers restored from rbp-relative offsets (a previous
+            // version stored the saved rsp in the shadow space, which the
+            // callee clobbered -> crash).
+            code.extend_from_slice(&[0x55]);                             // push rbp
+            code.extend_from_slice(&[0x48, 0x89, 0xE5]);                 // mov rbp, rsp
+            // Save rsi, rdi, r11, r10, r9, r8, rdx, rcx, rax then flags.
+            code.extend_from_slice(&[0x56, 0x57, 0x41, 0x53, 0x41, 0x52, 0x41, 0x51, 0x41, 0x50, 0x52, 0x51, 0x50]);
+            code.extend_from_slice(&[0x9C]);                             // pushfq
+            // rcx = rdx (address), rdx = r8 (value), r8 = rbp (frame for bt)
+            code.extend_from_slice(&[0x48, 0x89, 0xD1]);                 // mov rcx, rdx
+            code.extend_from_slice(&[0x4C, 0x89, 0xC2]);                 // mov rdx, r8
+            code.extend_from_slice(&[0x49, 0x89, 0xE8]);                 // mov r8, rbp
+            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]);           // and rsp, -16
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]);           // sub rsp, 0x20 (shadow)
             code.push(0x48); code.push(0xB8); code.extend_from_slice(&(windulator_store_probe_log as u64).to_le_bytes());
-            code.extend_from_slice(&[0xFF, 0xD0]); // call rax
-            code.extend_from_slice(&[0x48, 0x8B, 0x64, 0x24, 0x18]); // mov rsp, [rsp+0x18]
-            code.extend_from_slice(&[0x9D]); // popfq
-            code.extend_from_slice(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58]); // pop r11,r10,r9,r8,rdx,rcx,rax
+            code.extend_from_slice(&[0xFF, 0xD0]);                       // call rax
+            // rbp-0x50 = 9 pushes (72) + flags (8) = 80 bytes below rbp
+            code.extend_from_slice(&[0x48, 0x8D, 0x65, 0xB0]);           // lea rsp, [rbp-0x50]
+            code.extend_from_slice(&[0x9D]);                             // popfq
+            // pop in reverse: rax,rcx,rdx,r8,r9,r10,r11,rdi,rsi
+            code.extend_from_slice(&[0x58, 0x59, 0x5A, 0x41, 0x58, 0x41, 0x59, 0x41, 0x5A, 0x41, 0x5B, 0x5F, 0x5E]);
+            code.extend_from_slice(&[0x48, 0x89, 0xEC]);                 // mov rsp, rbp
+            code.extend_from_slice(&[0x5D]);                             // pop rbp
             // Copy original bytes with relative branches relocated.
             {
                 let mut copied: Vec<u8> = orig_area[..n].to_vec();
