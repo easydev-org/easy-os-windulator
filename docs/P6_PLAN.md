@@ -1581,6 +1581,32 @@ Order (cheapest / most informative first):
   text/2D/composition, P5 WinRT/WinUI 3 + MSIX, P6 application matrix, P7
   WebView2, P8 easyos backend (not now), P9 stability/strictness breadth,
   P10 low priority.
+- **P7 (WebView2 controller handshake, 2027-01-02 — in progress)**:
+  Evidence gathered:
+  - host mojo pipe works bidirectionally at first: host writes a 184-byte
+    mojom message (ordinal 7, a GUID/config), browser replies with its own
+    184-byte message (ordinal 7); host then writes a 416-byte message
+    (ordinal 20, `expects_reply=0`) that is read by the browser.
+  - The browser then closes its duplicated pipe handle from the *same*
+    thread that read the 416 message.  Stack:
+    `CloseHandle` ← `msedge.dll+0x11f84b8` ← `+0x1d6ba97` ←
+    `+0x327137` (ChannelWin) ← `+0x232ad59` (ShutDownImpl logging) ←
+    `+0x5d07be` ← `+0x7dd5a5` (read-completion path in ChannelWin).
+    Host sees EOF (`ReadFile` → FALSE + `ERROR_BROKEN_PIPE`), its next write
+    of a 208-byte message (ordinal 20, `expects_reply=1`) fails with EPIPE,
+    and `EmbeddedBrowserWebView.dll` tears down the listener and retries with
+    a fresh browser process (`CreateNamedPipeW` 0x90000 → 0x90001).
+  - `ReadFile` at EOF now follows Windows semantics (FALSE +
+    `ERROR_BROKEN_PIPE`), matching Chromium's `ChannelWin` expectations.
+  - In ~85% of runs the browser never reads its duplicated handle at all
+    (it closes the original handle after `DuplicateHandle` and idles); the
+    remaining runs read 416 and shut the channel down on the reading thread.
+  - `WINDULATOR_PROBE` thunk was fixed (Win64 shadow space + save order);
+    probing mid-function sites must skip prefixes containing rel8 branches.
+  Result: controller completion callback still `ctl=0`.  Next: find what the
+  browser's 416-byte mojom message (ordinal 20) dispatches to and why the
+  handler refuses/closes (suspect a validation failure inside the mojom
+  message or a missing mojo interface binding in the browser process).
 
 ## Gate summary (what "P6.0 + P6.1 done" means)
 

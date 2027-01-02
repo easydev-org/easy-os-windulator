@@ -153,7 +153,7 @@ extern "win64" fn k32_write_file(
                 let ok = r >= 0;
                 unsafe { overlapped_complete_h(h_file as u64, lp_overlapped, if ok { r as u32 } else { 0 }, ok); }
                 if !lp_number_of_bytes_written.is_null() { unsafe { *lp_number_of_bytes_written = if ok { r as u32 } else { 0 }; } }
-                if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] WriteFile(ov pipe) pid={} h={:#x} fd={} n={} -> {} errno={} caller={} head={}", windulator_sys::process::id(), h_file as u64, fd, data.len(), r, err, guest_caller_tag(), hexdump_head(data, 24)); }
+                if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] WriteFile(ov pipe) pid={} tid={} h={:#x} fd={} n={} -> {} errno={} caller={} head={}", windulator_sys::process::id(), windulator_sys::thread_id(), h_file as u64, fd, data.len(), r, err, guest_caller_tag(), hexdump_head(data, 24)); }
                 if std::env::var_os("WINDULATOR_TRACE_PIPE_FULL").is_some() && data.len() <= 1024 {
                     let line = format!("[pipe] WriteFileFULL pid={} h={:#x} n={} data={}\n", windulator_sys::process::id(), h_file as u64, data.len(), hexdump_full(data));
                     let _ = windulator_sys::stdio_write(2, line.as_bytes());
@@ -2614,7 +2614,7 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
             let ok = r >= 0;
             unsafe { overlapped_complete_h(h as u64, ov, if ok { r as u32 } else { 0 }, ok); }
             if !read.is_null() { unsafe { *read = if ok { r as u32 } else { 0 }; } }
-            if pipe_trace { eprintln!("[pipe] ReadFile(ov pipe) pid={} h={:#x} fd={} -> {} errno={} ov={:#x} caller={} head={}", windulator_sys::process::id(), h as u64, fd, r, err, ov as u64, guest_caller_tag(), if r > 0 { hexdump_head(unsafe { core::slice::from_raw_parts(buf as *const u8, r as usize) }, 24) } else { String::new() }); }
+            if pipe_trace { eprintln!("[pipe] ReadFile(ov pipe) pid={} tid={} h={:#x} fd={} -> {} errno={} ov={:#x} caller={} head={}", windulator_sys::process::id(), windulator_sys::thread_id(), h as u64, fd, r, err, ov as u64, guest_caller_tag(), if r > 0 { hexdump_head(unsafe { core::slice::from_raw_parts(buf as *const u8, r as usize) }, 24) } else { String::new() }); }
             if pipe_trace && r >= 16 {
                 let hdr = unsafe { core::slice::from_raw_parts(buf as *const u8, 16) };
                 let u32_at = |o: usize| u32::from_le_bytes([hdr[o], hdr[o+1], hdr[o+2], hdr[o+3]]);

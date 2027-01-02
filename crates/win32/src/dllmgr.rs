@@ -801,12 +801,17 @@ fn install_store_probes(img: &windulator_loader::MappedImage) {
         unsafe {
             let orig_area: [u8; 32] = core::ptr::read_volatile(site as *const [u8; 32]);
             let mut n = 0usize;
+            let mut has_short_branch = false;
             while n < 5 && n < 24 {
                 let l = x64_insn_len(&orig_area[n..]);
                 if l == 0 { break; }
+                let op = orig_area[n];
+                // Short relative branches (rel8) cannot be relocated into the
+                // far thunk; skip such sites instead of silently corrupting control flow.
+                if matches!(op, 0x70..=0x7F | 0xEB | 0xE0..=0xE3) { has_short_branch = true; }
                 n += l;
             }
-            if n < 5 || n > 24 { continue; }
+            if n < 5 || n > 24 || has_short_branch { if has_short_branch { eprintln!("[probe] skip {:#x}: short branch in prefix", site); } continue; }
             // Allocate thunk within ±2GB.
             let mut thunk = 0usize;
             let mut delta: i64 = 0x10000;
@@ -887,12 +892,19 @@ fn install_offsets_probe(img: &windulator_loader::MappedImage) {
             // Read enough original bytes and decode whole instructions until >= 5 bytes.
             let orig_area: [u8; 32] = core::ptr::read_volatile(site as *const [u8; 32]);
             let mut n = 0usize;
+            let mut has_short_branch = false;
             while n < 5 && n < 24 {
                 let l = x64_insn_len(&orig_area[n..]);
                 if l == 0 { break; }
+                // Short relative branches (rel8) cannot be relocated into the
+                // far thunk; skip the site instead of corrupting control flow.
+                if matches!(orig_area[n], 0x70..=0x7F | 0xEB | 0xE0..=0xE3) { has_short_branch = true; }
                 n += l;
             }
-            if n < 5 || n > 24 { continue; }
+            if n < 5 || n > 24 || has_short_branch {
+                if has_short_branch { eprintln!("[probe] skip {:#x}: short branch in prefix", site); }
+                continue;
+            }
             // Allocate a thunk within ±2GB of the site (for a 5-byte rel32 jmp).
             let mut thunk = 0usize;
             let mut delta: i64 = 0x10000;
