@@ -593,13 +593,16 @@ fn probe_last20() -> &'static std::sync::Mutex<std::collections::HashMap<(usize,
 #[no_mangle]
 pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64 {
     if regs.is_null() { return 0; }
-    // Limit per-site verbosity to 8 messages (later hits are counted silently).
+    // Limit per-site verbosity (default 8 messages; override with
+    // WINDULATOR_PROBE_LIMIT).
     {
+        let limit: u32 = std::env::var("WINDULATOR_PROBE_LIMIT").ok()
+            .and_then(|v| v.trim().parse().ok()).unwrap_or(8);
         static COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u32>>> = std::sync::OnceLock::new();
         let mut g = COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new())).lock().unwrap();
         let e = g.entry(site).or_insert(0);
         *e += 1;
-        if *e > 8 { return 0; }
+        if *e > limit { return 0; }
     }
     let rsp = unsafe { *regs };
     let rcx = unsafe { *regs.add(1) };
