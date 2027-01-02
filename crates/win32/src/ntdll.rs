@@ -769,14 +769,15 @@ pub unsafe extern "win64" fn crt_rtlp_nt_set_value_key(
 }
 
 #[no_mangle]
-/// P6.1: kernel32 CreatePipe/CreateFile handles are 0x10000 + host fd; accept
-/// them here too so libuv's NtQueryInformationFile(FileAccessInformation /
-/// FileModeInformation) on pipe handles works (cmGetPipes -> uv_pipe_open).
+/// P6.1: resolve a kernel32 CreatePipe/CreateFile handle (monotonic handle
+/// table in kernel32, not 0x10000+fd anymore) so libuv's
+/// NtQueryInformationFile(FileAccessInformation / FileModeInformation) on
+/// pipe handles works (cmGetPipes -> uv_pipe_open).
 fn host_fd_of(handle: *mut c_void) -> Option<i32> {
     let h = handle as usize;
     if let Some(&fd) = files().lock().unwrap().get(&h) { return Some(fd); }
-    if (0x10000..0x20000).contains(&h) { return Some((h - 0x10000) as i32); }
-    None
+    let fd = unsafe { __windulator_kernel_fd_of(h as u64) };
+    if fd >= 0 { Some(fd) } else { None }
 }
 pub unsafe extern "win64" fn crt_nt_query_information_file(
     handle: *mut c_void, iosb: *mut IoStatusBlock, info: *mut c_void, length: u32, class: u32,
@@ -1560,6 +1561,7 @@ pub unsafe extern "win64" fn crt_rtl_free_unicode_string(s: *mut UnicodeString) 
 // The host scheduler lives in kernel32; ntdll exposes the NT-shaped entry
 // points (arguments, NTSTATUS, CONTEXT layout) as thin adapters.
 extern "C" {
+    fn __windulator_kernel_fd_of(h: u64) -> i32;
     fn __windulator_object_type_name(h: *mut c_void, buf: *mut u16, max: u32) -> u32;
     fn __windulator_crt_malloc(n: usize) -> *mut u8;
     fn __windulator_crt_free(p: *mut u8);

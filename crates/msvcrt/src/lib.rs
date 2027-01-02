@@ -1189,8 +1189,9 @@ extern "win64" fn crt_get_osfhandle(fd: i32) -> isize {
     // the caller passed in (libuv's uv_pipe_open relies on this round-trip).
     if let Some(&h) = osf_map().lock().unwrap().get(&fd) { return h; }
     // Otherwise the fd is a host descriptor (from _open/_fopen/CreatePipe):
-    // kernel32 registers those as handle 0x10000 + fd.
-    (0x10000 + fd) as isize
+    // ask kernel32 for the handle that owns this fd, or allocate one.
+    let h = unsafe { __windulator_kernel_handle_for_fd(fd) };
+    if h == 0 { -1 } else { h as isize }
 }
 #[no_mangle]
 extern "win64" fn crt_chsize_s(fd: i32, size: i64) -> i32 {
@@ -1318,6 +1319,8 @@ extern "C" {
     fn win_stdio_vfprintf();
     fn win_stdio_vfprintf_s();
     fn win_stdio_vsprintf();
+    fn __windulator_kernel_fd_of(h: u64) -> i32;
+    fn __windulator_kernel_handle_for_fd(fd: i32) -> u64;
 }
 
 #[no_mangle]
@@ -3288,10 +3291,13 @@ static mut WPGM_PTR: *mut u16 = core::ptr::null_mut();
     0
 }
 #[no_mangle] pub extern "win64" fn crt_open_osfhandle(osf: isize, _flags: i32) -> i32 {
-    // P6.1: a kernel32 file/pipe handle is 0x10000 + host fd; _get_osfhandle
+    // P6.1: a kernel32 file/pipe handle maps to its host fd; _get_osfhandle
     // maps that fd back to the same handle.  Any other HANDLE gets a fresh
     // descriptor in the OSF_MAP table so the round-trip stays consistent.
-    if (0x10000..0x20000).contains(&osf) { return (osf - 0x10000) as i32; }
+    if osf >= 0x10000 {
+        let fd = unsafe { __windulator_kernel_fd_of(osf as u64) };
+        if fd >= 0 { return fd; }
+    }
     if (0..=2).contains(&osf) { return osf as i32; }
     let fd = OSF_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     osf_map().lock().unwrap().insert(fd, osf);
