@@ -1695,6 +1695,29 @@ Order (cheapest / most informative first):
       so it is a CHECK inside the same handler logic (likely a per-message
       index/id into a vector that our environment leaves uninitialized or
       wrong).
+  - **2027-01-03 round 3 (ordinal-7 handler identified; it does an id lookup that fails)**:
+    - The message-dispatch interface object's vtable is `msedge.dll+0x122a6668`:
+      `+0x00 = 0x5069a0` (dispatch), `+0x20 = 0x507c30` (invoke),
+      `+0x28 = 0xe819840` (ordinal -> slot-offset map), `+0x68 = 0xe8185e0`
+      (ordinal 7 handler), `+0x110 = 0xe818630`, `+0x18 = 0xe818690` (ctor).
+    - `0x507c30` reads the ordinal byte `[payload+2]`, maps it (ordinal 7 ->
+      offset `0x68`) and tail-calls `[[rcx] + 0x68]` = `0xe8185e0`.
+    - `0xe8185e0` inline-splits: checks `payload` length/cursor
+      (`mov 0xa8(%rdx),%rax; movzbl (%rax),%ecx; cmp %rcx,0xb0(%rdx); jbe
+      0x34d6d6a`) then jumps to `0x34d6a40`, which takes an **id** from the
+      message (`mov 0x18(%r12),%r8d`) and calls `0x1b325f8` to look it up in a
+      vector/table (`rcx+0xb8` count, `rcx+0xc0` data).
+    - Observed with probes (`wv629_4/5/13/21/23/24`): the lookup index is
+      `0x67c0 / 0x71c0 / 0x4723` (random per run) while the table is smaller
+      -> the bounds CHECK at `0x1b32618` jumps to the `ud2` at `0x34d2468`
+      (`0xc000001d`).  Normal (no-probe) runs take the handler's failure path
+      and `0x5069a0` returns false -> `0x34bd3cf` disconnect branch ->
+      `0x232acc0` posts `0x1d6b9d0` (ShutDownImpl).
+    - Interpretation: the host's first 184-byte ordinal-7 message carries an
+      identifier (`payload` field at element+0x18) that the browser looks up
+      in its own table and does not find; the message is a reply/notification
+      about an object the browser never registered (or the id was generated
+      from uninitialized state in our environment).
 - **P7 (WebView2 controller handshake, 2027-01-02 — in progress)**:
   Evidence gathered:
   - host mojo pipe works bidirectionally at first: host writes a 184-byte
