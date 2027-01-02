@@ -2601,6 +2601,10 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
             // ChannelWin treats a successful 0-byte read as a fatal condition and
             // shuts the channel down.
             if r == 0 {
+                if pipe_trace {
+                    let line = format!("[pipe] EOF pid={} h={:#x} fd={} {}\n", windulator_sys::process::id(), h as u64, fd, windulator_sys::socket_fd_holders(fd));
+                    let _ = windulator_sys::stdio_write(2, line.as_bytes());
+                }
                 unsafe { overlapped_complete_h(h as u64, ov, 0, false); }
                 if !read.is_null() { unsafe { *read = 0; } }
                 set_last_error(109 /* ERROR_BROKEN_PIPE */);

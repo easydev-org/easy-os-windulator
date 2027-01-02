@@ -882,6 +882,32 @@ pub fn unix_connect(path: &str) -> Option<i32> {
     UnixStream::connect(path).ok().map(|s| s.into_raw_fd())
 }
 pub fn unix_close(fd: i32) { unsafe { libc::close(fd); } }
+
+/// Debug helper: describe the unix-socket inode behind `fd` and list every
+/// process/fd in /proc that currently holds the same socket inode.
+pub fn socket_fd_holders(fd: i32) -> String {
+    let link = match std::fs::read_link(format!("/proc/self/fd/{}", fd)) {
+        Ok(l) => l.to_string_lossy().into_owned(),
+        Err(_) => return format!("fd={} link=?", fd),
+    };
+    if !link.starts_with("socket:") { return format!("link={}", link); }
+    let mut holders = String::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let p = e.path();
+            if let Ok(rd2) = std::fs::read_dir(p.join("fd")) {
+                for f in rd2.flatten() {
+                    if let Ok(t) = std::fs::read_link(f.path()) {
+                        if t.to_string_lossy() == link {
+                            holders.push_str(&format!(" {}/{}", e.file_name().to_string_lossy(), f.file_name().to_string_lossy()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    format!("ino={} holders=[{}]", link, holders.trim())
+}
 /// Peer credentials of a connected unix socket (SO_PEERCRED): (pid, uid, gid).
 /// On Linux this is the PID of the process that called connect(2).
 pub fn unix_peer_pid(fd: i32) -> Option<u32> {
