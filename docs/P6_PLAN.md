@@ -1581,6 +1581,34 @@ Order (cheapest / most informative first):
   text/2D/composition, P5 WinRT/WinUI 3 + MSIX, P6 application matrix, P7
   WebView2, P8 easyos backend (not now), P9 stability/strictness breadth,
   P10 low priority.
+- **P7 update (WebView2 factory reply 416, 2027-01-02)**:
+  - The 416-byte message the browser reads and then closes the channel on is
+    an `embedded_browser.mojom.EmbeddedBrowserFactory` message: the 16-byte
+    interface hash at payload+0x80 is `0x14aba314`, which equals the hash
+    stored right after the `embedded_browser.mojom.EmbeddedBrowserFactory`
+    name string in msedge.dll (`0x12aeceb8` name, `0x12aecee8` hash) and in
+    host `EmbeddedBrowserWebView.dll` (`0x635210`/`0x635236`).
+  - Host side: the sender is `EmbeddedBrowserWebView.dll+0x1e9550`; the
+    WriteFile call at `+0x1e9796` has `rcx=0x90000 rdx=buf r8=0x1a0` (416),
+    and the 416 payload contains a `0xffffffffffffffff` handle field
+    (payload+0x48) that the host serialized (reply to a browser->host
+    `EmbeddedBrowserFactory` call).
+  - Browser side: `msedge.dll+0x10063e3e` constructs the mojom caller for
+    `EmbeddedBrowserFactory` (`+0x10063ed3` loads the interface name,
+    `+0x10063eba`/`+0x10063e9f` install `0xf00da30`/`0xf00d9d0` validators).
+  - The mojo message-validation failure path (`bad user message` at
+    `0x34c381d`, `invalid message size` at `0x34bd046`, `invalid header` at
+    `0x34bcfb7`, `0x34bd567`) is NOT hit in 416 samples -> the channel close
+    is not caused by Mojo message validation rejecting the message.
+  - `0x5d0c3f` branch callers/meaning: `0x5d0c3f` is reached only when
+    `0x79==1 && 0xa8==1`, then releases the lock and calls `0x1d6bb80`
+    (removes the IO handler from the thread registry). `0x1d6bb80` call site
+    is `0x5d0c7f` (bt `0x5d0c7f, 0x7dd9c7, 0x1c4d110, ...`). Before that,
+    the read callback already called `CloseHandle(0x1006b)` via
+    `0x1d6ba97 <- 0x327137 <- 0x232ad59 <- 0x32d0aa0 <- 0x5d0966 <- 0x7dd5a5`.
+  - The refcount at `ChannelWin+8` observed via probe: 3 after the 184 read
+    and 4 after the 416 read (`rdi+8`), so the close is not a 0->-1
+    `lock decl 0x8(%rdi)` underflow in 0x5d0966.
 - **P7 (WebView2 controller handshake, 2027-01-02 — in progress)**:
   Evidence gathered:
   - host mojo pipe works bidirectionally at first: host writes a 184-byte
