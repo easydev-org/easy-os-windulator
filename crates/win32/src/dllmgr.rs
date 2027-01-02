@@ -677,6 +677,27 @@ pub extern "win64" fn windulator_probe_log(site: usize, regs: *const u64) -> u64
             let ret = *(rsp as *const u64);
             extra.push_str(&format!(" ret={:x} rsp={:x}", ret, rsp));
         }
+        // P7: scan the guest stack for return addresses inside loaded PE
+        // modules (msedge.dll etc) to get a call chain for mid-function probes.
+        {
+            let mut chain: Vec<String> = Vec::new();
+            let mut a = rsp;
+            let mut seen = 0usize;
+            for _ in 0..512 {
+                if !readable(a, 8) { break; }
+                let v = *(a as *const u64);
+                if v > 0x10000 {
+                    if let Some(m) = crate::dllmgr::find_module_by_addr(v) {
+                        if crate::seh::is_pe_code(v) {
+                            let tag = format!("{}+{:#x}", m.name, v - m.base);
+                            if !chain.contains(&tag) { chain.push(tag); seen += 1; if seen >= 10 { break; } }
+                        }
+                    }
+                }
+                a += 8;
+            }
+            if !chain.is_empty() { extra.push_str(&format!(" bt=[{}]", chain.join(","))); }
+        }
         extra.push_str(&format!(" rsi={:x} rdi={:x}", rsi, rdi));
         if readable(rsi, 0x30) {
             let p = rsi as *const u64;
@@ -957,6 +978,7 @@ fn install_offsets_probe(img: &windulator_loader::MappedImage) {
             //   call probe_log
             //   lea rsp, [rbp-64] ; pop regs ; mov rsp,rbp ; pop rbp
             let mut code: Vec<u8> = Vec::new();
+            code.extend_from_slice(&[0x48, 0x89, 0xE0]);                 // mov rax, rsp (save real rsp in rax slot)
             code.extend_from_slice(&[0x55]);                             // push rbp
             code.extend_from_slice(&[0x48, 0x89, 0xE5]);                 // mov rbp, rsp
             code.extend_from_slice(&[0x57, 0x56]);                       // push rdi, rsi
