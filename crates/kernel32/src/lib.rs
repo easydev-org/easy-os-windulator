@@ -32,6 +32,11 @@ pub(crate) fn raw_trace(args: core::fmt::Arguments) {
 }
 
 /// Trace-only: first bytes of a buffer as hex (for pipe payload debugging).
+pub(crate) fn hexdump_full(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b { s.push_str(&format!("{:02x}", x)); }
+    s
+}
 pub(crate) fn hexdump_head(b: &[u8], n: usize) -> String {
     let m = b.len().min(n);
     let mut s = String::new();
@@ -148,7 +153,11 @@ extern "win64" fn k32_write_file(
                 let ok = r >= 0;
                 unsafe { overlapped_complete_h(h_file as u64, lp_overlapped, if ok { r as u32 } else { 0 }, ok); }
                 if !lp_number_of_bytes_written.is_null() { unsafe { *lp_number_of_bytes_written = if ok { r as u32 } else { 0 }; } }
-                if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] WriteFile(ov pipe) pid={} h={:#x} fd={} n={} -> {} errno={} head={}", windulator_sys::process::id(), h_file as u64, fd, data.len(), r, err, hexdump_head(data, 24)); }
+                if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] WriteFile(ov pipe) pid={} h={:#x} fd={} n={} -> {} errno={} caller={} head={}", windulator_sys::process::id(), h_file as u64, fd, data.len(), r, err, guest_caller_tag(), hexdump_head(data, 24)); }
+                if std::env::var_os("WINDULATOR_TRACE_PIPE_FULL").is_some() && data.len() <= 1024 {
+                    let line = format!("[pipe] WriteFileFULL pid={} h={:#x} n={} data={}\n", windulator_sys::process::id(), h_file as u64, data.len(), hexdump_full(data));
+                    let _ = windulator_sys::stdio_write(2, line.as_bytes());
+                }
                 return if ok { TRUE } else { set_last_error(5); FALSE };
             }
             let off = unsafe { overlapped_offset(lp_overlapped) };
@@ -1246,13 +1255,17 @@ pub(crate) extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     }
     // File/pipe handles: close the underlying host fd.
     let fd = files_m().lock().unwrap().remove(&v);
-    if fd.is_some() && std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+    if fd.is_some() && std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        eprintln!("[pipe] CLOSE pid={} h={:#x} fd={:?}", windulator_sys::process::id(), v, fd);
+    }
+    let pipe_close_trace = fd.is_some() && pipe_names().lock().map(|g| g.contains_key(&v)).unwrap_or(false);
+    if fd.is_some() && (std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() || (pipe_close_trace && std::env::var_os("WINDULATOR_TRACE_PIPE").is_some())) {
+        let _ = pipe_close_trace;
         let pn = pipe_names().lock().unwrap().get(&v).cloned();
         raw_trace(format_args!("[obj] CloseHandle file h={:#x} fd={:?} pipe={:?} caller={} tid={} pid={}", v, fd, pn, guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id()));
     }
     windulator_win32::ntdll::reset_dir_state_handle(v as usize);
     if let Some(fd) = fd {
-        
         unsafe { close(fd); }
         let _ = file_paths().lock().unwrap().remove(&v);
         return TRUE;
@@ -2136,7 +2149,7 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         if let Some(assoc) = dup_assoc {
             crate::iocp_assoc().lock().unwrap().insert(nh, assoc);
         }
-        if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+        if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() || (std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() && pipe_names().lock().map(|g| g.contains_key(&v)).unwrap_or(false)) {
             raw_trace(format_args!("[obj] DuplicateHandle file {:#x} fd={} -> {:#x} fd={} opts={:#x} proc={:#x} proc2={:#x} caller={} tid={} pid={}", v, fd, nh, nfd, _opts, _proc as u64, _proc2 as u64, guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id()));
             let hdr = format!("[pipe] CreateFileW pipe -> handle {:#x} fd {}\n", nh, nfd);
             let _ = windulator_sys::stdio_write(2, hdr.as_bytes());
@@ -2582,10 +2595,32 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
             // P7: pipes/sockets don't support pread; use read().
             let r = unsafe { windulator_sys::libc::read(fd, buf as *mut u8, n as usize) };
             let err = if r < 0 { windulator_sys::last_errno() } else { 0 };
+            // P7: Windows semantics — a pipe read that hits EOF (peer closed) fails
+            // with ERROR_BROKEN_PIPE (109) and completes the OVERLAPPED with
+            // STATUS_PIPE_BROKEN; it does NOT return TRUE with 0 bytes.  Chromium's
+            // ChannelWin treats a successful 0-byte read as a fatal condition and
+            // shuts the channel down.
+            if r == 0 {
+                unsafe { overlapped_complete_h(h as u64, ov, 0, false); }
+                if !read.is_null() { unsafe { *read = 0; } }
+                set_last_error(109 /* ERROR_BROKEN_PIPE */);
+                if pipe_trace { eprintln!("[pipe] ReadFile(ov pipe) pid={} h={:#x} fd={} -> EOF(broken pipe) ov={:#x}", windulator_sys::process::id(), h as u64, fd, ov as u64); }
+                return FALSE;
+            }
             let ok = r >= 0;
             unsafe { overlapped_complete_h(h as u64, ov, if ok { r as u32 } else { 0 }, ok); }
             if !read.is_null() { unsafe { *read = if ok { r as u32 } else { 0 }; } }
-            if pipe_trace { eprintln!("[pipe] ReadFile(ov pipe) pid={} h={:#x} fd={} -> {} errno={} ov={:#x} head={}", windulator_sys::process::id(), h as u64, fd, r, err, ov as u64, if r > 0 { hexdump_head(unsafe { core::slice::from_raw_parts(buf as *const u8, r as usize) }, 24) } else { String::new() }); }
+            if pipe_trace { eprintln!("[pipe] ReadFile(ov pipe) pid={} h={:#x} fd={} -> {} errno={} ov={:#x} caller={} head={}", windulator_sys::process::id(), h as u64, fd, r, err, ov as u64, guest_caller_tag(), if r > 0 { hexdump_head(unsafe { core::slice::from_raw_parts(buf as *const u8, r as usize) }, 24) } else { String::new() }); }
+            if pipe_trace && r >= 16 {
+                let hdr = unsafe { core::slice::from_raw_parts(buf as *const u8, 16) };
+                let u32_at = |o: usize| u32::from_le_bytes([hdr[o], hdr[o+1], hdr[o+2], hdr[o+3]]);
+                let line = format!("[pipe] msg hdr pid={} h={:#x} len={} f0={:#x} f4={:#x} f8={:#x} fc={:#x}\n", windulator_sys::process::id(), h as u64, r, u32_at(0), u32_at(4), u32_at(8), u32_at(12));
+                let _ = windulator_sys::stdio_write(2, line.as_bytes());
+            }
+            if std::env::var_os("WINDULATOR_TRACE_PIPE_FULL").is_some() && r > 0 && (r as usize) <= 1024 {
+                let line = format!("[pipe] ReadFileFULL pid={} h={:#x} n={} data={}\n", windulator_sys::process::id(), h as u64, r, hexdump_full(unsafe { core::slice::from_raw_parts(buf as *const u8, r as usize) }));
+                let _ = windulator_sys::stdio_write(2, line.as_bytes());
+            }
             if !ok { set_last_error(2); return FALSE; }
             return TRUE;
         }
@@ -2610,6 +2645,7 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
     }
     let r = unsafe { windulator_sys::libc::read(fd, buf as *mut u8, n as usize) };
     if pipe_trace { eprintln!("[pipe] ReadFile pid={} h={:#x} fd={} n={} -> {} tid={} head={}", windulator_sys::process::id(), h as u64, fd, n, r, windulator_sys::thread_id(), if r > 0 { hexdump_head(unsafe { core::slice::from_raw_parts(buf as *const u8, r as usize) }, 24) } else { String::new() }); }
+    if r == 0 { set_last_error(109); return FALSE; }
     if r < 0 { set_last_error(2); return FALSE; }
     if !read.is_null() { unsafe { *read = r as DWORD; } }
     TRUE
@@ -3192,6 +3228,9 @@ extern "win64" fn k32_get_named_pipe_client_process_id(h: HANDLE, pid: *mut DWOR
     TRUE
 }
 extern "win64" fn k32_get_named_pipe_info(h: HANDLE, flags: *mut DWORD, outsz: *mut DWORD, insz: *mut DWORD, max: *mut DWORD) -> BOOL {
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        eprintln!("[pipe] GetNamedPipeInfo pid={} h={:#x} caller={}", windulator_sys::process::id(), h as u64, guest_caller_tag());
+    }
     if windulator_win32::win32k::pipe_is_listener(h as u64) || files_m().lock().map(|g| g.contains_key(&(h as u64))).unwrap_or(false) {
         if !flags.is_null() { unsafe { *flags = 0; } }
         if !outsz.is_null() { unsafe { *outsz = 4096; } }
@@ -3201,9 +3240,16 @@ extern "win64" fn k32_get_named_pipe_info(h: HANDLE, flags: *mut DWORD, outsz: *
     } else { set_last_error(6); FALSE }
 }
 extern "win64" fn k32_set_named_pipe_handle_state(h: HANDLE, _mode: *mut DWORD, _max: *mut DWORD, _timeout: *mut DWORD) -> BOOL {
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        let m = if _mode.is_null() { u32::MAX } else { unsafe { *_mode } };
+        eprintln!("[pipe] SetNamedPipeHandleState pid={} h={:#x} mode={:#x} caller={}", windulator_sys::process::id(), h as u64, m, guest_caller_tag());
+    }
     if file_fd(h).is_some() { TRUE } else { set_last_error(6); FALSE }
 }
 extern "win64" fn k32_peek_named_pipe(h: HANDLE, buf: *mut c_void, bufsize: DWORD, read: *mut DWORD, avail: *mut DWORD, left: *mut DWORD) -> BOOL {
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        eprintln!("[pipe] PeekNamedPipe pid={} h={:#x} size={} caller={}", windulator_sys::process::id(), h as u64, bufsize, guest_caller_tag());
+    }
     let Some(fd) = file_fd(h) else { set_last_error(6); return FALSE; };
     
     // P6.1: a pipe whose write end was closed reports no data via FIONREAD,
@@ -5783,14 +5829,14 @@ extern "win64" fn k32_create_io_completion_port(file: HANDLE, existing: *mut c_v
     if !existing.is_null() {
         // Associate the file handle with the existing port + completion key.
         if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
-            eprintln!("[iocp] assoc h={:#x} port={:#x} key={:#x}", file as u64, existing as u64, key as u64);
+            eprintln!("[iocp] assoc h={:#x} port={:#x} key={:#x} caller={}", file as u64, existing as u64, key as u64, guest_caller_tag());
         }
         iocp_assoc().lock().unwrap().insert(file as u64, (existing as u64, key as u64));
         return existing as HANDLE;
     }
     let id = IOCP_NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if std::env::var_os("WINDULATOR_TRACE_IOCP").is_some() {
-        eprintln!("[iocp] new port={:#x} file={:#x} key={:#x} tid={}", id, file as u64, key as u64, windulator_sys::thread_id());
+        eprintln!("[iocp] new port={:#x} file={:#x} key={:#x} caller={} tid={}", id, file as u64, key as u64, guest_caller_tag(), windulator_sys::thread_id());
     }
     if st.port == 0 { st.port = id; }
     if !file.is_null() && (file as u64) != 0xffff_ffff_ffff_ffff {

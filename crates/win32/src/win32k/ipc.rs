@@ -111,6 +111,9 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
     // P7: Windows ConnectNamedPipe blocks until a client connects; the
     // listening socket accept is blocking, so just accept.
     let cfd = windulator_sys::unix_accept(lfd);
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        eprintln!("[pipe] accept lfd={} -> cfd={:?} (then close lfd) pid={}", lfd, cfd, windulator_sys::process::id());
+    }
     let _ = windulator_sys::unix_close(lfd);
     if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
         let line = format!("[trace] ConnectNamedPipe accept h={:#x} cfd={:?} already={} tid={} pid={}\n", h, cfd, already, windulator_sys::thread_id(), windulator_sys::process::id());

@@ -1447,7 +1447,39 @@ pub unsafe extern "win64" fn crt_nt_yield_execution() -> u32 {
 }
 #[no_mangle]
 pub unsafe extern "win64" fn crt_nt_terminate_process(process: *mut c_void, code: u32) -> u32 {
-    let _ = process;
+    {
+        let anchor = 0u64;
+        let sp = (&anchor as *const u64) as usize;
+        let mut tag = String::from("?");
+        for i in 0..1024usize {
+            let a = sp + i * 8;
+            if !windulator_sys::mem_range_ok(a, 8, false) { break; }
+            let v = *(a as *const u64);
+            if v < 0x10000 { continue; }
+            if let Some(m) = crate::dllmgr::find_module_by_addr(v) {
+                if crate::seh::is_pe_code(v) { tag = format!("{}+{:#x}", m.name, v - m.base); break; }
+            }
+        }
+        let line = format!("[exit] pid={} NtTerminateProcess h={:#x} code={:#x} caller={}\n", windulator_sys::process::id(), process as u64, code, tag);
+        let _ = windulator_sys::stdio_write(2, line.as_bytes());
+    }
+    if false {
+        // Caller module+RVA: scan the stack for the nearest PE code return addr.
+        let anchor = 0u64;
+        let sp = (&anchor as *const u64) as usize;
+        let mut tag = String::from("?");
+        for i in 0..1024usize {
+            let a = sp + i * 8;
+            if !windulator_sys::mem_range_ok(a, 8, false) { break; }
+            let v = *(a as *const u64);
+            if v < 0x10000 { continue; }
+            if let Some(m) = crate::dllmgr::find_module_by_addr(v) {
+                if crate::seh::is_pe_code(v) { tag = format!("{}+{:#x}", m.name, v - m.base); break; }
+            }
+        }
+        let line = format!("[exit] pid={} NtTerminateProcess h={:#x} code={:#x} caller={}\n", windulator_sys::process::id(), process as u64, code, tag);
+        let _ = windulator_sys::stdio_write(2, line.as_bytes());
+    }
     sys::exit_now((code & 0xff) as i32);
 }
 
