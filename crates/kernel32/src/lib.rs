@@ -8,6 +8,53 @@
 //! process exit, and a few memory/time helpers, enough for a minimal
 //! mingw-linked hello program to run under `windulator-rt` on Linux.
 
+/// Single-write trace helper: writes the formatted line to stderr fd 2 in one
+/// write(2) so concurrent threads never interleave inside a trace line.
+pub(crate) fn trace_enabled() -> bool {
+    if std::env::var_os("WINDULATOR_TRACE_SYNC_HOST").is_none() {
+        return std::env::var_os("WINDULATOR_TRACE_SYNC").is_some();
+    }
+    // Only the root (host) process traces; children inherit the pid through
+    // the environment so they can compare against their own pid.
+    let me = windulator_sys::process::id();
+    let hp: u32 = match std::env::var("WINDULATOR_TRACE_HOST_PID") {
+        Ok(v) => v.trim().parse().unwrap_or(0),
+        Err(_) => { std::env::set_var("WINDULATOR_TRACE_HOST_PID", me.to_string()); me }
+    };
+    me == hp
+}
+pub(crate) fn raw_trace(args: core::fmt::Arguments) {
+    use std::io::Write;
+    let mut buf = Vec::with_capacity(128);
+    let _ = buf.write_fmt(args);
+    buf.push(b'\n');
+    let _ = windulator_sys::stdio_write(2, &buf);
+}
+
+/// Trace-only helper: "module+0xRVA" of the guest caller of the current API.
+/// Scans the host stack upwards for the nearest return address that lies in
+/// a loaded PE module's executable range (the Win32 call boundary).
+pub(crate) fn guest_caller_tag() -> String {
+    let anchor = 0u64;
+    let sp = (&anchor as *const u64) as usize;
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        for i in 0..1024usize {
+            let a = sp + i * 8;
+            if !windulator_sys::mem_range_ok(a, 8, false) { break; }
+            let v = *(a as *const u64);
+            if v < 0x10000 { continue; }
+            if let Some(m) = windulator_win32::dllmgr::find_module_by_addr(v) {
+                if windulator_win32::seh::is_pe_code(v) {
+                    let tag = format!("{}+{:#x}", m.name, v - m.base);
+                    if !out.contains(&tag) { out.push(tag); }
+                    if out.len() >= 4 { break; }
+                }
+            }
+        }
+    }
+    if out.is_empty() { "?".into() } else { out.join(",") }
+}
 use std::cell::{Cell, RefCell, UnsafeCell};
 // host libc primitives (read/write/mmap/str*/memset/...) from the sys boundary
 use windulator_sys::libc::*;
@@ -89,10 +136,11 @@ extern "win64" fn k32_write_file(
             let is_pipe = pipe_names().lock().map(|g| g.contains_key(&(h_file as u64))).unwrap_or(false);
             if is_pipe {
                 let r = unsafe { windulator_sys::libc::write(fd, data.as_ptr(), data.len()) };
+                let err = if r < 0 { windulator_sys::last_errno() } else { 0 };
                 let ok = r >= 0;
                 unsafe { overlapped_complete_h(h_file as u64, lp_overlapped, if ok { r as u32 } else { 0 }, ok); }
                 if !lp_number_of_bytes_written.is_null() { unsafe { *lp_number_of_bytes_written = if ok { r as u32 } else { 0 }; } }
-                if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] WriteFile(ov pipe) h={:#x} n={} -> {}", h_file as u64, data.len(), r); }
+                if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] WriteFile(ov pipe) pid={} h={:#x} fd={} n={} -> {} errno={}", windulator_sys::process::id(), h_file as u64, fd, data.len(), r, err); }
                 return if ok { TRUE } else { set_last_error(5); FALSE };
             }
             let off = unsafe { overlapped_offset(lp_overlapped) };
@@ -1143,6 +1191,10 @@ pub(crate) extern "win64" fn k32_close_handle(h: HANDLE) -> BOOL {
     }
     // File/pipe handles: close the underlying host fd.
     let fd = files_m().lock().unwrap().remove(&v);
+    if fd.is_some() && std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+        let pn = pipe_names().lock().unwrap().get(&v).cloned();
+        raw_trace(format_args!("[obj] CloseHandle file h={:#x} fd={:?} pipe={:?} tid={} pid={}", v, fd, pn, windulator_sys::thread_id(), windulator_sys::process::id()));
+    }
     windulator_win32::ntdll::reset_dir_state_handle(v as usize);
     if let Some(fd) = fd {
         
@@ -1178,9 +1230,16 @@ fn srw_at(lock: *mut c_void) -> &'static core::sync::atomic::AtomicU32 {
 }
 extern "win64" fn k32_acquire_srw_exclusive(lock: *mut c_void) {
     if lock.is_null() { return; }
+    let tr = trace_enabled();
+    if tr { raw_trace(format_args!("[trace] acquire_srw_x lock={:#x} caller={} tid={} pid={}", lock as u64, guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id())); }
     let a = srw_at(lock);
+    let mut spins = 0u32;
     loop {
-        if a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() { return; }
+        if a.compare_exchange(0, 1, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok() {
+            if tr && spins > 0 { raw_trace(format_args!("[trace] acquire_srw_x_got lock={:#x} spins={} tid={}", lock as u64, spins, windulator_sys::thread_id())); }
+            return;
+        }
+        spins += 1;
         wait_notified(windulator_sys::time::Duration::from_millis(20), false);
     }
 }
@@ -1190,6 +1249,7 @@ extern "win64" fn k32_try_acquire_srw_exclusive(lock: *mut c_void) -> u8 {
 }
 extern "win64" fn k32_release_srw_exclusive(lock: *mut c_void) {
     if lock.is_null() { return; }
+    if trace_enabled() { raw_trace(format_args!("[trace] release_srw_x lock={:#x} caller={} tid={}", lock as u64, guest_caller_tag(), windulator_sys::thread_id())); }
     srw_at(lock).store(0, core::sync::atomic::Ordering::Release);
     notify_waiters();
 }
@@ -1337,6 +1397,7 @@ extern "win64" fn k32_wake_all_condition_variable(_cv: *mut c_void) { notify_wai
 #[inline(never)]
 extern "win64" fn k32_sleep_condition_variable_srw_impl(cv: *mut c_void, srw: *mut c_void, timeout: DWORD, flags: DWORD) -> BOOL {
     if cv.is_null() { return TRUE; }
+    if trace_enabled() { raw_trace(format_args!("[trace] sleepcv_srw cv={:#x} srw={:#x} timeout={:#x} caller={} tid={} pid={}", cv as u64, srw as u64, timeout, guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id())); }
     let _ = flags;
     let gen_before = { let hub = wait_hub(); *hub.0.lock().unwrap() };
     k32_release_srw_exclusive(srw);
@@ -1708,8 +1769,8 @@ pub(crate) fn new_sync(kind: u32) -> HANDLE {
     let id = SYNC_NEXT_M.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     sync_types().lock().unwrap().insert(id, kind);
     register_handle(id, HandleKind::Sync, false);
-    if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
-        eprintln!("[sync] new id={:#x} kind={} tid={}", id, kind, windulator_sys::thread_id());
+    if trace_enabled() {
+        raw_trace(format_args!("[trace] new id={:#x} kind={} tid={} pid={}", id, kind, windulator_sys::thread_id(), windulator_sys::process::id()));
     }
     id as HANDLE
 }
@@ -1720,6 +1781,9 @@ fn create_event_common(attr: *mut c_void, manual: BOOL, initial: BOOL, name: Opt
         if let Some(&h) = named_events_m().lock().unwrap().get(n) { return h as HANDLE; }
     }
     let h = new_sync(if manual != 0 { 11 } else { 1 });
+    if trace_enabled() {
+        raw_trace(format_args!("[trace] create_event h={:#x} manual={} init={} caller={} tid={} pid={}", h as u64, manual, initial, guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id()));
+    }
     if unsafe { sa_inherit(attr) } { set_handle_inherit(h as u64, true); }
     sync_events().lock().unwrap().insert(h as u64, initial != 0);
     if let Some(n) = name { named_events_m().lock().unwrap().insert(n, h as u64); }
@@ -1821,8 +1885,8 @@ extern "win64" fn k32_set_waitable_timer(h: HANDLE, _due: *const i64, _period: i
 }
 extern "win64" fn k32_cancel_waitable_timer(h: HANDLE) -> BOOL { k32_reset_event(h) }
 pub(crate) extern "win64" fn k32_set_event(h: HANDLE) -> BOOL {
-    if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
-        eprintln!("[sync] set h={:#x} tid={}", h as u64, windulator_sys::thread_id());
+    if trace_enabled() {
+        raw_trace(format_args!("[trace] set h={:#x} caller={} tid={} pid={}", h as u64, guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id()));
     }
     sync_events().lock().unwrap().insert(h as u64, true);
     notify_waiters();
@@ -1885,8 +1949,8 @@ extern "win64" fn k32_release_mutex(h: HANDLE) -> BOOL {
 }
 #[inline(never)]
 pub(crate) extern "win64" fn k32_wait_for_single_object_impl(h: HANDLE, ms: DWORD) -> DWORD {
-    if std::env::var_os("WINDULATOR_TRACE_SYNC").is_some() {
-        eprintln!("[sync] wait h={:#x} ms={:#x} kind={} tid={}", h as u64, ms, sync_types().lock().unwrap().get(&(h as u64)).copied().unwrap_or(0), windulator_sys::thread_id());
+    if trace_enabled() {
+        raw_trace(format_args!("[trace] wait h={:#x} ms={:#x} kind={} caller={} tid={} pid={}", h as u64, ms, sync_types().lock().unwrap().get(&(h as u64)).copied().unwrap_or(0), guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id()));
     }
     // P3 experiment: WPF's MILCore render thread can block forever on an
     // auto-reset event that our environment never signals (0x202e).  With
@@ -1988,13 +2052,19 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
     if dst.is_null() { return FALSE; }
     let v = src as u64;
     if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
-        eprintln!("[obj] DuplicateHandle src={:#x} proc={:#x} proc2={:#x} access={:#x} opts={:#x} tid={} pid={}", v, _proc as u64, _proc2 as u64, _access, _opts, windulator_sys::thread_id(), windulator_sys::process::id());
+        raw_trace(format_args!("[obj] DuplicateHandle src={:#x} proc={:#x} proc2={:#x} access={:#x} opts={:#x} caller={} tid={} pid={}", v, _proc as u64, _proc2 as u64, _access, _opts, guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id()));
     }
     // Duplicate file/pipe handles by duplicating the underlying fd.
     let fd = files_m().lock().unwrap().get(&v).copied();
+    if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+        raw_trace(format_args!("[obj] DuplicateHandle fdlookup v={:#x} fd={:?} dst={:p}", v, fd, dst));
+    }
     if let Some(fd) = fd {
         
         let nfd = unsafe { dup(fd) };
+        if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+            raw_trace(format_args!("[obj] DuplicateHandle dupfd v={:#x} fd={} nfd={} dst={:p}", v, fd, nfd, dst));
+        }
         if nfd < 0 { set_last_error(8); return FALSE; }
         let nh = nfd as u64 + 0x10000;
         files_m().lock().unwrap().insert(nh, nfd);
@@ -2002,11 +2072,20 @@ extern "win64" fn k32_duplicate_handle(_proc: HANDLE, src: HANDLE, _proc2: HANDL
         // P7: a duplicated pipe handle keeps the pipe name (FileNameInfo) and
         // the IOCP association of the source handle (EmbeddedBrowserWebView
         // duplicates its pipe and associates the copy with its port).
-        if let Some(pn) = pipe_names().lock().unwrap().get(&v).cloned() {
+        // NB: bind in separate statements — an `if let` temporary (the MutexGuard)
+        // lives for the whole body and re-locking the same mutex deadlocks.
+        let dup_pn = { pipe_names().lock().unwrap().get(&v).cloned() };
+        if let Some(pn) = dup_pn {
             pipe_names().lock().unwrap().insert(nh, pn);
         }
-        if let Some(&assoc) = crate::iocp_assoc().lock().unwrap().get(&v) {
+        let dup_assoc = { crate::iocp_assoc().lock().unwrap().get(&v).copied() };
+        if let Some(assoc) = dup_assoc {
             crate::iocp_assoc().lock().unwrap().insert(nh, assoc);
+        }
+        if std::env::var_os("WINDULATOR_TRACE_OBJ").is_some() {
+            raw_trace(format_args!("[obj] DuplicateHandle file {:#x} fd={} -> {:#x} fd={} opts={:#x} caller={} tid={} pid={}", v, fd, nh, nfd, _opts, guest_caller_tag(), windulator_sys::thread_id(), windulator_sys::process::id()));
+            let hdr = format!("[pipe] CreateFileW pipe -> handle {:#x} fd {}\n", nh, nfd);
+            let _ = windulator_sys::stdio_write(2, hdr.as_bytes());
         }
         unsafe { *dst = nh as HANDLE; }
         return TRUE;
@@ -2446,10 +2525,11 @@ extern "win64" fn k32_read_file(h: HANDLE, buf: LPVOID, n: DWORD, read: *mut DWO
         if is_pipe {
             // P7: pipes/sockets don't support pread; use read().
             let r = unsafe { windulator_sys::libc::read(fd, buf as *mut u8, n as usize) };
+            let err = if r < 0 { windulator_sys::last_errno() } else { 0 };
             let ok = r >= 0;
             unsafe { overlapped_complete_h(h as u64, ov, if ok { r as u32 } else { 0 }, ok); }
             if !read.is_null() { unsafe { *read = if ok { r as u32 } else { 0 }; } }
-            if pipe_trace { eprintln!("[pipe] ReadFile(ov pipe) pid={} h={:#x} -> {}", windulator_sys::process::id(), h as u64, r); }
+            if pipe_trace { eprintln!("[pipe] ReadFile(ov pipe) pid={} h={:#x} fd={} -> {} errno={} ov={:#x}", windulator_sys::process::id(), h as u64, fd, r, err, ov as u64); }
             if !ok { set_last_error(2); return FALSE; }
             return TRUE;
         }
@@ -3545,7 +3625,15 @@ extern "win64" fn k32_try_submit_callback(cb: usize, ctx: *mut c_void, _env: *mu
 extern "win64" fn k32_queue_user_work_item(cb: usize, ctx: *mut c_void, _flags: u32) -> i32 { threadpool::queue_work_item(cb, ctx) }
 extern "win64" fn k32_register_wait(out: *mut *mut c_void, h: HANDLE, cb: usize, ctx: *mut c_void, timeout: u32, flags: u32) -> i32 { threadpool::register_wait(out, h, cb, ctx, timeout, flags) }
 extern "win64" fn k32_unregister_wait(h: *mut c_void) { threadpool::unregister_wait(h, 1) }
-extern "win64" fn k32_unregister_wait_ex(h: *mut c_void, ev: HANDLE) -> i32 { threadpool::unregister_wait(h, if ev.is_null() { 0 } else { 1 }); 1 }
+extern "win64" fn k32_unregister_wait_ex(h: *mut c_void, ev: HANDLE) -> i32 {
+    // Windows semantics: if CompletionEvent is non-NULL it is signaled when
+    // all wait callbacks have completed (callers such as Chromium's
+    // WaitableEventWatcher::StopWatching wait on it).  Wait for callbacks to
+    // finish, then signal the completion event.
+    threadpool::unregister_wait(h, if ev.is_null() { 0 } else { 1 });
+    if !ev.is_null() { k32_set_event(ev); }
+    1
+}
 extern "win64" fn k32_create_timer_queue() -> HANDLE { threadpool::create_timer_queue() }
 extern "win64" fn k32_create_timer_queue_timer(out: *mut *mut c_void, q: HANDLE, cb: usize, ctx: *mut c_void, due: u32, period: u32, flags: u32) -> i32 { threadpool::create_timer_queue_timer(out, q, cb, ctx, due, period, flags) }
 extern "win64" fn k32_delete_timer_queue_timer(h: *mut c_void, ev: HANDLE, wait: i32) -> i32 { threadpool::delete_timer_queue_timer(h, ev, wait) }
@@ -3867,6 +3955,9 @@ extern "win64" fn k32_create_thread(_sa: *mut c_void, _stack: SIZE_T, start: usi
         let ff: extern "win64" fn(*mut c_void) -> DWORD = unsafe { core::mem::transmute(f) };
         let rc = ff(p as *mut c_void);
         ctl_for_thread.exit_code.store(rc, Ordering::SeqCst);
+        if trace_enabled() {
+            raw_trace(format_args!("[trace] thread_return start={:#x} rc={} tid={} pid={}", start, rc, windulator_sys::thread_id(), windulator_sys::process::id()));
+        }
         // std::async waits on future state set inside the thread's task; the
         // thread returning is the completion signal our poll-based join uses.
         if std::env::var_os("WINDULATOR_TRACE_THREAD").is_some() { eprintln!("[thread] start={:#x} rc={} tid={}", start, rc, ctl_for_thread.tid.load(Ordering::SeqCst)); }
@@ -6342,6 +6433,10 @@ pub extern "C" fn __windulator_local_alloc(bytes: usize) -> *mut c_void {
 #[no_mangle]
 pub extern "C" fn __windulator_nt_read(h: *mut c_void, buf: *mut c_void, n: u32, out: *mut u32, off: i64) -> i32 {
     let Some(fd) = file_fd(h) else { set_last_error(6); return 0; };
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        let line = format!("[nt] NtReadFile pid={} h={:#x} fd={} n={} off={}\n", windulator_sys::process::id(), h as u64, fd, n, off);
+        let _ = windulator_sys::stdio_write(2, line.as_bytes());
+    }
     let r = if off >= 0 {
         
         unsafe { pread(fd, buf as *mut u8, n as usize, off) }
@@ -6355,6 +6450,10 @@ pub extern "C" fn __windulator_nt_read(h: *mut c_void, buf: *mut c_void, n: u32,
 #[no_mangle]
 pub extern "C" fn __windulator_nt_write(h: *mut c_void, buf: *const c_void, n: u32, out: *mut u32, off: i64) -> i32 {
     let Some(fd) = file_fd(h) else { set_last_error(6); return 0; };
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        let line = format!("[nt] NtWriteFile pid={} h={:#x} fd={} n={} off={}\n", windulator_sys::process::id(), h as u64, fd, n, off);
+        let _ = windulator_sys::stdio_write(2, line.as_bytes());
+    }
     let r = if off >= 0 {
         
         unsafe { pwrite(fd, buf as *const u8, n as usize, off) }

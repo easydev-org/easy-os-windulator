@@ -91,7 +91,10 @@ fn pipe_listeners() -> &'static std::sync::Mutex<std::collections::HashMap<u64, 
 /// listener fd is replaced by the accepted connection fd, so ReadFile/
 /// WriteFile on the same HANDLE talk to the client.
 extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
-    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() { eprintln!("[pipe] ConnectNamedPipe({:#x}) ov={:#x} pid={}", h, _ov as u64, windulator_sys::process::id()); }
+    if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
+        let line = format!("[trace] ConnectNamedPipe h={:#x} ov={:#x} pid={} tid={}\n", h, _ov as u64, windulator_sys::process::id(), windulator_sys::thread_id());
+        let _ = windulator_sys::stdio_write(2, line.as_bytes());
+    }
     let entry = pipe_listeners().lock().unwrap().remove(&h);
     let Some((lfd, path)) = entry else { crate::set_last_error_win(6); return 0; };
     // Windows semantics: if a client has ALREADY connected before this call,
@@ -105,10 +108,13 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
     struct PollFd { fd: i32, events: i16, revents: i16 }
     let mut pfd = PollFd { fd: lfd, events: 1 /* POLLIN */, revents: 0 };
     let already = unsafe { windulator_sys::libc::poll(&mut pfd as *mut PollFd as *mut core::ffi::c_void, 1, 0) > 0 && (pfd.revents & 1) != 0 };
+    // P7: Windows ConnectNamedPipe blocks until a client connects; the
+    // listening socket accept is blocking, so just accept.
     let cfd = windulator_sys::unix_accept(lfd);
     let _ = windulator_sys::unix_close(lfd);
     if std::env::var_os("WINDULATOR_TRACE_PIPE").is_some() {
-        eprintln!("[pipe] ConnectNamedPipe({:#x}) accept -> {:?} already={}", h, cfd, already);
+        let line = format!("[trace] ConnectNamedPipe accept h={:#x} cfd={:?} already={} tid={} pid={}\n", h, cfd, already, windulator_sys::thread_id(), windulator_sys::process::id());
+        let _ = windulator_sys::stdio_write(2, line.as_bytes());
     }
     match cfd {
         Some(cfd) => {
@@ -127,12 +133,16 @@ extern "win64" fn ipc_connect_named_pipe(h: u64, _ov: *mut c_void) -> i32 {
             // so ReadFile/WriteFile trace and FileNameInfo work on it.
             let bare_name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".sock").to_string();
             if !bare_name.is_empty() { crate::kernel_set_pipe_name(h, &bare_name); }
-            // P7: an OVERLAPPED ConnectNamedPipe completes asynchronously:
-            // signal the OVERLAPPED event + post to the handle's IOCP (the
-            // host's EmbeddedBrowserWebView waits for this completion).
+            // P7: an OVERLAPPED ConnectNamedPipe whose client connected
+            // before/during the call completes SYNCHRONOUSLY: Windows returns
+            // FALSE with ERROR_PIPE_CONNECTED (535).  Chromium's overlapped
+            // pipe listener (EmbeddedBrowserWebView 0x488a08) takes the
+            // ERROR_PIPE_CONNECTED branch to post its read/accept task via
+            // 0x1925a0; ERROR_IO_PENDING skips that task.  So complete the
+            // OVERLAPPED (event + IOCP packet) and report ERROR_PIPE_CONNECTED.
             if !_ov.is_null() {
                 crate::kernel_pipe_connected(h, _ov, true);
-                crate::set_last_error_win(997 /* ERROR_IO_PENDING */);
+                crate::set_last_error_win(535 /* ERROR_PIPE_CONNECTED */);
                 return 0;
             }
             let _ = path;

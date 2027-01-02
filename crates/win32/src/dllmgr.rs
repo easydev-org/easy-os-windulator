@@ -396,7 +396,7 @@ pub fn load_library(name: &str) -> Option<ModuleInfo> {
     // is set, patch a 12-byte absolute jump at `base+offset` to a logging
     // thunk so a specific function entry (e.g. msedge.dll +0x7dd1b0) can be
     // observed without a debugger.  Only "msedge.dll" is instrumented.
-    if lower == "msedge.dll" { install_offsets_probe(&img); install_store_probes(&img); }
+    if lower == "msedge.dll" || lower == "embeddedbrowserwebview.dll" { install_offsets_probe(&img); install_store_probes(&img); }
     // Register unwind tables so SEH works inside the DLL.
     crate::seh::register_pe_tables(img.base, img.size as u64);
     crate::tls::register_image(img.base, img.size as u64);

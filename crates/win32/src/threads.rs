@@ -214,6 +214,8 @@ extern "C" fn find_guest_frame(ctx: *mut c_void, arg: *mut c_void) -> i32 {
     URC_CONTINUE_UNWIND
 }
 
+/// Public wrapper: the guest (PE) caller RIP of the current Win32 call, or 0.
+pub fn guest_caller() -> u64 { discover_guest_frame().rip }
 /// Walk this thread's stack with the host DWARF unwinder and return the
 /// first PE (guest) caller frame, if any.
 fn discover_guest_frame() -> GuestFrame {
